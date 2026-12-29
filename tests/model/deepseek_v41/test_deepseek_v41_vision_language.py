@@ -25,11 +25,14 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 
+from tests.model.deepseek_v41._helpers.deepseek_v41_automodel import (
+    automodel_deepseek_v41_available,
+    load_automodel_deepseek_v41,
+)
+from tests.model.deepseek_v41._helpers.deepseek_v41_checkpoint import RELEASED_TEXT, tiny_tokenizer
+from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path
+from tests.model.deepseek_v41._helpers.deepseek_v41_vision_checkpoint import released_vision_raw
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner._testing.deepseek_v41_automodel import automodel_deepseek_v41_available, load_automodel_deepseek_v41
-from xtuner._testing.deepseek_v41_checkpoint import RELEASED_TEXT, tiny_tokenizer
-from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
-from xtuner._testing.deepseek_v41_vision_checkpoint import released_vision_raw
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import ModalityId, SequenceContext
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (

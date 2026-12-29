@@ -11,18 +11,14 @@ from __future__ import annotations
 
 import pytest
 import torch
-
 from model._mounted_conformance import (
     configure_eager_backends,
     make_internal_text_samples,
     make_text_twin_builders,
 )
+
 from transformers import DeepseekV3ForCausalLM
-from xtuner._testing.model_conformance import (
-    ModelConformanceSpec,
-    ModelConformanceSuite,
-    default_dcp_roundtrip_check,
-)
+from xtuner._testing.model_conformance import ModelConformanceSpec, ModelConformanceSuite
 from xtuner.v1.model.deepseek_v3 import DeepSeekV3Config
 
 
@@ -57,9 +53,6 @@ _SPEC = ModelConformanceSpec(
     supports_domino=True,
     supports_compile=True,
     supports_ac_carry=True,
-    supports_hf_roundtrip=True,
-    supports_dcp_roundtrip=True,
-    dcp_check_fn=default_dcp_roundtrip_check,
     waivers={
         "M2": (
             "Audited FP32 reduction-order waiver: against native unpatched HF DeepseekV3ForCausalLM FP32 + eager "

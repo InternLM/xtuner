@@ -328,7 +328,7 @@ class TestFusedIndexerScores:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_fused_scores_match_automodel(self) -> None:
         # 非整块长度同时覆盖 GEMM 尾块、正负权重抵消和遮挡区域。
-        automodel_helper = pytest.importorskip("xtuner._testing.deepseek_v41_automodel")
+        automodel_helper = pytest.importorskip("tests.model.deepseek_v41._helpers.deepseek_v41_automodel")
         if not torch.cuda.is_bf16_supported() or not automodel_helper.automodel_deepseek_v41_available():
             pytest.skip("requires CUDA BF16 and the NeMo AutoModel reference")
         gen = torch.Generator(device="cuda").manual_seed(63)

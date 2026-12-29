@@ -11,34 +11,47 @@ from __future__ import annotations
 
 import pytest
 import torch
-
 from model._mounted_conformance import (
+    PatchGridMediaBuilder,
     configure_eager_backends,
     make_internal_vlm_samples,
     make_vlm_twin_builders,
 )
+
 from transformers import Glm5NextForConditionalGeneration
-from xtuner._testing.model_conformance import (
-    ModelConformanceSpec,
-    ModelConformanceSuite,
-    default_dcp_roundtrip_check,
-)
+from xtuner._testing.model_conformance import ModelConformanceSpec, ModelConformanceSuite
 from xtuner.v1.model.glm53 import Glm53BaseConfig
+from xtuner.v1.module.residual.hyper_connection import _HCState
 
 
 # 平滑低频图像块避免 i.i.d. 白噪声产生尖刺视觉特征；strict=True 默认核验零 missing/unloaded 与目录级键双射。
+_GLM53_MEDIA_BUILDER = PatchGridMediaBuilder(
+    attach_mm_token_type_ids=True,
+    smooth_pixels=True,
+    pixel_std=0.4,
+)
+
+
+def _build_glm53_hygiene_samples() -> tuple[_HCState, ...]:
+    return (
+        _HCState(
+            streams=torch.zeros(1, 4, 4, 8),
+            post=torch.ones(1, 4, 4),
+            comb=torch.eye(4).view(1, 1, 4, 4).expand(1, 4, 4, 4).clone(),
+        ),
+    )
+
+
 _build_model_from_hf, _build_twin = make_vlm_twin_builders(
     cfg_cls=Glm53BaseConfig,
     hf_cls=Glm5NextForConditionalGeneration,
-    vision_kind="glm53",
+    sample_builder=_GLM53_MEDIA_BUILDER,
     dtype=torch.bfloat16,
     num_layers=4,
     num_experts=32,
     cfg_mutator=configure_eager_backends,
     m3_hf_attn_impl="sdpa",
     twin_device="cuda:0",
-    smooth_pixels=True,
-    pixel_std=0.4,
 )
 
 
@@ -47,7 +60,8 @@ _SPEC = ModelConformanceSpec(
     hf_checkpoint_env_var="GLM_5_3_FLASH_PATH",
     build_model_from_hf=_build_model_from_hf,
     build_reduced_hf_twin=_build_twin,
-    build_sample_inputs=make_internal_vlm_samples(vision_kind="glm53"),
+    build_sample_inputs=make_internal_vlm_samples(sample_builder=_GLM53_MEDIA_BUILDER),
+    build_extra_hygiene_samples=_build_glm53_hygiene_samples,
     save_dtype=torch.bfloat16,
     supports_rl_weight_sync=True,
     supports_sp=True,
@@ -56,9 +70,6 @@ _SPEC = ModelConformanceSpec(
     supports_domino=True,
     supports_compile=True,
     supports_ac_carry=True,
-    supports_hf_roundtrip=True,
-    supports_dcp_roundtrip=True,
-    dcp_check_fn=default_dcp_roundtrip_check,
     key_grad_probe_names=(
         ("language_model.layers.0.mlp.down_proj.weight", "model.language_model.layers.0.mlp.down_proj.weight"),
         ("language_model.layers.0.self_attn.k_proj.weight", "model.language_model.layers.0.self_attn.k_proj.weight"),

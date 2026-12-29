@@ -11,25 +11,24 @@ from __future__ import annotations
 
 import pytest
 import torch
-
 from model._mounted_conformance import (
+    ImageTensorMediaBuilder,
     configure_eager_backends,
     make_internal_vlm_samples,
     make_vlm_twin_builders,
 )
+
 from transformers import InternVLForConditionalGeneration
-from xtuner._testing.model_conformance import (
-    ModelConformanceSpec,
-    ModelConformanceSuite,
-    default_dcp_roundtrip_check,
-)
+from xtuner._testing.model_conformance import ModelConformanceSpec, ModelConformanceSuite
 from xtuner.v1.model.internvl import InternVLBaseConfig
 
+
+_INTERNVL_MEDIA_BUILDER = ImageTensorMediaBuilder()
 
 _build_model_from_hf, _build_twin = make_vlm_twin_builders(
     cfg_cls=InternVLBaseConfig,
     hf_cls=InternVLForConditionalGeneration,
-    vision_kind="intern",
+    sample_builder=_INTERNVL_MEDIA_BUILDER,
     dtype=torch.bfloat16,
     num_layers=4,
     cfg_mutator=configure_eager_backends,
@@ -41,7 +40,7 @@ _SPEC = ModelConformanceSpec(
     hf_checkpoint_env_var="INTERN_VL_1B_PATH",
     build_model_from_hf=_build_model_from_hf,
     build_reduced_hf_twin=_build_twin,
-    build_sample_inputs=make_internal_vlm_samples(vision_kind="intern"),
+    build_sample_inputs=make_internal_vlm_samples(sample_builder=_INTERNVL_MEDIA_BUILDER),
     save_dtype=torch.bfloat16,
     supports_rl_weight_sync=True,
     supports_sp=True,
@@ -50,9 +49,6 @@ _SPEC = ModelConformanceSpec(
     supports_domino=False,
     supports_compile=True,
     supports_ac_carry=True,
-    supports_hf_roundtrip=True,
-    supports_dcp_roundtrip=True,
-    dcp_check_fn=default_dcp_roundtrip_check,
 )
 
 

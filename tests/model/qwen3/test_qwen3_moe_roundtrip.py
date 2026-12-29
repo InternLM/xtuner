@@ -21,7 +21,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from model.test_qwen3_moe_adapter import (
+from tests.model.qwen3.test_qwen3_moe_adapter import (
     _assert_qwen3_5_hybrid_compile_downgrade,
     _dsv3_cfg,
     _install_torch_compile_spy,

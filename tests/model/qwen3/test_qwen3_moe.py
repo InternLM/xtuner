@@ -24,9 +24,9 @@ import torch
 import torch.distributed as dist
 from safetensors import safe_open
 
-from model.test_qwen3_moe_roundtrip import check_dict_equal, create_model_from_hf
+from tests.model.qwen3.test_qwen3_moe_roundtrip import check_dict_equal, create_model_from_hf
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
-from xtuner._testing import DeterministicDDPTestCase, patch_hf_rms_norm, patch_hf_rope
+from xtuner._testing import DeterministicDDPTestCase, patch_hf_rms_norm
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss.ce_loss import CELossConfig
@@ -154,7 +154,6 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             hf_model_path, torch_dtype=torch.bfloat16, trust_remote_code=True, device_map="cuda"
         )
         patch_hf_rms_norm(hf_model)
-        patch_hf_rope(hf_model)
 
         text_list = [
             "数据应该像山间的清泉，自然地流向它该去的地方",

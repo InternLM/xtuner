@@ -8,14 +8,16 @@ XTuner's MoE token routing and grouped GEMM have no CPU implementation and no FP
 tests split in two:
 
 * CPU tests run the decoder layers under
-  :func:`~xtuner._testing.deepseek_v41_torch_moe.torch_moe_path`, a pure-torch expert loop. They
+  :func:`~tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe.torch_moe_path`, a pure-torch expert loop. They
   cover everything DeepSeek-V4.1 adds on top of that loop: the layer schedule, the mHC coefficient
   handoff, Engram, the CSA² state through activation checkpointing, and the checkpoint keys.
 * GPU tests (``gpu`` mark) run the production expert path in the training dtype.
 """
 
 import json
+import os
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -23,9 +25,13 @@ import torch
 from tokenizers import Tokenizer, models
 from torch.nn import functional as F
 
-import xtuner._testing.deepseek_v41_torch_moe as torch_moe
+import tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe as torch_moe
+from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import (
+    plain_routed_experts,
+    routed_expert_records,
+    torch_moe_path,
+)
 from transformers import PreTrainedTokenizerFast
-from xtuner._testing.deepseek_v41_torch_moe import plain_routed_experts, routed_expert_records, torch_moe_path
 from xtuner.v1.config.optim import MuonConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8 import Float8Config, ScalingGranularity
@@ -921,12 +927,15 @@ def test_plain_activations_run_with_replicated_parameters(tmp_path):
     store, output = tmp_path / "store", tmp_path / "output"
     # Each process is a fresh interpreter: a process forked after earlier tests already used torch's
     # threads can be left waiting on one of their locks.
+    repo_root = str(Path(__file__).resolve().parents[3])
+    worker_env = {**os.environ, "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")}
     processes = [
         subprocess.Popen(
             [sys.executable, __file__, str(rank), str(world_size), str(store), str(output)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=worker_env,
         )
         for rank in range(world_size)
     ]
@@ -1009,12 +1018,15 @@ def test_expert_parallelism_dispatches_with_all2all_by_default(tmp_path):
 
     world_size = 2
     store, output = tmp_path / "dispatcher_store", tmp_path / "dispatcher_output"
+    repo_root = str(Path(__file__).resolve().parents[3])
+    worker_env = {**os.environ, "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")}
     processes = [
         subprocess.Popen(
             [sys.executable, __file__, "dispatcher", str(rank), str(world_size), str(store), str(output)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=worker_env,
         )
         for rank in range(world_size)
     ]

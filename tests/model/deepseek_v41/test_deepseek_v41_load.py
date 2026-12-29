@@ -18,8 +18,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from xtuner._testing.deepseek_v41_checkpoint import released_directory, released_from_xtuner
-from xtuner._testing.deepseek_v41_vision_checkpoint import released_vision_raw
+from tests.model.deepseek_v41._helpers.deepseek_v41_checkpoint import released_directory, released_from_xtuner
+from tests.model.deepseek_v41._helpers.deepseek_v41_vision_checkpoint import released_vision_raw
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.model import DeepseekV41Config
 from xtuner.v1.utils import Config
@@ -212,7 +212,7 @@ class TestSFTResume:
             path = source / "config.json"
             raw = json.loads(path.read_text())
             path.write_text(json.dumps(released_vision_raw({}, raw["text_config"]["hidden_size"]) | raw))
-        config = Path(__file__).resolve().parents[2] / "examples/v1/config" / filename
+        config = Path(__file__).resolve().parents[3] / "examples/v1/config" / filename
         checkpoint = str(tmp_path / "snapshot-step-2")
         for key in ("CHECKPOINT_INTERVAL", "HF_INTERVAL", "DEBUG_SKIP_SAVE"):
             monkeypatch.delenv(key, raising=False)

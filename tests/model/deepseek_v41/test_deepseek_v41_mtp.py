@@ -61,15 +61,15 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch.distributed.device_mesh import init_device_mesh
 
-from xtuner._testing.deepseek_v41_automodel import (
+from tests.model.deepseek_v41._helpers.deepseek_v41_automodel import (
     automodel_deepseek_v41_available,
     load_automodel_deepseek_v41,
 )
-from xtuner._testing.deepseek_v41_checkpoint import (
+from tests.model.deepseek_v41._helpers.deepseek_v41_checkpoint import (
     released_directory,
     released_from_xtuner,
 )
-from xtuner._testing.deepseek_v41_torch_moe import (
+from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import (
     plain_routed_experts,
     routed_expert_records,
     torch_moe_path,
@@ -1147,7 +1147,7 @@ class TestDSparkSequenceParallel:
         world_size = 2
         store_path = str(tmp_path / "gloo_store")
         out_path = str(tmp_path / "sp_result.pt")
-        repo_root = str(Path(__file__).resolve().parents[2])
+        repo_root = str(Path(__file__).resolve().parents[3])
         worker_env = {**os.environ, "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")}
         procs = [
             subprocess.Popen(
@@ -1770,7 +1770,7 @@ class TestDSparkExpertParallel:
         store_path = str(tmp_path / "nccl_store")
         out_dir = tmp_path / "ep_out"
         out_dir.mkdir()
-        repo_root = str(Path(__file__).resolve().parents[2])
+        repo_root = str(Path(__file__).resolve().parents[3])
         worker_env = {**os.environ, "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")}
         procs = [
             subprocess.Popen(

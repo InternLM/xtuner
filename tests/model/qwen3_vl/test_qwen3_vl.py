@@ -6,18 +6,17 @@ from pathlib import Path
 import parametrize
 import torch
 import torch.distributed as dist
-from packaging import version
 from safetensors import safe_open
 
+from tests.model.qwen3_vl._patch_hf import patch_hf_rope
 from transformers import AutoModelForImageTextToText, AutoTokenizer
-from xtuner._testing import DeterministicDDPTestCase, patch_hf_rms_norm, patch_hf_rope
+from xtuner._testing import DeterministicDDPTestCase, patch_hf_rms_norm
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.datasets import Qwen3VLTokenizeFnConfig
 from xtuner.v1.loss.ce_loss import CELossConfig
 from xtuner.v1.model import Qwen3VLDense4BConfig, Qwen3VLMoE30BA3Config
 from xtuner.v1.model.qwen3_vl.vision import init_world_mesh
 from xtuner.v1.model_core.moe import SequenceContext
-from xtuner.v1.utils.compile import maybe_compile
 from xtuner.v1.utils.test_utils import init_data_mesh
 
 
@@ -85,7 +84,7 @@ class TestQwen3VL(DeterministicDDPTestCase):
             rank = dist.get_rank()
             tokenizer = AutoTokenizer.from_pretrained(QWEN3_VL_DENSE_PATH)
             if sp_size == 1:
-                input_ids = tokenizer(f"今天天气不错，是学习的好日子。请听题： 1+1 等于多少？",
+                input_ids = tokenizer("今天天气不错，是学习的好日子。请听题： 1+1 等于多少？",
                                       return_tensors="pt").input_ids.to(device)
             else:
                 input_ids = tokenizer(f"今天天气不错，是学习的好日子。请听题： 1+{rank} 等于多少？",

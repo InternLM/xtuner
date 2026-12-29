@@ -15,11 +15,12 @@ from transformers import AutoTokenizer
 from transformers import __version__ as transformers_version
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
+from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.data_proto.utils import pad_to_multiple_of
 from xtuner.v1.datasets import Qwen3VLTokenizeFnConfig
 from xtuner.v1.model import Qwen3_5_VLMoE35BA3Config
 from xtuner.v1.model.qwen3_vl.vision import init_world_mesh
-from xtuner.v1.model_core.moe import MTPConfig, SequenceContext
+from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.utils.test_utils import init_data_mesh
 
 

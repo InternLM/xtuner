@@ -22,8 +22,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from xtuner._testing.deepseek_v41_checkpoint import released_raw
-from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
+from tests.model.deepseek_v41._helpers.deepseek_v41_checkpoint import released_raw
+from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT, V41ImageMarkersExtra
 from xtuner.v1.datasets import DeepseekV41VLTokenizeFnConfig
 from xtuner.v1.datasets.collator import deepseek_v41_vl_sft_collator
@@ -239,7 +239,7 @@ class TestDSparkVisionLanguage:
         monkeypatch.setenv("FREEZE_BACKBONE", "1")
         monkeypatch.setenv("MTP_NUM_ANCHORS", "3")
         monkeypatch.setenv("MTP_ANCHOR_MODE", "fixed")
-        path = Path(__file__).resolve().parents[2] / "examples/v1/config/sft_deepseek_v41_vl.py"
+        path = Path(__file__).resolve().parents[3] / "examples/v1/config/sft_deepseek_v41_vl.py"
         cfg = Config.fromfile(path)["trainer"].model_cfg
         assert cfg.freeze_vision and cfg.freeze_projector and not cfg.freeze_language
         assert cfg.text_config.freeze_backbone and cfg.text_config.dspark.num_anchors == 3
@@ -252,7 +252,7 @@ class TestDSparkVisionLanguage:
     @pytest.mark.parametrize("node_rank", [0, 1])
     def test_tiny_launchers(self, tmp_path: Path, checkpoint: Path, vl: bool, node_rank: int) -> None:
         # 在只包含对应脚本和配置的目录中启动，只替换外部 torchrun。
-        root = Path(__file__).resolve().parents[2]
+        root = Path(__file__).resolve().parents[3]
         stem = "sft_deepseek_v41_vl" if vl else "sft_deepseek_v41"
         checkout = tmp_path / "standalone example"
         script = checkout / f"examples/v1/scripts/{stem}_tiny.sh"

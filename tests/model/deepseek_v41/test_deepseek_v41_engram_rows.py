@@ -44,9 +44,9 @@ from tokenizers import Tokenizer, models
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor, Shard
 
+from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path
 from transformers import PreTrainedTokenizerFast
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
 from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
@@ -742,10 +742,16 @@ def test_split_tables_match_whole_tables_in_three_processes(tmp_path):
     store, output = tmp_path / "store", tmp_path / "output"
     # Each process is a fresh interpreter: a process forked after earlier tests already used torch's
     # threads can be left waiting on one of their locks.
+    repo_root = str(Path(__file__).resolve().parents[3])
+    worker_env = {
+        **os.environ,
+        "CUDA_VISIBLE_DEVICES": "",
+        "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":"),
+    }
     processes = [
         subprocess.Popen(
             [sys.executable, __file__, str(rank), str(world_size), str(store), str(released), str(output)],
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+            env=worker_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,

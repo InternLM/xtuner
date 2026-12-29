@@ -104,10 +104,11 @@ APPROVED_M2_BOUNDS: dict[str, tuple[float, float]] = {
     "deepseek_v3": (5e-4, 5e-4),
 }
 
-# 人工审批的 M1 源盘 dtype 转换豁免键（仅 deepseek_v41 视觉塔 65 个 FP32 norm 权重）；未登记立即失败。
+# 人工审批的 M1 源盘 dtype 转换豁免键（仅 deepseek_v41 视觉塔 65 个 FP32 norm 权重 + L1 compressor.wkv FP32 权重，共 66 键）；未登记立即失败。
 APPROVED_M1_EXEMPT_KEYS: dict[str, frozenset[str]] = {
     "deepseek_v41": frozenset(
-        [f"vision.blocks.{i}.{norm}.weight" for i in range(32) for norm in ("norm1", "norm2")] + ["vision.norm.weight"]
+        [f"vision.blocks.{i}.{norm}.weight" for i in range(32) for norm in ("norm1", "norm2")]
+        + ["vision.norm.weight", "layers.1.attn.compressor.wkv.weight"]
     ),
 }
 

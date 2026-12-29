@@ -11,18 +11,14 @@ from __future__ import annotations
 
 import pytest
 import torch
-
 from model._mounted_conformance import (
     configure_eager_backends,
     make_internal_text_samples,
     make_text_twin_builders,
 )
+
 from transformers import GptOssForCausalLM
-from xtuner._testing.model_conformance import (
-    ModelConformanceSpec,
-    ModelConformanceSuite,
-    default_dcp_roundtrip_check,
-)
+from xtuner._testing.model_conformance import ModelConformanceSpec, ModelConformanceSuite
 from xtuner.v1.model.gpt_oss import GptOssConfig
 
 
@@ -49,9 +45,6 @@ _SPEC = ModelConformanceSpec(
     supports_domino=True,
     supports_compile=True,
     supports_ac_carry=True,
-    supports_hf_roundtrip=True,
-    supports_dcp_roundtrip=True,
-    dcp_check_fn=default_dcp_roundtrip_check,
     key_grad_probe_names=(
         ("layers.0.self_attn.o_proj.weight", "model.layers.0.self_attn.o_proj.weight"),
         ("layers.3.self_attn.q_proj.weight", "model.layers.3.self_attn.q_proj.weight"),

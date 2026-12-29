@@ -45,8 +45,11 @@ from safetensors.torch import save_file
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
 
-from xtuner._testing.deepseek_v41_automodel import automodel_deepseek_v41_available, load_automodel_deepseek_v41
-from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
+from tests.model.deepseek_v41._helpers.deepseek_v41_automodel import (
+    automodel_deepseek_v41_available,
+    load_automodel_deepseek_v41,
+)
+from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path
 from xtuner._testing.synthetic_conformance import (
     SyntheticModelConformanceSpec,
     SyntheticModelConformanceSuite,
@@ -418,7 +421,7 @@ def _spawn_workers(mode: str) -> None:
         sock.bind(("127.0.0.1", 0))
         port = int(sock.getsockname()[1])
     with tempfile.TemporaryDirectory() as tmp:
-        repo_root = str(Path(__file__).resolve().parents[2])
+        repo_root = str(Path(__file__).resolve().parents[3])
         env = {
             **os.environ,
             "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":"),
@@ -694,13 +697,15 @@ def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
 
 
 def _vl_test_modules() -> tuple[Any, Any, Any]:
-    # 子进程以脚本方式直接执行本文件（无 package 上下文），故按文件位置把 tests/ 放到 sys.path 首位后导入 model.* 包模块。
-    tests_dir = str(Path(__file__).resolve().parents[1])
-    if sys.path[0] != tests_dir:
-        sys.path.insert(0, tests_dir)
-    vl = importlib.import_module("model.test_deepseek_v41_vision_language")
-    parity = importlib.import_module("model.test_deepseek_v41_reference_parity")
-    vision = importlib.import_module("model.test_deepseek_v41_vision")
+    # 子进程以脚本方式直接执行本文件（无 package 上下文），故按文件位置把仓库根与 tests/ 放到 sys.path 首位。
+    repo_root = str(Path(__file__).resolve().parents[3])
+    tests_dir = str(Path(__file__).resolve().parents[2])
+    for path_entry in (tests_dir, repo_root):
+        if path_entry not in sys.path:
+            sys.path.insert(0, path_entry)
+    vl = importlib.import_module("tests.model.deepseek_v41.test_deepseek_v41_vision_language")
+    parity = importlib.import_module("tests.model.deepseek_v41.test_deepseek_v41_reference_parity")
+    vision = importlib.import_module("tests.model.deepseek_v41.test_deepseek_v41_vision")
     return vl, parity, vision
 
 

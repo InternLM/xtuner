@@ -22,6 +22,7 @@ export VERL_ROLLOUT_DATA_PATH=${CI_SHARE_DATA}/verl-rollout-step0.jsonl
 export QWEN3_PATH=${CI_SHARE_MODEL}/Qwen3-8B
 export QWEN2_PATH=${CI_SHARE_MODEL}/Qwen2.5-Math-7B
 export XTUNER_TEST_DEEPSEEK_V41_WEIGHTS=${CI_SHARE_MODEL}/DeepSeek-V4.1-Flash-vl-layers0-3
+export XTUNER_TEST_DEEPSEEK_V41_CONFORMANCE_WEIGHTS=${CI_SHARE_MODEL}/DeepSeek-V4.1-Flash-vl-l0-l20-21-24
 export XTUNER_TEST_AUTOMODEL_DIR=${XTUNER_TEST_AUTOMODEL_DIR:-/mnt/shared-storage-user/llmrazor-share/liutong/dsv41/automodel-vision-patch-dtype-20261214}
 export QWEN3_VL_PATH=${CI_SHARE_MODEL}/Qwen2.5-VL-3B-Instruct
 export QWEN3_MOE_PATH=${CI_SHARE_MODEL}/Qwen3-30B-A3B

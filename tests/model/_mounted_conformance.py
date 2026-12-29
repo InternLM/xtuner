@@ -13,6 +13,8 @@ How independent two-sided disk loading works here:
   2. On every twin build, HF reference calls ``hf_cls.from_pretrained(reduced_dir)`` and XTuner calls
      ``cfg_cls.from_hf(reduced_dir).build()`` + ``model.from_hf(reduced_dir)`` separately from ``reduced_dir``
      on disk — neither side ever receives an in-memory state dict from the other side.
+  3. Multimodal sample construction is decoupled via the declarative ``MediaSampleBuilder`` protocol so new
+     heterogeneous VLMs plug in from ``tests/model/<family>/`` with zero changes to this shared helper.
 """
 
 from __future__ import annotations
@@ -25,10 +27,11 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 from unittest.mock import patch
 
 import torch
@@ -38,11 +41,11 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from transformers import AutoModelForCausalLM
-from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
 from xtuner._testing.model_conformance import verify_hf_checkpoint_dir
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model_core.base import BaseModel
 from xtuner.v1.model_core.fsdp_topology import materialize_meta_preserving_ties
+from xtuner.v1.ops_core.base import OpBackendConfig
 from xtuner.v1.utils import IGNORE_INDEX
 
 
@@ -52,7 +55,7 @@ _SHARD_TARGET_BYTES = 2 * 2**30
 _SINGLE_FILE_MAX_BYTES = 4 * 2**30
 
 
-def _local_cuda_device() -> torch.device:
+def local_cuda_device() -> torch.device:
     if torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
     return torch.device("cpu")
@@ -64,18 +67,37 @@ def _is_vision_key(key: str) -> bool:
     )
 
 
+def load_hf_safetensors_into_memory(hf_dir: Path) -> dict[str, torch.Tensor]:
+    """Read all HF safetensors shards from disk into a CPU state dict (module-level for worker pickling)."""
+    raw_sd: dict[str, torch.Tensor] = {}
+    idx_file = hf_dir / "model.safetensors.index.json"
+    if idx_file.is_file():
+        wm = json.loads(idx_file.read_text())["weight_map"]
+        shard_names = sorted(set(wm.values()))
+    else:
+        shard_names = ["model.safetensors"]
+    for sname in shard_names:
+        with safe_open(str(hf_dir / sname), framework="pt", device="cpu") as handle:
+            for k in handle.keys():
+                raw_sd[k] = handle.get_tensor(k)
+    return raw_sd
+
+
 def materialize_reduced_hf_checkpoint(
     hf_dir: Path,
     *,
     num_layers: int = 4,
+    source_layer_ids: Sequence[int] | None = None,
     num_experts: int | None = None,
     disable_engram: bool = True,
     keep_vision: bool = True,
     extra_text_config: dict[str, Any] | None = None,
+    scale_dequantizer: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
 ) -> Path:
     """Extract a verified plain-BF16 reduced HF checkpoint onto local disk from a mounted HF checkpoint."""
     hf_dir = verify_hf_checkpoint_dir(Path(hf_dir))
     raw_cfg_bytes = (hf_dir / "config.json").read_bytes()
+    src_layers_key = [int(i) for i in source_layer_ids] if source_layer_ids is not None else None
     cache_key = hashlib.sha256(
         raw_cfg_bytes
         + json.dumps(
@@ -83,11 +105,12 @@ def materialize_reduced_hf_checkpoint(
                 "src": str(hf_dir.resolve()),
                 "mtime": (hf_dir / "config.json").stat().st_mtime_ns,
                 "layers": num_layers,
+                "source_layer_ids": src_layers_key,
                 "experts": num_experts,
                 "engram": disable_engram,
                 "vision": keep_vision,
                 "extra": extra_text_config or {},
-                "v": 5,
+                "v": 6,
             },
             sort_keys=True,
         ).encode()
@@ -107,13 +130,28 @@ def materialize_reduced_hf_checkpoint(
         cfg = json.loads(raw_cfg_bytes)
         text_cfg = cfg["text_config"] if isinstance(cfg.get("text_config"), dict) else cfg
         orig_layers = int(text_cfg["num_hidden_layers"])
-        n_layers = max(1, min(int(num_layers), orig_layers))
+        if src_layers_key is not None:
+            if not src_layers_key or len(set(src_layers_key)) != len(src_layers_key):
+                raise ValueError(f"source_layer_ids must be non-empty unique indices, got {src_layers_key}")
+            if any(i < 0 or i >= orig_layers for i in src_layers_key):
+                raise ValueError(f"source_layer_ids {src_layers_key} out of range [0, {orig_layers})")
+            kept_layers = tuple(src_layers_key)
+        else:
+            n_layers_init = max(1, min(int(num_layers), orig_layers))
+            kept_layers = tuple(range(n_layers_init))
+        layer_remap = {old_idx: new_idx for new_idx, old_idx in enumerate(kept_layers)}
+        n_layers = len(kept_layers)
         text_cfg["num_hidden_layers"] = n_layers
         if "first_k_dense_replace" in text_cfg:
-            text_cfg["first_k_dense_replace"] = min(int(text_cfg["first_k_dense_replace"]), n_layers)
+            if src_layers_key is not None:
+                orig_dense = int(text_cfg["first_k_dense_replace"])
+                text_cfg["first_k_dense_replace"] = sum(1 for i in kept_layers if i < orig_dense)
+            else:
+                text_cfg["first_k_dense_replace"] = min(int(text_cfg["first_k_dense_replace"]), n_layers)
         for field in ("layer_types", "mlp_layer_types", "indexer_types", "compress_ratios"):
             if isinstance(text_cfg.get(field), list):
-                text_cfg[field] = text_cfg[field][:n_layers]
+                seq = text_cfg[field]
+                text_cfg[field] = [seq[i] for i in kept_layers] if src_layers_key is not None else seq[:n_layers]
         if isinstance(text_cfg.get("linear_attn_config"), dict) and isinstance(text_cfg.get("layer_types"), list):
             lat = text_cfg["linear_attn_config"]
             lt = text_cfg["layer_types"]
@@ -124,12 +162,13 @@ def materialize_reduced_hf_checkpoint(
         if "num_nextn_predict_layers" in text_cfg:
             text_cfg["num_nextn_predict_layers"] = 0
 
-        # DeepSeek-V4.1 等跨层引用调度字段：只保留指向保留层的主源，关闭 DSpark 与超大 Engram 表。
+        # 跨层引用调度字段按保留层映射重编号，同步关闭多 token draft 头与超大外部嵌入表。
         for field in ("kv_source_layer_ids", "index_source_layer_ids"):
             if isinstance(text_cfg.get(field), list):
-                text_cfg[field] = [i for i in text_cfg[field] if i < n_layers]
-        if int(text_cfg.get("candidate_source_layer_id", -1)) >= n_layers:
-            text_cfg["candidate_source_layer_id"] = -1
+                text_cfg[field] = [layer_remap[i] for i in text_cfg[field] if i in layer_remap]
+        if "candidate_source_layer_id" in text_cfg:
+            cand = int(text_cfg["candidate_source_layer_id"])
+            text_cfg["candidate_source_layer_id"] = layer_remap.get(cand, -1)
         for field in list(text_cfg):
             if field.startswith("dspark_"):
                 del text_cfg[field]
@@ -137,6 +176,8 @@ def materialize_reduced_hf_checkpoint(
             text_cfg["engram_layer_ids"] = []
             if "engram_num_embeddings" in text_cfg:
                 text_cfg["engram_num_embeddings"] = []
+        elif isinstance(text_cfg.get("engram_layer_ids"), list):
+            text_cfg["engram_layer_ids"] = [layer_remap[i] for i in text_cfg["engram_layer_ids"] if i in layer_remap]
 
         new_num_experts: int | None = None
         orig_num_experts = 0
@@ -182,7 +223,7 @@ def materialize_reduced_hf_checkpoint(
         else:
             b0 = b1 = int(block_size)
 
-        selected_keys: list[str] = []
+        selected_keys: list[tuple[str, str]] = []
         for key in weight_map:
             if key.endswith("_scale_inv"):
                 continue
@@ -197,18 +238,30 @@ def materialize_reduced_hf_checkpoint(
                 continue
             if disable_engram and ".engram" in key:
                 continue
+            out_key = key
             if not _is_vision_key(key):
                 m = _LAYER_RE.search(key)
-                if m is not None and int(m.group(1)) >= n_layers:
-                    continue
+                if m is not None:
+                    old_layer = int(m.group(1))
+                    if old_layer not in layer_remap:
+                        continue
+                    new_layer = layer_remap[old_layer]
+                    if new_layer != old_layer:
+                        out_key = _LAYER_RE.sub(
+                            lambda mm, old_l=old_layer, new_l=new_layer: mm.group(0).replace(
+                                f"layers.{old_l}.", f"layers.{new_l}."
+                            ),
+                            key,
+                            count=1,
+                        )
             em = _EXPERT_RE.search(key)
             if em is not None and new_num_experts is not None and int(em.group(1)) >= new_num_experts:
                 continue
-            selected_keys.append(key)
+            selected_keys.append((key, out_key))
 
-        by_shard: dict[str, list[str]] = {}
-        for key in selected_keys:
-            by_shard.setdefault(weight_map[key], []).append(key)
+        by_shard: dict[str, list[tuple[str, str]]] = {}
+        for key, out_key in selected_keys:
+            by_shard.setdefault(weight_map[key], []).append((key, out_key))
 
         tensors: dict[str, torch.Tensor] = {}
         with ExitStack() as stack:
@@ -221,9 +274,9 @@ def materialize_reduced_hf_checkpoint(
                     )
                 return handles[shard_name]
 
-            for shard_name, keys in by_shard.items():
+            for shard_name, key_pairs in by_shard.items():
                 handle = shard_handle(shard_name)
-                for key in keys:
+                for key, out_key in key_pairs:
                     t = handle.get_tensor(key)
                     if t.dtype == torch.float8_e4m3fn or (t.dtype == torch.int8 and not key.endswith(".scale")):
                         scale_key = (
@@ -238,9 +291,12 @@ def materialize_reduced_hf_checkpoint(
                         if scale_key is not None:
                             scale = shard_handle(weight_map[scale_key]).get_tensor(scale_key)
                             if scale_key.endswith(".scale"):
-                                from xtuner.v1.model.deepseek_v41.weight_dequant import dequantize_released_weight
-
-                                t = dequantize_released_weight(t, scale, dtype=torch.bfloat16)
+                                if scale_dequantizer is None:
+                                    raise ValueError(
+                                        f"Checkpoint tensor {key!r} uses companion scale {scale_key!r}; "
+                                        "pass a family-specific scale_dequantizer callback"
+                                    )
+                                t = scale_dequantizer(t, scale)
                             else:
                                 sf = scale.float()
                                 s_full = sf.repeat_interleave(b0, dim=0).repeat_interleave(b1, dim=1)[
@@ -252,7 +308,7 @@ def materialize_reduced_hf_checkpoint(
                                 t = (t.float() * s_full).to(torch.bfloat16)
                         else:
                             t = t.float().to(torch.bfloat16)
-                    # 3D 融合专家张量（如 Qwen3.5 experts.gate_up_proj / experts.down_proj）按专家维切片。
+                    # 3D 融合专家张量（如 experts.gate_up_proj / experts.down_proj）按专家维切片。
                     if (
                         new_num_experts is not None
                         and orig_num_experts > new_num_experts
@@ -270,7 +326,7 @@ def materialize_reduced_hf_checkpoint(
                         and (".gate." in key or "router" in key or "e_score_correction_bias" in key)
                     ):
                         t = t[:new_num_experts].clone()
-                    tensors[key] = t.contiguous()
+                    tensors[out_key] = t.contiguous()
 
         total_bytes = sum(t.numel() * t.element_size() for t in tensors.values())
         if total_bytes <= _SINGLE_FILE_MAX_BYTES:
@@ -419,10 +475,10 @@ def _filter_call_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[
     return {k: v for k, v in kwargs.items() if k in params}
 
 
-def _move_loss_ctx_to_device(lc: Any, device: torch.device) -> Any:
+def move_loss_ctx_to_device(lc: Any, device: torch.device) -> Any:
     if isinstance(lc, dict):
         for v in lc.values():
-            _move_loss_ctx_to_device(v, device)
+            move_loss_ctx_to_device(v, device)
         return lc
     kw = getattr(lc, "loss_kwargs", None)
     if kw is not None:
@@ -571,7 +627,7 @@ def make_text_twin_builders(
                 ctx.position_ids = cast(torch.LongTensor, pos)
                 lc_batch = xt_model.build_loss_ctx_batch([{"seq_ctx": ctx, "shifted_labels": labels}], sp_mesh=None)
                 lc = lc_batch[0]
-                _move_loss_ctx_to_device(lc, sdev)
+                move_loss_ctx_to_device(lc, sdev)
                 setattr(ctx, "_f3_labels", labels)
                 setattr(ctx, "_f3_pos", pos)
                 out.append((ctx, lc))
@@ -583,7 +639,7 @@ def make_text_twin_builders(
         rdir = reduced_dir(hf_dir)
         # 双侧各自独立从磁盘分片加载；M2 默认 CPU FP32 锁 1e-5；M3 走当前 rank GPU BF16 生产内核（不套 cfg_mutator）。
         use_m3 = os.environ.get("XTUNER_HF_IMPL") == "false"
-        cur_dev = _local_cuda_device() if use_m3 else twin_dev
+        cur_dev = local_cuda_device() if use_m3 else twin_dev
         cur_dtype = (m3_twin_dtype if m3_twin_dtype is not None else dtype) if use_m3 else twin_dtype
         xt_model = load_xt_model_from_disk(
             rdir,
@@ -620,7 +676,7 @@ def make_text_twin_builders(
                     "use_cache": False,
                 },
             )
-            with _cpu_kernel_shims():
+            with cpu_kernel_shims():
                 out = hf_model(**kwargs)
             logits = out.logits
             loss = F.cross_entropy(
@@ -641,12 +697,271 @@ def make_text_twin_builders(
     return build_model_from_hf, build_reduced_hf_twin
 
 
+class MediaSampleBuilder(Protocol):
+    """Declarative multimodal sample protocol decoupling ``_mounted_conformance.py`` from concrete VLM families."""
+
+    def build_twin_samples(
+        self,
+        *,
+        raw_cfg: Mapping[str, Any],
+        hf_model: nn.Module,
+        xt_model: BaseModel,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> list[tuple[SequenceContext, Any]]:
+        """Build ``>= 2`` twin ``(seq_ctx, loss_ctx)`` samples carrying ``_f3_labels``, ``_f3_hf_kwargs``, ``_f3_pv_template``."""
+        ...
+
+    def build_internal_sample(
+        self,
+        *,
+        model: BaseModel,
+        device: torch.device,
+        dtype: torch.dtype,
+        vocab_size: int | None,
+        seq_len: int,
+    ) -> tuple[SequenceContext, Any]:
+        """Build one fresh ``(seq_ctx, loss_ctx)`` sample for internal I-gates consuming the default RNG stream."""
+        ...
+
+
+def _vocab_token_range(model: BaseModel, vocab_size: int | None) -> tuple[int, int, int, int]:
+    mcfg = model.config
+    tcfg = getattr(mcfg, "text_config", None) or mcfg
+    vocab = int(vocab_size) if vocab_size is not None else int(getattr(tcfg, "vocab_size", 32000))
+    image_token_id = int(getattr(mcfg, "image_token_id", getattr(tcfg, "image_token_id", vocab - 1)))
+    lo = 8
+    hi = max(lo + 2, min(vocab - 8, image_token_id))
+    if hi <= lo:
+        lo, hi = 0, max(2, vocab)
+    return vocab, image_token_id, lo, hi
+
+
+@dataclass(frozen=True)
+class PatchGridMediaBuilder:
+    """Generic 2D patch-grid VLM sample builder parameterized purely by media geometry (zero model branching).
+
+    Supports patch-grid vision towers using ``pixel_values`` ``[num_patches, patch_dim]`` and CPU ``image_grid_thw``
+    ``[1, 3]``, with optional 3D mRoPE ``get_rope_index`` resolution, explicit ``mm_token_type_ids``, and smooth
+    low-frequency pixel patterns.
+    """
+
+    use_mrope: bool = False
+    attach_mm_token_type_ids: bool = False
+    pixel_std: float = 0.4
+    smooth_pixels: bool = False
+
+    def build_twin_samples(
+        self,
+        *,
+        raw_cfg: Mapping[str, Any],
+        hf_model: nn.Module,
+        xt_model: BaseModel,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> list[tuple[SequenceContext, Any]]:
+        vc = raw_cfg["vision_config"]
+        image_token_id = int(raw_cfg["image_token_id"])
+        vocab_size = int(raw_cfg["text_config"]["vocab_size"] if "text_config" in raw_cfg else raw_cfg["vocab_size"])
+        merge = int(vc.get("spatial_merge_size", 2))
+        patch = int(vc.get("patch_size", 16))
+        tps = int(vc.get("temporal_patch_size", 2))
+        in_c = int(vc.get("in_channels", 3))
+        patch_dim = in_c * tps * patch * patch
+        # 遵循 Wave S2-2 网格 CPU 驻留契约：XTuner SequenceContext 留 CPU，HF forward 按需迁至目标设备。
+        grid_one_cpu = torch.tensor([[1, merge, merge]], dtype=torch.long, device="cpu")
+        grid_one_dev = grid_one_cpu.to(device)
+        pixel_shape = (int(merge * merge), patch_dim)
+
+        out: list[tuple[SequenceContext, Any]] = []
+        for seed in (301, 502):
+            g = torch.Generator().manual_seed(seed)
+            if self.smooth_pixels:
+                # 平滑低频空间块比 i.i.d. 白噪声更接近真实图像分布，避免视觉输出退化成尖刺向量放大 BF16 1-ULP 误差。
+                p_idx = torch.arange(pixel_shape[0], dtype=torch.float32).unsqueeze(1)
+                d_idx = torch.arange(pixel_shape[-1], dtype=torch.float32).unsqueeze(0)
+                phase = torch.randn(1, pixel_shape[-1], generator=g) * 0.05
+                wave = torch.sin(p_idx * 0.7 + d_idx * 0.013 + phase) + 0.5 * torch.cos(p_idx * 0.3 - d_idx * 0.007)
+                pv = (wave * self.pixel_std).to(device=device, dtype=dtype)
+            else:
+                pv = (torch.randn(*pixel_shape, generator=g) * self.pixel_std).to(device=device, dtype=dtype)
+
+            placeholder_idx = 5
+            text_len = placeholder_idx + 1 + 12
+            ids_full = torch.randint(8, vocab_size - 8, (1, text_len), generator=g).to(device)
+            ids_full[0, placeholder_idx] = image_token_id
+            pos_full = torch.arange(text_len, device=device).unsqueeze(0)
+            mm_full = torch.zeros((1, text_len), dtype=torch.long, device=device)
+            mm_full[0, placeholder_idx] = 1
+            labels = torch.randint(8, vocab_size - 8, (1, text_len), generator=g).to(device)[:, 1:].contiguous()
+
+            ids_xt = ids_full[:, :-1].contiguous()
+            pos_xt = pos_full[:, :-1].contiguous()
+            if self.use_mrope:
+                inner_model = getattr(hf_model, "model", None)
+                rope_fn = getattr(inner_model, "get_rope_index", None) or getattr(hf_model, "get_rope_index", None)
+                if callable(rope_fn):
+                    rr = rope_fn(
+                        input_ids=ids_xt,
+                        mm_token_type_ids=mm_full[:, :-1].to(torch.int32),
+                        image_grid_thw=grid_one_dev,
+                        video_grid_thw=None,
+                        attention_mask=torch.ones_like(ids_xt),
+                    )
+                    pos_xt = (rr[0] if isinstance(rr, tuple) else rr).to(device=device)
+
+            ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids_xt),), device=str(device))
+            ctx.pixel_values = cast(torch.FloatTensor, pv)
+            ctx.image_grid_thw = grid_one_cpu
+            ctx.position_ids = cast(torch.LongTensor, pos_xt.clone())
+            if self.attach_mm_token_type_ids:
+                ctx.mm_token_type_ids = mm_full[:, :-1].contiguous()
+            hf_kwargs_base: dict[str, Any] = {
+                "input_ids": ids_xt,
+                "image_grid_thw": grid_one_dev,
+                "position_ids": pos_xt.clone(),
+                "mm_token_type_ids": mm_full[:, :-1].contiguous(),
+            }
+            setattr(ctx, "_f3_labels", labels)
+            setattr(ctx, "_f3_hf_kwargs", hf_kwargs_base)
+            setattr(ctx, "_f3_pv_template", pv)
+            lc = xt_model.build_loss_ctx_batch([{"seq_ctx": ctx, "shifted_labels": labels}], sp_mesh=None)[0]
+            move_loss_ctx_to_device(lc, device)
+            out.append((ctx, lc))
+        return out
+
+    def build_internal_sample(
+        self,
+        *,
+        model: BaseModel,
+        device: torch.device,
+        dtype: torch.dtype,
+        vocab_size: int | None,
+        seq_len: int,
+    ) -> tuple[SequenceContext, Any]:
+        _, image_token_id, lo, hi = _vocab_token_range(model, vocab_size)
+        vc = getattr(model.config, "vision_config", None)
+        merge = int(getattr(vc, "spatial_merge_size", 2))
+        patch = int(getattr(vc, "patch_size", 16))
+        tps = int(getattr(vc, "temporal_patch_size", 2))
+        in_c = int(getattr(vc, "in_channels", 3))
+        placeholder_idx = 5
+        text_after = max(4, seq_len - placeholder_idx - 1)
+        text_len = placeholder_idx + 1 + text_after
+        ids = torch.randint(lo, hi, (1, text_len)).to(device)
+        ids[0, placeholder_idx] = image_token_id
+        labels = torch.randint(lo, hi, (1, text_len)).to(device)
+        pixel_values = (torch.randn(merge * merge, in_c * tps * patch * patch) * self.pixel_std).to(
+            device=device, dtype=dtype
+        )
+        ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids),), device=str(device))
+        ctx.position_ids = cast(torch.LongTensor, torch.arange(text_len, device=device).unsqueeze(0))
+        ctx.image_grid_thw = torch.tensor([[1, merge, merge]], dtype=torch.long, device="cpu")
+        ctx.pixel_values = cast(torch.FloatTensor, pixel_values)
+        if self.attach_mm_token_type_ids:
+            mm_types = torch.zeros((1, text_len), dtype=torch.long, device=device)
+            mm_types[0, placeholder_idx] = 1
+            ctx.mm_token_type_ids = cast(torch.LongTensor, mm_types)
+        lc = model.build_loss_ctx_batch([{"seq_ctx": ctx, "shifted_labels": labels}], sp_mesh=None)[0]
+        move_loss_ctx_to_device(lc, device)
+        return ctx, lc
+
+
+@dataclass(frozen=True)
+class ImageTensorMediaBuilder:
+    """Generic 4D image-tensor VLM sample builder (``[1, C, H, W]`` pixels + contiguous image-token span)."""
+
+    pixel_std: float = 0.4
+
+    def build_twin_samples(
+        self,
+        *,
+        raw_cfg: Mapping[str, Any],
+        hf_model: nn.Module,
+        xt_model: BaseModel,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> list[tuple[SequenceContext, Any]]:
+        del hf_model
+        vc = raw_cfg["vision_config"]
+        image_token_id = int(raw_cfg["image_token_id"])
+        vocab_size = int(raw_cfg["text_config"]["vocab_size"] if "text_config" in raw_cfg else raw_cfg["vocab_size"])
+        image_size_raw = vc.get("image_size", 448)
+        img_side = int(image_size_raw[0] if isinstance(image_size_raw, list) else image_size_raw)
+        in_c = int(vc.get("num_channels", 3))
+        num_img_tokens = int(raw_cfg["image_seq_length"])
+        pixel_shape = (1, in_c, img_side, img_side)
+
+        out: list[tuple[SequenceContext, Any]] = []
+        for seed in (301, 502):
+            g = torch.Generator().manual_seed(seed)
+            pv = (torch.randn(*pixel_shape, generator=g) * self.pixel_std).to(device=device, dtype=dtype)
+            span_start = 4
+            text_len = span_start + num_img_tokens + 12
+            ids_full = torch.randint(8, vocab_size - 8, (1, text_len), generator=g).to(device)
+            ids_full[0, span_start : span_start + num_img_tokens] = image_token_id
+            pos_full = torch.arange(text_len, device=device).unsqueeze(0)
+            labels = torch.randint(8, vocab_size - 8, (1, text_len), generator=g).to(device)[:, 1:].contiguous()
+
+            ids_xt = ids_full[:, :-1].contiguous()
+            pos_xt = pos_full[:, :-1].contiguous()
+            ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids_xt),), device=str(device))
+            ctx.pixel_values = cast(torch.FloatTensor, pv)
+            ctx.position_ids = cast(torch.LongTensor, pos_xt)
+            hf_kwargs_base: dict[str, Any] = {
+                "input_ids": ids_xt,
+                "position_ids": pos_xt,
+                "mm_token_type_ids": (ids_xt == image_token_id).long().contiguous(),
+            }
+            setattr(ctx, "_f3_labels", labels)
+            setattr(ctx, "_f3_hf_kwargs", hf_kwargs_base)
+            setattr(ctx, "_f3_pv_template", pv)
+            lc = xt_model.build_loss_ctx_batch([{"seq_ctx": ctx, "shifted_labels": labels}], sp_mesh=None)[0]
+            move_loss_ctx_to_device(lc, device)
+            out.append((ctx, lc))
+        return out
+
+    def build_internal_sample(
+        self,
+        *,
+        model: BaseModel,
+        device: torch.device,
+        dtype: torch.dtype,
+        vocab_size: int | None,
+        seq_len: int,
+    ) -> tuple[SequenceContext, Any]:
+        _, image_token_id, lo, hi = _vocab_token_range(model, vocab_size)
+        mcfg = model.config
+        vc = getattr(mcfg, "vision_config", None)
+        image_size_raw = getattr(vc, "image_size", 448)
+        img_side = int(image_size_raw[0] if isinstance(image_size_raw, (list, tuple)) else image_size_raw)
+        patch_raw = getattr(vc, "patch_size", (14, 14))
+        patch_side = int(patch_raw[0] if isinstance(patch_raw, (list, tuple)) else patch_raw)
+        in_c = int(getattr(vc, "num_channels", 3))
+        proj_cfg = getattr(mcfg, "projector_config", None)
+        downsample_ratio = float(getattr(mcfg, "downsample_ratio", getattr(proj_cfg, "downsample_ratio", 0.5)))
+        num_img_tokens = max(1, int((img_side // patch_side) * downsample_ratio) ** 2)
+        span_start = 4
+        text_after = max(4, seq_len - span_start - num_img_tokens)
+        text_len = span_start + num_img_tokens + text_after
+        ids = torch.randint(lo, hi, (1, text_len)).to(device)
+        ids[0, span_start : span_start + num_img_tokens] = image_token_id
+        labels = torch.randint(lo, hi, (1, text_len)).to(device)
+        pixel_values = (torch.randn(1, in_c, img_side, img_side) * self.pixel_std).to(device=device, dtype=dtype)
+        ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids),), device=str(device))
+        ctx.position_ids = cast(torch.LongTensor, torch.arange(text_len, device=device).unsqueeze(0))
+        ctx.pixel_values = cast(torch.FloatTensor, pixel_values)
+        lc = model.build_loss_ctx_batch([{"seq_ctx": ctx, "shifted_labels": labels}], sp_mesh=None)[0]
+        move_loss_ctx_to_device(lc, device)
+        return ctx, lc
+
+
 def make_vlm_twin_builders(
     *,
     cfg_cls: type | None = None,
     config_loader: Callable[[Path], Any] | None = None,
     hf_cls: type | None = None,
-    vision_kind: str,
+    sample_builder: MediaSampleBuilder,
     dtype: torch.dtype = torch.bfloat16,
     device: str | torch.device | None = None,
     twin_dtype: torch.dtype | None = torch.float32,
@@ -659,16 +974,8 @@ def make_vlm_twin_builders(
     hf_trust_remote_code: bool = False,
     hf_attn_impl: str = "eager",
     m3_hf_attn_impl: str = "",
-    pixel_std: float = 0.4,
-    smooth_pixels: bool = False,
 ) -> tuple[Callable[[Path], BaseModel], Callable[[Path], tuple[Any, Any, Any]]]:
-    """Create ``(build_model_from_hf, build_reduced_hf_twin)`` for VLMs with real ``pixel_values`` media grads.
-
-    ``vision_kind``:
-      - ``"qwen"``: Qwen3-VL / Qwen3.5 (2D patch ``pixel_values`` + ``image_grid_thw`` + mRoPE position_ids).
-      - ``"glm53"``: GLM-5.3 (2D patch ``pixel_values`` + ``image_grid_thw`` + explicit ``mm_token_type_ids``).
-      - ``"intern"``: InternS1 / InternVL (4D image ``pixel_values`` + ``image_token_id`` placeholder span).
-    """
+    """Create ``(build_model_from_hf, build_reduced_hf_twin)`` for VLMs using a declarative ``MediaSampleBuilder``."""
     dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     # M2 默认 CPU FP32 对照原生 HF（与文本套件一致）；M3 走 spawn rank 自身 GPU BF16 生产内核。
     twin_dev = torch.device(twin_device or "cpu")
@@ -698,9 +1005,8 @@ def make_vlm_twin_builders(
     def build_reduced_hf_twin(hf_dir: Path) -> tuple[Any, Any, Any]:
         rdir = reduced_dir(hf_dir)
         raw_cfg = json.loads((rdir / "config.json").read_text())
-        vc = raw_cfg["vision_config"]
         use_m3 = os.environ.get("XTUNER_HF_IMPL") == "false"
-        cur_dev = _local_cuda_device() if use_m3 else twin_dev
+        cur_dev = local_cuda_device() if use_m3 else twin_dev
         cur_dtype = (m3_twin_dtype if m3_twin_dtype is not None else dtype) if use_m3 else twin_dtype
         xt_model = load_xt_model_from_disk(
             rdir,
@@ -721,110 +1027,14 @@ def make_vlm_twin_builders(
             restore_source_fp32=use_m3,
         )
 
-        image_token_id = int(raw_cfg["image_token_id"])
-        vocab_size = int(raw_cfg["text_config"]["vocab_size"] if "text_config" in raw_cfg else raw_cfg["vocab_size"])
-
-        # 预计算与图像网格绑定的确定性常量（与 seed 无关的几何量只算一次）。
-        if vision_kind in ("qwen", "glm53"):
-            merge = int(vc.get("spatial_merge_size", 2))
-            patch = int(vc.get("patch_size", 16))
-            tps = int(vc.get("temporal_patch_size", 2))
-            in_c = int(vc.get("in_channels", 3))
-            patch_dim = in_c * tps * patch * patch
-            grid_one = torch.tensor([[1, merge, merge]], dtype=torch.long, device=cur_dev)
-            num_patches = int(merge * merge)
-            num_img_tokens = 1
-            pixel_shape: tuple[int, ...] = (num_patches, patch_dim)
-        else:
-            image_size_raw = vc.get("image_size", 448)
-            img_side = int(image_size_raw[0] if isinstance(image_size_raw, list) else image_size_raw)
-            in_c = int(vc.get("num_channels", 3))
-            num_img_tokens = int(raw_cfg["image_seq_length"])
-            pixel_shape = (1, in_c, img_side, img_side)
-
         def make_samples() -> list[tuple[Any, Any]]:
-            out: list[tuple[Any, Any]] = []
-            for seed in (301, 502):
-                g = torch.Generator().manual_seed(seed)
-                if smooth_pixels:
-                    # 平滑低频空间块比 i.i.d. 白噪声更接近真实图像分布，避免视觉输出退化成尖刺向量放大 BF16 1-ULP 误差。
-                    p_idx = torch.arange(pixel_shape[0], dtype=torch.float32).unsqueeze(1)
-                    d_idx = torch.arange(pixel_shape[-1], dtype=torch.float32).unsqueeze(0)
-                    phase = torch.randn(1, pixel_shape[-1], generator=g) * 0.05
-                    wave = torch.sin(p_idx * 0.7 + d_idx * 0.013 + phase) + 0.5 * torch.cos(
-                        p_idx * 0.3 - d_idx * 0.007
-                    )
-                    pv = (wave * pixel_std).to(device=cur_dev, dtype=cur_dtype)
-                else:
-                    pv = (torch.randn(*pixel_shape, generator=g) * pixel_std).to(device=cur_dev, dtype=cur_dtype)
-                if vision_kind in ("qwen", "glm53"):
-                    placeholder_idx = 5
-                    text_len = placeholder_idx + num_img_tokens + 12
-                    ids_full = torch.randint(8, vocab_size - 8, (1, text_len), generator=g).to(cur_dev)
-                    ids_full[0, placeholder_idx] = image_token_id
-                    pos_full = torch.arange(text_len, device=cur_dev).unsqueeze(0)
-                    mm_full = torch.zeros((1, text_len), dtype=torch.long, device=cur_dev)
-                    mm_full[0, placeholder_idx] = 1  # ModalityId.IMAGE
-                    labels_full = torch.randint(8, vocab_size - 8, (1, text_len), generator=g).to(cur_dev)
-                    labels = labels_full[:, 1:].contiguous()
-
-                    ids_xt = ids_full[:, :-1].contiguous()
-                    pos_xt = pos_full[:, :-1].contiguous()
-                    if vision_kind == "qwen":
-                        rope_fn = getattr(hf_model.model, "get_rope_index", None) or getattr(
-                            hf_model, "get_rope_index", None
-                        )
-                        if callable(rope_fn):
-                            rr = rope_fn(
-                                input_ids=ids_xt,
-                                mm_token_type_ids=mm_full[:, :-1].to(torch.int32),
-                                image_grid_thw=grid_one,
-                                video_grid_thw=None,
-                                attention_mask=torch.ones_like(ids_xt),
-                            )
-                            pos_xt = (rr[0] if isinstance(rr, tuple) else rr).to(device=cur_dev)
-
-                    ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids_xt),), device=str(cur_dev))
-                    ctx.pixel_values = cast(torch.FloatTensor, pv)
-                    ctx.image_grid_thw = grid_one
-                    ctx.position_ids = cast(torch.LongTensor, pos_xt.clone())
-                    if vision_kind == "glm53":
-                        ctx.mm_token_type_ids = mm_full[:, :-1].contiguous()
-                    hf_kwargs_base: dict[str, Any] = {
-                        "input_ids": ids_xt,
-                        "image_grid_thw": grid_one,
-                        "position_ids": pos_xt.clone(),
-                        "mm_token_type_ids": mm_full[:, :-1].contiguous(),
-                    }
-                else:
-                    span_start = 4
-                    text_len = span_start + num_img_tokens + 12
-                    ids_full = torch.randint(8, vocab_size - 8, (1, text_len), generator=g).to(cur_dev)
-                    ids_full[0, span_start : span_start + num_img_tokens] = image_token_id
-                    pos_full = torch.arange(text_len, device=cur_dev).unsqueeze(0)
-                    labels = (
-                        torch.randint(8, vocab_size - 8, (1, text_len), generator=g).to(cur_dev)[:, 1:].contiguous()
-                    )
-
-                    ctx = SequenceContext.from_input_ids(
-                        (cast(torch.LongTensor, ids_full[:, :-1].contiguous()),), device=str(cur_dev)
-                    )
-                    ctx.pixel_values = cast(torch.FloatTensor, pv)
-                    ctx.position_ids = cast(torch.LongTensor, pos_full[:, :-1].contiguous())
-                    hf_kwargs_base = {
-                        "input_ids": ids_full[:, :-1].contiguous(),
-                        "position_ids": pos_full[:, :-1].contiguous(),
-                        "mm_token_type_ids": (ids_full[:, :-1] == image_token_id).long().contiguous(),
-                    }
-
-                setattr(ctx, "_f3_labels", labels)
-                setattr(ctx, "_f3_hf_kwargs", hf_kwargs_base)
-                setattr(ctx, "_f3_pv_template", pv)
-                lc_batch = xt_model.build_loss_ctx_batch([{"seq_ctx": ctx, "shifted_labels": labels}], sp_mesh=None)
-                lc = lc_batch[0]
-                _move_loss_ctx_to_device(lc, cur_dev)
-                out.append((ctx, lc))
-            return out
+            return sample_builder.build_twin_samples(
+                raw_cfg=raw_cfg,
+                hf_model=hf_model,
+                xt_model=xt_model,
+                device=cur_dev,
+                dtype=cur_dtype,
+            )
 
         def hf_runner(sample_in: Any, sample_target: Any) -> dict[str, Any]:
             hf_model.zero_grad(set_to_none=True)
@@ -833,7 +1043,7 @@ def make_vlm_twin_builders(
             kwargs["pixel_values"] = hf_pv
             kwargs["use_cache"] = False
             kwargs = _filter_call_kwargs(hf_model.forward, kwargs)
-            with _cpu_kernel_shims():
+            with cpu_kernel_shims():
                 out = hf_model(**kwargs)
             logits = out.logits
             labels = getattr(sample_in, "_f3_labels")
@@ -877,26 +1087,20 @@ def make_internal_text_samples(
         ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids),), device=str(dev))
         ctx.position_ids = cast(torch.LongTensor, torch.arange(seq_len, device=dev).unsqueeze(0))
         lc = model.build_loss_ctx_batch([{"seq_ctx": ctx, "shifted_labels": labels}], sp_mesh=None)[0]
-        _move_loss_ctx_to_device(lc, dev)
+        move_loss_ctx_to_device(lc, dev)
         return ctx, lc
 
     return build_sample_inputs
 
 
 def make_internal_vlm_samples(
-    vision_kind: str,
+    *,
+    sample_builder: MediaSampleBuilder,
     vocab_size: int | None = None,
     device: torch.device | str | None = None,
     seq_len: int = 16,
 ) -> Callable[[BaseModel], tuple[SequenceContext, Any]]:
-    """``build_sample_inputs`` factory producing genuine multimodal inputs for internal I-gates.
-
-    ``vision_kind`` supports ``"qwen"`` (Qwen3-VL/Qwen3.5), ``"glm53"``, ``"intern"`` (InternS1/InternVL),
-    and ``"deepseek_v41"``. Every random tensor consumes the caller's default RNG stream (seeded by
-    ``_sample_inputs_with_seed``), so Domino micro-batches receive genuinely distinct samples.
-    """
-    if vision_kind not in ("qwen", "glm53", "intern", "deepseek_v41"):
-        raise ValueError(f"Unsupported vision_kind {vision_kind!r}")
+    """``build_sample_inputs`` factory delegating multimodal input creation to a family-supplied ``MediaSampleBuilder``."""
     fallback_dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
 
     def build_sample_inputs(model: BaseModel) -> tuple[SequenceContext, Any]:
@@ -905,101 +1109,19 @@ def make_internal_vlm_samples(
             dev, model_dtype = first_param.device, first_param.dtype
         except StopIteration:
             dev, model_dtype = fallback_dev, torch.float32
-        mcfg = model.config
-        tcfg = getattr(mcfg, "text_config", None) or mcfg
-        vocab = int(vocab_size) if vocab_size is not None else int(getattr(tcfg, "vocab_size", 32000))
-        image_token_id = int(getattr(mcfg, "image_token_id", getattr(tcfg, "image_token_id", vocab - 1)))
-        lo = 8
-        hi = max(lo + 2, min(vocab - 8, image_token_id))
-        if hi <= lo:
-            lo, hi = 0, max(2, vocab)
-        vc = getattr(mcfg, "vision_config", None)
-
-        if vision_kind in ("qwen", "glm53"):
-            merge = int(getattr(vc, "spatial_merge_size", 2))
-            patch = int(getattr(vc, "patch_size", 16))
-            tps = int(getattr(vc, "temporal_patch_size", 2))
-            in_c = int(getattr(vc, "in_channels", 3))
-            placeholder_idx = 5
-            text_after = max(4, seq_len - placeholder_idx - 1)
-            text_len = placeholder_idx + 1 + text_after
-            ids = torch.randint(lo, hi, (1, text_len)).to(dev)
-            ids[0, placeholder_idx] = image_token_id
-            labels = torch.randint(lo, hi, (1, text_len)).to(dev)
-            pixel_values = (torch.randn(merge * merge, in_c * tps * patch * patch) * 0.4).to(
-                device=dev, dtype=model_dtype
-            )
-            ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids),), device=str(dev))
-            ctx.position_ids = cast(torch.LongTensor, torch.arange(text_len, device=dev).unsqueeze(0))
-            ctx.image_grid_thw = torch.tensor([[1, merge, merge]], dtype=torch.long, device=dev)
-            ctx.pixel_values = cast(torch.FloatTensor, pixel_values)
-            if vision_kind == "glm53":
-                mm_types = torch.zeros((1, text_len), dtype=torch.long, device=dev)
-                mm_types[0, placeholder_idx] = 1
-                ctx.mm_token_type_ids = cast(torch.LongTensor, mm_types)
-        elif vision_kind == "intern":
-            image_size_raw = getattr(vc, "image_size", 448)
-            img_side = int(image_size_raw[0] if isinstance(image_size_raw, (list, tuple)) else image_size_raw)
-            patch_raw = getattr(vc, "patch_size", (14, 14))
-            patch_side = int(patch_raw[0] if isinstance(patch_raw, (list, tuple)) else patch_raw)
-            in_c = int(getattr(vc, "num_channels", 3))
-            proj_cfg = getattr(mcfg, "projector_config", None)
-            downsample_ratio = float(getattr(mcfg, "downsample_ratio", getattr(proj_cfg, "downsample_ratio", 0.5)))
-            num_img_tokens = max(1, int((img_side // patch_side) * downsample_ratio) ** 2)
-            span_start = 4
-            text_after = max(4, seq_len - span_start - num_img_tokens)
-            text_len = span_start + num_img_tokens + text_after
-            ids = torch.randint(lo, hi, (1, text_len)).to(dev)
-            ids[0, span_start : span_start + num_img_tokens] = image_token_id
-            labels = torch.randint(lo, hi, (1, text_len)).to(dev)
-            pixel_values = (torch.randn(1, in_c, img_side, img_side) * 0.4).to(device=dev, dtype=model_dtype)
-            ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids),), device=str(dev))
-            ctx.position_ids = cast(torch.LongTensor, torch.arange(text_len, device=dev).unsqueeze(0))
-            ctx.pixel_values = cast(torch.FloatTensor, pixel_values)
-        else:
-            from xtuner.v1.data_proto import ModalityId
-            from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT, V41ImageMarkersExtra, image_span
-
-            patch = int(getattr(vc, "patch_size", 14))
-            proj_cfg = getattr(mcfg, "projector_config", None)
-            downsample_ratio = max(1, int(getattr(proj_cfg, "downsample_ratio", 3)))
-            rows, cols = 4, 6
-            span_ids, span_markers = image_span(
-                -(-rows // downsample_ratio), -(-cols // downsample_ratio), image_token_id
-            )
-            text_before = 4
-            text_after = max(4, seq_len - text_before - len(span_ids))
-            ids_list = (
-                torch.randint(lo, hi, (text_before,)).tolist()
-                + span_ids
-                + torch.randint(lo, hi, (text_after,)).tolist()
-            )
-            markers_list = [TEXT] * text_before + span_markers + [TEXT] * text_after
-            text_len = len(ids_list)
-            ids = torch.tensor([ids_list], dtype=torch.long, device=dev)
-            markers = torch.tensor([markers_list], dtype=torch.long, device=dev)
-            mm_types = torch.full((1, text_len), int(ModalityId.TEXT), dtype=torch.long, device=dev)
-            mm_types[markers != TEXT] = int(ModalityId.IMAGE)
-            labels = torch.full((1, text_len), IGNORE_INDEX, dtype=torch.long, device=dev)
-            for t in range(text_len - 1):
-                if markers_list[t] == TEXT and markers_list[t + 1] == TEXT:
-                    labels[0, t] = ids[0, t + 1]
-            pixel_values = (torch.randn(rows * cols, 3, patch, patch) * 0.4).to(device=dev, dtype=model_dtype)
-            ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids),), device=str(dev))
-            ctx.position_ids = cast(torch.LongTensor, torch.arange(text_len, device=dev).unsqueeze(0))
-            ctx.image_grid_thw = torch.tensor([[1, rows, cols]], dtype=torch.long, device=dev)
-            ctx.pixel_values = cast(torch.FloatTensor, pixel_values)
-            ctx.mm_token_type_ids = cast(torch.LongTensor, mm_types)
-            ctx.extras["v41_image_markers"] = V41ImageMarkersExtra(markers=markers)
-        lc = model.build_loss_ctx_batch([{"seq_ctx": ctx, "shifted_labels": labels}], sp_mesh=None)[0]
-        _move_loss_ctx_to_device(lc, dev)
-        return ctx, lc
+        return sample_builder.build_internal_sample(
+            model=model,
+            device=dev,
+            dtype=model_dtype,
+            vocab_size=vocab_size,
+            seq_len=seq_len,
+        )
 
     return build_sample_inputs
 
 
 def configure_eager_backends(cfg: Any) -> None:
-    """Shared runtime config mutator: eager attention on text/vision and torch sparse-MLA backends when present."""
+    """Shared runtime config mutator: eager attention, torch sparse-MLA, and torch group-GEMM for FP32 internal gates."""
     targets = [getattr(cfg, "attention", None), getattr(cfg, "vision_config", None)]
     tcfg = getattr(cfg, "text_config", None)
     if tcfg is not None:
@@ -1012,6 +1134,16 @@ def configure_eager_backends(cfg: Any) -> None:
         for bfield in ("sparse_mla_backend", "indexer_backend"):
             if hasattr(att, bfield):
                 setattr(att, bfield, "torch")
+    # 内部代数门禁（I1~I5）在 CUDA 上以 FP32 跑自比；显式指定 group_gemm="torch" 避免 BF16 Triton 分组 GEMM 在 FP32 下溢出 NaN
+    # （M3 生产门禁传 cfg_mutator=None，仍保持默认生产内核）。
+    for owner in (cfg, tcfg):
+        if owner is not None and hasattr(owner, "op_cfg"):
+            cur = getattr(owner, "op_cfg", None)
+            owner.op_cfg = (
+                cur.model_copy(update={"group_gemm": "torch"})
+                if isinstance(cur, OpBackendConfig)
+                else OpBackendConfig(group_gemm="torch")
+            )
 
 
 _orig_histc = torch.histc
@@ -1036,371 +1168,6 @@ def _cpu_safe_repeat_interleave(
 
 
 @contextlib.contextmanager
-def _cpu_kernel_shims():
+def cpu_kernel_shims():
     with patch("torch.histc", _cpu_safe_histc), patch("torch.Tensor.repeat_interleave", _cpu_safe_repeat_interleave):
         yield
-
-
-def dsv41_torch_moe_forward(model: Any, seq_ctx: Any, loss_ctx: Any) -> Any:
-    """``forward_fn`` for DeepSeek-V4.1 reduced gates: pure-torch expert loop replaces grouped GEMM."""
-    with torch_moe_path(), _cpu_kernel_shims():
-        return model(seq_ctx, loss_ctx)
-
-
-def _load_hf_safetensors_into_memory(hf_dir: Path) -> dict[str, torch.Tensor]:
-    """Read all HF safetensors shards from disk into a CPU state dict (module-level for worker pickling)."""
-    raw_sd: dict[str, torch.Tensor] = {}
-    idx_file = hf_dir / "model.safetensors.index.json"
-    if idx_file.is_file():
-        wm = json.loads(idx_file.read_text())["weight_map"]
-        shard_names = sorted(set(wm.values()))
-    else:
-        shard_names = ["model.safetensors"]
-    for sname in shard_names:
-        with safe_open(str(hf_dir / sname), framework="pt", device="cpu") as handle:
-            for k in handle.keys():
-                raw_sd[k] = handle.get_tensor(k)
-    return raw_sd
-
-
-def make_dsv41_text_twin_builders(
-    *,
-    dtype: torch.dtype = torch.bfloat16,
-    device: str | torch.device | None = None,
-    m2_dtype: torch.dtype = torch.float32,
-    m2_device: str | torch.device | None = None,
-    num_layers: int = 2,
-    num_experts: int = 16,
-) -> tuple[Callable[[Path], BaseModel], Callable[[Path], tuple[Any, Any, Any]]]:
-    """DeepSeek-V4.1 text reduced twin: XT ``DeepseekV41Config`` vs AutoModel ``DeepseekV41ForCausalLM`` from disk."""
-    from xtuner._testing.deepseek_v41_automodel import load_automodel_deepseek_v41
-    from xtuner.v1.model.deepseek_v41 import DeepseekV41Config
-
-    dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
-    m2_dev = torch.device(m2_device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
-    reduced_cache: dict[str, Path] = {}
-
-    def m2_cfg_mutator(cfg: Any) -> None:
-        configure_eager_backends(cfg)
-
-    def reduced_dir(hf_dir: Path) -> Path:
-        key = str(Path(hf_dir).resolve())
-        if key not in reduced_cache:
-            reduced_cache[key] = materialize_reduced_hf_checkpoint(
-                Path(hf_dir), num_layers=num_layers, num_experts=num_experts, disable_engram=True, keep_vision=False
-            )
-        return reduced_cache[key]
-
-    def text_backbone_cfg_mutator(cfg: Any) -> None:
-        configure_eager_backends(cfg)
-        tcfg = getattr(cfg, "text_config", cfg)
-        tcfg.router = tcfg.router.model_copy(update={"vision_bias": True})
-
-    def build_model_from_hf(hf_dir: Path, *, ep_size: int = 1) -> BaseModel:
-        return load_xt_model_from_disk(
-            reduced_dir(hf_dir),
-            cfg_cls=DeepseekV41Config,
-            device=dev,
-            dtype=dtype,
-            cfg_mutator=text_backbone_cfg_mutator,
-            strict=True,
-            ep_size=ep_size,
-        )
-
-    def build_reduced_hf_twin(hf_dir: Path) -> tuple[Any, Any, Any]:
-        if not os.environ.get("XTUNER_TEST_AUTOMODEL_DIR"):
-            raise RuntimeError(
-                "XTUNER_TEST_AUTOMODEL_DIR must point to a NeMo AutoModel source checkout for DeepSeek-V4.1 conformance"
-            )
-        reference = load_automodel_deepseek_v41()
-        from nemo_automodel.components.models.common import BackendConfig
-
-        rdir = reduced_dir(hf_dir)
-        use_m3 = os.environ.get("XTUNER_HF_IMPL") == "false"
-        cur_dev = _local_cuda_device() if use_m3 else m2_dev
-        cur_dtype = dtype if use_m3 else m2_dtype
-        xt_model = load_xt_model_from_disk(
-            rdir,
-            cfg_cls=DeepseekV41Config,
-            device=cur_dev,
-            dtype=cur_dtype,
-            cfg_mutator=None if use_m3 else m2_cfg_mutator,
-            strict=True,
-        )
-        raw_cfg = json.loads((rdir / "config.json").read_text())
-        tc = raw_cfg["text_config"]
-        backend = BackendConfig(
-            attn="eager",
-            linear="torch",
-            rms_norm="torch_fp32",
-            experts="torch" if cur_dtype == torch.float32 else "torch_mm",
-            dispatcher="torch",
-        )
-        am_cfg = reference.config.DeepseekV41Config(
-            vision_config=reference.config.DeepseekV41VisionConfig(num_hidden_layers=0),
-            text_config=reference.config.DeepseekV41TextConfig(**tc),
-            dtype="bfloat16" if cur_dtype == torch.bfloat16 else "float32",
-        )
-        theirs = reference.model.DeepseekV41ForCausalLM(am_cfg, backend=backend, tokenizer=None)
-        theirs.to_empty(device=cur_dev)
-        theirs.initialize_weights(cur_dev, dtype=cur_dtype)
-
-        # AutoModel 侧从磁盘读取 safetensors 并经其 state_dict_adapter 独立映射加载。
-        raw_sd = _load_hf_safetensors_into_memory(rdir)
-        native_sd = theirs.state_dict_adapter.from_hf(raw_sd)
-        target_keys = set(theirs.state_dict().keys())
-        filtered_sd = {k: v for k, v in native_sd.items() if k in target_keys}
-        theirs.load_state_dict(filtered_sd, strict=True)
-        theirs.eval()
-
-        hidden_size = int(getattr(xt_model.config, "hidden_size"))
-        vocab_size = int(getattr(xt_model.config, "vocab_size"))
-
-        def make_samples() -> list[tuple[Any, Any]]:
-            out: list[tuple[Any, Any]] = []
-            for seed, seq_len in ((701, 18), (802, 14)):
-                g = torch.Generator().manual_seed(seed)
-                ids = torch.randint(8, vocab_size - 8, (1, seq_len), generator=g).to(cur_dev)
-                labels = torch.randint(8, vocab_size - 8, (1, seq_len), generator=g).to(cur_dev)
-                emb = (torch.randn(1, seq_len, hidden_size, generator=g) * 0.5).to(device=cur_dev, dtype=cur_dtype)
-                pos = torch.arange(seq_len, device=cur_dev).unsqueeze(0)
-                ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids),), device=str(cur_dev))
-                ctx.inputs_embeds = cast(torch.FloatTensor, emb)
-                ctx.position_ids = cast(torch.LongTensor, pos)
-                lc = xt_model.build_loss_ctx_batch([{"seq_ctx": ctx, "shifted_labels": labels}], sp_mesh=None)[0]
-                _move_loss_ctx_to_device(lc, cur_dev)
-                setattr(ctx, "_f3_labels", labels)
-                setattr(ctx, "_f3_pos", pos)
-                out.append((ctx, lc))
-            return out
-
-        def hf_runner(sample_in: Any, sample_target: Any) -> dict[str, Any]:
-            theirs.zero_grad(set_to_none=True)
-            assert sample_in.inputs_embeds is not None
-            emb = sample_in.inputs_embeds.detach().clone().requires_grad_(True)
-            mask = torch.ones_like(sample_in.input_ids)
-            backbone = theirs.model(
-                input_ids=sample_in.input_ids,
-                inputs_embeds=emb,
-                position_ids=getattr(sample_in, "_f3_pos"),
-                attention_mask=mask,
-            )
-            hidden = backbone.hidden_states if hasattr(backbone, "hidden_states") else backbone[0]
-            logits = theirs.lm_head(hidden)
-            loss = F.cross_entropy(
-                logits.float().reshape(-1, logits.shape[-1]),
-                getattr(sample_in, "_f3_labels").reshape(-1),
-                ignore_index=IGNORE_INDEX,
-            )
-            loss.backward()
-            return {
-                "logits": logits.detach(),
-                "loss": loss.detach(),
-                "inputs_embeds": emb,
-                "params": dict(theirs.named_parameters()),
-            }
-
-        return hf_runner, xt_model, make_samples
-
-    return build_model_from_hf, build_reduced_hf_twin
-
-
-def make_dsv41_vl_twin_builders(
-    *,
-    keep_vision: bool = True,
-    dtype: torch.dtype = torch.bfloat16,
-    device: str | torch.device | None = None,
-    m2_dtype: torch.dtype = torch.float32,
-    m2_device: str | torch.device | None = None,
-    num_layers: int = 2,
-    num_experts: int = 16,
-) -> tuple[Callable[[Path], BaseModel], Callable[[Path], tuple[Any, Any, Any]]]:
-    """DeepSeek-V4.1 full-VLM reduced twin: XT ``DeepseekV41BaseConfig`` vs AutoModel ``DeepseekV41ForCausalLM``.
-
-    Builds the SigLIP-style vision tower (``vision_tower``), aligner (``multi_modal_projector``) and 2-layer
-    MoE ``language_model`` with ``router.vision_bias=True`` from the verified on-disk checkpoint crop, and
-    evaluates real multimodal samples (``pixel_values`` + image spans + ``V41ImageMarkersExtra``). The HF
-    side returns ``"pixel_values": hf_pv`` so M2/M3 enforce non-zero ``pixel_values.grad``.
-    """
-    if not keep_vision:
-        return make_dsv41_text_twin_builders(
-            dtype=dtype,
-            device=device,
-            m2_dtype=m2_dtype,
-            m2_device=m2_device,
-            num_layers=num_layers,
-            num_experts=num_experts,
-        )
-    from xtuner._testing.deepseek_v41_automodel import load_automodel_deepseek_v41
-    from xtuner.v1.data_proto import ModalityId
-    from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT, V41ImageMarkersExtra, image_span
-    from xtuner.v1.model.deepseek_v41 import DeepseekV41BaseConfig
-
-    dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
-    m2_dev = torch.device(m2_device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
-    reduced_cache: dict[str, Path] = {}
-
-    def backbone_cfg_mutator(cfg: Any) -> None:
-        configure_eager_backends(cfg)
-        tcfg = getattr(cfg, "text_config", cfg)
-        tcfg.router = tcfg.router.model_copy(update={"vision_bias": True})
-
-    def m2_cfg_mutator(cfg: Any) -> None:
-        backbone_cfg_mutator(cfg)
-
-    def reduced_dir(hf_dir: Path) -> Path:
-        key = str(Path(hf_dir).resolve())
-        if key not in reduced_cache:
-            reduced_cache[key] = materialize_reduced_hf_checkpoint(
-                Path(hf_dir),
-                num_layers=num_layers,
-                num_experts=num_experts,
-                disable_engram=True,
-                keep_vision=True,
-            )
-        return reduced_cache[key]
-
-    def build_model_from_hf(hf_dir: Path, *, ep_size: int = 1) -> BaseModel:
-        return load_xt_model_from_disk(
-            reduced_dir(hf_dir),
-            cfg_cls=DeepseekV41BaseConfig,
-            device=dev,
-            dtype=dtype,
-            cfg_mutator=backbone_cfg_mutator,
-            strict=True,
-            ep_size=ep_size,
-        )
-
-    def build_reduced_hf_twin(hf_dir: Path) -> tuple[Any, Any, Any]:
-        if not os.environ.get("XTUNER_TEST_AUTOMODEL_DIR"):
-            raise RuntimeError(
-                "XTUNER_TEST_AUTOMODEL_DIR must point to a NeMo AutoModel source checkout for "
-                "DeepSeek-V4.1 conformance"
-            )
-        reference = load_automodel_deepseek_v41()
-        from nemo_automodel.components.models.common import BackendConfig
-
-        rdir = reduced_dir(hf_dir)
-        use_m3 = os.environ.get("XTUNER_HF_IMPL") == "false"
-        cur_dev = _local_cuda_device() if use_m3 else m2_dev
-        cur_dtype = dtype if use_m3 else m2_dtype
-        xt_model = load_xt_model_from_disk(
-            rdir,
-            cfg_cls=DeepseekV41BaseConfig,
-            device=cur_dev,
-            dtype=cur_dtype,
-            cfg_mutator=None if use_m3 else m2_cfg_mutator,
-            strict=True,
-        )
-        raw_cfg = json.loads((rdir / "config.json").read_text())
-        tc = raw_cfg["text_config"]
-        vc = {k: v for k, v in raw_cfg["vision_config"].items() if k != "model_type"}
-        backend = BackendConfig(
-            attn="eager",
-            linear="torch",
-            rms_norm="torch_fp32",
-            experts="torch" if cur_dtype == torch.float32 else "torch_mm",
-            dispatcher="torch",
-        )
-        am_cfg = reference.config.DeepseekV41Config(
-            vision_config=reference.config.DeepseekV41VisionConfig(**vc),
-            text_config=reference.config.DeepseekV41TextConfig(**tc),
-            image_token_id=int(raw_cfg.get("image_token_id", 129264)),
-            dtype="bfloat16" if cur_dtype == torch.bfloat16 else "float32",
-        )
-        theirs = reference.model.DeepseekV41ForCausalLM(am_cfg, backend=backend, tokenizer=None)
-        theirs.to_empty(device=cur_dev)
-        theirs.initialize_weights(cur_dev, dtype=cur_dtype)
-
-        # AutoModel 侧从磁盘读取 safetensors 并经其 state_dict_adapter 独立映射加载。
-        raw_sd = _load_hf_safetensors_into_memory(rdir)
-        native_sd = theirs.state_dict_adapter.from_hf(raw_sd)
-        target_keys = set(theirs.state_dict().keys())
-        filtered_sd = {k: v for k, v in native_sd.items() if k in target_keys}
-        theirs.load_state_dict(filtered_sd, strict=True)
-        theirs.eval()
-
-        patch_size = int(vc["patch_size"])
-        downsample_ratio = int(vc["downsample_ratio"])
-        tcfg = getattr(xt_model.config, "text_config", xt_model.config)
-        vocab_size = int(getattr(tcfg, "vocab_size"))
-        image_token_id = int(getattr(xt_model.config, "image_token_id", int(raw_cfg.get("image_token_id", 129264))))
-        lo = 8
-        hi = max(lo + 2, min(vocab_size - 8, image_token_id))
-
-        def make_row(seed: int, rows: int, cols: int) -> tuple[SequenceContext, Any]:
-            g = torch.Generator().manual_seed(seed)
-            span_ids, span_markers = image_span(
-                -(-rows // downsample_ratio), -(-cols // downsample_ratio), image_token_id
-            )
-            text_before, text_after = 4, 8
-            ids_list = (
-                torch.randint(lo, hi, (text_before,), generator=g).tolist()
-                + span_ids
-                + torch.randint(lo, hi, (text_after,), generator=g).tolist()
-            )
-            markers_list = [TEXT] * text_before + span_markers + [TEXT] * text_after
-            seq_len = len(ids_list)
-            ids = torch.tensor([ids_list], dtype=torch.long, device=cur_dev)
-            markers = torch.tensor([markers_list], dtype=torch.long, device=cur_dev)
-            mm_types = torch.full((1, seq_len), int(ModalityId.TEXT), dtype=torch.long, device=cur_dev)
-            mm_types[markers != TEXT] = int(ModalityId.IMAGE)
-            labels = torch.full((1, seq_len), IGNORE_INDEX, dtype=torch.long, device=cur_dev)
-            for t in range(seq_len - 1):
-                if markers_list[t] == TEXT and markers_list[t + 1] == TEXT:
-                    labels[0, t] = ids[0, t + 1]
-            pixel_values = (torch.randn(rows * cols, 3, patch_size, patch_size, generator=g) * 0.4).to(
-                device=cur_dev, dtype=cur_dtype
-            )
-            grid = torch.tensor([[1, rows, cols]], dtype=torch.long, device=cur_dev)
-            pos = torch.arange(seq_len, device=cur_dev).unsqueeze(0)
-            ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids),), device=str(cur_dev))
-            ctx.position_ids = cast(torch.LongTensor, pos)
-            ctx.image_grid_thw = grid
-            ctx.pixel_values = cast(torch.FloatTensor, pixel_values)
-            ctx.mm_token_type_ids = cast(torch.LongTensor, mm_types)
-            ctx.extras["v41_image_markers"] = V41ImageMarkersExtra(markers=markers)
-            lc = xt_model.build_loss_ctx_batch([{"seq_ctx": ctx, "shifted_labels": labels}], sp_mesh=None)[0]
-            _move_loss_ctx_to_device(lc, cur_dev)
-            setattr(ctx, "_f3_labels", labels)
-            setattr(ctx, "_f3_pv_template", pixel_values)
-            setattr(
-                ctx,
-                "_f3_hf_kwargs",
-                {
-                    "input_ids": ids,
-                    "position_ids": pos,
-                    "attention_mask": torch.ones_like(ids),
-                    "image_grid_hws": grid[:, 1:].contiguous(),
-                    "vision_token_types": markers,
-                },
-            )
-            return ctx, lc
-
-        def make_samples() -> list[tuple[Any, Any]]:
-            return [make_row(22, 3, 3), make_row(17, 6, 3)]
-
-        def hf_runner(sample_in: Any, sample_target: Any) -> dict[str, Any]:
-            theirs.zero_grad(set_to_none=True)
-            hf_pv = getattr(sample_in, "_f3_pv_template").detach().clone().requires_grad_(True)
-            kwargs = dict(getattr(sample_in, "_f3_hf_kwargs"))
-            kwargs["pixel_values"] = hf_pv
-            out = theirs(**kwargs)
-            logits = out.logits
-            labels = getattr(sample_in, "_f3_labels")
-            loss = F.cross_entropy(
-                logits.float().reshape(-1, logits.shape[-1]),
-                labels.reshape(-1),
-                ignore_index=IGNORE_INDEX,
-            )
-            loss.backward()
-            return {
-                "logits": logits.detach(),
-                "loss": loss.detach(),
-                "pixel_values": hf_pv,
-                "params": dict(theirs.named_parameters()),
-            }
-
-        return hf_runner, xt_model, make_samples
-
-    return build_model_from_hf, build_reduced_hf_twin

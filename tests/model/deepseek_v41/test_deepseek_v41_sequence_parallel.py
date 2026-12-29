@@ -22,9 +22,9 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 
+from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path
 from transformers import PreTrainedTokenizerFast
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
@@ -236,7 +236,12 @@ def _spawn_cpu_processes(mode, world_size, store, output):
     """Run ``world_size`` fresh interpreters of this file and wait for all of them."""
     # Each process is a fresh interpreter: a process forked after earlier tests already used torch's
     # threads can be left waiting on one of their locks.
-    environment = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    repo_root = str(Path(__file__).resolve().parents[3])
+    environment = {
+        **os.environ,
+        "CUDA_VISIBLE_DEVICES": "",
+        "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":"),
+    }
     extra = [mode] if mode is not None else []
     processes = [
         subprocess.Popen(

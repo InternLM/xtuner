@@ -251,24 +251,26 @@ class TestModelConformanceSpecContract:
                 OpConformanceSpec(**base_kwargs, availability_kwargs=bad_avail)  # type: ignore[arg-type]
 
     def test_m1_exempt_keys_enforces_approved_allowlist(self) -> None:
-        # m1_source_conversion_exempt_keys 仅放行 APPROVED_M1_EXEMPT_KEYS 已登记键（仅 deepseek_v41 65 视觉 norm 键），未登记即报 ValueError
+        # m1_source_conversion_exempt_keys 仅放行 APPROVED_M1_EXEMPT_KEYS 已登记键（deepseek_v41 65 视觉 norm + 1 compressor.wkv 共 66 键），未登记即报 ValueError
         # 示例:
-        #   family="deepseek_v41", exempt={"vision.norm.weight"} -> 通过
+        #   family="deepseek_v41", exempt={"vision.norm.weight", "layers.1.attn.compressor.wkv.weight"} -> 通过
         #   family="qwen3", exempt={"model.embed_tokens.weight"} -> ValueError
         expected_v41_keys = frozenset(
             [f"vision.blocks.{i}.{norm}.weight" for i in range(32) for norm in ("norm1", "norm2")]
-            + ["vision.norm.weight"]
+            + ["vision.norm.weight", "layers.1.attn.compressor.wkv.weight"]
         )
         assert APPROVED_M1_EXEMPT_KEYS == {"deepseek_v41": expected_v41_keys}
-        assert len(APPROVED_M1_EXEMPT_KEYS["deepseek_v41"]) == 65
+        assert len(APPROVED_M1_EXEMPT_KEYS["deepseek_v41"]) == 66
 
         ok = ModelConformanceSpec(
             name="DeepSeekV41",
             family="deepseek_v41",
             hf_checkpoint_env_var="SOME_HF_DIR",
-            m1_source_conversion_exempt_keys=frozenset({"vision.norm.weight"}),
+            m1_source_conversion_exempt_keys=frozenset({"vision.norm.weight", "layers.1.attn.compressor.wkv.weight"}),
         )
-        assert ok.m1_source_conversion_exempt_keys == frozenset({"vision.norm.weight"})
+        assert ok.m1_source_conversion_exempt_keys == frozenset(
+            {"vision.norm.weight", "layers.1.attn.compressor.wkv.weight"}
+        )
 
         for family, bad_keys in (
             ("qwen3", frozenset({"model.embed_tokens.weight"})),

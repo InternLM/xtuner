@@ -33,7 +33,7 @@ Opt in with the directory of the release on the shared disk and eight GPUs. Load
 300 s the harness of torch gives a test::
 
     DISTRIBUTED_TESTS_DEFAULT_TIMEOUT=1800 XTUNER_TEST_DEEPSEEK_V41_WEIGHTS=/path/to/DeepSeek-V4.1-Flash \\
-        pytest -m gpu -s tests/model/test_deepseek_v41_released_weights.py
+        pytest -m gpu -s tests/model/deepseek_v41/test_deepseek_v41_released_weights.py
 
 ``XTUNER_TEST_DEEPSEEK_V41_EP_SIZE`` picks the layout of the routed experts of the first test: 8, split
 by ID over the ranks (the default); 1, whole experts that FSDP gathers over the ranks. Fifteen layers do not
@@ -68,10 +68,10 @@ import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
+from tests.model.deepseek_v41._helpers.deepseek_v41_automodel import automodel_deepseek_v41_available
+from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import plain_routed_experts, torch_moe_path
 from transformers import AutoTokenizer
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner._testing.deepseek_v41_automodel import automodel_deepseek_v41_available
-from xtuner._testing.deepseek_v41_torch_moe import plain_routed_experts, torch_moe_path
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
@@ -623,7 +623,7 @@ def _reference_model(cropped, tokenizer):
     import nemo_automodel.components.models.qwen3_8_flash_next.engram as reference_engram_tables
     from nemo_automodel.components.models.common import BackendConfig
 
-    from xtuner._testing.deepseek_v41_automodel import load_automodel_deepseek_v41
+    from tests.model.deepseek_v41._helpers.deepseek_v41_automodel import load_automodel_deepseek_v41
 
     reference = load_automodel_deepseek_v41()
     backend = BackendConfig(

@@ -21,8 +21,11 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch.nn import functional as F
 
-from xtuner._testing.deepseek_v41_automodel import automodel_deepseek_v41_available, load_automodel_deepseek_v41
-from xtuner._testing.deepseek_v41_checkpoint import (
+from tests.model.deepseek_v41._helpers.deepseek_v41_automodel import (
+    automodel_deepseek_v41_available,
+    load_automodel_deepseek_v41,
+)
+from tests.model.deepseek_v41._helpers.deepseek_v41_checkpoint import (
     encode_fp4,
     encode_fp8,
     released_raw,
@@ -30,7 +33,7 @@ from xtuner._testing.deepseek_v41_checkpoint import (
     tiny_tokenizer,
     unbuilt_parts,
 )
-from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
+from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
 from xtuner.v1.model.deepseek_v41.csa2.compressor import CSA2Compressor

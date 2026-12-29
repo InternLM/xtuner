@@ -11,25 +11,24 @@ from __future__ import annotations
 
 import pytest
 import torch
-
 from model._mounted_conformance import (
+    PatchGridMediaBuilder,
     configure_eager_backends,
     make_internal_vlm_samples,
     make_vlm_twin_builders,
 )
+
 from transformers import Qwen3_5MoeForConditionalGeneration
-from xtuner._testing.model_conformance import (
-    ModelConformanceSpec,
-    ModelConformanceSuite,
-    default_dcp_roundtrip_check,
-)
+from xtuner._testing.model_conformance import ModelConformanceSpec, ModelConformanceSuite
 from xtuner.v1.model.qwen3_5 import Qwen3_5_BaseConfig
 
+
+_QWEN3_5_MEDIA_BUILDER = PatchGridMediaBuilder(use_mrope=True)
 
 _build_model_from_hf, _build_twin = make_vlm_twin_builders(
     cfg_cls=Qwen3_5_BaseConfig,
     hf_cls=Qwen3_5MoeForConditionalGeneration,
-    vision_kind="qwen",
+    sample_builder=_QWEN3_5_MEDIA_BUILDER,
     dtype=torch.bfloat16,
     num_layers=4,
     num_experts=32,
@@ -43,7 +42,7 @@ _SPEC = ModelConformanceSpec(
     hf_checkpoint_env_var="QWEN3_5_MOE_PATH",
     build_model_from_hf=_build_model_from_hf,
     build_reduced_hf_twin=_build_twin,
-    build_sample_inputs=make_internal_vlm_samples(vision_kind="qwen"),
+    build_sample_inputs=make_internal_vlm_samples(sample_builder=_QWEN3_5_MEDIA_BUILDER),
     save_dtype=torch.bfloat16,
     supports_rl_weight_sync=True,
     supports_sp=True,
@@ -52,9 +51,6 @@ _SPEC = ModelConformanceSpec(
     supports_domino=True,
     supports_compile=True,
     supports_ac_carry=True,
-    supports_hf_roundtrip=True,
-    supports_dcp_roundtrip=True,
-    dcp_check_fn=default_dcp_roundtrip_check,
 )
 
 

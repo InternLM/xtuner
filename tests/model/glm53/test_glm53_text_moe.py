@@ -434,7 +434,7 @@ class TestGlm53TextMoEAccuracy(DeterministicDDPTestCase):
         tokenizer = AutoTokenizer.from_pretrained(GLM_5_3_FLASH_PATH)
         cases = [(f"text-{i}", dict(tokenizer(text, return_tensors="pt"))) for i, text in enumerate(text_list)]
         processor = AutoProcessor.from_pretrained(GLM_5_3_FLASH_PATH)
-        image_path = Path(__file__).resolve().parents[1] / "resource/mscoco_twocat_000000039769.jpg"
+        image_path = Path(__file__).resolve().parents[2] / "resource/mscoco_twocat_000000039769.jpg"
         with Image.open(image_path) as source:
             image = source.convert("RGB").resize((224, 224))
         # A single image and two distinct images exercise both placeholder spans.

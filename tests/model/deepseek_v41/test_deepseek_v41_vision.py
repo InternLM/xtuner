@@ -111,9 +111,12 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
+from tests.model.deepseek_v41._helpers.deepseek_v41_automodel import (
+    automodel_deepseek_v41_available,
+    load_automodel_deepseek_v41,
+)
+from tests.model.deepseek_v41._helpers.deepseek_v41_vision_checkpoint import DELIMITERS, write_vision_checkpoint
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner._testing.deepseek_v41_automodel import automodel_deepseek_v41_available, load_automodel_deepseek_v41
-from xtuner._testing.deepseek_v41_vision_checkpoint import DELIMITERS, write_vision_checkpoint
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.model import BaseModel
 from xtuner.v1.model.deepseek_v41 import (

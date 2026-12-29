@@ -11,19 +11,20 @@ from __future__ import annotations
 
 import pytest
 import torch
-
 from model._mounted_conformance import (
     configure_eager_backends,
     make_internal_text_samples,
     make_text_twin_builders,
 )
+
 from transformers import GlmMoeDsaForCausalLM
-from xtuner._testing.model_conformance import (
-    ModelConformanceSpec,
-    ModelConformanceSuite,
-    default_dcp_roundtrip_check,
-)
+from xtuner._testing.model_conformance import ModelConformanceSpec, ModelConformanceSuite
 from xtuner.v1.model.glm52 import Glm52MoEConfig
+from xtuner.v1.model.glm52.glm52 import Glm52DSACarry
+
+
+def _build_glm52_hygiene_samples() -> tuple[Glm52DSACarry, ...]:
+    return (Glm52DSACarry(dsa_topk_ids=torch.zeros(1, 4, 2, dtype=torch.long)),)
 
 
 _build_model_from_hf, _build_twin = make_text_twin_builders(
@@ -43,6 +44,7 @@ _SPEC = ModelConformanceSpec(
     build_model_from_hf=_build_model_from_hf,
     build_reduced_hf_twin=_build_twin,
     build_sample_inputs=make_internal_text_samples(),
+    build_extra_hygiene_samples=_build_glm52_hygiene_samples,
     save_dtype=torch.bfloat16,
     supports_rl_weight_sync=True,
     supports_sp=True,
@@ -51,9 +53,6 @@ _SPEC = ModelConformanceSpec(
     supports_domino=True,
     supports_compile=True,
     supports_ac_carry=True,
-    supports_hf_roundtrip=True,
-    supports_dcp_roundtrip=True,
-    dcp_check_fn=default_dcp_roundtrip_check,
 )
 
 
