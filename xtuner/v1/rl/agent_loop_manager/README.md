@@ -8,7 +8,7 @@
 - **显式字段级克隆（禁 `deepcopy+memo`）**：`Sampler.sample_from_dataloader()` 对每道新题执行一次
   `put_to_ray(data)` 后，调用 `data.clone_for_attempt(group_id=..., rollout_id=..., session_id=..., share_mm_info=...)` 派生 `prompt_repeat_k` 份 `RolloutState`。克隆只读共享 `prompt_ids` /
   `position_ids` / `mm_info` / `message` / 数据集产出的 `extra_fields` 值（如 `task`、
-  `train_prompt_ids`、`image_data`），仅隔离顶层 `extra_fields`、`sample_params` 与身份字段
+  `image_data`），仅隔离顶层 `extra_fields`、`sample_params` 与身份字段
   （`group_id` / `rollout_id` / `session_id` / `uid`）。
 - **共享所有权由克隆入口收口**：`clone_for_attempt()` 在真正共享 `mm_info` 时同步把源模板标记为
   `mm_info_shared=True`，丢弃模板只解绑不释放；已标记共享的源禁止降级为非共享克隆，携带

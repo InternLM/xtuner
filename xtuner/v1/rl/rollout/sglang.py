@@ -11,6 +11,7 @@ from transformers import AutoConfig, AutoTokenizer
 from xtuner.v1.data_proto.rl_data import RolloutState
 from xtuner.v1.utils import XTUNER_DETERMINISTIC
 
+from .multimodal import collapse_image_token_spans
 from .rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from .worker import RolloutConfig, RolloutWorker
 
@@ -39,6 +40,7 @@ class SGLangWorker(RolloutWorker):
         self.endpoints["v1/chat/completions"] = "v1/chat/completions"
         self.tokenizer = AutoTokenizer.from_pretrained(self.config.model_path, trust_remote_code=True)
         self.model_config = AutoConfig.from_pretrained(self.config.model_path, trust_remote_code=True)
+        self.image_token_id = getattr(self.model_config, "image_token_id", None)
         text_config = getattr(self.model_config, "text_config", self.model_config)
         self.model_type = getattr(text_config, "model_type", getattr(self.model_config, "model_type", None))
         self.routed_experts_num_hidden_layers = getattr(text_config, "num_hidden_layers", None)
@@ -195,11 +197,14 @@ class SGLangWorker(RolloutWorker):
             payload["return_routed_experts"] = True
 
         if sample_params.return_token_ids:
-            if "image_data" in rollout_state.extra_fields:
+            image_data = rollout_state.extra_fields.get("image_data")
+            if image_data:
                 assert rollout_state.tokens is not None, "input_ids is required when image_data is provided."
-                payload["image_data"] = rollout_state.extra_fields["image_data"]
-
-            if rollout_state.tokens is not None:
+                payload["image_data"] = image_data
+                payload["input_ids"] = self._collapse_image_tokens_for_sglang(
+                    rollout_state.tokens, rollout_state.extra_fields
+                )
+            elif rollout_state.tokens is not None:
                 payload["input_ids"] = rollout_state.tokens
             else:
                 text_prompt = self.tokenizer.apply_chat_template(
@@ -248,12 +253,13 @@ class SGLangWorker(RolloutWorker):
 
         if "return_token_ids" in extra_params and extra_params["return_token_ids"]:
             # 多模态场景下，由于 input_ids 处理比较复杂，现在不支持 prompt 输入，必须要有 input_ids
-            if "image_data" in extra_info:
+            image_data = extra_info.get("image_data")
+            if image_data:
                 assert input_ids is not None, "input_ids is required when image_data is provided."
-            if input_ids is not None:
+                payload["input_ids"] = self._collapse_image_tokens_for_sglang(input_ids, extra_info)
+                payload["image_data"] = image_data
+            elif input_ids is not None:
                 payload["input_ids"] = input_ids
-                if "image_data" in extra_info:
-                    payload["image_data"] = extra_info["image_data"]
             else:
                 text_prompt = self.tokenizer.apply_chat_template(prompt, tokenize=False, add_generation_prompt=True)
                 prompt_token_ids = self.tokenizer(text_prompt, add_special_tokens=False)["input_ids"]
@@ -269,6 +275,17 @@ class SGLangWorker(RolloutWorker):
             payload.pop("min_new_tokens", None)
 
         return await self._safe_post_request(url, headers, payload)
+
+    def _collapse_image_tokens_for_sglang(self, input_ids: List[int], extra_fields: Mapping[str, Any]) -> List[int]:
+        image_data = extra_fields.get("image_data")
+        if not image_data:
+            return input_ids
+        image_token_id = extra_fields.get("image_token_id")
+        if image_token_id is None:
+            image_token_id = getattr(self, "image_token_id", None)
+        if image_token_id is None:
+            return input_ids
+        return collapse_image_token_spans(input_ids, image_token_id, len(image_data))
 
     def _make_request(self, endpoint: str, payload=None):
         # TODO: 支持 tp

@@ -287,9 +287,10 @@ class LMDeployWorker(RolloutWorker):
         if sample_params.return_token_ids:
             payload = {"model": self.model_name, **optional_fields}
 
-            if "image_data" in rollout_state.extra_fields:
+            if rollout_state.extra_fields.get("image_data"):
                 assert input_tokens is not None, "input_tokens is required when image_data is provided."
                 payload["image_data"] = rollout_state.extra_fields["image_data"]
+                payload["image_tokens_expanded"] = True
 
             if input_tokens is not None:
                 payload["input_ids"] = input_tokens

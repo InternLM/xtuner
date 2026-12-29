@@ -227,7 +227,7 @@ class RolloutState(BaseModel):
         containers.
 
         Read-only prompt payloads (``message``, ``prompt_ids``, ``position_ids``, ``mm_info`` and
-        dataset ``extra_fields`` values such as ``task``/``train_prompt_ids``) stay shared by
+        dataset ``extra_fields`` values such as ``task``/``image_data``) stay shared by
         reference, so cloning never copies large token lists or pixel arrays. Callers must not
         mutate those shared payloads in place; rebind the whole field instead.
 
@@ -259,7 +259,7 @@ class RolloutState(BaseModel):
                 "uid": rollout_id,
                 "session_id": session_id,
                 "mm_info_shared": is_shared_mm,
-                # 只浅拷贝顶层 dict：隔离每份运行时写入，只读的 task/train_prompt_ids 等仍共享引用。
+                # 只浅拷贝顶层 dict：隔离每份运行时写入，只读的 task/image_data 等仍共享引用。
                 "extra_fields": dict(self.extra_fields),
                 "sample_params": self.sample_params.model_copy(deep=True),
             }
@@ -394,10 +394,8 @@ class RolloutState(BaseModel):
             raise ValueError("Response suffix exceeds full labels")
         kept = sum(label != -100 for label in labels[1:])
         if prompt_length is None:
-            # prompt_len 统计原始输入 prompt 长度（VLM 的 prompt 在 train_prompt_ids）；
-            # prompt_ids 缺失时退回 shifted_labels 的非监督位计数。
-            prompt_ids = self.extra_fields.get("train_prompt_ids") or self.prompt_ids
-            prompt_length = len(prompt_ids) if prompt_ids else len(input_ids) - 1 - kept
+            # prompt_len 统计原始输入 prompt 长度；prompt_ids 缺失时退回 shifted_labels 的非监督位计数。
+            prompt_length = len(self.prompt_ids) if self.prompt_ids else len(input_ids) - 1 - kept
         if prompt_length < 0:
             raise ValueError("prompt_length must be nonnegative")
         position_ids = self.position_ids

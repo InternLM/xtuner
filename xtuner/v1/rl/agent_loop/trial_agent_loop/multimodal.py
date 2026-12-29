@@ -279,12 +279,10 @@ def attach_trace_multimodal_inputs(
     part.extra_fields.pop("image_data", None)
     part.extra_fields.pop("image_processor_kwargs", None)
     part.extra_fields.pop("image_token_id", None)
-    part.extra_fields.pop("train_prompt_ids", None)
     images = item.get("image_data")
     if not images:
         return
     part.extra_fields["image_data"] = list(images)
-    part.extra_fields["train_prompt_ids"] = list(item["prompt_ids"])
     # 轨迹标记了后缀图片区间，按 TrainBatch 移位后的输入重建图片与位置。
     image_input_ids = item["input_ids"][:-1] if item.get("image_data_in_response") else item["prompt_ids"]
     session_key = _ray_session_key() if ray.is_initialized() else None

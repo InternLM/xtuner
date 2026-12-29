@@ -338,17 +338,17 @@ class TestImageExpandedRoutedExpertsStart:
     def test_offset_uses_expanded_training_prompt(self, worker_type: type, expanded_prompt_len: int) -> None:
         worker = _worker(worker_type)
         state = _state()
-        state.prompt_ids = [11, 99, 12]
         expanded = [11] + [99] * (expanded_prompt_len - 2) + [12]
-        state.extra_fields = {"image_data": ["data:image/png;base64,fixture"], "train_prompt_ids": expanded}
+        state.prompt_ids = list(expanded)
+        state.extra_fields = {"image_data": ["data:image/png;base64,fixture"]}
         state.response_ids = [13, 14]
         state.routed_experts = np.zeros((expanded_prompt_len + 1, 2, 2), dtype=np.uint16)
         _, payload = worker._prepare_request_payload(state, 8)
-        assert len(payload["input_ids"]) == 5
+        assert len(payload["input_ids"]) == expanded_prompt_len + 2
+        assert payload["image_tokens_expanded"] is True
         assert payload["routed_experts_start_len"] == expanded_prompt_len + 1
         assert payload["routed_experts_start_len"] == len(state.routed_experts)
         assert payload["image_data"] == state.extra_fields["image_data"]
-        assert state.extra_fields["train_prompt_ids"] == expanded
 
 
 class TestNonPartialIncrementalRoutedExperts:
@@ -361,17 +361,14 @@ class TestNonPartialIncrementalRoutedExperts:
             worker = _worker(partial=False)
             state = _state()
             if image_token_counts:
-                wire, expanded = [1], [1]
+                expanded = [1]
                 for index, count in enumerate(image_token_counts):
-                    wire.extend([99, index + 2])
                     expanded.extend([99] * count + [index + 2])
-                state.prompt_ids = wire
-                state.tokens = list(wire)
+                state.prompt_ids = list(expanded)
+                state.tokens = list(expanded)
                 state.extra_fields = {
-                    "train_prompt_ids": expanded,
                     "image_data": ["fixture"] * len(image_token_counts),
                 }
-            expansion = sum(count - 1 for count in image_token_counts)
             expected = None
             tokens = list(state.tokens)
             for turn in range(3):
@@ -381,7 +378,7 @@ class TestNonPartialIncrementalRoutedExperts:
                 start = payload.get("routed_experts_start_len", 0)
                 assert start == (0 if expected is None else len(expected))
                 ids = [10 + turn * 2, 11 + turn * 2]
-                prompt_len = len(tokens) + expansion
+                prompt_len = len(tokens)
                 full = np.arange((prompt_len + 1) * 4, dtype=np.uint16).reshape(-1, 2, 2) + turn * 100
                 worker._decode_routed_experts.return_value = _ObjectRef(full[start:])
                 state = await worker._safe_handle_response(state, _response(prompt_len, ids, finish="length"))
@@ -390,7 +387,7 @@ class TestNonPartialIncrementalRoutedExperts:
                 assert state.extra_fields["_r3_retained_num_rows"] == len(expected)
                 if image_token_counts:
                     assert payload["image_data"] == ["fixture"] * len(image_token_counts)
-                    assert state.extra_fields["train_prompt_ids"] == expanded
+                    assert payload["image_tokens_expanded"] is True
                 assert state.response_ids == ids  # Not cumulative: agent owns turn assembly.
                 assert len(state.logprobs) == 2
                 tokens.extend(ids)

@@ -2423,7 +2423,8 @@ class TestMultimodalTITO:
             worker_cont = await server.on_request(req_cont, FMT_OPENAI)
             assert worker_cont["messages"] == []
             assert worker_cont["image_data"] == [img0]
-            assert worker_cont["input_ids"] == turn1_prompt_raw + tok.encode("<|user|>try again<|assistant|>")
+            assert worker_cont["image_tokens_expanded"] is True
+            assert worker_cont["input_ids"] == turn1_prompt + tok.encode("<|user|>try again<|assistant|>")
 
         asyncio.run(scenario())
 
@@ -2482,9 +2483,8 @@ class TestMultimodalTITO:
             worker_echo = await server.on_request(req_echo, FMT_OPENAI)
             assert worker_echo["messages"] == []
             assert worker_echo["image_data"] == [img0]
-            assert worker_echo["input_ids"] == turn1_prompt_raw + turn1_output + tok.encode(
-                "<|user|>next<|assistant|>"
-            )
+            assert worker_echo["image_tokens_expanded"] is True
+            assert worker_echo["input_ids"] == turn1_prompt + turn1_output + tok.encode("<|user|>next<|assistant|>")
 
         asyncio.run(scenario())
 
@@ -3727,7 +3727,7 @@ class TestTrialAgentLoopMultimodal:
         }
         source = RolloutState(
             message=[],
-            extra_fields={"train_prompt_ids": [10, 11], "image_processor_kwargs": {"max_pixels": 42}},
+            extra_fields={"image_token_id": 99, "image_processor_kwargs": {"max_pixels": 42}},
         )
         [part] = materialize_training_segments(
             source, [data], score=1.0, terminal="Submitted", pack=128, processor=proc
@@ -3752,7 +3752,7 @@ class TestTrialAgentLoopMultimodal:
             message=[],
             mm_info={"mm_token_type_ids": np.array([[0, 1, 0]])},
             position_ids=np.zeros((3, 1, 3)),
-            extra_fields={"image_data": [image_uri()], "train_prompt_ids": [10, 99, 11]},
+            extra_fields={"image_data": [image_uri()], "image_token_id": 99},
         )
         text_trace = {
             "prompt_ids": [10, 11],
@@ -3769,7 +3769,7 @@ class TestTrialAgentLoopMultimodal:
             text_source, [text_trace], score=1.0, terminal="Submitted", pack=128
         )
         assert text_part.mm_info is None and text_part.position_ids is None
-        assert "image_data" not in text_part.extra_fields and "train_prompt_ids" not in text_part.extra_fields
+        assert "image_data" not in text_part.extra_fields and "image_token_id" not in text_part.extra_fields
         assert text_source.mm_info["mm_token_type_ids"].tolist() == [[0, 1, 0]]
 
     def test_materialize_rejects_missing_processor_or_per_image_span_mismatch_and_cleans_refs(self, monkeypatch):
@@ -3948,8 +3948,8 @@ class TestTrialAgentLoopMultimodal:
 
             def respond(request):
                 payload = json.loads(request.content)
-                assert payload["input_ids"] == expected_wire_ids
-                assert payload["input_ids"].count(proc.image_token_id) == len(trace_item["image_data"])
+                assert payload["input_ids"] == trace_item["input_ids"]
+                assert payload["image_tokens_expanded"] is True
                 assert payload["logprob_start_len"] == expected_scoring_start - 1
                 assert payload["image_data"] == trace_item["image_data"]
                 assert "mm_processor_kwargs" not in payload
@@ -4034,7 +4034,7 @@ class TestTrialAgentLoopMultimodal:
                 assert s_mismatch.status == Status.FAILED
                 assert "expanded prompt length mismatch" in s_mismatch.error_msg
 
-                # (b) missing image_token_id raises ValueError with 0 HTTP calls.
+                # (b) LMDeploy sends expanded input_ids directly without requiring image_token_id.
                 http_calls = 0
                 s_no_tok = RolloutState(
                     message=[],
@@ -4042,18 +4042,33 @@ class TestTrialAgentLoopMultimodal:
                     labels=[-100, -100, -100, 20],
                     extra_fields={"image_data": [img1]},
                 )
+                await client.compute_logprobs(s_no_tok)
+                assert http_calls == 1
+
+            # (c) SGLang backend still requires image_token_id and validates collapse_image_token_spans locally.
+            monkeypatch.setenv("XTUNER_USE_LMDEPLOY", "0")
+            monkeypatch.setenv("XTUNER_USE_SGLANG", "1")
+            sglang_client = RolloutTeacherClient(cfg, TeacherTargetConfig(mode="sampled_token"))
+            await sglang_client.aclose()
+            http_calls = 0
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond_mismatch)) as sglang_client._client:
+                s_sglang_no_tok = RolloutState(
+                    message=[],
+                    input_ids=[10, 99, 11, 20],
+                    labels=[-100, -100, -100, 20],
+                    extra_fields={"image_data": [img1]},
+                )
                 with pytest.raises(ValueError, match="requires image_token_id"):
-                    await client.compute_logprobs(s_no_tok)
+                    await sglang_client.compute_logprobs(s_sglang_no_tok)
                 assert http_calls == 0
 
-                # (c) collapse_image_token_spans mismatch marks only that sample FAILED with 0 HTTP calls.
                 s_bad_span = RolloutState(
                     message=[],
                     input_ids=[10, 99, 11, 20],
                     labels=[-100, -100, -100, 20],
                     extra_fields={"image_data": [img1, img2], "image_token_id": 99},
                 )
-                await client.compute_logprobs(s_bad_span)
+                await sglang_client.compute_logprobs(s_bad_span)
                 assert http_calls == 0
                 assert s_bad_span.status == Status.FAILED
                 assert "multimodal wire alignment failed" in s_bad_span.error_msg

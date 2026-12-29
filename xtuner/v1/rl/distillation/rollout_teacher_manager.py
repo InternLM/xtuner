@@ -87,39 +87,34 @@ class RolloutTeacherClient:
                 group_id=state.group_id,
             )
             image_data = state.extra_fields.get("image_data")
-            expanded_prompt_len = None
-            if image_data:
-                if state.input_ids is not None:
-                    # Assembled trace samples (state.input_ids is set) already hold expanded
-                    # tokens up to scoring_start, even when Turn-0 is masked on later branches.
-                    expanded_prompt_len = len(prompt_ids)
-                elif "train_prompt_ids" in state.extra_fields:
-                    expanded_prompt_len = len(state.extra_fields["train_prompt_ids"])
-                elif self.config.enable_prefix_caching:
-                    raise ValueError(f"Teacher {self.name!r} requires train_prompt_ids when prefix caching is enabled")
+            expanded_prompt_len = len(prompt_ids) if image_data else None
             # Recompute the final prompt token so the first response token's
             # logprob remains available while the earlier prompt can be reused.
-            logprob_start_len = 0
-            if self.config.enable_prefix_caching:
-                logprob_start_len = (expanded_prompt_len if expanded_prompt_len is not None else len(prompt_ids)) - 1
+            logprob_start_len = len(prompt_ids) - 1 if self.config.enable_prefix_caching else 0
             wire_input_ids = None
-            if state.input_ids is not None and image_data:
-                image_token_id = state.extra_fields.get("image_token_id")
-                if image_token_id is None:
-                    image_token_id = self.image_token_id
-                if image_token_id is None:
-                    raise ValueError(f"Teacher {self.name!r} requires image_token_id to collapse multimodal traces")
-                try:
-                    wire_input_ids = collapse_image_token_spans(
-                        prompt_ids + response_ids,
-                        image_token_id,
-                        len(image_data),
-                    )
-                except ValueError as exc:
-                    state.status = Status.FAILED
-                    state.error_msg = f"Teacher {self.name!r} multimodal wire alignment failed: {exc}"
-                    logger.warning(state.error_msg)
-                    return state
+            image_tokens_expanded = False
+            if image_data:
+                if self.backend == "lmdeploy":
+                    image_tokens_expanded = True
+                else:
+                    image_token_id = state.extra_fields.get("image_token_id")
+                    if image_token_id is None:
+                        image_token_id = self.image_token_id
+                    if image_token_id is None:
+                        raise ValueError(
+                            f"Teacher {self.name!r} requires image_token_id to collapse multimodal traces"
+                        )
+                    try:
+                        wire_input_ids = collapse_image_token_spans(
+                            prompt_ids + response_ids,
+                            image_token_id,
+                            len(image_data),
+                        )
+                    except ValueError as exc:
+                        state.status = Status.FAILED
+                        state.error_msg = f"Teacher {self.name!r} multimodal wire alignment failed: {exc}"
+                        logger.warning(state.error_msg)
+                        return state
             payload = self._construct_payload(
                 prompt_ids,
                 response_ids,
@@ -127,6 +122,7 @@ class RolloutTeacherClient:
                 image_data=image_data,
                 image_processor_kwargs=state.extra_fields.get("image_processor_kwargs"),
                 wire_input_ids=wire_input_ids,
+                image_tokens_expanded=image_tokens_expanded,
             )
 
             attempt_idx = 0
@@ -227,6 +223,7 @@ class RolloutTeacherClient:
         image_data: Any | None = None,
         image_processor_kwargs: dict[str, Any] | None = None,
         wire_input_ids: list[int] | None = None,
+        image_tokens_expanded: bool = False,
     ) -> dict[str, Any]:
         if self.backend == "sglang":
             payload = self._construct_sglang_payload(
@@ -246,6 +243,8 @@ class RolloutTeacherClient:
             payload["input_ids"] = wire_input_ids
         if image_data:
             payload["image_data"] = image_data
+            if image_tokens_expanded and self.backend == "lmdeploy":
+                payload["image_tokens_expanded"] = True
         if image_processor_kwargs is not None and self.backend == "lmdeploy":
             payload["mm_processor_kwargs"] = {"image": image_processor_kwargs}
         if self.target_config.uses_topk_targets:

@@ -387,7 +387,7 @@ class BaseAgentLoop(ABC, Generic[SampleT]):
                 if state.input_ids is None:
                     if not state.response:
                         raise ValueError("response must be non-empty")
-                    prompt_ids = state.extra_fields.get("train_prompt_ids", state.prompt_ids)
+                    prompt_ids = state.prompt_ids
                     assert prompt_ids is not None and len(prompt_ids) > 0, (
                         f"Prompt ids cannot be None or empty in data: {state}"
                     )
