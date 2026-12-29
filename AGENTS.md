@@ -33,6 +33,7 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 RL 训练与 OPD 硬不变量：
 
+- `RoleWorker.resume` 不得只凭单步学习率相同放行调度变更。仅允许[恒定学习率延长训练](xtuner/v1/rl/trainer/README.md#角色续训)，回归见 `TestRoleCheckpoint`。
 - `TrainBatch` 对外禁止夹带未解析的 `ray.ObjectRef`，消费方只通过 `PackSpec` 获取成品张量；MoE `rollout_routed_experts` 在 `SequenceContext.split(sp_mesh)` 之后按本地 SP 区间预分片挂载，严禁在 `SequenceContext` 引入半切分标记。
 - 业务层禁止手写 `sp_split`/`sp_gather` 裁 pad，SP 往返只走 `SequenceContext.split()`/`gather_sequence()` 与 `LossConfig.build(..., like=seq_ctx)`（先 CPU 切分再上卡）。
 - 模型驻留与蒸馏：Teacher 生命周期只走 `ModelResidencyPool.with_model()` 回调，`disk` 模型必须在模型引用出栈后再 `gc.collect()`；禁止新增 `TrainTeacherManager.__new__` / `ModelResidencyPool.__new__` 单测。所有 FSDP/EP/SP 通信组由 `xtuner/v1/utils/dist_utils.py::get_device_mesh()` 按拓扑进程级缓存复用，`xtuner/v1/` 生产代码禁止直接调用 `init_device_mesh`，也禁止销毁已缓存的通信组。
