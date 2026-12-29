@@ -728,7 +728,10 @@ def _check_two_hop(mesh: DeviceMesh):
         table.weight.grad = None
         values = table(rows, dtype=torch.bfloat16)
         assert values.dtype == torch.bfloat16 and torch.equal(values, whole[rows].bfloat16())
+        # 同一行大、小梯度相加，若在 BF16 中累加会丢掉小项。
         upstream = torch.arange(values.numel()).reshape_as(values).bfloat16() + rank
+        if rows.numel():
+            upstream[0] = 4096
         values.backward(upstream)
         expected = torch.zeros_like(whole).index_add_(0, rows, upstream.to(whole.dtype))
         dist.all_reduce(expected)

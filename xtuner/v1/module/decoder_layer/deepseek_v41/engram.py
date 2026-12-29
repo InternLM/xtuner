@@ -419,8 +419,13 @@ class _OwnerShardedEmbedding(torch.autograd.Function):
     def backward(ctx, gradient: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None, None]:
         incoming_rows, *orders = ctx.saved_tensors
         owned = gradient.reshape(-1, gradient.shape[-1])
+        # Routing only permutes rows. Keep BF16 gradients narrow on every hop and
+        # widen once at the owner, before adding duplicate rows into the FP32 table.
+        if owned.element_size() > ctx.weight_dtype.itemsize:
+            owned = owned.to(ctx.weight_dtype)
         for order, route in zip(orders, ctx.routes, strict=True):
-            owned = route.exchange(owned.index_select(0, order).to(ctx.weight_dtype))
+            owned = route.exchange(owned.index_select(0, order))
+        owned = owned.to(ctx.weight_dtype)
         local_ids = incoming_rows - ctx.local_rows
         weight_gradient = owned.new_zeros(ctx.weight_shape)
         # Average once over owners. With outer FSDP, reduce-scatter averages across groups.
