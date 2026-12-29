@@ -5,6 +5,7 @@ TestTokenUnpermuteSumFP32:
   - test_expert_order_rounds_after_each_fp32_add: expert_order=True 按全局专家顺序累加且梯度回行
   - test_gradient_goes_back_to_the_experts_rows: 梯度精确回到每个置换行
   - test_permutation_repeats_input_gradients_in_expert_order: expert_ordered_backward 按专家序聚合重复索引梯度
+  - test_empty_input_preserves_shape_and_autograd_before_triton_dispatch: 0 行输入保留形状与梯度图且不触发 Triton 除零
 
 TestTokenUnpermuteSumFp32FromMap:
   - test_kmajor_minus_one_dropped_slots: k-major row_ids_map 中 -1 丢弃槽位被跳过
@@ -14,10 +15,20 @@ TestTokenUnpermuteSumFp32FromMap:
   - test_backward_gradients_to_valid_rows_only: 梯度仅回传到有效行，-1 与未引用行梯度为 0
   - test_torch_fallback_matches_reference: is_cuda_permute=False 走 argsort 反演并与参考一致
   - test_compile_fullgraph: fullgraph=True 编译各分支无 graph break
+  - test_triton_unpermute_kernels_zero_bit_on_cpu_interpreter: Triton CPU 解释器校验两套单遍核前后向与参考 0-bit 一致
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 import torch
 
+import xtuner
+from xtuner.v1.ops.moe.cuda import permute_unpermute as permute_ops
 from xtuner.v1.ops.moe.cuda.permute_unpermute import (
     cuda_token_permute_torch,
     token_unpermute_sum_fp32,
@@ -81,6 +92,43 @@ class TestTokenUnpermuteSumFP32:
         dy = torch.arange(24, dtype=torch.float32).reshape(6, 4)
         sorted_rows.backward(dy)
         torch.testing.assert_close(x.grad, dy.view(3, 2, 4).sum(0), atol=0, rtol=0)
+
+    def test_empty_input_preserves_shape_and_autograd_before_triton_dispatch(self):
+        # 某个 EP rank 分到 0 行时须保留输出形状与梯度图，且在进 Triton CUDA custom_op 前拦截避免除零
+        input_act = torch.empty(0, 4, dtype=torch.bfloat16, requires_grad=True)
+        row_of_slot = torch.empty(0, dtype=torch.int32)
+        out = token_unpermute_sum_fp32(input_act, row_of_slot, topk=2)
+        assert out.shape == (0, 4) and out.dtype == input_act.dtype
+        assert out.requires_grad and out.grad_fn is not None
+        out.sum().backward()
+        assert input_act.grad is not None and input_act.grad.shape == (0, 4)
+
+        class _EmptyCudaLike:
+            is_cuda = True
+
+            def __init__(self, tensor: torch.Tensor) -> None:
+                self._tensor = tensor
+
+            @property
+            def shape(self):
+                return self._tensor.shape
+
+            @property
+            def dtype(self):
+                return self._tensor.dtype
+
+            def size(self, dim: int | None = None):
+                return self._tensor.size() if dim is None else self._tensor.size(dim)
+
+            def __getitem__(self, item):
+                return self._tensor[item]
+
+        def _fail(*args, **kwargs):
+            raise AssertionError("empty input must not enter _unpermute_sum_cuda")
+
+        with patch.object(permute_ops, "_HAS_TRITON", True), patch.object(permute_ops, "_unpermute_sum_cuda", _fail):
+            guarded = token_unpermute_sum_fp32(_EmptyCudaLike(input_act), row_of_slot, topk=2)  # type: ignore[arg-type]
+        assert guarded.shape == (0, 4)
 
 
 class TestTokenUnpermuteSumFp32FromMap:
@@ -214,3 +262,126 @@ class TestTokenUnpermuteSumFp32FromMap:
         out_torch = compiled(inp[:3], tmap, 1, 3, is_cuda_permute=False)
         out_torch_ref = token_unpermute_sum_fp32_from_map(inp[:3], tmap, 1, 3, is_cuda_permute=False)
         torch.testing.assert_close(out_torch, out_torch_ref, atol=0, rtol=0)
+
+    def test_triton_unpermute_kernels_zero_bit_on_cpu_interpreter(self):
+        # 通过 Triton CPU 解释器直接跑前/反向四枚 Triton kernel，验证 FP32 累加、多瓦片切分、-1/NaN 隔离与反向散射。
+        # 注：Triton CPU 解释器对 fp32->bf16 的默认 cast 按 RTZ 截断（CUDA 硬件为 cvt.rn.bf16.f32），
+        # 故任意随机张量在 float32 核对 0-bit 精确一致，bf16 用 1/4 格精确值 + [128, 0.5*4]=130 见证校验 0-bit。
+        if not getattr(permute_ops, "_HAS_TRITON", False):
+            pytest.skip("triton unpermute kernels are unavailable")
+        repo_root = Path(xtuner.__file__).resolve().parent.parent
+        script = """
+import torch
+import triton
+from xtuner.v1.ops.moe.cuda.permute_unpermute import (
+    _UNPERMUTE_BLOCK_H,
+    _unpermute_sum_bwd_kernel,
+    _unpermute_sum_from_map_bwd_kernel,
+    _unpermute_sum_from_map_fwd_kernel,
+    _unpermute_sum_fwd_kernel,
+    token_unpermute_sum_fp32,
+    token_unpermute_sum_fp32_from_map,
+)
+
+torch.manual_seed(17)
+# 1) token_unpermute_sum_fp32: 跨越两个 BLOCK_H 瓦片 (hidden=520 > 512)
+num_tokens, topk, hidden = 4, 5, 520
+grid = (num_tokens, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))
+row_of_slot = torch.arange(num_tokens * topk, dtype=torch.int32)
+row_of_slot[5:] = row_of_slot[5:][torch.randperm(num_tokens * topk - 5)]
+
+# 1a) bf16 精确和 + [128, 0.5*4] -> 130.0 FP32 累加见证（BF16 逐次加只会停在 128.0）
+inp_bf16 = (torch.randint(-4, 5, (num_tokens * topk, hidden)).float() / 4).to(torch.bfloat16)
+inp_bf16[0:5, 0] = torch.tensor([128.0, 0.5, 0.5, 0.5, 0.5], dtype=torch.bfloat16)
+ref_in = inp_bf16.clone().requires_grad_(True)
+ref_out = token_unpermute_sum_fp32(ref_in, row_of_slot, topk)
+out = torch.empty((num_tokens, hidden), dtype=torch.bfloat16)
+_unpermute_sum_fwd_kernel[grid](inp_bf16, row_of_slot, out, hidden, topk=topk, BLOCK_H=_UNPERMUTE_BLOCK_H)
+assert torch.equal(out.view(torch.int16), ref_out.detach().view(torch.int16))
+assert out[0, 0].item() == 130.0
+grad_out = torch.randn_like(out)
+ref_out.backward(grad_out)
+grad_in = torch.empty_like(inp_bf16)
+_unpermute_sum_bwd_kernel[grid](grad_out, row_of_slot, grad_in, hidden, topk=topk, BLOCK_H=_UNPERMUTE_BLOCK_H)
+assert torch.equal(grad_in.view(torch.int16), ref_in.grad.view(torch.int16))
+
+# 1b) float32 任意随机值（逐项累加顺序对比）
+inp_f32 = torch.randn(num_tokens * topk, hidden, dtype=torch.float32)
+out_f32 = torch.empty((num_tokens, hidden), dtype=torch.float32)
+_unpermute_sum_fwd_kernel[grid](inp_f32, row_of_slot, out_f32, hidden, topk=topk, BLOCK_H=_UNPERMUTE_BLOCK_H)
+gathered = inp_f32[row_of_slot.long().view(num_tokens, topk)]
+seq_acc = torch.zeros(num_tokens, hidden, dtype=torch.float32)
+for k in range(topk):
+    seq_acc = seq_acc + gathered[:, k]
+assert torch.equal(out_f32.view(torch.int32), seq_acc.view(torch.int32))
+
+# 2) token_unpermute_sum_fp32_from_map: 含 -1 丢弃槽位、行 0 放置 NaN/Inf、上游梯度含 NaN 隔离校验
+for bad in (float("nan"), float("inf")):
+    inp_m = (torch.randint(-4, 5, (6, hidden)).float() / 4).to(torch.bfloat16)
+    inp_m[0, :] = bad
+    inp_m[1:6, 0] = torch.tensor([128.0, 0.5, 0.5, 0.5, 0.5], dtype=torch.bfloat16)
+    # k-major [topk=5, num_tokens=2]: token 0 取行 1..5，token 1 全 -1
+    row_ids_map = torch.tensor([1, -1, 2, -1, 3, -1, 4, -1, 5, -1], dtype=torch.int32)
+    ref_m_in = inp_m.clone().requires_grad_(True)
+    ref_m_out = token_unpermute_sum_fp32_from_map(ref_m_in, row_ids_map, 2, 5, is_cuda_permute=True)
+    out_m = torch.empty((2, hidden), dtype=torch.bfloat16)
+    grid_m = (2, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))
+    _unpermute_sum_from_map_fwd_kernel[grid_m](
+        inp_m, row_ids_map, out_m, inp_m.size(0), 2, hidden, topk=5, BLOCK_H=_UNPERMUTE_BLOCK_H
+    )
+    assert torch.equal(out_m.view(torch.int16), ref_m_out.detach().view(torch.int16))
+    assert out_m[0, 0].item() == 130.0 and bool((out_m[1] == 0).all())
+    up_m = torch.randn(2, hidden, dtype=torch.bfloat16)
+    up_m[1, :] = bad
+    ref_m_out.backward(up_m)
+    grad_m = torch.zeros_like(inp_m)
+    _unpermute_sum_from_map_bwd_kernel[grid_m](
+        up_m, row_ids_map, grad_m, inp_m.size(0), 2, hidden, topk=5, BLOCK_H=_UNPERMUTE_BLOCK_H
+    )
+    assert torch.equal(grad_m.view(torch.int16), ref_m_in.grad.view(torch.int16))
+    assert bool((grad_m[0] == 0).all())
+
+# 3) 越界行索引 (r >= num_rows) 必须被安全掩掉，不得越界读写
+oob_map = torch.tensor([1, 99, -1, 6], dtype=torch.int32)
+inp_oob = torch.ones((4, hidden), dtype=torch.float32) * 3.0
+out_oob = torch.empty((2, hidden), dtype=torch.float32)
+_unpermute_sum_from_map_fwd_kernel[(2, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))](
+    inp_oob, oob_map, out_oob, inp_oob.size(0), 2, hidden, topk=2, BLOCK_H=_UNPERMUTE_BLOCK_H
+)
+assert bool((out_oob[0] == 3.0).all()) and bool((out_oob[1] == 0.0).all())
+grad_oob = torch.zeros_like(inp_oob)
+_unpermute_sum_from_map_bwd_kernel[(2, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))](
+    torch.ones((2, hidden), dtype=torch.float32),
+    oob_map,
+    grad_oob,
+    inp_oob.size(0),
+    2,
+    hidden,
+    topk=2,
+    BLOCK_H=_UNPERMUTE_BLOCK_H,
+)
+assert bool((grad_oob[1] == 1.0).all()) and bool((grad_oob[0] == 0.0).all()) and bool((grad_oob[2:] == 0.0).all())
+print("OK")
+"""
+        env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
+        env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "OK" in result.stdout
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+    def test_cuda_short_map_raises_and_oob_index_is_masked(self):
+        inp = torch.ones((4, 8), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        with pytest.raises(ValueError, match="row_ids_map.numel"):
+            token_unpermute_sum_fp32_from_map(
+                inp, torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32), 2, 2, is_cuda_permute=True
+            )
+        oob_map = torch.tensor([1, 99, -1, 6], device="cuda", dtype=torch.int32)
+        out = token_unpermute_sum_fp32_from_map(inp, oob_map, 2, 2, is_cuda_permute=True)
+        torch.testing.assert_close(out[0].float(), torch.ones(8, device="cuda"), atol=0, rtol=0)
+        torch.testing.assert_close(out[1].float(), torch.zeros(8, device="cuda"), atol=0, rtol=0)
+        out.sum().backward()
+        assert inp.grad is not None
+        assert bool((inp.grad[1] == 1).all()) and bool((inp.grad[0] == 0).all()) and bool((inp.grad[2:] == 0).all())

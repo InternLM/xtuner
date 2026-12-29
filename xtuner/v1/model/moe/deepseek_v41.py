@@ -180,7 +180,8 @@ def _align_export_config(raw: dict, weight_map: Mapping[str, str]) -> None:
 
 
 class _DeepseekV41StaticMeta:
-    """Plain ``__slots__`` per-forward metadata: never ``@dataclass`` nor a PyTree node.
+    """Plain ``__slots__`` per-forward metadata: never ``@dataclass`` nor a
+    PyTree node.
 
     Holds row layout, shard maps and constant-across-layers masks/hash rows; none of it is passed
     directly into checkpointed layers except through ``build_layer_ctx`` reconstruction.
@@ -217,7 +218,8 @@ class _DeepseekV41StaticMeta:
 
 
 class _DeepseekV41Carry(NamedTuple):
-    """Tensor-only cross-layer dynamic payload tracked by reentrant activation checkpointing."""
+    """Tensor-only cross-layer dynamic payload tracked by reentrant activation
+    checkpointing."""
 
     pre_mix: torch.Tensor | None = None
     compressed_kv: torch.Tensor | None = None
@@ -228,7 +230,8 @@ class _DeepseekV41Carry(NamedTuple):
 
 
 class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry]):
-    """Drive CSA² row layout, Engram hashing, ``pre_mix`` handoff and ``CSA2State`` on ``MoE``'s stack loops.
+    """Drive CSA² row layout, Engram hashing, ``pre_mix`` handoff and
+    ``CSA2State`` on ``MoE``'s stack loops.
 
     ``carry`` is a tensor-only ``NamedTuple`` so reentrant activation checkpointing keeps autograd
     edges for ``pre_mix`` and the shared CSA² KV/index tensors across layers. ``build_layer_ctx``
@@ -304,6 +307,9 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
             plan = row
         static_meta = _DeepseekV41StaticMeta(state, plan)
         static_meta.dspark_captured.update(initial_captured)
+        # Packed row count varies per forward; mark the sequence axis weakly dynamic so a
+        # single-document / multi-document switch reuses one compiled graph.
+        torch._dynamo.maybe_mark_dynamic(streams, 1)
         return streams, static_meta, _DeepseekV41Carry()
 
     def build_layer_ctx(
@@ -380,6 +386,22 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
         return collapsed
 
 
+# Safe layered compile regions: numerically sensitive or collective regions (Sinkhorn/hc_pre,
+# router, CSA2 indexer, row-sharded Engram lookup) are guarded with ``@torch.compiler.disable``
+# while these six inner primitives compile with ``fullgraph=True`` without graph breaks or
+# routing drift.
+DEEPSEEK_V41_COMPILE_CFG: dict[str, TorchCompileOption] = {
+    "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEBlock.forward": TorchCompileOption(fullgraph=True),
+    "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEMLP.forward": TorchCompileOption(fullgraph=True),
+    "xtuner.v1.module.decoder_layer.moe_ffn.MoEFFN._combine_epilogue": TorchCompileOption(fullgraph=True),
+    "xtuner.v1.module.decoder_layer.residual_connector.hc_collapse": TorchCompileOption(fullgraph=True, dynamic=True),
+    "xtuner.v1.module.decoder_layer.deepseek_v41.engram._engram_gate": TorchCompileOption(
+        fullgraph=True, dynamic=True
+    ),
+    "xtuner.v1.module.attention.csa2.compressor.CSA2Compressor.pool": TorchCompileOption(fullgraph=True, dynamic=True),
+}
+
+
 class DeepseekV41(MoE):
     """DeepSeek-V4.1-Flash text backbone on 8A ``StackHooks``."""
 
@@ -397,8 +419,7 @@ class DeepseekV41(MoE):
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
-        # The reference path runs eagerly; compiled regions are validated one by one later.
-        return {}
+        return DEEPSEEK_V41_COMPILE_CFG
 
     @override
     def _configure_model_specific_layers(self) -> None:
@@ -564,13 +585,15 @@ class DeepseekV41(MoE):
         return math.lcm(*ratios)
 
     def _image_mask(self, mm_token_type_ids: torch.Tensor | None) -> torch.Tensor | None:
-        """Bool mask of non-text (image-span) tokens when the router carries an image bias."""
+        """Bool mask of non-text (image-span) tokens when the router carries an
+        image bias."""
         if mm_token_type_ids is None or not self._router_vision_bias:
             return None
         return mm_token_type_ids > ModalityId.TEXT
 
     def _row_state(self, seq_ctx: SequenceContext, row: AlignedRow | None) -> CSA2State:
-        """Build the per-forward CSA² state of the row the stack runs on, including Engram hash rows."""
+        """Build the per-forward CSA² state of the row the stack runs on,
+        including Engram hash rows."""
         if row is None:
             state, input_ids = initial_state(seq_ctx), seq_ctx.input_ids
         else:
@@ -587,7 +610,8 @@ class DeepseekV41(MoE):
         return replace(state, engram_hash_ids=hash_ids, image_mask=image_mask, position_ids=position_ids)
 
     def _shard_row_state(self, seq_ctx: SequenceContext, shard: ShardAlignedRow) -> CSA2State:
-        """Build the CSA² state of a rank's stretch of the aligned row from its split context."""
+        """Build the CSA² state of a rank's stretch of the aligned row from its
+        split context."""
         maps = shard.maps
         raw_input_ids = seq_ctx._raw_input_ids
         caller_length = seq_ctx._shard_size * shard.sp_mesh.size()
@@ -678,7 +702,10 @@ class DeepseekV41(MoE):
         confidence_head_stop_gradient: bool | None = None,
         keep_router: bool = False,
     ) -> DeepseekV41DSparkBackboneOutput:
-        """Run the cache-free DSpark stages ``mtp.0`` .. ``mtp.{N-1}``."""
+        """Run the cache-free DSpark stages ``mtp.0`` ..
+
+        ``mtp.{N-1}``.
+        """
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         dspark = self.config.dspark
@@ -713,7 +740,8 @@ class DeepseekV41(MoE):
         block_keep_mask: torch.Tensor | None = None,
         global_row_index: int | None = None,
     ) -> DeepseekV41DSparkForwardOutput:
-        """Standalone DSpark forward aligned with AutoModel's ``DeepseekV41DSparkModel.forward``."""
+        """Standalone DSpark forward aligned with AutoModel's
+        ``DeepseekV41DSparkModel.forward``."""
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         dspark = self.config.dspark
@@ -1054,7 +1082,8 @@ class DeepseekV41(MoE):
         return tables
 
     def _shard_engram_tables(self, device: str = DEVICE) -> None:
-        """Split every Engram table by rows over the ranks, once, outside FSDP."""
+        """Split every Engram table by rows over the ranks, once, outside
+        FSDP."""
         if self.engram_tables_split:
             return
         config = self.config.engram
@@ -1131,7 +1160,8 @@ class DeepseekV41(MoE):
 
     @override
     def _fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
-        """Leave the row-split Engram tables out of FSDP sharding and dtype casts."""
+        """Leave the row-split Engram tables out of FSDP sharding and dtype
+        casts."""
         split = {id(table.weight) for table in self._engram_tables() if table.is_sharded}
         return {parameter for parameter in module.parameters() if id(parameter) in split}
 
@@ -1172,7 +1202,8 @@ class DeepseekV41(MoE):
         super()._write_hf_index(hf_dir, weight_map)
 
     def _block_hf_keys(self, prefix: str, tail: str, n_routed_experts: int, *, allow_engram: bool) -> list[str]:
-        """Map one composed block's parameter tail (``mlp.*`` / ``attn_hc.*`` / ``self_attn.*``) to HF names."""
+        """Map one composed block's parameter tail (``mlp.*`` / ``attn_hc.*`` /
+        ``self_attn.*``) to HF names."""
         hc_match = re.fullmatch(r"(attn_hc|ffn_hc)\.(fn|base|scale)", tail)
         if hc_match is not None:
             site = "attn" if hc_match.group(1) == "attn_hc" else "ffn"
@@ -1240,7 +1271,8 @@ class DeepseekV41(MoE):
         return self._block_hf_keys(f"layers.{layer_idx}.", tail, self.config.n_routed_experts, allow_engram=True)
 
     def _is_unbuilt_checkpoint_key(self, key: str) -> bool:
-        """Checkpoint keys this build legitimately omits (vision side, unbuilt draft stages, unbuilt image bias)."""
+        """Checkpoint keys this build legitimately omits (vision side, unbuilt
+        draft stages, unbuilt image bias)."""
         if _UNBUILT_CHECKPOINT_KEY.match(key):
             return True
         if key.startswith("mtp."):
@@ -1263,7 +1295,8 @@ class DeepseekV41(MoE):
         *,
         load_device: torch.device | str | None = None,
     ) -> tuple[set[str], set[str], set[str]]:
-        """Read a released checkpoint, then rebuild the buffers of the Engram hash."""
+        """Read a released checkpoint, then rebuild the buffers of the Engram
+        hash."""
         loaded = super().from_hf(hf_path, strict=strict, load_device=load_device)
         if self.engram_hash is not None:
             self.engram_hash.init_weights()
@@ -1271,7 +1304,8 @@ class DeepseekV41(MoE):
 
     @override
     def _prepare_head_load(self, checkpoint_loader: HFCheckpointLoader) -> HeadLoadPlan:
-        """Let strict loading accept quantized scales and checkpoint tensors the text model omits."""
+        """Let strict loading accept quantized scales and checkpoint tensors
+        the text model omits."""
         head_load = super()._prepare_head_load(checkpoint_loader)
         expected = {key for spec in self.load_spec_mapping.values() for key in spec.global_hf_keys}
         scales = {
@@ -1308,7 +1342,8 @@ class DeepseekV41(MoE):
         checkpoint_loader: HFCheckpointLoader,
         rows: tuple[int, int] | None = None,
     ) -> torch.Tensor | None:
-        """Read one released tensor, decoding the release's ``.scale`` companion when quantized."""
+        """Read one released tensor, decoding the release's ``.scale``
+        companion when quantized."""
         if rows is None:
             tensor = super()._read_hf_tensor(hf_key, checkpoint_loader)
         else:
@@ -1400,7 +1435,8 @@ class DeepseekV41Config(MoEConfig):
 
     @property
     def layers_type(self) -> list[str]:  # type: ignore[override]
-        """Every backbone layer is an attention layer; the window is part of the attention."""
+        """Every backbone layer is an attention layer; the window is part of
+        the attention."""
         return ["full_attention"] * self.num_hidden_layers
 
     def build(self) -> DeepseekV41:
@@ -1411,10 +1447,6 @@ class DeepseekV41Config(MoEConfig):
         clip_limit = self.moe_act_fn_cfg.clip_limit
         if clip_limit is not None and clip_limit != self.swiglu_limit:
             raise ValueError("moe_act_fn_cfg.clip_limit must equal swiglu_limit: every SwiGLU clamps alike")
-        if self.compile_cfg:
-            raise NotImplementedError(
-                "torch.compile is not validated for DeepSeek-V4.1; leave compile_cfg=None (eager) or False."
-            )
         if self.float8_cfg is not None and self.float8_cfg.enable_float8:
             raise NotImplementedError("FP8 training is not validated for DeepSeek-V4.1; set float8_cfg=None.")
         if self.mtp_config is not None:
@@ -1463,7 +1495,8 @@ class DeepseekV41Config(MoEConfig):
 
     @classmethod
     def from_hf(cls, hf_path: str | Path, *, enable_mtp: bool = False) -> Self:
-        """Read the released ``config.json`` directly (its ``model_type`` is unknown to pinned transformers).
+        """Read the released ``config.json`` directly (its ``model_type`` is
+        unknown to pinned transformers).
 
         Args:
             hf_path (str | Path): Model directory.
@@ -1555,7 +1588,8 @@ class DeepseekV41Config(MoEConfig):
 
     @property
     def hf_config(self):
-        """The source configuration is copied and aligned with the exported weights on save."""
+        """The source configuration is copied and aligned with the exported
+        weights on save."""
         return None
 
 
