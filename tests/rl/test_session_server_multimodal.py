@@ -2484,9 +2484,7 @@ class TestMultimodalTITO:
             assert worker_echo["messages"] == []
             assert worker_echo["image_data"] == [img0]
             assert worker_echo["image_tokens_expanded"] is True
-            assert worker_echo["input_ids"] == turn1_prompt + turn1_output + tok.encode(
-                "<|user|>next<|assistant|>"
-            )
+            assert worker_echo["input_ids"] == turn1_prompt + turn1_output + tok.encode("<|user|>next<|assistant|>")
 
         asyncio.run(scenario())
 

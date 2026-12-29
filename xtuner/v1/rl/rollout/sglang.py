@@ -276,9 +276,7 @@ class SGLangWorker(RolloutWorker):
 
         return await self._safe_post_request(url, headers, payload)
 
-    def _collapse_image_tokens_for_sglang(
-        self, input_ids: List[int], extra_fields: Mapping[str, Any]
-    ) -> List[int]:
+    def _collapse_image_tokens_for_sglang(self, input_ids: List[int], extra_fields: Mapping[str, Any]) -> List[int]:
         image_data = extra_fields.get("image_data")
         if not image_data:
             return input_ids

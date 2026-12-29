@@ -101,7 +101,9 @@ class RolloutTeacherClient:
                     if image_token_id is None:
                         image_token_id = self.image_token_id
                     if image_token_id is None:
-                        raise ValueError(f"Teacher {self.name!r} requires image_token_id to collapse multimodal traces")
+                        raise ValueError(
+                            f"Teacher {self.name!r} requires image_token_id to collapse multimodal traces"
+                        )
                     try:
                         wire_input_ids = collapse_image_token_spans(
                             prompt_ids + response_ids,
