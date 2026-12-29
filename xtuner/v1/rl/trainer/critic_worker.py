@@ -100,7 +100,7 @@ class CriticWorker(RoleWorker):
         # missing-head exception and initializes it.
         self.engine.from_hf(worker_cfg.load_from)
         self.lr_scheduler = build_lr_scheduler(self.engine.optimizer, worker_cfg.lr_cfg, worker_cfg.scheduler_steps)
-        self.loss_cfg = None  # CriticLossConfig has no finalize_metrics
+        self.loss_cfg = worker_cfg.loss_cfg
 
     def forward_only(self, seq_ctx: SequenceContext) -> torch.Tensor:
         """Return raw value-head predictions of one sequence context.

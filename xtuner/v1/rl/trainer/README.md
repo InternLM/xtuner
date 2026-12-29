@@ -48,6 +48,12 @@ Rollout Teacher 与 Train Teacher 都写入 `TrainSample.teacher_targets: Compac
 3. **Train Teacher（可选）**：先跨 rank 对齐 chunk 数，再分块前向并紧凑写回；0 命中 rank 仍跑架构匹配的 dummy pack。
 4. **Policy Update**：`loss_cfg.build(pack.loss_fields, like=pack.seq_ctx)`；快路径 step 0 复用 Top-K log-partition 捕获起始策略指标。
 
+## PPO Critic 指标
+
+- 每次更新按监督 token 统计 `|value - old_value| > cliprange_value` 的数量。带 `old_values` 的空 pack 也上报零计数，所有 rank 在 `finalize_metrics` 中一起求和。无 `old_values` 的 SFT MSE 不上报。
+- 控制器只从 rank 0 读取全局计数，跨更新累加 `critic/value_clip_count` 和 `critic/value_valid_count`，两者之比为 `critic/value_clip_frac`（分母为零时为 0）。`critic/value_loss` 和 `critic/grad_norm` 按更新取平均。
+- 仅 session GAE 在恢复全局行序后对动作 token 统计更新前的 `critic/value_mean`、`critic/value_std` 和未归一化的 `critic/return_mean`、`critic/return_std`。`critic/explained_variance = 1 - Var(return - value) / Var(return)`，使用总体方差，回报恒定时记为 0；无动作 token 时不报这组指标。
+
 ## 硬不变量
 
 - **空调度 pack `()`**：物化为字段同构的全 padding pack；未启用的可选字段为 `None`，禁止伪造零张量改变跨 rank 分支。
