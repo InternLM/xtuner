@@ -286,6 +286,7 @@ def get_store(matcher: MessageMatcher | Literal["strict", "claude_code"] | None 
                 name=_STORE_NAME,
                 namespace=_STORE_NAMESPACE,
             ).remote(matcher=matcher)
+            _matcher_cache = (id(_handle_cache), expected_name or "strict")
             get_logger().info(f"Initialized RolloutTraceStore singleton with matcher={expected_name or 'strict'}")
             return _handle_cache
         except ValueError as exc:

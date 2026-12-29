@@ -73,7 +73,7 @@ def _trace_message_key(message: dict[str, Any], *, ignore_reasoning: bool = Fals
     return json.dumps(projected, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
-def _trace_tool_signatures(message: dict[str, Any]) -> set[tuple[str, str]]:
+def trace_tool_signatures(message: dict[str, Any]) -> set[tuple[str, str]]:
     """Identify valid actions by name and arguments, independently of wire
     IDs."""
     signatures = set()
@@ -114,7 +114,7 @@ def _select_train_trace_segments(
             prefixes.append((tools_key, hashes))
             terminal = messages[-1] if messages and messages[-1].get("role") == "assistant" else {}
             terminal_keys.append(_trace_message_key(terminal, ignore_reasoning=True))
-            terminal_actions.append(_trace_tool_signatures(terminal))
+            terminal_actions.append(trace_tool_signatures(terminal))
             if terminal:
                 terminal_by_prefix.setdefault((tools_key, len(messages) - 1, hashes[-2]), []).append(index)
 
@@ -125,7 +125,7 @@ def _select_train_trace_segments(
             last_action_positions = {}
             for position, message in enumerate(messages[:-1]):
                 if message.get("role") == "assistant":
-                    for signature in _trace_tool_signatures(message):
+                    for signature in trace_tool_signatures(message):
                         last_action_positions[signature] = position
             for position in range(1, len(messages) - 1):
                 candidates = terminal_by_prefix.get((tools_key, position, hashes[position]), [])

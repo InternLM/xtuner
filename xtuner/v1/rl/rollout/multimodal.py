@@ -17,7 +17,7 @@ def _hash_image_url_block(url: str, detail: str | None, extra_json: str) -> str:
     return hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()
 
 
-def _image_block_key(block: dict, image: dict) -> str:
+def image_block_key(block: dict, image: dict) -> str:
     url = image.get("url")
     if isinstance(url, str):
         if len(block) == 2 and len(image) == 1:
@@ -74,7 +74,7 @@ def image_trace_metadata(messages: list[dict]) -> tuple[list[dict], list[str]]:
                     image = block.get("image_url")
                     if not isinstance(image, dict):
                         raise ValueError("Training trace image_url blocks must contain an image_url object")
-                    key = _image_block_key(block, image)
+                    key = image_block_key(block, image)
                     image_keys.append(key)
                     block = {**block, "image_url": {**image, "url": f"sha256:{key}"}}
                 blocks.append(block)

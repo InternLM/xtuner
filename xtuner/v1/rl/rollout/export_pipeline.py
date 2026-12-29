@@ -16,9 +16,9 @@ from xtuner.v1.data_proto.messages.glm53_chat import sort_tool_messages
 
 from ..tool_protocol import ToolTurn
 from .message_matcher import MessageMatcher
-from .multimodal import _image_block_key
+from .multimodal import image_block_key
 from .session_forest import SessionForest, TurnNode
-from .trace_selection import _trace_tool_signatures
+from .trace_selection import trace_tool_signatures
 
 
 IGN = -100
@@ -197,6 +197,10 @@ def _drop_rolled_back_leaves(
 ) -> list[LeafTrace]:
     """保守末轮助手回滚（J-06）：仅在精确消息前缀唯一替换且动作不再回显时撤回 old。"""
     ordered_leaves = sorted(leaves, key=lambda leaf: leaf.leaf_seq)
+    # 单叶会话不可能有更晚分支替换自身，O(1) 早退避免长链 O(N^3) 比较阻塞单例 Actor。
+    if len(ordered_leaves) <= 1:
+        return ordered_leaves
+
     leaf_seqs = {leaf.leaf_seq for leaf in ordered_leaves}
     # 收集所有已观测路径上的去重节点（含非叶祖先），保持与 #2327 一致的歧义兄弟保守判定。
     observed_paths: dict[int, tuple[TurnNode, ...]] = {}
@@ -206,23 +210,47 @@ def _drop_rolled_back_leaves(
     ordered_seqs = sorted(observed_paths)
     messages_list = [[m for n in observed_paths[seq] for m in n.delta_messages] for seq in ordered_seqs]
     tools_list = [observed_paths[seq][-1].tools for seq in ordered_seqs]
+
     terminals: list[dict[str, Any] | None] = []
     terminal_positions: dict[int, list[int]] = {}
+    active_leaves_by_pos: dict[int, set[int]] = {}
     for index, messages in enumerate(messages_list):
         terminal = messages[-1] if messages and messages[-1].get("role") == "assistant" else None
         terminals.append(terminal)
         if terminal is not None:
-            terminal_positions.setdefault(len(messages) - 1, []).append(index)
+            pos = len(messages) - 1
+            terminal_positions.setdefault(pos, []).append(index)
+            seq = ordered_seqs[index]
+            if seq in leaf_seqs:
+                active_leaves_by_pos.setdefault(pos, set()).add(seq)
+
+    sorted_leaf_positions = sorted(active_leaves_by_pos)
+    tools_cache: dict[tuple[int, int], bool] = {}
+
+    def _tools_eq(i: int, j: int) -> bool:
+        a, b = tools_list[i], tools_list[j]
+        if a is b:
+            return True
+        key = (id(a), id(b))
+        cached = tools_cache.get(key)
+        if cached is None:
+            cached = tools_cache[key] = matcher.tools_equal(a, b)
+        return cached
 
     removed_seqs: set[int] = set()
     for new_index, new_messages in enumerate(messages_list):
         if len(new_messages) <= 2:
             continue
-        for position in range(1, len(new_messages) - 1):
+        last_action_pos: dict[tuple[str, str], int] | None = None
+        for position in sorted_leaf_positions:
+            if position >= len(new_messages) - 1:
+                break
+            if position < 1 or not active_leaves_by_pos[position]:
+                continue
             candidates = [
                 old_index
                 for old_index in terminal_positions.get(position, ())
-                if matcher.tools_equal(tools_list[old_index], tools_list[new_index])
+                if _tools_eq(old_index, new_index)
                 and all(
                     matcher.matches(stored, incoming)
                     for stored, incoming in zip(messages_list[old_index][:position], new_messages[:position])
@@ -238,15 +266,18 @@ def _drop_rolled_back_leaves(
             assert old_terminal is not None
             if matcher.matches(old_terminal, new_messages[position]):
                 continue
-            old_actions = _trace_tool_signatures(old_terminal)
+            old_actions = trace_tool_signatures(old_terminal)
             if old_actions:
-                echoed: set[tuple[str, str]] = set()
-                for message in new_messages[position:-1]:
-                    if message.get("role") == "assistant":
-                        echoed.update(_trace_tool_signatures(message))
-                if old_actions & echoed:
+                if last_action_pos is None:
+                    last_action_pos = {}
+                    for pos, msg in enumerate(new_messages[:-1]):
+                        if msg.get("role") == "assistant":
+                            for sig in trace_tool_signatures(msg):
+                                last_action_pos[sig] = pos
+                if any(last_action_pos.get(act, -1) >= position for act in old_actions):
                     continue
             removed_seqs.add(old_seq)
+            active_leaves_by_pos[position].discard(old_seq)
     return [leaf for leaf in ordered_leaves if leaf.leaf_seq not in removed_seqs]
 
 
@@ -273,7 +304,7 @@ def _sanitize_export_messages(messages: list[dict[str, Any]]) -> tuple[list[dict
                         image_keys.append(url[len("sha256:") :])
                         blocks.append(block)
                         continue
-                    key = _image_block_key(block, image)
+                    key = image_block_key(block, image)
                     image_keys.append(key)
                     blocks.append({**block, "image_url": {**image, "url": f"sha256:{key}"}})
                     changed = True
@@ -557,7 +588,7 @@ class ExportPipeline:
         mask_truncated_turns: bool = False,
     ) -> dict[str, Any]:
         """方案 C：按结构化 messages/tools 匹配终态路径并导出（默认不屏蔽截断轮）。"""
-        if forest is None or not forest.nodes:
+        if forest is None or not forest.nodes or not all(isinstance(m, dict) for m in messages):
             raise ValueError(f"Messages do not match any trace key in session {session_id!r}")
 
         sanitized, media_keys = _sanitize_export_messages(messages)

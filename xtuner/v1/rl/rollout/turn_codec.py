@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -22,16 +21,6 @@ from .multimodal import collapse_image_token_spans
 
 
 _MAX_STOP_PROBE_CACHE = 256
-
-
-@dataclass(frozen=True, slots=True)
-class EncodedDelta:
-    """单轮新增上下文的编码结果（对应 TurnNode.prompt_delta_ids 与媒体载荷）。"""
-
-    token_ids: tuple[int, ...]
-    messages: tuple[dict[str, Any], ...]
-    media_keys: tuple[str, ...]
-    media_data: tuple[Any, ...]
 
 
 class TurnCodec:
@@ -308,20 +297,12 @@ class TurnCodec:
         messages: Sequence[dict[str, Any]],
         tools: Any,
         template_args: dict[str, Any],
-        media_keys: tuple[str, ...] = (),
-        media_data: tuple[Any, ...] = (),
-    ) -> EncodedDelta:
+    ) -> tuple[int, ...]:
         """无父节点时全量渲染并编码（add_special_tokens=False）。"""
         rendered = self.render_messages(
             list(messages), tools=tools, template_args=template_args, add_generation_prompt=True
         )
-        token_ids = tuple(self.tokenizer.encode(rendered, add_special_tokens=False)) if rendered else ()
-        return EncodedDelta(
-            token_ids=token_ids,
-            messages=tuple(messages),
-            media_keys=tuple(media_keys),
-            media_data=tuple(media_data),
-        )
+        return tuple(self.tokenizer.encode(rendered, add_special_tokens=False)) if rendered else ()
 
     def encode_delta_with_text(
         self,
@@ -332,9 +313,7 @@ class TurnCodec:
         delta_messages: list[dict[str, Any]],
         tools: Any,
         template_args: dict[str, Any],
-        new_media_keys: tuple[str, ...] = (),
-        new_media_data: tuple[Any, ...] = (),
-    ) -> tuple[EncodedDelta, str]:
+    ) -> tuple[tuple[int, ...], str]:
         """有父节点时仅编码新增后缀并返回增量文本，父节点已采样 token 零重分词（I1）。"""
         delta_text = self._render_delta_text(
             parent_messages,
@@ -345,13 +324,7 @@ class TurnCodec:
             template_args,
         )
         token_ids = tuple(self.tokenizer.encode(delta_text, add_special_tokens=False)) if delta_text else ()
-        encoded = EncodedDelta(
-            token_ids=token_ids,
-            messages=tuple(delta_messages),
-            media_keys=tuple(new_media_keys),
-            media_data=tuple(new_media_data),
-        )
-        return encoded, delta_text
+        return token_ids, delta_text
 
     def build_multimodal_tito(
         self,

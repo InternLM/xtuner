@@ -29,11 +29,13 @@
   - test_rollback_preserves_root_sibling_when_other_sibling_continues
   - test_rollback_preserves_mid_level_sibling_when_other_sibling_continues
   - test_rollback_conservatively_skips_merged_user_and_tail_insert
+  - test_rollback_long_linear_short_circuits_and_preserves_retry_semantics
   - test_clean_leaf_first_tie_break_selection
   - test_account_ledger_conservation
   - test_tool_turns_and_mask_difference_between_new_and_legacy_exports
   - test_materialize_image_data_and_response_flag
   - test_export_by_messages_legacy_parallel_tool_sort_and_multimodal_images
+  - test_export_by_messages_non_dict_raises_value_error_not_attribute_error
 """
 
 from __future__ import annotations
@@ -1293,6 +1295,99 @@ class TestExportPipeline:
         inserted_traces, _ = _run(inserted, ["old", "new"], enable_last_assistant_rollback=True)
         assert len(inserted_traces) == 2
 
+    def test_rollback_long_linear_short_circuits_and_preserves_retry_semantics(self):
+        # F1：150 轮单叶线性链开启回滚时 O(1) 早退（0 次 matches/tools_equal）；
+        # 且 r0 -> r1(retry+同工具) -> r2 仍在中间节点 r1 处撤回 r0。
+        # 示例:
+        #   linear-150: 单叶 150 轮 -> matcher.matches_calls == 0, matcher.tools_equal_calls == 0
+        #   retry: r0=[u0,a0(Bash ls)]，r1=[u0,u_retry,a1(Bash ls)]，r2=r1+[tool,a2] -> r1 撤回 r0，仅导出 [r1,r2]
+        class _CountingMatcher:
+            def __init__(self) -> None:
+                self._inner = StrictMessageMatcher()
+                self.matches_calls = 0
+                self.tools_equal_calls = 0
+
+            def matches(self, stored, incoming) -> bool:
+                self.matches_calls += 1
+                return self._inner.matches(stored, incoming)
+
+            def tools_equal(self, stored, incoming) -> bool:
+                self.tools_equal_calls += 1
+                return self._inner.tools_equal(stored, incoming)
+
+        linear = SessionForest("linear-150")
+        tools = [{"type": "function", "function": {"name": "Bash"}}]
+        parent_seq = None
+        observed: list[str] = []
+        for idx in range(150):
+            rid = f"turn-{idx}"
+            parent_seq = _append(
+                linear,
+                request_id=rid,
+                parent_seq=parent_seq,
+                prompt_delta_ids=(1000 + idx,),
+                completion_ids=(2000 + idx,),
+                tools=tools,
+                delta_messages=(
+                    {"role": "user", "content": f"u{idx}"},
+                    {"role": "assistant", "content": f"a{idx}"},
+                ),
+            )
+            observed.append(rid)
+
+        counting = _CountingMatcher()
+        linear_traces, linear_stats = _run(linear, observed, matcher=counting, enable_last_assistant_rollback=True)
+        assert len(linear_traces) == 1
+        assert len(linear_traces[0]["request_ids"]) == 150
+        assert linear_stats["rollback_dropped_tokens"] == 0
+        assert counting.matches_calls == 0
+        assert counting.tools_equal_calls == 0
+
+        # 中间节点 r1 以不同消息替换 r0 并在 r1 自身新生成同工具调用，随后继续演进为 r2：
+        # 在 r1 处 r1.messages[1:-1] 不含 a1，因此仍应撤回 r0。
+        retry_forest = SessionForest("retry-same-tool")
+        task = {"role": "user", "content": "run ls"}
+        call = _tool_call('{"command":"ls"}', name="Bash")
+        _append(
+            retry_forest,
+            request_id="r0",
+            prompt_delta_ids=(11,),
+            completion_ids=(21,),
+            tools=tools,
+            delta_messages=(task, {"role": "assistant", "content": "try0", "tool_calls": [call]}),
+        )
+        r1 = _append(
+            retry_forest,
+            request_id="r1",
+            prompt_delta_ids=(12,),
+            completion_ids=(22,),
+            tools=tools,
+            delta_messages=(
+                task,
+                {"role": "user", "content": "retry"},
+                {"role": "assistant", "content": "try1", "tool_calls": [call]},
+            ),
+        )
+        _append(
+            retry_forest,
+            request_id="r2",
+            parent_seq=r1,
+            prompt_delta_ids=(13,),
+            completion_ids=(23,),
+            tools=tools,
+            delta_messages=(
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "assistant", "content": "done"},
+            ),
+        )
+        kept_no_rb, _ = _run(retry_forest, ["r0", "r1", "r2"], enable_last_assistant_rollback=False)
+        assert len(kept_no_rb) == 2
+        retry_traces, retry_stats = _run(retry_forest, ["r0", "r1", "r2"], enable_last_assistant_rollback=True)
+        assert [t["request_ids"] for t in retry_traces] == [["r1", "r2"]]
+        assert retry_stats["rollback_dropped_request_ids"] == ["r0"]
+        assert retry_stats["rollback_dropped_tokens"] == 1
+        assert retry_stats["supervised_tokens"] == 2
+
     def test_clean_leaf_first_tie_break_selection(self):
         # 行为：同深度叶平局默认按逻辑序 seq；clean_leaf_first_tie_break=True 时优先非截断干净叶。
         forest = SessionForest("s")
@@ -1737,3 +1832,32 @@ class TestExportPipeline:
         )
         assert exported_sanitized["input_ids"] == [10, 11, 20, 12, 13, 21]
         assert exported_sanitized["image_data"] == [img_u0, img_t_a, img_t_b]
+
+    def test_export_by_messages_non_dict_raises_value_error_not_attribute_error(self):
+        # F2：export_by_messages 收到含非 dict 元素的 messages 时，无论长度是否与已存储路径相同均抛 ValueError。
+        # 示例:
+        #   ["not-a-dict"] / [{"role":"user","content":"hi"}, "not-a-dict"] -> ValueError (改前 AttributeError)
+        matcher = resolve_matcher("strict")
+        forest = SessionForest("non-dict")
+        _append(
+            forest,
+            request_id="r0",
+            prompt_delta_ids=(10,),
+            completion_ids=(20,),
+            delta_messages=(
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+            ),
+        )
+        for bad_messages in (
+            ["not-a-dict"],
+            [{"role": "user", "content": "hi"}, "not-a-dict"],
+        ):
+            with pytest.raises(ValueError, match="Messages do not match any trace key"):
+                ExportPipeline.export_by_messages(
+                    forest,
+                    session_id="non-dict",
+                    messages=bad_messages,  # type: ignore[arg-type]
+                    tools=None,
+                    matcher=matcher,
+                )
