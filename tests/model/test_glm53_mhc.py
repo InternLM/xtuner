@@ -16,7 +16,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from xtuner.v1.module.decoder_layer.mhc import hc_post, hc_pre, hc_split_sinkhorn
+from xtuner.v1.module.residual.mhc import hc_post, hc_pre, hc_split_sinkhorn
 
 
 HC_MULT = 4

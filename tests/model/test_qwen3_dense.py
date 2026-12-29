@@ -1,22 +1,23 @@
-import os
 import json
+import os
+import tempfile
+from pathlib import Path
 
 import parametrize
 import torch
-from torch.testing._internal.common_distributed import DistributedTestBase
 import torch.distributed as dist
-from transformers import AutoModelForCausalLM, AutoTokenizer
-import tempfile
-from pathlib import Path
 from safetensors import safe_open
+from torch.testing._internal.common_distributed import DistributedTestBase
 
-from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense8BConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from xtuner._testing import DeterministicDDPTestCase, patch_hf_rms_norm
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.utils.compile import maybe_compile
+from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner._testing import patch_hf_rms_norm, DeterministicDDPTestCase
+from xtuner.v1.model.qwen3 import Qwen3Dense8BConfig
+from xtuner.v1.module.attention import MHAConfig
+from xtuner.v1.utils.compile import maybe_compile
+
 
 # Qwen3 8B
 QWEN3_PATH = os.environ["QWEN3_PATH"]

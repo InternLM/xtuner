@@ -27,9 +27,7 @@ import torch
 from torch.testing._internal.common_distributed import DistributedTestBase
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module.decoder_layer.dense_decoder_layer import DenseMLP
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEMLP
-from xtuner.v1.ops.sparse_mla.kpool import (
+from xtuner.v1.model.glm53.ops.kpool import (
     build_pool_index,
     build_pools,
     expand_pools_and_tail,
@@ -37,6 +35,8 @@ from xtuner.v1.ops.sparse_mla.kpool import (
     kpool_topk_indices,
     torch_kpool_topk_indices,
 )
+from xtuner.v1.module_core.decoder_layer.dense_mlp import DenseMLPConfig
+from xtuner.v1.module_core.decoder_layer.moe_components import MoEMLP
 from xtuner.v1.utils.test_utils import init_data_mesh
 
 
@@ -47,10 +47,10 @@ def _hf_glm53_mlp(hidden_size: int, intermediate_size: int, swiglu_limit: float)
         pass
 
     cfg = _Cfg()
-    cfg.hidden_size = hidden_size
-    cfg.intermediate_size = intermediate_size
-    cfg.hidden_act = "silu"
-    cfg.swiglu_limit = swiglu_limit
+    cfg.hidden_size = hidden_size  # type: ignore[attr-defined]
+    cfg.intermediate_size = intermediate_size  # type: ignore[attr-defined]
+    cfg.hidden_act = "silu"  # type: ignore[attr-defined]
+    cfg.swiglu_limit = swiglu_limit  # type: ignore[attr-defined]
     return Glm5NextTextMLP(cfg)
 
 
@@ -61,7 +61,9 @@ class TestClampedSwiglu:
         hidden, inter, limit = 16, 32, 10.0
         hf_mlp = _hf_glm53_mlp(hidden, inter, limit)
 
-        xtuner_mlp = DenseMLP(hidden_size=hidden, intermediate_size=inter, hidden_act="silu", swiglu_limit=limit)
+        xtuner_mlp = DenseMLPConfig(
+            hidden_size=hidden, intermediate_size=inter, hidden_act="silu", swiglu_limit=limit
+        ).build()
         with torch.no_grad():
             xtuner_mlp.gate_proj.weight.copy_(hf_mlp.gate_proj.weight)
             xtuner_mlp.up_proj.weight.copy_(hf_mlp.up_proj.weight)
@@ -80,7 +82,7 @@ class TestClampedSwiglu:
         no-limit MLP is exactly `gelu(gate) * up` -- not a hardcoded silu."""
         # 不设 limit 时激活函数仍由 hidden_act 决定，限幅是 GLM-5.3 专属而非默认。
         torch.manual_seed(2)
-        mlp = DenseMLP(hidden_size=4, intermediate_size=6, hidden_act="gelu")
+        mlp = DenseMLPConfig(hidden_size=4, intermediate_size=6, hidden_act="gelu").build()
         x = torch.randn(3, 4)
         expected = mlp.down_proj(torch.nn.functional.gelu(mlp.gate_proj(x)) * mlp.up_proj(x))
         torch.testing.assert_close(mlp(x), expected)
@@ -89,7 +91,7 @@ class TestClampedSwiglu:
         """The 288 routed experts run the fused gate_up path (``MoEBlock.moe_act``), not
         ``MoEMLP``. HF clamps there too (``Glm5NextTextExperts._apply_gate``); verify the
         fused activation here, before the F6 model config wires it into the text model."""
-        from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
+        from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
 
         act = MoEActFnConfig(act_type="clamped_swiglu", clip_limit=10.0).build()
         fused = torch.tensor([[100.0, -100.0]])  # gate=100 -> clamp 10; up=-100 -> clamp -10
@@ -103,7 +105,7 @@ class TestClampedSwiglu:
         # 缺 clip_limit 要在构造配置时报错，而不是到 forward 里 clamp(max=None)。
         from pydantic import ValidationError
 
-        from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
+        from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
 
         with pytest.raises(ValidationError, match="clip_limit"):
             MoEActFnConfig(act_type="clamped_swiglu")
@@ -150,9 +152,9 @@ def _sp_seq_ctx(doc_lens: list[int], *, sp_size: int, sp_rank: int) -> SequenceC
     local = total // sp_size
     cu = torch.cumsum(torch.tensor([0] + list(doc_lens)), dim=0).int()
     return SequenceContext(
-        input_ids=torch.zeros(1, local, dtype=torch.long),
-        cu_seq_lens_q=cu,
-        cu_seq_lens_k=cu,
+        input_ids=torch.zeros(1, local, dtype=torch.long),  # type: ignore[arg-type]
+        cu_seq_lens_q=cu,  # type: ignore[arg-type]
+        cu_seq_lens_k=cu,  # type: ignore[arg-type]
         max_length_q=max(doc_lens),
         max_length_k=max(doc_lens),
         device="cpu",
@@ -506,3 +508,44 @@ class TestKpoolSequenceParallelParity(DistributedTestBase):
     @property
     def world_size(self) -> int:
         return 2
+
+
+def test_kpool_live_oracle_env_switches_tilelang_to_torch_oracle(monkeypatch):
+    # 构造时解析 TileLang KPoolOp；前向时 XTUNER_HF_IMPL=true 实时切换为 oracle_op()（TorchKPoolOp），结果与 torch 后端一致
+    from xtuner.v1.model.glm53.nope_dsa_mla import KPoolIndexer
+
+    monkeypatch.setenv("XTUNER_HF_IMPL", "0")
+    tilelang_indexer = KPoolIndexer(
+        hidden_size=32,
+        q_lora_rank=16,
+        index_head_dim=16,
+        index_n_heads=2,
+        index_topk=4,
+        index_kpool=2,
+        index_kpool_always_select_tail=True,
+        indexer_backend="tilelang",
+        alignment=1,
+        topk_query_chunk_size=4,
+    )
+    torch_indexer = KPoolIndexer(
+        hidden_size=32,
+        q_lora_rank=16,
+        index_head_dim=16,
+        index_n_heads=2,
+        index_topk=4,
+        index_kpool=2,
+        index_kpool_always_select_tail=True,
+        indexer_backend="torch",
+        alignment=1,
+    )
+    torch_indexer.load_state_dict(tilelang_indexer.state_dict())
+
+    ctx = SequenceContext.from_input_ids((torch.arange(1, 9).view(1, -1),), device="cpu")
+    q_resid = torch.randn(1, 8, 16)
+    x = torch.randn(1, 8, 32)
+
+    out_torch = torch_indexer(x, q_resid, ctx)
+    monkeypatch.setenv("XTUNER_HF_IMPL", "true")
+    out_oracle_from_tilelang = tilelang_indexer(x, q_resid, ctx)
+    assert tilelang_indexer.kpool_op.name == "tilelang"
+    torch.testing.assert_close(out_oracle_from_tilelang, out_torch, rtol=0, atol=0)

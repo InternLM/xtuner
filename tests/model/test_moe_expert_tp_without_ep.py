@@ -7,10 +7,10 @@ import torch.distributed as dist
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model.moe.qwen3 import Qwen3MoEConfig
+from xtuner.v1.model.qwen3 import Qwen3MoEConfig
 from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.dispatcher.base import NaiveDispatcher
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
+from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher
 
 
 def _tiny_moe_cfg() -> Qwen3MoEConfig:

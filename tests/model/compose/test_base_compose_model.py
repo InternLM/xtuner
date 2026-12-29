@@ -28,9 +28,11 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -43,14 +45,16 @@ from torch.distributed.tensor import DTensor
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.model import InternS1MiniConfig, Qwen3VLDense2BConfig
-from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model.compose import (
+from xtuner.v1.model.glm53 import Glm53BaseConfig
+from xtuner.v1.model_core import (
     BaseComposeConfig,
     BaseComposeModel,
+    BaseModel,
     TowerSpec,
+    XTunerBaseModelConfig,
     shard_vision_tower,
 )
-from xtuner.v1.model.compose.glm53 import Glm53BaseConfig
+from xtuner.v1.model_hf import bind_compose_checkpoint_io, bind_hf_checkpoint_io
 
 
 class _TowerConfig(XTunerBaseModelConfig):
@@ -69,6 +73,7 @@ class _TowerConfig(XTunerBaseModelConfig):
 class _TinyTower(BaseModel):
     def __init__(self, config: _TowerConfig) -> None:
         super().__init__(config)
+        bind_hf_checkpoint_io(self)
         self.config: _TowerConfig = config
         self.blocks = nn.ModuleList(
             [nn.Linear(config.hidden, config.hidden, bias=False) for _ in range(config.n_blocks)]
@@ -93,8 +98,8 @@ class _TinyTower(BaseModel):
 
 
 class _BlockTower(_TinyTower):
-    def iter_fsdp_blocks(self) -> nn.ModuleList:
-        return self.blocks
+    def iter_fsdp_blocks(self) -> Sequence[nn.Module]:
+        return cast(Sequence[nn.Module], self.blocks)
 
 
 class _BareLangModel(BaseModel):
@@ -102,6 +107,7 @@ class _BareLangModel(BaseModel):
 
     def __init__(self) -> None:
         super().__init__(XTunerBaseModelConfig())
+        bind_hf_checkpoint_io(self)
         self.w = nn.Linear(4, 4, bias=False)
 
     def _model_hf_keys(self, key: str) -> list[str]:
@@ -115,7 +121,7 @@ class _LanguageTower(_BlockTower):
         self.layers = nn.ModuleDict({"0": nn.Linear(config.hidden, config.hidden, bias=False)})
 
     def fully_shard(self, fsdp_config: FSDPConfig, *, materialize_device: Any = None) -> Any:
-        from xtuner.v1.model.compose.base import init_world_mesh
+        from xtuner.v1.model_core.compose import init_world_mesh
 
         self.fsdp_config = fsdp_config
         self.fsdp_mesh = init_world_mesh()
@@ -128,7 +134,7 @@ class _LanguageTower(_BlockTower):
             fully_shard(blk, mesh=self.fsdp_mesh, mp_policy=mp_policy)
         for layer in self.layers.values():
             fully_shard(layer, mesh=self.fsdp_mesh, mp_policy=mp_policy)
-        self._fully_shard(
+        self._fsdp.shard_module(
             mesh=self.fsdp_mesh, reshard_after_forward=fsdp_config.reshard_after_forward, offload_policy=None
         )
         return self
@@ -170,7 +176,9 @@ class _ForwardCompose(BaseComposeModel):
 
 def _build_compose(vision: _TowerConfig | None, proj: _TowerConfig | None) -> BaseComposeModel:
     cfg = _NoneComposeConfig(vision_config=vision, projector_config=proj, text_config=_tiny_lm_cfg())
-    return BaseComposeModel(cfg)
+    model = BaseComposeModel(cfg)
+    bind_compose_checkpoint_io(model)
+    return model
 
 
 class _OmniComposeConfig(BaseComposeConfig):
@@ -349,6 +357,7 @@ class TestBaseComposeModelLifecycle:
             projector_config=_TowerConfig(hf_prefix="model.visual.merger."),
         )
         model = _OmniComposeModel(cfg)
+        bind_compose_checkpoint_io(model)
         for idx, p in enumerate(model.parameters()):
             with torch.no_grad():
                 vals = (
@@ -378,6 +387,7 @@ class TestBaseComposeModelLifecycle:
             assert any(k.startswith("model.audio_tower.") for k in weight_map)
 
             fresh = _OmniComposeModel(cfg)
+            bind_compose_checkpoint_io(fresh)
             with torch.no_grad():
                 for p in fresh.parameters():
                     p.zero_()
@@ -408,7 +418,9 @@ class TestBaseComposeModelLifecycle:
             with torch.no_grad():
                 p.fill_(0.5 + idx)
         with tempfile.TemporaryDirectory() as tmp:
-            dist.init_process_group("gloo", rank=0, world_size=1, init_method=f"file://{Path(tmp) / 'pg_store'}")
+            created_pg = not dist.is_initialized()
+            if created_pg:
+                dist.init_process_group("gloo", rank=0, world_size=1, init_method=f"file://{Path(tmp) / 'pg_store'}")
             try:
                 src_dir = Path(tmp) / "src_meta"
                 src_dir.mkdir()
@@ -417,7 +429,8 @@ class TestBaseComposeModelLifecycle:
                 future = model.async_save_hf(async_dir, save_dtype=torch.bfloat16)
                 future.result(timeout=60)
             finally:
-                dist.destroy_process_group()
+                if created_pg:
+                    dist.destroy_process_group()
 
             with open(async_dir / "model.safetensors.index.json") as f:
                 weight_map = json.load(f)["weight_map"]
@@ -453,6 +466,7 @@ class TestBaseComposeModelLifecycle:
                     text_config=_tiny_lm_cfg(),
                 )
                 target = BaseComposeModel(cfg)
+            bind_compose_checkpoint_io(target)
             prepared = target.prepare_hf(save_dir, strict=True)
             assert set(prepared) == {"language_model", "multi_modal_projector"}
             target.materialize_prepared_hf(prepared, device="cpu")
@@ -477,7 +491,7 @@ class TestBaseComposeModelLifecycle:
 
     def test_real_vlm_subclasses_default_towers(self) -> None:
         # 现有 InternS1、Qwen3-VL、GLM-5.3 compose 子类不改代码即继承默认 named_towers/prefetch_chain/iter_weight_sync_towers
-        with torch.device("meta"):
+        with patch("torch.cuda.Stream"), torch.device("meta"):
             m_intern = InternS1MiniConfig(compile_cfg=False).build()
             m_qwen = Qwen3VLDense2BConfig(compile_cfg=False).build()
             m_glm = Glm53BaseConfig(compile_cfg=False).build()
@@ -500,10 +514,17 @@ class TestBaseComposeModelLifecycle:
                 "multi_modal_projector",
             ]
             assert [n for n, _ in m.iter_weight_sync_towers(language_only=True)] == ["language_model"]
-            # 三个存量视觉塔当前均未实现 iter_fsdp_blocks -> 整塔回退为首/末单元，预取链保持原顺序
-            assert not hasattr(m.vision_tower, "iter_fsdp_blocks")
-            assert chain[0] == (m.language_model.embed_tokens, [m.vision_tower])
-            assert chain[1] == (m.vision_tower, [m.multi_modal_projector])
+            vt: Any = m.vision_tower
+            if m is m_intern:
+                # InternS1 视觉塔声明 encoder.layer 为 FSDP 单元，预取链按首末 vision block 衔接
+                assert list(vt.iter_fsdp_blocks()) == list(vt.encoder.layer)
+                assert chain[0] == (m.language_model.embed_tokens, [vt.encoder.layer[0]])
+                assert chain[1] == (vt.encoder.layer[-1], [m.multi_modal_projector])
+            else:
+                # Qwen3-VL / GLM-5.3 存量视觉塔返回空 iter_fsdp_blocks -> 整塔接入预取链
+                assert list(vt.iter_fsdp_blocks()) == []
+                assert chain[0] == (m.language_model.embed_tokens, [vt])
+                assert chain[1] == (vt, [m.multi_modal_projector])
 
 
 class TestAttachZeroDummyVisual:
@@ -601,8 +622,8 @@ def _shard_vision_worker(rank: int, port: int) -> None:
                 assert isinstance(p, DTensor), "Vision block/root params should be sharded DTensors"
             assert all(isinstance(b, FSDPModule) for b in tower.blocks)
 
-            # 回归 Fix 1：无 iter_fsdp_blocks 但 blocks 已是 FSDPModule 时回退 .blocks[0]/.blocks[-1] 保持 legacy 重叠预取
-            assert not hasattr(tower, "iter_fsdp_blocks")
+            # 回归 Fix 1：iter_fsdp_blocks 为空但 blocks 已是 FSDPModule 时回退 .blocks[0]/.blocks[-1] 保持 legacy 重叠预取
+            assert list(tower.iter_fsdp_blocks()) == []
             probe = _build_compose(None, _TowerConfig(kind="plain"))
             probe.vision_tower = tower
             probe_chain = probe.prefetch_chain()

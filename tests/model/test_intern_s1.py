@@ -1,35 +1,50 @@
+"""Intern-S1 / InternVL 视觉模型公开行为测试。
+
+TestInternS1
+    test_interns1_text_run / test_interns1_image_run / test_fsdp_text_accuracy / test_fsdp_image_accuracy / test_save_hf
+    Intern-S1-mini 挂载盘端到端与保存门禁（transformers 5.x 跳过）
+TestInternVisionForward
+    test_vision_forward_preserves_batch_dim  无 monkeypatch 下 InternS1/InternVL 视觉前向 batch=1/2 保持输出形状
+TestInternS1VisionContracts
+    test_iter_fsdp_blocks_returns_encoder_layers  InternS1VisionModel 声明 encoder.layer 为 FSDP 单元
+    test_attention_caches_production_op_and_dispatches_live_oracle  生产算子构造期缓存且前向实时响应 XTUNER_HF_IMPL
+"""
+
+import json
 import os
+import tempfile
 import unittest
-from packaging.version import Version
+from pathlib import Path
 
 import parametrize
+import pytest
 import torch
-from xtuner._testing import patch_hf_rms_norm, DeterministicDDPTestCase
-from transformers import AutoModelForCausalLM, AutoTokenizer, AutoConfig, __version__ as transformers_version
 import torch.distributed as dist
-import tempfile
-from pathlib import Path
-import json
-from safetensors import safe_open
+from packaging.version import Version
 from PIL import Image
+from safetensors import safe_open
 
-from xtuner.v1.model import InternS1MiniConfig
-from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model.moe.moe import SequenceContext
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import __version__ as transformers_version
+from xtuner._testing import DeterministicDDPTestCase, patch_hf_rms_norm
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.utils.compile import maybe_compile
-from xtuner.v1.datasets.mllm_tokenize_fn.intern_s1_vl_process import build_transform,  dynamic_preprocess
+from xtuner.v1.datasets.mllm_tokenize_fn.intern_s1_vl_process import build_transform, dynamic_preprocess
+from xtuner.v1.loss.ce_loss import CELossConfig
+from xtuner.v1.model import InternS1MiniConfig
+from xtuner.v1.model.intern_s1 import InternS1VisionConfig
+from xtuner.v1.model.internvl import InternVLVisionConfig
+from xtuner.v1.model_core.moe import SequenceContext
 from xtuner.v1.utils.test_utils import init_data_mesh, preprocess_intern_s1
 
 
 # Intern-S1-mini
-INTERNS1_DENSE_PATH = os.environ["INTERNS1_DENSE_PATH"]
+INTERNS1_DENSE_PATH = os.environ.get("INTERNS1_DENSE_PATH", "")
 
 
 @unittest.skipIf(
     Version(transformers_version) >= Version("5.0.0"),
     "intern-s1 model is break for transformers 5.x, "
-    f"skip until model is updated. Current transformers version: {transformers_version}"
+    f"skip until model is updated. Current transformers version: {transformers_version}",
 )
 class TestInternS1(DeterministicDDPTestCase):
     @parametrize.parametrize(
@@ -48,10 +63,7 @@ class TestInternS1(DeterministicDDPTestCase):
         hf_config.text_config.attn_implementation = "flash_attention_2"
         hf_config.vision_config.attn_implementation = "flash_attention_2"
         hf_model = AutoModelForCausalLM.from_pretrained(
-            INTERNS1_DENSE_PATH,
-            torch_dtype=torch.bfloat16,
-            trust_remote_code=True,
-            device_map="cuda"
+            INTERNS1_DENSE_PATH, torch_dtype=torch.bfloat16, trust_remote_code=True, device_map="cuda"
         ).eval()  # avoid open drop_path
         patch_hf_rms_norm(hf_model)
 
@@ -72,17 +84,17 @@ class TestInternS1(DeterministicDDPTestCase):
             model_cfg = InternS1MiniConfig()
             model_cfg.compile_cfg = False
             interns1_model = model_cfg.build()._to_device_dtype(dtype=torch.bfloat16, skip_buffers_dtype=True)
-        
+
         interns1_model.from_hf(INTERNS1_DENSE_PATH)
         interns1_model.eval()  # avoid open drop_path
-        
+
         loss_cfg = CELossConfig()
 
         shift_input_ids = input_ids[:, :-1]
         shifted_labels = input_ids[:, 1:]
 
         seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to(device),))
-        
+
         seq_ctx_list = [seq_ctx]
         LossContext = loss_cfg.loss_ctx_cls
         loss_ctx = loss_cfg.build(data={"shifted_labels": shifted_labels}, sp_mesh=None)
@@ -116,17 +128,14 @@ class TestInternS1(DeterministicDDPTestCase):
         hf_config.text_config.attn_implementation = "flash_attention_2"
         hf_config.vision_config.attn_implementation = "flash_attention_2"
         hf_model = AutoModelForCausalLM.from_pretrained(
-            INTERNS1_DENSE_PATH,
-            torch_dtype=torch.bfloat16,
-            trust_remote_code=True,
-            device_map=device
+            INTERNS1_DENSE_PATH, torch_dtype=torch.bfloat16, trust_remote_code=True, device_map=device
         ).eval()  # avoid open drop_path
         patch_hf_rms_norm(hf_model)
 
         tokenizer = AutoTokenizer.from_pretrained(INTERNS1_DENSE_PATH, trust_remote_code=True)
 
-        conversations = [{"from": "human", "value": '<image>\nPlease describe the image shortly.'}]
-        image_path = 'tests/resource/mscoco_twocat_000000039769.jpg'
+        conversations = [{"from": "human", "value": "<image>\nPlease describe the image shortly."}]
+        image_path = "tests/resource/mscoco_twocat_000000039769.jpg"
         image = Image.open(image_path).convert("RGB")
         images = dynamic_preprocess(
             image,
@@ -135,23 +144,14 @@ class TestInternS1(DeterministicDDPTestCase):
             image_size=448,
             use_thumbnail=True,
         )
-        transform = build_transform(
-            is_train=False,
-            input_size=448,
-            pad2square=False,
-            normalize_type="imagenet"
-        )
+        transform = build_transform(is_train=False, input_size=448, pad2square=False, normalize_type="imagenet")
         pixel_values = [transform(image) for image in images]
         pixel_values = torch.stack(pixel_values)
 
         # Ensure that there is only one patch if dynamic image size is not enabled
         num_patches = pixel_values.size(0)
 
-        ret = preprocess_intern_s1(
-            [conversations],
-            tokenizer,
-            [256 * num_patches]
-        )
+        ret = preprocess_intern_s1([conversations], tokenizer, [256 * num_patches])
         input_ids = torch.tensor(ret["input_ids"])[None].cuda()
         pixel_values = pixel_values.to(device="cuda", dtype=torch.bfloat16)
 
@@ -170,12 +170,12 @@ class TestInternS1(DeterministicDDPTestCase):
             model_cfg = InternS1MiniConfig()
             model_cfg.compile_cfg = False
             interns1_model = model_cfg.build()._to_device_dtype(dtype=torch.bfloat16, skip_buffers_dtype=True)
-        
+
         interns1_model.from_hf(INTERNS1_DENSE_PATH)
         interns1_model.eval()  # avoid open drop_path
 
         loss_cfg = CELossConfig()
-        
+
         shift_input_ids = input_ids[:, :-1]
         shifted_labels = input_ids[:, 1:]
 
@@ -185,9 +185,9 @@ class TestInternS1(DeterministicDDPTestCase):
             data_mesh = init_data_mesh(device, sp_size=sp_size)
             sp_mesh = data_mesh["sp"]
 
-        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
         seq_ctx.pixel_values = pixel_values
-        seq_ctx.to('cuda')
+        seq_ctx.to("cuda")
         if sp_size > 1:
             seq_ctx = seq_ctx.split(sp_mesh)
 
@@ -222,10 +222,7 @@ class TestInternS1(DeterministicDDPTestCase):
         hf_config.text_config.attn_implementation = "flash_attention_2"
         hf_config.vision_config.attn_implementation = "flash_attention_2"
         hf_model = AutoModelForCausalLM.from_pretrained(
-            INTERNS1_DENSE_PATH,
-            torch_dtype=torch.bfloat16,
-            trust_remote_code=True,
-            device_map="cuda"
+            INTERNS1_DENSE_PATH, torch_dtype=torch.bfloat16, trust_remote_code=True, device_map="cuda"
         ).eval()  # avoid open drop_path
         patch_hf_rms_norm(hf_model)
 
@@ -246,20 +243,19 @@ class TestInternS1(DeterministicDDPTestCase):
             model_cfg = InternS1MiniConfig()
             model_cfg.compile_cfg = False
             interns1_model = model_cfg.build()._to_device_dtype(dtype=torch.bfloat16, skip_buffers_dtype=True)
-        
+
         fsdp_config = FSDPConfig(
             cpu_offload=False,
         )
-        data_mesh = None
 
         interns1_model.fully_shard(fsdp_config=fsdp_config)
-        
+
         interns1_model.from_hf(INTERNS1_DENSE_PATH)
         interns1_model.eval()  # avoid open drop_path
 
         shift_input_ids = input_ids[:, :-1]
         shifted_labels = input_ids[:, 1:]
-        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
         seq_ctx_list = [seq_ctx]
         loss_cfg = CELossConfig()
         LossContext = loss_cfg.loss_ctx_cls
@@ -295,16 +291,13 @@ class TestInternS1(DeterministicDDPTestCase):
         hf_config.text_config.attn_implementation = "flash_attention_2"
         hf_config.vision_config.attn_implementation = "flash_attention_2"
         hf_model = AutoModelForCausalLM.from_pretrained(
-            INTERNS1_DENSE_PATH,
-            torch_dtype=torch.bfloat16,
-            trust_remote_code=True,
-            device_map="cuda"
+            INTERNS1_DENSE_PATH, torch_dtype=torch.bfloat16, trust_remote_code=True, device_map="cuda"
         ).eval()  # avoid open drop_path
         patch_hf_rms_norm(hf_model)
 
         tokenizer = AutoTokenizer.from_pretrained(INTERNS1_DENSE_PATH, trust_remote_code=True)
-        conversations = [{"from": "human", "value": '<image>\nPlease describe the image shortly.'}]
-        image_path = 'tests/resource/mscoco_twocat_000000039769.jpg'
+        conversations = [{"from": "human", "value": "<image>\nPlease describe the image shortly."}]
+        image_path = "tests/resource/mscoco_twocat_000000039769.jpg"
         image = Image.open(image_path).convert("RGB")
         images = dynamic_preprocess(
             image,
@@ -313,23 +306,14 @@ class TestInternS1(DeterministicDDPTestCase):
             image_size=448,
             use_thumbnail=True,
         )
-        transform = build_transform(
-            is_train=False,
-            input_size=448,
-            pad2square=False,
-            normalize_type="imagenet"
-        )
+        transform = build_transform(is_train=False, input_size=448, pad2square=False, normalize_type="imagenet")
         pixel_values = [transform(image) for image in images]
         pixel_values = torch.stack(pixel_values)
 
         # Ensure that there is only one patch if dynamic image size is not enabled
         num_patches = pixel_values.size(0)
 
-        ret = preprocess_intern_s1(
-            [conversations],
-            tokenizer,
-            [256 * num_patches]
-        )
+        ret = preprocess_intern_s1([conversations], tokenizer, [256 * num_patches])
         input_ids = torch.tensor(ret["input_ids"])[None].cuda()
         image_flags = torch.tensor([1] * num_patches, dtype=torch.long).cuda()
         pixel_values = pixel_values.to(device="cuda", dtype=torch.bfloat16)
@@ -359,7 +343,7 @@ class TestInternS1(DeterministicDDPTestCase):
         if sp_size > 1:
             data_mesh = init_data_mesh(device, sp_size=sp_size)
             sp_mesh = data_mesh["sp"]
-        
+
         interns1_model.fully_shard(fsdp_config=fsdp_config)
 
         interns1_model.from_hf(INTERNS1_DENSE_PATH)
@@ -367,10 +351,10 @@ class TestInternS1(DeterministicDDPTestCase):
 
         shift_input_ids = input_ids[:, :-1]
         shifted_labels = input_ids[:, 1:]
-        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
         seq_ctx.image_flags = image_flags
         seq_ctx.pixel_values = pixel_values
-        seq_ctx.to('cuda')
+        seq_ctx.to("cuda")
         if sp_size > 1:
             seq_ctx = seq_ctx.split(sp_mesh)
 
@@ -462,3 +446,85 @@ class TestInternS1(DeterministicDDPTestCase):
     @property
     def world_size(self) -> int:
         return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "8"))
+
+
+class TestInternVisionForward:
+    """生产 InternS1/InternVL 视觉模型在 transformers 5.x 单张量 embeddings 下的前向行为。"""
+
+    @pytest.mark.parametrize("config_cls", [InternS1VisionConfig, InternVLVisionConfig])
+    @pytest.mark.parametrize("batch", [1, 2])
+    def test_vision_forward_preserves_batch_dim(self, config_cls, batch: int) -> None:
+        # 无测试 monkeypatch 下 batch=1/2 前向均保持 batch 维并输出 (batch, 5, 32)
+        config = config_cls(
+            image_size=(4, 4),
+            patch_size=(2, 2),
+            num_hidden_layers=1,
+            hidden_size=32,
+            intermediate_size=64,
+            num_attention_heads=4,
+            attn_impl="eager_attention",
+            attention_bias=False,
+            use_qk_norm=False,
+        )
+        model = config.build().eval()
+        pixel_values = torch.randn(batch, 3, 4, 4)
+
+        with torch.no_grad():
+            output = model(pixel_values)
+
+        assert output.last_hidden_state.shape == (batch, 5, 32)
+
+
+class TestInternS1VisionContracts:
+    """InternS1 视觉塔 FSDP 单元声明与实时 oracle 分派行为。"""
+
+    def _tiny_vision_config(self, attn_impl: str = "eager_attention") -> InternS1VisionConfig:
+        return InternS1VisionConfig(
+            image_size=(4, 4),
+            patch_size=(2, 2),
+            num_hidden_layers=2,
+            hidden_size=32,
+            intermediate_size=64,
+            num_attention_heads=4,
+            attn_impl=attn_impl,  # type: ignore[arg-type]
+            attention_bias=False,
+            use_qk_norm=False,
+        )
+
+    def test_iter_fsdp_blocks_returns_encoder_layers(self) -> None:
+        # 验证 InternS1VisionModel 覆写 iter_fsdp_blocks 返回已注册 encoder.layer，供跨塔预取使用
+        model = self._tiny_vision_config().build()
+        blocks = model.iter_fsdp_blocks()
+        assert blocks is model.encoder.layer
+        assert len(blocks) == 2
+
+    def test_attention_caches_production_op_and_dispatches_live_oracle(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 验证构造期缓存生产注意力算子，前向按 XTUNER_HF_IMPL 实时切 oracle_op
+        from xtuner.v1.model.intern_s1.vision import InternS1VisionAttention
+
+        class _FakeAttnOp:
+            def __init__(self, name: str, value: float, oracle: object | None = None) -> None:
+                self.name = name
+                self.value = value
+                self._oracle = oracle
+
+            def oracle_op(self) -> "_FakeAttnOp":
+                return self._oracle if isinstance(self._oracle, _FakeAttnOp) else self
+
+            def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs) -> dict:
+                return {"raw_output": torch.full_like(q, self.value), "softmax_lse": None, "attn_logits": None}
+
+        monkeypatch.setenv("XTUNER_HF_IMPL", "true")
+        flex_attn = InternS1VisionAttention(self._tiny_vision_config(attn_impl="flex_attention"))
+        assert flex_attn.attn_op.name == "flex"
+
+        attn = InternS1VisionAttention(self._tiny_vision_config())
+        oracle = _FakeAttnOp("oracle", 2.0)
+        attn.attn_op = _FakeAttnOp("prod", 1.0, oracle)  # type: ignore[assignment]
+        hidden_states = torch.randn(1, 2, 32)
+        monkeypatch.setenv("XTUNER_HF_IMPL", "false")
+        out_prod = attn(hidden_states)
+        torch.testing.assert_close(out_prod["raw_output"], torch.full((1, 4, 2, 8), 1.0))
+        monkeypatch.setenv("XTUNER_HF_IMPL", "true")
+        out_oracle = attn(hidden_states)
+        torch.testing.assert_close(out_oracle["raw_output"], torch.full((1, 4, 2, 8), 2.0))

@@ -50,20 +50,22 @@ from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
 from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
-from xtuner.v1.model.base import DEVICE_MODULE
-from xtuner.v1.model.compose.deepseek_v41 import (
+from xtuner.v1.model.deepseek_v41 import (
     DeepseekV41AlignerConfig,
     DeepseekV41BaseConfig,
     DeepseekV41VisionConfig,
+    engram,
+    engram_save,
 )
-from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.module.decoder_layer.deepseek_v41 import dequantize_released_weight, engram, engram_save
-from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
+from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.model.deepseek_v41.engram import (
     EngramConfig,
     EngramTable,
     compressed_token_map,
     shard_row_range,
 )
+from xtuner.v1.model.deepseek_v41.weight_dequant import dequantize_released_weight
+from xtuner.v1.model_core.types import DEVICE_MODULE
 from xtuner.v1.utils.loader import HFCheckpointLoader
 
 
@@ -238,10 +240,20 @@ class TestHFExportConfig:
         path.write_text(json.dumps(raw))
         model = _build(_tiny_config())
         model.set_hf(source)
+        cio = model._require_checkpoint_io()
+
+        def write_with_f2_report(files_map: dict[str, str]) -> None:
+            report = cio.build_tower_export_report(
+                files_map.keys(),
+                weight_map=files_map,
+                key_dtypes={key: torch.bfloat16 for key in files_map},
+            )
+            cio._write_hf_index_and_config(target, files_map, report=report)
+
         files = {"embed.weight": "model.safetensors"}
         if scale:
             files[scale] = "model.safetensors"
-        model._write_hf_index_and_config(target, files)
+        write_with_f2_report(files)
         out = json.loads((target / "config.json").read_text())
         config = out.get("text_config", out)
         assert config["num_nextn_predict_layers"] == 0 and "dspark_target_layer_ids" not in config
@@ -250,7 +262,7 @@ class TestHFExportConfig:
         assert ("quantization_config" in config) == (scale is not None)
 
         files.update({f"mtp.{i}.norm.weight": "model.safetensors" for i in range(3)})
-        model._write_hf_index_and_config(target, files)
+        write_with_f2_report(files)
         out = json.loads((target / "config.json").read_text())
         config = out.get("text_config", out)
         assert config["num_nextn_predict_layers"] == 3
@@ -266,13 +278,23 @@ class TestHFExportConfig:
         (source / "config.json").write_text(json.dumps(raw))
         model = _build(_tiny_config())
         model.set_hf(source)
+        cio = model._require_checkpoint_io()
+
+        def write_with_f2_report(files_map: dict[str, str]) -> None:
+            report = cio.build_tower_export_report(
+                files_map.keys(),
+                weight_map=files_map,
+                key_dtypes={key: torch.bfloat16 for key in files_map},
+            )
+            cio._write_hf_index_and_config(target, files_map, report=report)
+
         files = {"layers.0.attn.scale": "model.safetensors", "mtp.0.norm.weight": "model.safetensors"}
-        model._write_hf_index_and_config(target, files)
+        write_with_f2_report(files)
         out = json.loads((target / "config.json").read_text())
         assert out["num_nextn_predict_layers"] == 1 and "quantization_config" not in out
         files["mtp.2.norm.weight"] = "model.safetensors"
         with pytest.raises(ValueError, match="contiguous"):
-            model._write_hf_index_and_config(target, files)
+            write_with_f2_report(files)
 
 
 class TestEngramSave:
@@ -417,7 +439,7 @@ def _check_released_table_is_loaded_by_rows(mesh: DeviceMesh, checkpoint: Path):
 
     with (
         patch.object(HFCheckpointLoader, "load", guarded),
-        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
         patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
     ):
         loaded, _, _ = model.from_hf(checkpoint, strict=False)
@@ -507,12 +529,13 @@ def _check_hf_save_by_rows(mesh: DeviceMesh, source: Path) -> None:
     with torch.no_grad():
         table.to_local().copy_(expected[start:end])
     target = source.parent / "saved"
+    cio = model._require_checkpoint_io()
     with (
-        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
         patch.object(DEVICE_MODULE, "empty_cache", create=True),
         patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
         patch.object(engram_save, "_MAX_CHUNK_BYTES", 24),  # three BF16 rows per write
-        patch.object(model, "_make_hf_save_item", wraps=model._make_hf_save_item) as bucket,
+        patch.object(cio, "_make_hf_save_item", wraps=cio._make_hf_save_item) as bucket,
     ):
         model.save_hf(target, safetensors_prefix="model-language")
         assert bucket.call_count and all(call.args[1].name != TABLE_KEY for call in bucket.call_args_list), (
@@ -537,7 +560,7 @@ def _check_hf_save_by_rows(mesh: DeviceMesh, source: Path) -> None:
         async_target = source.parent / "async"
         try:
             assert model.async_save_hf(async_target).result(timeout=60) == async_target
-            assert (("root", "hf"), ("name", TABLE_KEY)) not in model._async_hf_tensor_cache
+            assert (("root", "hf"), ("name", TABLE_KEY)) not in cio._async_hf_tensor_cache
             for saved in (target, async_target):
                 raw = json.loads((saved / "config.json").read_text())
                 assert "quantization_config" not in raw
@@ -597,7 +620,7 @@ def _check_composed_hf_save(source: Path) -> None:
         assert not table.requires_grad and table.dtype == torch.bfloat16
         cast(DTensor, table).to_local().fill_(10 * i + dist.get_rank() + 1)
     with (
-        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
         patch.object(DEVICE_MODULE, "empty_cache", create=True),
         patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
     ):
@@ -640,7 +663,7 @@ def _check_fsdp_resume(source: Path) -> None:
         patch("torch.cuda.Stream"),
         patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
         patch.object(DEVICE_MODULE, "empty_cache", create=True),
-        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
         patch("xtuner.v1.engine.train_engine.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
     ):
         engine = TrainEngine(config, AdamWConfig(lr=0.01, foreach=False), FSDPConfig(torch_compile=False))

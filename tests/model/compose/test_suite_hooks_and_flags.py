@@ -1,44 +1,20 @@
-"""ModelConformanceSpec 与 ModelConformanceSuite 在合成小模型上的自测与契约测试。
+"""``SyntheticModelConformanceSpec`` 开关与可插拔 hook 的分支契约测试。
 
-TestTinyMoEModelConformance (subclass of ModelConformanceSuite, runs all inherited gates via SPEC only)
-    test_hf_save_load_byte_equal_roundtrip  非对称权重 HF save/load/save 字节级一致且 FP32 钉住参数保 FP32 落盘（继承）
-    test_rl_weight_iterator_hf_parity  WeightIterator 在 IPC/NCCL/checkpoint_engine 下 HF bucket 与 save_hf 一致（继承，无 CUDA 时跳过）
-    test_decoder_layer_fwd_bwd_bitwise_parity_with_hf  配置 build_hf_reference_layer 后单层前反向逐位一致（继承）
-    test_domino_micro_batch_loss_and_grad_parity  单批与 Domino 微批 loss/AuxLoss/参数梯度一致（继承）
-    test_activation_checkpointing_preserves_cross_layer_carry_grads  SPEC 真实层栈包重入 AC 的 loss 与梯度与 eager 一致（继承）
-    test_fsdp2_non_dataclass_hygiene  SequenceContext/StaticMeta 非 dataclass 且 FSDP2 不 replace（继承）
-    test_sequence_parallel_matches_single_rank  SP 前向 logits 与聚合参数梯度和单卡一致（继承）
-    test_moe_ep_parity  EP 配置下分片前向 loss 与反向聚合参数梯度和 eager 一致（继承）
-    test_dp2ep_parity  supports_dp2ep=False 时抛出 SkipTest 由 pytest 记为跳过（继承）
-    test_torch_compile_matches_eager  torch.compile 前向 loss 与反向梯度与 eager 一致（继承）
-    test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd  M2 裁层 HF Twin 在 XTUNER_HF_IMPL=true 下 logits/loss/输入梯度逐位一致（继承）
-    test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf  M3 生产路径多样本 token 加权 loss/logits/关键探针梯度对齐 HF Twin（继承）
-    test_dcp_save_load_roundtrip  默认 supports_dcp_roundtrip=False 时 SkipTest（继承）
-TestSuiteHooksAndFlags
-    test_disabled_flags_skip_cleanly  所有能力开关关闭且未配 M2/M3 hook 时各 test_* 方法抛出 unittest.SkipTest
-    test_custom_hooks_are_invoked  配置 sp/ep/dp2ep/compile/ac_carry hook 后 Suite 原样调用 hook
-    test_dp2ep_without_hook_fails_fast  supports_dp2ep=True 但未提供 dp2ep_check_fn 时显式报错
-    test_hf_reference_layer_gate_and_hygiene_namedtuple  配置 build_hf_reference_layer 后逐位比对前反向，NamedTuple Carry 过 FSDP2 检查
-    test_ac_gate_wraps_real_spec_layers_and_falsifiable  AC 门禁包装 SPEC 真实 .layers / language_model.layers、无层栈报错且能抓差异
-    test_compose_tower_hf_key_mapping_weight_iterator_parity  塔声明 hf_key_mapping 后按 load_spec_mapping 比对 WeightIterator 导出
-    test_ep_gate_with_cpu_spec_device_and_move_device_preference  spec.device=cpu 时 EP 门禁跟随模型参数设备且梯度等价
-    test_compile_gate_honors_forward_fn  compile 编译分支同样调用 spec.forward_fn 使 loss 与梯度一致
-    test_hf_env_var_unset_raises_skiptest  hf_checkpoint_env_var 已配置但未设置环境变量时抛出 SkipTest 而非传当前目录
-    test_m2_env_flag_hook_and_skip_contract  M2 设置 XTUNER_HF_IMPL=true 且异常/正常退出均恢复，无配置时 SkipTest
-    test_m3_env_flag_hook_and_skip_contract  M3 设置 XTUNER_HF_IMPL=false 且异常/正常退出均恢复，无配置时 SkipTest
-    test_i6_dcp_skip_hook_and_missing_hook_contract  I6 默认跳过、开启缺 hook 报 AssertionError、配 hook 正常调用
-    test_m2_and_m3_falsifiable_on_twin_weight_and_probe_grad_perturbation  扰动 Twin 权重或探针梯度必被 M2/M3 拦截
-    test_m1_fp32_pin_is_actually_verified  M1 真实校验 FP32 落盘：FP32 策略被破坏时必报 AssertionError
-    test_m1_compose_tower_fp32_pin_persistence  M1 经 named_towers() 收集各塔 FP32 钉住参数（含 hf_key_mapping）并保 FP32 落盘
-    test_m3_rejects_missing_hf_param_grad  HF Twin 探针 Parameter.grad 为 None 时 M3 报梯度缺失而非用权重兜底
-    test_m3_rejects_zero_supervised_tokens  样本全为 IGNORE 标签（监督 token 数为 0）时 M3 拒绝零权重空跑通过
+- TestTinyMoEModelConformance
+  - 继承 SyntheticModelConformanceSuite 在 tiny MoE 模型上执行全部继承门禁（M1/M2/M3/I2/I4/I5 编译与 SP/I6）
+- TestSuiteHooksAndFlags: SyntheticModelConformanceSpec 开关与可插拔 hook 分支契约
+  - test_disabled_flags_return_without_skip / test_custom_hooks_are_invoked / test_dp2ep_without_hook_uses_default_distributed_gate
+  - test_ac_gate_wraps_real_spec_layers_and_falsifiable / test_compose_tower_hf_key_mapping_weight_iterator_parity
+  - test_ep_gate_with_cpu_spec_device_and_move_device_preference / test_compile_gate_honors_forward_fn
+  - test_i6_dcp_default_return_and_missing_hook_contract / test_m1_fp32_pin_is_actually_verified
+  - test_compile_zero_grad_noise_floor_is_scoped
+  - test_m1_compose_tower_fp32_pin_persistence / test_internal_text_samples_honor_caller_seed_for_distinct_domino_micro_batches
 """
 
 from __future__ import annotations
 
-import os
-import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, NamedTuple, cast
 
 import pytest
@@ -49,16 +25,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
-from xtuner._testing.model_conformance import (
-    ModelConformanceSpec,
-    ModelConformanceSuite,
+from model._mounted_conformance import make_internal_text_samples
+from xtuner._testing.model_conformance import _assert_rel_l2_close, _sample_inputs_with_seed
+from xtuner._testing.synthetic_conformance import (
+    SyntheticModelConformanceSpec,
+    SyntheticModelConformanceSuite,
     _collect_fp32_pinned_params,
     _move_to_model_device,
 )
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.base import BaseModel, PrecisionPolicy, XTunerBaseModelConfig
-from xtuner.v1.model.compose.base import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model_core.precision import PrecisionPolicy
+from xtuner.v1.model_hf import bind_hf_checkpoint_io
 
 
 class _TinyMoELayer(nn.Module):
@@ -146,6 +126,7 @@ class _FP32Scale(nn.Module):
 class _TinyMoEModel(BaseModel):
     def __init__(self, config: _TinyMoEConfig) -> None:
         super().__init__(config)
+        bind_hf_checkpoint_io(self)
         self.config: _TinyMoEConfig = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleDict(
@@ -232,141 +213,10 @@ def _build_sample_inputs(model: Any) -> tuple[SequenceContext, torch.Tensor]:
     return seq_ctx, labels
 
 
-def _build_hf_oracle(hf_dir: Any, layer_idx: int):
-    torch.manual_seed(321 + layer_idx)
-    hf_layer = nn.Linear(8, 8, bias=False)
-    xt_layer = nn.Linear(8, 8, bias=False)
-    xt_layer.load_state_dict(hf_layer.state_dict())
-    base_x = torch.randn(3, 8)
-
-    def make_args_kwargs():
-        return ((base_x.clone().requires_grad_(True),), {})
-
-    return hf_layer, xt_layer, make_args_kwargs
-
-
-class _TinyHFBackbone(nn.Module):
-    def __init__(self, config: _TinyMoEConfig) -> None:
-        super().__init__()
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList(
-            [_TinyMoELayer(config.hidden_size, config.n_experts) for _ in range(config.num_layers)]
-        )
-        self.norm = nn.LayerNorm(config.hidden_size)
-        self.fp32_scale = nn.Parameter(torch.ones(config.hidden_size))
-
-
-class _TinyMoEHFTwin(nn.Module):
-    """独立 HF 参数命名空间（model.* 与顶层 lm_head.*）的参考 Twin，计算顺序与 XT 模型一致。"""
-
-    def __init__(self, config: _TinyMoEConfig) -> None:
-        super().__init__()
-        self.config = config
-        self.model = _TinyHFBackbone(config)
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-
-    def forward_loss(self, inputs_embeds: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        h = inputs_embeds
-        layer_probs: list[torch.Tensor] = []
-        for layer in self.model.layers:
-            h, probs = layer(h)
-            layer_probs.append(probs.reshape(-1, self.config.n_experts))
-        h = self.model.norm(h) * self.model.fp32_scale
-        logits = self.lm_head(h)
-        balancing_loss = _tiny_balancing_loss(layer_probs, self.config.n_experts)
-        ce_loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), labels.reshape(-1))
-        return logits, ce_loss + 0.05 * balancing_loss
-
-
-_TWIN_PROBES: tuple[str | tuple[str, str], ...] = (
-    ("layers.0.q_proj.weight", "model.layers.0.q_proj.weight"),
-    ("layers.1.experts.0.weight", "model.layers.1.experts.0.weight"),
-    ("fp32_scale.weight", "model.fp32_scale"),
-    "lm_head.weight",
-)
-
-
-def _twin_make_samples() -> list[tuple[SequenceContext, torch.Tensor]]:
-    # 两条长度与监督 token 数不同的样本（5 个 vs 2 个非 IGNORE 标签），让 token 加权权重非均匀且每次返回独立新张量
-    raw = [
-        ([3, 5, 7, 2, 11, 13, 17, 19], [-100, 5, -100, 2, 11, -100, 13, 19]),
-        ([4, 6, 8, 10, 12, 14], [-100, -100, -100, 10, -100, 14]),
-    ]
-    samples: list[tuple[SequenceContext, torch.Tensor]] = []
-    for idx, (ids, lbl) in enumerate(raw):
-        input_ids = torch.tensor([ids], dtype=torch.long)
-        labels = torch.tensor([lbl], dtype=torch.long)
-        seq_len = len(ids)
-        embeds = torch.sin(torch.arange(seq_len * 16, dtype=torch.float32).reshape(1, seq_len, 16) * 0.17 + idx + 0.3)
-        cu = torch.tensor([0, seq_len], dtype=torch.int32)
-        seq_ctx = SequenceContext(
-            input_ids=cast(torch.LongTensor, input_ids),
-            inputs_embeds=cast(torch.FloatTensor, embeds.detach().clone().requires_grad_(True)),
-            cu_seq_lens_q=cast(torch.IntTensor, cu),
-            cu_seq_lens_k=cast(torch.IntTensor, cu),
-            max_length_q=seq_len,
-            max_length_k=seq_len,
-            num_padding=0,
-        )
-        samples.append((seq_ctx, labels))
-    return samples
-
-
-def _build_tiny_twin(
-    *, mutate_weight: bool = False, corrupt_probe_grad: bool = False, drop_probe_grad: bool = False
-) -> tuple[Any, Any, Any]:
-    cfg = _TinyMoEConfig(compile_cfg=False)
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(1234)
-        xt_model = cfg.build()
-        hf_model = _TinyMoEHFTwin(cfg)
-
-    def xt_to_hf_key(key: str) -> str:
-        if key.startswith("lm_head."):
-            return key
-        if key == "fp32_scale.weight":
-            return "model.fp32_scale"
-        return f"model.{key}"
-
-    hf_state = {xt_to_hf_key(k): v.detach().clone() for k, v in xt_model.state_dict().items()}
-    hf_model.load_state_dict(hf_state, strict=True)
-    if mutate_weight:
-        with torch.no_grad():
-            # 放大 3 倍确保同时超出 M2 逐位容差与 M3 3%~6% 容差
-            hf_model.lm_head.weight.mul_(3.0)
-
-    def hf_twin_runner(sample_in: Any, sample_target: torch.Tensor) -> dict[str, Any]:
-        hf_model.zero_grad(set_to_none=True)
-        src_emb = sample_in.inputs_embeds if isinstance(sample_in, SequenceContext) else sample_in["inputs_embeds"]
-        assert src_emb is not None
-        hf_emb = src_emb.detach().clone().requires_grad_(True)
-        logits, loss = hf_model.forward_loss(hf_emb, sample_target)
-        loss.backward()
-        if corrupt_probe_grad:
-            # 只篡改 HF 侧一个探针参数的梯度（不改前向数值），专测 M3 参数梯度相对 L2 门禁本身
-            layer0 = cast(_TinyMoELayer, hf_model.model.layers[0])
-            grad = layer0.q_proj.weight.grad
-            assert grad is not None
-            with torch.no_grad():
-                grad.add_(0.5)
-        if drop_probe_grad:
-            # 模拟 HF Twin 漏回传探针参数梯度：将 nn.Parameter.grad 置 None，检验 M3 缺失梯度必须报错
-            layer0 = cast(_TinyMoELayer, hf_model.model.layers[0])
-            layer0.q_proj.weight.grad = None
-        return {
-            "logits": logits.detach(),
-            "loss": loss.detach(),
-            "inputs_embeds": hf_emb,
-            "params": dict(hf_model.named_parameters()),
-        }
-
-    return hf_twin_runner, xt_model, _twin_make_samples
-
-
 class _AlwaysBf16SavePolicy(PrecisionPolicy):
     """故意忽略 fp32_param_names 落盘 FP32 约定的测试策略，用于证明 M1 的 FP32 落盘断言可证伪。"""
 
-    def save_dtype(self, name: str, runtime_dtype: torch.dtype, *, is_buffer: bool) -> torch.dtype:
+    def save_dtype(self, name: str, runtime_dtype: torch.dtype, *, is_buffer: bool) -> torch.dtype:  # type: ignore[override]
         if is_buffer:
             return runtime_dtype
         return torch.bfloat16
@@ -374,14 +224,11 @@ class _AlwaysBf16SavePolicy(PrecisionPolicy):
 
 _HAS_CUDA = torch.cuda.is_available()
 
-_FULL_CONFORMANCE_SPEC = ModelConformanceSpec(
+_FULL_CONFORMANCE_SPEC = SyntheticModelConformanceSpec(
     name="TinySyntheticMoE",
     build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
     build_sample_inputs=_build_sample_inputs,
     device="cuda" if _HAS_CUDA else "cpu",
-    build_hf_reference_layer=_build_hf_oracle,
-    build_reduced_hf_twin=lambda: _build_tiny_twin(),
-    key_grad_probe_names=_TWIN_PROBES,
     supports_sp=True,
     supports_domino=True,
     supports_ep=True,
@@ -413,22 +260,22 @@ class _ComposeTinyConfig(BaseComposeConfig):
         return BaseComposeModel(self)
 
 
-class TestTinyMoEModelConformance(ModelConformanceSuite):
-    """纯继承 ModelConformanceSuite 并在 tiny MoE 模型上执行全部继承门禁（仅声明 SPEC，零覆写）。"""
+class TestTinyMoEModelConformance(SyntheticModelConformanceSuite):
+    """纯继承 SyntheticModelConformanceSuite 并在 tiny MoE 模型上执行全部继承门禁（仅声明 SPEC，零覆写）。"""
 
     SPEC = _FULL_CONFORMANCE_SPEC
 
 
 class TestSuiteHooksAndFlags:
-    """ModelConformanceSpec 开关与可插拔 hook 的分支契约。"""
+    """SyntheticModelConformanceSpec 开关与可插拔 hook 的分支契约。"""
 
-    def _instance(self, spec: ModelConformanceSpec) -> ModelConformanceSuite:
-        cls = type("_BoundSuite", (ModelConformanceSuite,), {"SPEC": spec})
+    def _instance(self, spec: SyntheticModelConformanceSpec) -> SyntheticModelConformanceSuite:
+        cls = type("_BoundSuite", (SyntheticModelConformanceSuite,), {"SPEC": spec})
         return cls()
 
-    def test_disabled_flags_skip_cleanly(self) -> None:
-        # 所有 supports_* 关闭且 M2/M3 未配 hook/twin 时，对应门禁方法均抛出 unittest.SkipTest
-        spec = ModelConformanceSpec(
+    def test_disabled_flags_return_without_skip(self) -> None:
+        # 所有 supports_* 关闭且 M2/M3 未配 hook/twin 时，对应门禁方法显式不适用并干净返回（零 SkipTest）
+        spec = SyntheticModelConformanceSpec(
             name="Disabled",
             build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
             build_sample_inputs=_build_sample_inputs,
@@ -445,7 +292,6 @@ class TestSuiteHooksAndFlags:
         for method_name in (
             "test_hf_save_load_byte_equal_roundtrip",
             "test_rl_weight_iterator_hf_parity",
-            "test_decoder_layer_fwd_bwd_bitwise_parity_with_hf",
             "test_domino_micro_batch_loss_and_grad_parity",
             "test_activation_checkpointing_preserves_cross_layer_carry_grads",
             "test_fsdp2_non_dataclass_hygiene",
@@ -453,25 +299,22 @@ class TestSuiteHooksAndFlags:
             "test_moe_ep_parity",
             "test_dp2ep_parity",
             "test_torch_compile_matches_eager",
-            "test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd",
-            "test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf",
             "test_dcp_save_load_roundtrip",
         ):
-            with pytest.raises(unittest.SkipTest):
-                getattr(inst, method_name)()
+            assert getattr(inst, method_name)() is None
 
     def test_custom_hooks_are_invoked(self) -> None:
         # 配置自定义 hook 后，Suite 将 SPEC 传给 hook 执行而不走默认分布式 spawn
         calls: list[str] = []
 
         def rec(tag: str):
-            def hook(spec: ModelConformanceSpec) -> None:
+            def hook(spec: SyntheticModelConformanceSpec) -> None:
                 assert spec.name == "Hooks"
                 calls.append(tag)
 
             return hook
 
-        spec = ModelConformanceSpec(
+        spec = SyntheticModelConformanceSpec(
             name="Hooks",
             build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
             build_sample_inputs=_build_sample_inputs,
@@ -494,41 +337,25 @@ class TestSuiteHooksAndFlags:
         inst.test_activation_checkpointing_preserves_cross_layer_carry_grads()
         assert calls == ["sp", "ep", "dp2ep", "compile", "ac_carry"]
 
-    def test_dp2ep_without_hook_fails_fast(self) -> None:
-        # supports_dp2ep=True 但未配 dp2ep_check_fn 时显式 AssertionError（杜绝假接缝静默通过）
-        spec = ModelConformanceSpec(
-            name="MissingHook",
+    def test_dp2ep_without_hook_uses_default_distributed_gate(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # supports_dp2ep=True 且未配 dp2ep_check_fn 时回落到默认 DP×EP 分布式门禁（不再报缺 hook）
+        import xtuner._testing.synthetic_conformance as synthetic_conformance
+
+        calls: list[tuple[str, str]] = []
+
+        def rec_gate(spec: SyntheticModelConformanceSpec, gate: str) -> None:
+            calls.append((spec.name, gate))
+
+        monkeypatch.setattr(synthetic_conformance, "_run_distributed_gate", rec_gate)
+        spec = SyntheticModelConformanceSpec(
+            name="DefaultGate",
             build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
             build_sample_inputs=_build_sample_inputs,
             supports_dp2ep=True,
         )
         inst = self._instance(spec)
-        with pytest.raises(AssertionError, match="dp2ep_check_fn"):
-            inst.test_dp2ep_parity()
-
-    def test_hf_reference_layer_gate_and_hygiene_namedtuple(
-        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # build_hf_reference_layer 配置后执行逐位前反向门禁；hf_checkpoint_env_var 存在时解析真实目录传入工厂
-        seen_dirs: list[str] = []
-
-        def factory(hf_dir: Any, idx: int):
-            seen_dirs.append(str(hf_dir))
-            return _build_hf_oracle(hf_dir, idx)
-
-        monkeypatch.setenv("XTUNER_TEST_FAKE_HF_DIR", str(tmp_path))
-        spec = ModelConformanceSpec(
-            name="Oracle",
-            build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
-            build_sample_inputs=_build_sample_inputs,
-            build_hf_reference_layer=factory,
-            hf_checkpoint_env_var="XTUNER_TEST_FAKE_HF_DIR",
-            build_extra_hygiene_samples=lambda: [_CarrySample(torch.ones(2, 2), torch.ones(2, 2))],
-        )
-        inst = self._instance(spec)
-        inst.test_decoder_layer_fwd_bwd_bitwise_parity_with_hf()
-        assert seen_dirs == [str(tmp_path)]
-        inst.test_fsdp2_non_dataclass_hygiene()
+        inst.test_dp2ep_parity()
+        assert calls == [("DefaultGate", "dp2ep")]
 
     def test_ac_gate_wraps_real_spec_layers_and_falsifiable(self) -> None:
         # AC 门禁包装 SPEC 模型自身的 .layers：eager 模型未包装、AC 模型层为 Checkpoint 包装；篡改前向 loss 后立即被抓
@@ -540,7 +367,7 @@ class TestSuiteHooksAndFlags:
             return model(seq_ctx, loss_ctx)
 
         inst = self._instance(
-            ModelConformanceSpec(
+            SyntheticModelConformanceSpec(
                 name="RealLayersAC",
                 build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
                 build_sample_inputs=_build_sample_inputs,
@@ -560,7 +387,7 @@ class TestSuiteHooksAndFlags:
             return {**out, "loss": out["loss"] + (1.0 if has_ckpt else 0.0)}
 
         bad_inst = self._instance(
-            ModelConformanceSpec(
+            SyntheticModelConformanceSpec(
                 name="RealLayersACStrict",
                 build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
                 build_sample_inputs=_build_sample_inputs,
@@ -585,7 +412,7 @@ class TestSuiteHooksAndFlags:
             def forward(self, seq_ctx: Any, loss_ctx: Any = None) -> dict[str, Any]:
                 return {"loss": self.w(torch.ones(1, 8)).sum()}
 
-        no_layers_spec = ModelConformanceSpec(
+        no_layers_spec = SyntheticModelConformanceSpec(
             name="NoLayers",
             build_tiny_config=lambda: _NoLayersModel(),
             build_sample_inputs=_build_sample_inputs,
@@ -600,7 +427,7 @@ class TestSuiteHooksAndFlags:
             projector_config=_TinyMoEConfig(compile_cfg=False, hf_prefix="model.p."),
             text_config=_TinyMoEConfig(compile_cfg=False),
         )
-        compose_ac_spec = ModelConformanceSpec(
+        compose_ac_spec = SyntheticModelConformanceSpec(
             name="ComposeLM",
             build_tiny_config=lambda: comp_cfg,
             build_sample_inputs=_build_sample_inputs,
@@ -639,7 +466,7 @@ class TestSuiteHooksAndFlags:
         assert ls_keys != raw_keys
         assert all(k.startswith("model.language_model.") for k in ls_keys)
 
-        spec = ModelConformanceSpec(
+        spec = SyntheticModelConformanceSpec(
             name="MappedCompose",
             build_tiny_config=make_cfg,
             build_sample_inputs=_build_sample_inputs,
@@ -670,7 +497,7 @@ class TestSuiteHooksAndFlags:
             out = model(seq_ctx, loss_ctx)
             return {**out, "loss": out["loss"] * 3.0 + 0.5}
 
-        spec = ModelConformanceSpec(
+        spec = SyntheticModelConformanceSpec(
             name="CompileForwardFn",
             build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
             build_sample_inputs=_build_sample_inputs,
@@ -683,162 +510,34 @@ class TestSuiteHooksAndFlags:
         self._instance(spec).test_torch_compile_matches_eager()
         assert len(calls) >= 2  # eager 与 compiled 均调用 forward_fn
 
-    def test_hf_env_var_unset_raises_skiptest(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # 配置了 hf_checkpoint_env_var 但环境变量未设置或为空 -> SkipTest 且不调用工厂；设置后正常执行
-        env_name = "XTUNER_STAGE1C_UNSET_HF_ENV"
-        monkeypatch.delenv(env_name, raising=False)
-        calls: list[str] = []
-
-        def factory(hf_dir: Any, idx: int) -> Any:
-            calls.append(str(hf_dir))
-            return _build_hf_oracle(hf_dir, idx)
-
-        spec = ModelConformanceSpec(
-            name="EnvOracle",
-            build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
-            build_sample_inputs=_build_sample_inputs,
-            build_hf_reference_layer=factory,
-            hf_checkpoint_env_var=env_name,
-        )
-        inst = self._instance(spec)
-        with pytest.raises(unittest.SkipTest):
-            inst.test_decoder_layer_fwd_bwd_bitwise_parity_with_hf()
-        assert calls == []
-        monkeypatch.setenv(env_name, "")
-        with pytest.raises(unittest.SkipTest):
-            inst.test_decoder_layer_fwd_bwd_bitwise_parity_with_hf()
-        assert calls == []
-
-    def test_m2_env_flag_hook_and_skip_contract(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # M2 执行 hook 期间 XTUNER_HF_IMPL 为 true，正常或异常返回后恢复原环境变量；缺配置时干净 SkipTest
-        monkeypatch.delenv("XTUNER_HF_IMPL", raising=False)
-        base_kwargs: dict[str, Any] = dict(
-            name="M2Hook",
-            build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
-            build_sample_inputs=_build_sample_inputs,
-        )
-        inst = self._instance(ModelConformanceSpec(**base_kwargs))
-        with pytest.raises(unittest.SkipTest):
-            inst.test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd()
-        assert "XTUNER_HF_IMPL" not in os.environ
-
-        seen: list[tuple[str | None, bool]] = []
-
-        def ok_hook(spec: ModelConformanceSpec) -> None:
-            seen.append((os.environ.get("XTUNER_HF_IMPL"), spec.name == "M2Hook"))
-
-        monkeypatch.setenv("XTUNER_HF_IMPL", "false")
-        self._instance(
-            ModelConformanceSpec(**base_kwargs, m2_check_fn=ok_hook)
-        ).test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd()
-        assert seen == [("true", True)]
-        assert os.environ.get("XTUNER_HF_IMPL") == "false"
-
-        def raising_hook(spec: ModelConformanceSpec) -> None:
-            assert os.environ.get("XTUNER_HF_IMPL") == "true"
-            raise RuntimeError("m2 boom")
-
-        monkeypatch.delenv("XTUNER_HF_IMPL", raising=False)
-        with pytest.raises(RuntimeError, match="m2 boom"):
-            self._instance(
-                ModelConformanceSpec(**base_kwargs, m2_check_fn=raising_hook)
-            ).test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd()
-        assert "XTUNER_HF_IMPL" not in os.environ
-
-    def test_m3_env_flag_hook_and_skip_contract(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # M3 执行 hook 期间 XTUNER_HF_IMPL 为 false，正常或异常返回后恢复原环境变量；缺配置时干净 SkipTest
-        monkeypatch.setenv("XTUNER_HF_IMPL", "true")
-        base_kwargs: dict[str, Any] = dict(
-            name="M3Hook",
-            build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
-            build_sample_inputs=_build_sample_inputs,
-        )
-        inst = self._instance(ModelConformanceSpec(**base_kwargs))
-        with pytest.raises(unittest.SkipTest):
-            inst.test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf()
-        assert os.environ.get("XTUNER_HF_IMPL") == "true"
-
-        seen: list[tuple[str | None, bool]] = []
-
-        def ok_hook(spec: ModelConformanceSpec) -> None:
-            seen.append((os.environ.get("XTUNER_HF_IMPL"), spec.name == "M3Hook"))
-
-        self._instance(
-            ModelConformanceSpec(**base_kwargs, m3_check_fn=ok_hook)
-        ).test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf()
-        assert seen == [("false", True)]
-        assert os.environ.get("XTUNER_HF_IMPL") == "true"
-
-        def raising_hook(spec: ModelConformanceSpec) -> None:
-            assert os.environ.get("XTUNER_HF_IMPL") == "false"
-            raise RuntimeError("m3 boom")
-
-        monkeypatch.delenv("XTUNER_HF_IMPL", raising=False)
-        with pytest.raises(RuntimeError, match="m3 boom"):
-            self._instance(
-                ModelConformanceSpec(**base_kwargs, m3_check_fn=raising_hook)
-            ).test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf()
-        assert "XTUNER_HF_IMPL" not in os.environ
-
-    def test_i6_dcp_skip_hook_and_missing_hook_contract(self) -> None:
-        # I6 默认 SkipTest；supports_dcp_roundtrip=True 缺 dcp_check_fn 报 AssertionError；配 hook 后原样调用
+    def test_i6_dcp_default_return_and_missing_hook_contract(self) -> None:
+        # I6 默认显式不适用返回；supports_dcp_roundtrip=True 缺 dcp_check_fn 报 AssertionError；配 hook 后原样调用
         base_kwargs: dict[str, Any] = dict(
             name="I6",
             build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
             build_sample_inputs=_build_sample_inputs,
         )
-        with pytest.raises(unittest.SkipTest):
-            self._instance(ModelConformanceSpec(**base_kwargs)).test_dcp_save_load_roundtrip()
+        default_suite = self._instance(SyntheticModelConformanceSpec(**base_kwargs))
+        assert getattr(default_suite, "test_dcp_save_load_roundtrip")() is None
 
         with pytest.raises(AssertionError, match="dcp_check_fn"):
             self._instance(
-                ModelConformanceSpec(**base_kwargs, supports_dcp_roundtrip=True)
+                SyntheticModelConformanceSpec(**base_kwargs, supports_dcp_roundtrip=True)
             ).test_dcp_save_load_roundtrip()
 
         calls: list[str] = []
 
-        def dcp_hook(spec: ModelConformanceSpec) -> None:
+        def dcp_hook(spec: SyntheticModelConformanceSpec) -> None:
             calls.append(spec.name)
 
         self._instance(
-            ModelConformanceSpec(**base_kwargs, supports_dcp_roundtrip=True, dcp_check_fn=dcp_hook)
+            SyntheticModelConformanceSpec(**base_kwargs, supports_dcp_roundtrip=True, dcp_check_fn=dcp_hook)
         ).test_dcp_save_load_roundtrip()
         assert calls == ["I6"]
 
-    def test_m2_and_m3_falsifiable_on_twin_weight_and_probe_grad_perturbation(self) -> None:
-        # 正向基线真实跑通 M2/M3；扰动 Twin 权重后 M2 与 M3 均报 AssertionError；仅扰动探针梯度时 M3 也必报 AssertionError
-        base_kwargs: dict[str, Any] = dict(
-            name="TwinFalsify",
-            build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
-            build_sample_inputs=_build_sample_inputs,
-            device="cpu",
-            key_grad_probe_names=_TWIN_PROBES,
-        )
-        good = self._instance(ModelConformanceSpec(**base_kwargs, build_reduced_hf_twin=lambda: _build_tiny_twin()))
-        good.test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd()
-        good.test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf()
-
-        bad_weight = self._instance(
-            ModelConformanceSpec(**base_kwargs, build_reduced_hf_twin=lambda: _build_tiny_twin(mutate_weight=True))
-        )
-        with pytest.raises(AssertionError):
-            bad_weight.test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd()
-        with pytest.raises(AssertionError):
-            bad_weight.test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf()
-
-        bad_grad = self._instance(
-            ModelConformanceSpec(
-                **base_kwargs, build_reduced_hf_twin=lambda: _build_tiny_twin(corrupt_probe_grad=True)
-            )
-        )
-        # 仅参数探针梯度被篡改、前向完全未变：M2（前向+输入梯度）仍过，M3（参数探针梯度）必须抓出
-        bad_grad.test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd()
-        with pytest.raises(AssertionError, match="relative L2"):
-            bad_grad.test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf()
-
     def test_m1_fp32_pin_is_actually_verified(self) -> None:
         # M1 正向确认 FP32 钉住参数在 bf16 导出下保 FP32 落盘且精确还原；若保存策略退化为全 bf16 则 M1 立即拦截
-        clean_spec = ModelConformanceSpec(
+        clean_spec = SyntheticModelConformanceSpec(
             name="M1FP32Clean",
             build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
             build_sample_inputs=_build_sample_inputs,
@@ -851,7 +550,7 @@ class TestSuiteHooksAndFlags:
             model.precision = _AlwaysBf16SavePolicy(model)
             return model
 
-        bad_spec = ModelConformanceSpec(
+        bad_spec = SyntheticModelConformanceSpec(
             name="M1FP32Broken",
             build_tiny_config=build_broken_model,
             build_sample_inputs=_build_sample_inputs,
@@ -883,7 +582,7 @@ class TestSuiteHooksAndFlags:
         assert "model.language_model.fp32_scale.weight" in hf_keys
         assert rt_names <= set(dict(probe.named_parameters()))
 
-        spec = ModelConformanceSpec(
+        spec = SyntheticModelConformanceSpec(
             name="ComposeFP32M1",
             build_tiny_config=make_cfg,
             build_sample_inputs=_build_sample_inputs,
@@ -891,35 +590,20 @@ class TestSuiteHooksAndFlags:
         )
         self._instance(spec).test_hf_save_load_byte_equal_roundtrip()
 
-    def test_m3_rejects_missing_hf_param_grad(self) -> None:
-        # HF Twin 探针 nn.Parameter.grad 为 None 时 M3 必须报梯度缺失 AssertionError，严禁回退用权重张量冒充梯度
-        spec = ModelConformanceSpec(
-            name="M3MissingHFGrad",
-            build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
-            build_sample_inputs=_build_sample_inputs,
-            device="cpu",
-            key_grad_probe_names=_TWIN_PROBES,
-            build_reduced_hf_twin=lambda: _build_tiny_twin(drop_probe_grad=True),
-        )
-        with pytest.raises(AssertionError, match="grad missing"):
-            self._instance(spec).test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf()
+    def test_internal_text_samples_honor_caller_seed_for_distinct_domino_micro_batches(self) -> None:
+        # 101/102 两个 seed 经 _sample_inputs_with_seed 产出不同 input_ids，证明 Domino 微批不是克隆数据
+        model = _TinyMoEConfig(compile_cfg=False).build()
+        builder = make_internal_text_samples(vocab_size=64, device="cpu", seq_len=16)
+        spec = SimpleNamespace(build_sample_inputs=builder, device="cpu")
+        ctx0, _ = _sample_inputs_with_seed(spec, model, seed=101)
+        ctx1, _ = _sample_inputs_with_seed(spec, model, seed=102)
+        assert ctx0.input_ids is not None and ctx1.input_ids is not None
+        assert not torch.equal(ctx0.input_ids, ctx1.input_ids)
 
-    def test_m3_rejects_zero_supervised_tokens(self) -> None:
-        # 所有样本 labels 全为 IGNORE（监督 token 数为 0）时 M3 立即报 AssertionError，拒绝零权重空跑通过
-        def make_all_ignore_samples() -> list[tuple[SequenceContext, torch.Tensor]]:
-            return [(s, torch.full_like(lbl, -100)) for s, lbl in _twin_make_samples()]
-
-        def build_zero_token_twin() -> tuple[Any, Any, Any]:
-            hf_runner, xt_model, _ = _build_tiny_twin()
-            return hf_runner, xt_model, make_all_ignore_samples
-
-        spec = ModelConformanceSpec(
-            name="M3ZeroTokens",
-            build_tiny_config=lambda: _TinyMoEConfig(compile_cfg=False),
-            build_sample_inputs=_build_sample_inputs,
-            device="cpu",
-            key_grad_probe_names=_TWIN_PROBES,
-            build_reduced_hf_twin=build_zero_token_twin,
-        )
-        with pytest.raises(AssertionError, match="at least one supervised token"):
-            self._instance(spec).test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf()
+    def test_compile_zero_grad_noise_floor_is_scoped(self) -> None:
+        # 编译逐参数梯度 atol=1e-6 接受 1.2e-7 vs 1.6e-7 零梯度残差；非零梯度 >1e-2 rel_l2 仍被拒绝
+        _assert_rel_l2_close(torch.tensor([1.2e-7]), torch.tensor([1.6e-7]), 1e-2, "zero-grad dust", atol=1e-6)
+        with pytest.raises(AssertionError, match="compile grad mismatch"):
+            _assert_rel_l2_close(torch.tensor([1.0]), torch.tensor([0.9]), 1e-2, "compile grad mismatch", atol=1e-6)
+        with pytest.raises(AssertionError, match="default strict mismatch"):
+            _assert_rel_l2_close(torch.tensor([1.0]), torch.tensor([0.9]), 1e-2, "default strict mismatch")

@@ -1,29 +1,30 @@
-import os
 import json
+import os
+import tempfile
+from pathlib import Path
+from unittest import skipIf
 
 import parametrize
 import torch
-from torch.testing._internal.common_distributed import DistributedTestBase
 import torch.distributed as dist
+from packaging import version
+from safetensors import safe_open
+from torch.optim.lr_scheduler import LambdaLR
+from torch.testing._internal.common_distributed import DistributedTestBase
+
 # Import concrete symbols only. Third-party parametrize scans global module
 # dictionaries, which can mutate while Transformers resolves lazy imports.
 from transformers import AutoTokenizer
-import tempfile
-from pathlib import Path
-from safetensors import safe_open
-from unittest import skipIf
-from packaging import version
-
+from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense4BConfig
-from xtuner.v1.model.compose.qwen3_vl import Qwen3VLDense4BConfig
-from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.config import FSDPConfig, LRConfig, AdamWConfig
 from xtuner.v1.engine.train_engine import TrainEngine
-from torch.optim.lr_scheduler import LambdaLR
+from xtuner.v1.loss.ce_loss import CELossConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense4BConfig
+from xtuner.v1.model.qwen3_vl import Qwen3VLDense4BConfig
+from xtuner.v1.model_core.base import ModelItem
 from xtuner.v1.utils import pad_to_max_length
 from xtuner.v1.utils.device import get_device
-from xtuner.v1.model.base import ModelItem
+
 
 # Qwen3 4B
 QWEN3_PATH = os.environ["QWEN3_4B_PATH"]

@@ -11,8 +11,10 @@ TestGlm53TextMoEInitWeights
 TestGlm53CompileCfg
     test_mhc_primitives_are_compiled_with_and_without_ep    mHC 原语在 EP/非 EP 下都被编译
     test_every_compile_target_resolves                      编译目标名都能解析（防改名失效）
+    test_real_build_enables_mhc_compile_targets             真实 build(compile_cfg=True) 纳入并启用 mHC 编译目标
 TestGlm53TextMoEFp32Params
-    test_only_the_sinkhorn_and_gate_scalars_are_pinned_to_fp32  该 pin 的 pin，fn 刻意不 pin
+    test_sensitive_parameters_are_pinned_to_fp32             只钉 mHC/KDA gate 标量与卷积在 bf16 原生导出
+    test_convolution_weights_export_in_bf16                  conv1d 权重与普通线性层一样按 bf16 导出
 TestGlm53TextMoEForwardBackward
     test_forward_backward_all_trainable_params_get_gradient  除冻结 indexer 外都有梯度
     test_mtp_block_builds_and_forwards                       共享 MTP 的 CE 前向、反向与逻辑深度
@@ -29,8 +31,10 @@ TestNoPEDSAMLAConfigValidatesAssignment
 
 import gc
 import os
+import pydoc
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import parametrize
 import pytest
@@ -46,12 +50,13 @@ from xtuner._testing.logits import check_logits
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model.compose.glm53 import Glm53BaseConfig
-from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
-from xtuner.v1.model.moe.glm53.nope_dsa_mla import NoPEDSAMLAConfig
+from xtuner.v1.model.glm53 import Glm53BaseConfig
+from xtuner.v1.model.glm53.nope_dsa_mla import NoPEDSAMLAConfig
+from xtuner.v1.model.glm53.text import Glm53TextMoE, Glm53TextMoEConfig
 from xtuner.v1.module.attention.kda import KDAConfig
-from xtuner.v1.module.decoder_layer.mhc import MHCConfig
 from xtuner.v1.module.mtp import MTPConfig
+from xtuner.v1.module.residual import HyperConnection
+from xtuner.v1.module.residual.mhc import MHCConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
 
 
@@ -167,8 +172,8 @@ class TestGlm53TextMoEInitWeights:
 
         layer0 = model.layers["0"]
         torch.testing.assert_close(layer0.self_attn.A_log, torch.zeros_like(layer0.self_attn.A_log))
-        torch.testing.assert_close(layer0.hc_attn_base, torch.zeros_like(layer0.hc_attn_base))
-        torch.testing.assert_close(layer0.hc_ffn_scale, torch.ones_like(layer0.hc_ffn_scale))
+        torch.testing.assert_close(layer0.attn_residual.base, torch.zeros_like(layer0.attn_residual.base))
+        torch.testing.assert_close(layer0.ffn_residual.scale, torch.ones_like(layer0.ffn_residual.scale))
         # dt_bias is log-uniform(1e-3, 1e-1) regardless of the gate bound.
         assert (layer0.self_attn.dt_bias.exp() > 1e-3 - 1e-6).all()
         assert (layer0.self_attn.dt_bias.exp() < 1e-1 + 1e-6).all()
@@ -181,15 +186,40 @@ class TestGlm53CompileCfg:
         Compilation fuses hc_pre's FP32 rms-norm intermediates and the elementwise operations
         in _hc_post_eager's stream loop; the latter no longer creates an H-by-H-by-D tensor.
         """
-        # EP 表会 pop 掉 MoE 层边界，mHC 原语必须各自登记才不会退回 eager。
-        from xtuner.v1.model.moe.glm53.glm53 import GLM53_MOE_EP_COMPILE_CFG, GLM53_MOE_NON_EP_COMPILE_CFG
-
-        for cfg_name, cfg in (("non-EP", GLM53_MOE_NON_EP_COMPILE_CFG), ("EP", GLM53_MOE_EP_COMPILE_CFG)):
+        # 统一默认编译配置下 mHC 原语始终独立登记；EP 与 non-EP 配置一致。
+        cfgs = []
+        for ep_size in (1, 2):
+            m = object.__new__(Glm53TextMoE)
+            m.config = _tiny_cfg(ep_size=ep_size)
+            m.layers = {"0": SimpleNamespace(attn_residual=HyperConnection(16), ffn_residual=HyperConnection(16))}
+            cfgs.append(m.default_compile_cfg)
+        assert cfgs[0] == cfgs[1]
+        for cfg_name, cfg in (("non-EP", cfgs[0]), ("EP", cfgs[1])):
             for target in (
-                "xtuner.v1.module.decoder_layer.mhc.hc_pre",
-                "xtuner.v1.module.decoder_layer.mhc._hc_post_eager",
+                "xtuner.v1.module.residual.mhc.hc_pre",
+                "xtuner.v1.module.residual.mhc._hc_post_eager",
             ):
                 assert target in cfg, f"{target} missing from the {cfg_name} compile cfg"
+
+    def test_real_build_enables_mhc_compile_targets(self):
+        # 验证真实 cfg.build(compile_cfg=True) 在 self.layers 构建后重解 compile_cfg，纳入并启用全部 mHC 编译目标
+        from xtuner.v1.utils.compile import is_compiled_function, maybe_compile
+
+        model = _tiny_cfg(compile_cfg=True).build()
+        targets = (
+            "xtuner.v1.module.residual.mhc.hc_pre",
+            "xtuner.v1.module.residual.mhc._hc_post_eager",
+        )
+        for target in targets:
+            assert target in model.compile_cfg
+        located = [pydoc.locate(target) for target in targets]
+        assert all(isinstance(item, maybe_compile) for item in located)
+        try:
+            assert all(is_compiled_function(item.func) for item in located)
+        finally:
+            for item in located:
+                item.disable_compile()
+        assert not any(is_compiled_function(item.func) for item in located)
 
     def test_every_compile_target_resolves(self):
         """`BaseModel._compile_overwrite` locates each target by name; a stale one aborts model
@@ -197,11 +227,10 @@ class TestGlm53CompileCfg:
         # 编译目标按名字解析，改名后必须在测试里先炸而不是运行期才炸。
         import pydoc
 
-        from xtuner.v1.model.moe.glm53.glm53 import GLM53_MOE_EP_COMPILE_CFG, GLM53_MOE_NON_EP_COMPILE_CFG
-
-        for cfg in (GLM53_MOE_NON_EP_COMPILE_CFG, GLM53_MOE_EP_COMPILE_CFG):
-            for target in cfg:
-                assert pydoc.locate(target) is not None, target
+        m = object.__new__(Glm53TextMoE)
+        m.config = _tiny_cfg()
+        for target in m.default_compile_cfg:
+            assert pydoc.locate(target) is not None, target
 
 
 class TestGlm53TextMoEFp32Params:
@@ -213,23 +242,28 @@ class TestGlm53TextMoEFp32Params:
     `fully_shard(ignored_params=...)` -- see `PrecisionPolicy`."""
 
     def test_sensitive_parameters_are_pinned_to_fp32(self):
-        # Preserve sinkhorn, gate, and convolution precision through the HF key mapping.
-        # hc_pre already casts hc_*_fn to the activation dtype, so leave those matrices sharded.
+        # Preserve sinkhorn and gate scalar precision through the HF key mapping; conv1d weights stay native bf16.
         model = _tiny_cfg().build()
-        pattern = r"hc_(attn|ffn)_(base|scale)|A_log|dt_bias|[qkv]_conv1d\.(weight|bias)"
+        pattern = r"(attn_residual|ffn_residual)\.(base|scale)|A_log|dt_bias"
         pinned = {name for name, _ in model.named_parameters() if re.search(pattern, name)}
-        assert pinned, "tiny config should carry mHC and KDA parameters"
+        assert pinned, "tiny config should carry mHC and KDA gate scalars"
         assert pinned <= model.precision.param_names
-        assert "layers.0.hc_attn_fn" not in model.precision.param_names
+        assert "layers.0.attn_residual.fn" not in model.precision.param_names
         assert "layers.0.self_attn.q_proj.weight" not in model.precision.param_names
+        for projection in ("q", "k", "v"):
+            conv_name = f"layers.0.self_attn.{projection}_conv1d.weight"
+            assert conv_name not in model.precision.param_names
 
-    def test_convolution_export_preserves_fp32_masters(self):
+    def test_convolution_weights_export_in_bf16(self):
+        # F4.4 keeps conv1d weights in native BF16 on export (zero M1 exemptions), while A_log/dt_bias stay FP32.
         model = _tiny_cfg().build()
         for projection in ("q", "k", "v"):
             name = f"layers.0.self_attn.{projection}_conv1d.weight"
-            assert model.precision.save_dtype(name, torch.bfloat16, is_buffer=False) == torch.float32
+            assert model.precision.save_dtype(name, torch.bfloat16, is_buffer=False) == torch.bfloat16
         name = "layers.0.self_attn.q_proj.weight"
         assert model.precision.save_dtype(name, torch.bfloat16, is_buffer=False) == torch.bfloat16
+        for scalar_name in ("layers.0.self_attn.A_log", "layers.0.self_attn.dt_bias"):
+            assert model.precision.save_dtype(scalar_name, torch.float32, is_buffer=False) == torch.float32
 
 
 @pytest.mark.gpu
@@ -277,7 +311,9 @@ class TestGlm53TextMoEForwardBackward:
         assert model.mtp_block is not None
         assert len(model.mtp_block.layers) == 1
         mtp_decoder = model.mtp_block.layers[0].decoder_layer
-        assert mtp_decoder.use_mhc is False  # checkpoint layers.45 has no hc_* params
+        from xtuner.v1.module_core.decoder_layer.residual_connector import PlainResidual
+
+        assert isinstance(mtp_decoder.attn_residual, PlainResidual)  # checkpoint layers.45 has no hc_* params
 
         input_ids = torch.randint(2, 200, (1, 128), device="cuda")
         seq_ctx = SequenceContext.from_input_ids((input_ids,), device="cuda")
@@ -551,10 +587,10 @@ class TestGlm53TextMoEGradientParity(DistributedTestBase):
         xtuner_params = {
             "first_q_proj": first.self_attn.q_proj.weight,
             "first_A_log": first.self_attn.A_log,
-            "first_hc_attn_base": first.hc_attn_base,
+            "first_hc_attn_base": first.attn_residual.base,
             "last_q_proj": last.self_attn.q_proj.weight,
             "last_A_log": last.self_attn.A_log,
-            "last_hc_attn_base": last.hc_attn_base,
+            "last_hc_attn_base": last.attn_residual.base,
             "final_norm": model.norm.weight,
         }
         seq_ctx = SequenceContext.from_input_ids((tokens[:, :-1],), device=device)
@@ -598,3 +634,70 @@ class TestNoPEDSAMLAConfigValidatesAssignment:
             cfg.sparse_mla_backend = "tilelang"
         cfg.sparse_mla_backend = "torch"
         assert cfg.sparse_mla_backend == "torch"
+
+
+@pytest.mark.gpu
+class TestGlm53StandardLayerHFRoundTrip:
+    """StandardDecoderLayer + HyperConnection + Glm53StackHooks 的 HF 张量与 LoadSpec 往返公开行为。"""
+
+    def test_tiny_model_hf_tensors_loadspec_roundtrip(self, tmp_path):
+        # 全部参数/缓冲经 to_hf_key_list -> param_to_safetensor 写入真实 safetensors，再经 LoadSpec + hf_tensor_to_canonical 读回逐位一致
+        from itertools import chain
+
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+
+        from xtuner.v1.model_hf.checkpoint_io import CheckpointIO
+        from xtuner.v1.utils.load_spec import LoadSpec
+
+        torch.manual_seed(23)
+        cfg = _tiny_cfg(mtp_config=MTPConfig(num_layers=3, share_weights=True))
+        model = cfg.build().cuda().to(torch.bfloat16)
+        model.init_weights()
+        with torch.no_grad():
+            for p in model.mtp_block.parameters():
+                if p.is_floating_point():
+                    p.normal_(0, 0.05)
+            model.layers["0"].attn_residual.base.normal_(0, 0.05)
+            model.layers["0"].ffn_residual.scale.normal_(1, 0.05)
+
+        ckpt_io = CheckpointIO(model=model)
+        hf_tensors: dict[str, torch.Tensor] = {}
+        dst_map = {}
+        for name, param in chain(model.named_parameters(), model.named_buffers()):
+            if param.numel() == 0 or param.dtype == torch.int64:
+                continue
+            clean = model._clean_param_name(name)
+            hf_keys = model.to_hf_key_list(clean)
+            spec = LoadSpec.from_tensor(name=clean, hf_keys=hf_keys, tensor=param)
+            save_plan = spec.plan_hf_save()
+            names, tensors = ckpt_io._split_hf_tensors_for_save(param.detach(), save_plan)
+            save_dt = model.precision.save_dtype(clean, torch.bfloat16, is_buffer=False)
+            tensors = [t.to(dtype=save_dt) for t in tensors]
+            for hf_name, tensor in zip(names, tensors, strict=True):
+                if hf_name in hf_tensors:
+                    continue  # 共享参数去重
+                hf_tensors[hf_name] = tensor.contiguous().cpu()
+            dst_map[name] = (param, spec, hf_keys)
+
+        shard = tmp_path / "model.safetensors"
+        save_file(hf_tensors, str(shard))
+        with safe_open(str(shard), framework="pt") as f:
+            assert f.get_tensor("model.language_model.layers.0.hc_attn_base").dtype == torch.float32
+            assert "model.language_model.layers.5.shared_head.norm.weight" in f.keys()
+            assert "model.language_model.layers.5.eh_proj.weight" in f.keys()
+            assert not any("attn_residual" in k or "ffn_residual" in k for k in f.keys())
+            all_loaded = {k: f.get_tensor(k).cuda() for k in f.keys()}
+
+        for name, (param, spec, hf_keys) in dst_map.items():
+            load_plan = spec.plan_hf_load()
+            needed = [all_loaded[k] for k in load_plan.hf_keys]
+            ref = param.detach().clone()
+            param.data.zero_()
+            load_plan.load_into(needed, param, model.hf_tensor_to_canonical)
+            torch.testing.assert_close(param.detach(), ref, rtol=0, atol=0, msg=lambda m, n=name: f"{n}: {m}")
+
+        assert model.stack_hooks.hc_mult == cfg.mhc.hc_mult
+        from xtuner.v1.module_core.decoder_layer.residual_connector import PlainResidual
+
+        assert isinstance(model.mtp_block.layers[0].decoder_layer.attn_residual, PlainResidual)

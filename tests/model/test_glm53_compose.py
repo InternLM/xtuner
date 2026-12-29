@@ -10,11 +10,11 @@ from torch.testing._internal.common_distributed import DistributedTestBase
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.compose.glm53 import Glm53BaseConfig, Glm53ProjectorConfig, Glm53VisionConfig
-from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
-from xtuner.v1.model.moe.glm53.nope_dsa_mla import NoPEDSAMLAConfig
+from xtuner.v1.model.glm53 import Glm53BaseConfig, Glm53ProjectorConfig, Glm53VisionConfig
+from xtuner.v1.model.glm53.nope_dsa_mla import NoPEDSAMLAConfig
+from xtuner.v1.model.glm53.text import Glm53TextMoEConfig
 from xtuner.v1.module.attention.kda import KDAConfig
-from xtuner.v1.module.decoder_layer.mhc import MHCConfig
+from xtuner.v1.module.residual.mhc import MHCConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
 from xtuner.v1.utils.test_utils import init_data_mesh
 

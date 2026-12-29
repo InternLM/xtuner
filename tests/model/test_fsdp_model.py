@@ -12,7 +12,8 @@ from xtuner._testing.testcase import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model.base import BaseModel, HFSaveCfg, ModelOutputs, XTunerBaseModelConfig
+from xtuner.v1.model_core.base import BaseModel, HFSaveCfg, ModelOutputs, XTunerBaseModelConfig
+from xtuner.v1.model_hf import bind_hf_checkpoint_io
 from xtuner.v1.module import LMHead
 
 
@@ -30,6 +31,7 @@ class ToyModel(BaseModel):
 
     def __init__(self, config: ToyModelConfig):
         super().__init__(config)
+        bind_hf_checkpoint_io(self)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
         self.lm_head = LMHead(config.intermediate_size, config.vocab_size, bias=False)

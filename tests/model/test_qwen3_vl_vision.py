@@ -1,15 +1,19 @@
-"""Qwen3-VL / Qwen3.5 视觉塔 PatchEmbed 单元测试。
+"""Qwen3-VL / Qwen3.5 视觉塔位置嵌入与 PatchEmbed 单元测试。
 
 TestQwen3VLVisionPatchEmbed
     test_cpu_patch_embed_preserves_conv3d_contract  CPU 上保持原 Conv3d 路径与权重形状
     test_cuda_patch_embed_matches_conv3d            CUDA 上 F.linear 路径与 Conv3d 数值一致且梯度正常
+TestQwen3VLVisionPosEmbed
+    test_fast_pos_embed_interpolate_matches_bilinear  CPU 上 fast_pos_embed_interpolate 与显式四角双线性插值一致
 """
+
+from unittest.mock import patch
 
 import pytest
 import torch
 
-from xtuner.v1.model.compose.qwen3_vl.modeling_vision import Qwen3VLVisionPatchEmbed
-from xtuner.v1.model.compose.qwen3_vl.qwen3_vl_config import Qwen3VLVisionConfig
+from xtuner.v1.model.qwen3_vl.config import Qwen3VLVisionConfig
+from xtuner.v1.model.qwen3_vl.vision import Qwen3VLVisionPatchEmbed
 
 
 IN_CHANNELS = 3
@@ -47,9 +51,9 @@ class TestQwen3VLVisionPatchEmbed:
 
         out = patch_embed(x)
         with torch.no_grad():
-            ref = patch_embed.proj(
-                x.detach().view(-1, IN_CHANNELS, TEMPORAL_PATCH_SIZE, PATCH_SIZE, PATCH_SIZE)
-            ).view(-1, HIDDEN)
+            ref = patch_embed.proj(x.detach().view(-1, IN_CHANNELS, TEMPORAL_PATCH_SIZE, PATCH_SIZE, PATCH_SIZE)).view(
+                -1, HIDDEN
+            )
         assert patch_embed.proj.weight.shape == (HIDDEN, IN_CHANNELS, TEMPORAL_PATCH_SIZE, PATCH_SIZE, PATCH_SIZE)
         assert torch.equal(out, ref)
 
@@ -69,14 +73,67 @@ class TestQwen3VLVisionPatchEmbed:
         patch_dim = IN_CHANNELS * TEMPORAL_PATCH_SIZE * PATCH_SIZE * PATCH_SIZE
         x = torch.randn(32, patch_dim, device="cuda", dtype=dtype, requires_grad=True)
 
-        out = patch_embed(x)
-        with torch.no_grad():
-            ref = patch_embed.proj(
-                x.detach().view(-1, IN_CHANNELS, TEMPORAL_PATCH_SIZE, PATCH_SIZE, PATCH_SIZE)
-            ).view(-1, HIDDEN)
-        tol = 1e-2 if dtype is torch.bfloat16 else 1e-5
-        torch.testing.assert_close(out, ref, rtol=tol, atol=tol)
+        # Conv3d 默认 cuDNN TF32（~7e-4 误差）而 F.linear 默认纯 FP32；flags 上下文关闭 TF32 以纯 FP32 严格比对。
+        with torch.backends.cudnn.flags(allow_tf32=False):
+            out = patch_embed(x)
+            with torch.no_grad():
+                ref = patch_embed.proj(
+                    x.detach().view(-1, IN_CHANNELS, TEMPORAL_PATCH_SIZE, PATCH_SIZE, PATCH_SIZE)
+                ).view(-1, HIDDEN)
+            tol = 1e-2 if dtype is torch.bfloat16 else 1e-5
+            torch.testing.assert_close(out, ref, rtol=tol, atol=tol)
 
-        out.sum().backward()
+            out.sum().backward()
         assert x.grad is not None and x.grad.abs().sum() > 0
         assert patch_embed.proj.weight.grad is not None and patch_embed.proj.weight.grad.abs().sum() > 0
+
+
+def _four_corner_bilinear_ref(
+    pos_weight: torch.Tensor, grid_thw: torch.Tensor, n_side: int, m_size: int
+) -> torch.Tensor:
+    table = pos_weight.detach().float().view(n_side, n_side, -1)
+    outputs = []
+    for t, h, w in grid_thw.tolist():
+        ys = torch.linspace(0, n_side - 1, h, dtype=torch.float32)
+        xs = torch.linspace(0, n_side - 1, w, dtype=torch.float32)
+        y0, x0 = ys.floor().long(), xs.floor().long()
+        y1, x1 = (y0 + 1).clamp(max=n_side - 1), (x0 + 1).clamp(max=n_side - 1)
+        dy, dx = (ys - y0.float())[:, None], (xs - x0.float())[None, :]
+        c00 = table[y0[:, None], x0[None, :]]
+        c01 = table[y0[:, None], x1[None, :]]
+        c10 = table[y1[:, None], x0[None, :]]
+        c11 = table[y1[:, None], x1[None, :]]
+        out = (
+            c00 * ((1 - dy) * (1 - dx))[..., None]
+            + c01 * ((1 - dy) * dx)[..., None]
+            + c10 * (dy * (1 - dx))[..., None]
+            + c11 * (dy * dx)[..., None]
+        )
+        merged = out.reshape(h // m_size, m_size, w // m_size, m_size, -1).permute(0, 2, 1, 3, 4)
+        merged = merged.reshape(1, -1, table.size(-1))
+        outputs.append(merged.expand(t, -1, -1).reshape(-1, table.size(-1)))
+    return torch.cat(outputs, dim=0)
+
+
+class TestQwen3VLVisionPosEmbed:
+    """Qwen3-VL / Qwen3.5 视觉位置嵌入双线性插值的行为契约。"""
+
+    def test_fast_pos_embed_interpolate_matches_bilinear(self):
+        # 验证 fast_pos_embed_interpolate 的非整数网格四角权重配对与显式双线性插值逐元素一致（不错配对角）。
+        torch.manual_seed(0)
+        with patch("torch.cuda.Stream", return_value=None):
+            vision = _tiny_vision_cfg().build()
+        with torch.no_grad():
+            vision.pos_embed.weight.normal_()
+
+        grid_thw = torch.tensor([[1, 6, 6], [2, 4, 8], [1, 10, 4]], dtype=torch.long)
+        out = vision.fast_pos_embed_interpolate(grid_thw)
+        ref = _four_corner_bilinear_ref(
+            vision.pos_embed.weight,
+            grid_thw,
+            vision.num_grid_per_side,
+            vision.spatial_merge_size,
+        )
+
+        assert out.shape == ref.shape
+        torch.testing.assert_close(out, ref, rtol=0, atol=1e-6)

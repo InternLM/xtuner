@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
+from xtuner.v1.model.glm53.text import Glm53TextMoEConfig
 from xtuner.v1.module.mtp import MTPBlock, MTPConfig
 
 
@@ -49,7 +49,10 @@ class TestFrozenMTP:
             assert any(parameter.requires_grad for parameter in mtp_parameters.values())
         assert model._mtp_training_enabled is not frozen
         assert any(name.startswith("mtp_block.") for name, _ in model.trainable_parameters()) is not frozen
-        assert any(spec.name.startswith("mtp_block.") for _, spec in model._load_spec_params())
+        assert any(
+            spec.name.startswith("mtp_block.")
+            for _, spec in getattr(model._require_checkpoint_io(), "_load_spec_params")()
+        )
 
     def test_micro_batch_forward_skips_frozen_mtp(self):
         class LossContext:
@@ -76,13 +79,15 @@ class TestFrozenMTP:
 
         with (
             patch.object(model.embed_tokens, "forward", lambda ids: ids.float().unsqueeze(-1)),
+            patch.object(model, "rotary_emb", None),
             patch.object(
-                model.rotary_emb,
-                "forward",
-                lambda hidden, positions: (torch.zeros_like(hidden), torch.zeros_like(hidden)),
-            ),
-            patch.object(
-                model, "_micro_batch_decoder_stack", side_effect=lambda **kwargs: kwargs["hidden_states_list"]
+                model,
+                "_micro_batch_decoder_stack",
+                side_effect=lambda **kwargs: (
+                    kwargs["hidden_states_list"],
+                    [None] * len(kwargs["hidden_states_list"]),
+                    [None] * len(kwargs["hidden_states_list"]),
+                ),
             ),
             patch.object(model, "norm", nn.Identity()),
             patch.object(model.lm_head, "forward", return_value=(torch.tensor(1.0), (None, None))),

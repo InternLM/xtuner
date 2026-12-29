@@ -28,7 +28,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT, V41ImageMarker
 from xtuner.v1.datasets import DeepseekV41VLTokenizeFnConfig
 from xtuner.v1.datasets.collator import deepseek_v41_vl_sft_collator
 from xtuner.v1.datasets.config import DataloaderConfig
-from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41BaseConfig
+from xtuner.v1.model.deepseek_v41 import DeepseekV41BaseConfig
 from xtuner.v1.utils import IGNORE_INDEX, Config
 
 from .test_deepseek_v41_mtp import cpu_runtime_devices, tiny_mtp_config
@@ -277,7 +277,7 @@ class TestDSparkVisionLanguage:
             "SPARSE_ATTN_BACKEND": "torch",
         }
         if node_rank:
-            env.update(NNODES="2", MASTER_ADDR="node0", NODE_RANK="1", REFERENCE_NUMERICS="1", MTP_ANCHOR_SEED="9")
+            env.update(NNODES="2", MASTER_ADDR="node0", NODE_RANK="1", MTP_ANCHOR_MODE="fixed", MTP_ANCHOR_SEED="9")
             if "pack_length_buckets" in DataloaderConfig.model_fields:
                 env["PACK_LENGTH_BUCKETS"] = "16384,32768"
             env.update(MTP_TOKENS_PER_ANCHOR="1024", MTP_PRIORITIZE_SPANS="1")
@@ -305,7 +305,8 @@ class TestDSparkVisionLanguage:
         with patch.dict(os.environ, settings, clear=True):
             trainer = Config.fromfile(checkout / args[-1])["trainer"]
         text = trainer.model_cfg.text_config if vl else trainer.model_cfg
-        assert text.freeze_backbone and text.dspark.num_anchors == 16 and text.reference_numerics == bool(node_rank)
+        assert text.freeze_backbone and text.dspark.num_anchors == 16
+        assert not hasattr(text, "reference" + "_numerics")
         assert text.dspark.anchor_seed == (9 if node_rank else 101)
         assert text.dspark.anchor_mode == ("fixed" if node_rank else "dynamic")
         assert text.dspark.tokens_per_anchor == (1024 if node_rank else None)
@@ -339,4 +340,4 @@ class TestDSparkVisionLanguage:
                     with pytest.raises(ValueError, match="VL_MAX_PIXELS"):
                         Config.fromfile(checkout / args[-1])
             assert trainer.model_cfg.freeze_vision and trainer.model_cfg.freeze_projector
-            assert trainer.model_cfg.vision_config.attn_impl == ("sdpa" if node_rank else "flash_attention")
+            assert trainer.model_cfg.vision_config.attn_impl == "flash_attention"

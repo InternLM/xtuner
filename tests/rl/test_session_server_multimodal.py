@@ -93,7 +93,7 @@ from transformers import PreTrainedTokenizerFast, Qwen2VLImageProcessor, Qwen3VL
 from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
 from xtuner.v1.data_proto.messages.glm53_chat import sort_tool_messages
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
-from xtuner.v1.model.compose.qwen3_vl import Qwen3VLDense4BConfig
+from xtuner.v1.model.qwen3_vl import Qwen3VLDense4BConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.multimodal import image_training_info
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput, Trial, TrialConfig, TrialResult
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import (

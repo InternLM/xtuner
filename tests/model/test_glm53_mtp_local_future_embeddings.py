@@ -5,10 +5,10 @@ import torch
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
-from xtuner.v1.model.moe.glm53.nope_dsa_mla import NoPEDSAMLAConfig
-from xtuner.v1.module.decoder_layer.mhc import MHCConfig
+from xtuner.v1.model.glm53.nope_dsa_mla import NoPEDSAMLAConfig
+from xtuner.v1.model.glm53.text import Glm53TextMoEConfig
 from xtuner.v1.module.mtp import MTPConfig
+from xtuner.v1.module.residual.mhc import MHCConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
 
 
@@ -60,7 +60,9 @@ def run_model(depth, objective, legacy):
     model = cfg.build().cuda().to(torch.bfloat16)
     model.init_weights()
     assert len(model.mtp_block.layers) == 1
-    assert model.mtp_block.layers[0].decoder_layer.use_mhc is False
+    from xtuner.v1.module_core.decoder_layer.residual_connector import PlainResidual
+
+    assert isinstance(model.mtp_block.layers[0].decoder_layer.attn_residual, PlainResidual)
     ids = torch.randint(2, 200, (1, 64), device="cuda")
     source = torch.randn(1, 64, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     ctx = SequenceContext.from_input_ids((ids[:, :5], ids[:, 5:]), device="cuda")

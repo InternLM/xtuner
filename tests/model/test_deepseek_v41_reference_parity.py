@@ -33,21 +33,21 @@ from xtuner._testing.deepseek_v41_checkpoint import (
 from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
-from xtuner.v1.module.attention.csa2.compressor import CSA2Compressor
-from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.module.attention.csa2.rope import apply_tail_rope, rope_angles
-from xtuner.v1.module.decoder_layer.deepseek_v41 import dequantize_released_weight
-from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
+from xtuner.v1.model.deepseek_v41.csa2.compressor import CSA2Compressor
+from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.model.deepseek_v41.csa2.rope import apply_tail_rope, rope_angles
+from xtuner.v1.model.deepseek_v41.engram import (
     DeepseekV41Engram,
     EngramConfig,
     EngramNgramHash,
     compressed_token_map,
     load_token_map,
 )
-from xtuner.v1.module.decoder_layer.mhc import hc_post
-from xtuner.v1.module.decoder_layer.residual_connector import hc_coefficients, hc_collapse
+from xtuner.v1.model.deepseek_v41.ops import quantize_cache
+from xtuner.v1.model.deepseek_v41.weight_dequant import dequantize_released_weight
+from xtuner.v1.module.residual.hyper_connection import hc_coefficients, hc_collapse
+from xtuner.v1.module.residual.mhc import hc_post
 from xtuner.v1.module.rope import RopeParametersConfig
-from xtuner.v1.ops.kv_cache_quant import quantize_cache
 from xtuner.v1.utils.loader import HFCheckpointLoader
 
 
@@ -377,7 +377,7 @@ def test_attention_stack_matches_reference(reference, backend, layout):
         packed_seq_ids = (torch.searchsorted(boundaries, positions, right=True) + 1).unsqueeze(0)
         packed_seq_ids = torch.where(ctx.mask, packed_seq_ids, torch.zeros_like(packed_seq_ids))
     theirs_state = reference.attention.DeepseekV41AttentionState()
-    mine_state = None
+    mine_carry = None
     for layer_idx in range(6):
         theirs = reference.attention.DeepseekV41Attention(config, layer_idx, backend)
         mine = xtuner_config.build(hidden_size=config.hidden_size, layer_idx=layer_idx)
@@ -390,16 +390,16 @@ def test_attention_stack_matches_reference(reference, backend, layout):
             packed_seq_ids=packed_seq_ids,
         )
         theirs_state = out.state
-        mine_out = mine(x, None, ctx, csa2_state=mine_state)
-        mine_state = mine_out["csa2_state"]
+        mine_out = mine(x, None, ctx, carry=mine_carry)
+        mine_carry = mine_out["csa2_carry"]
         torch.testing.assert_close(mine_out["projected_output"], out.hidden_states, rtol=1e-5, atol=2e-6)
         if theirs_state.compressed_kv is not None:
-            assert torch.equal(mine_state.compressed_kv, theirs_state.compressed_kv)
-            assert torch.equal(mine_state.index_keys, theirs_state.index_keys)
-            assert torch.equal(mine_state.topk_indices, theirs_state.topk_indices), (
+            assert torch.equal(mine_carry.compressed_kv, theirs_state.compressed_kv)
+            assert torch.equal(mine_carry.index_keys, theirs_state.index_keys)
+            assert torch.equal(mine_carry.topk_indices, theirs_state.topk_indices), (
                 f"layer {layer_idx} selection differs"
             )
-            assert torch.equal(mine_state.compressed_valid, theirs_state.compressed_valid)
+            assert torch.equal(mine_carry.compressed_valid, theirs_state.compressed_valid)
 
 
 # --------------------------------------------------------------------------- whole model

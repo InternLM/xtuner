@@ -100,7 +100,7 @@ def _check_norms(device_type: str, ep_size: int) -> None:
     # unsupported uneven strided layouts. All ranks still join the reduction.
     flat_mesh = init_device_mesh(device_type, (2 * ep_size,))
     rank = dist.get_rank()
-    from xtuner.v1.model.base import reduce_replicated_grads
+    from xtuner.v1.model_core.base import reduce_replicated_grads
 
     # 正负大数互相抵消，验证以 FP64 聚合后仍将结果写回原 FP32 梯度。
     replicas = full.new_ones((flat_mesh.size(), 2))

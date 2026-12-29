@@ -1,15 +1,16 @@
-import torch
-from xtuner.v1.model.moe.moe import MoEConfig, MoE, SequenceContext
-from xtuner.v1.module.router import NoAuxRouterConfig
-from xtuner.v1.module.attention import MHAConfig
-from torch.distributed.device_mesh import init_device_mesh
 import os
 from copy import deepcopy
-from xtuner.v1.loss.ce_loss import CELossContext, CELossConfig
+
+import parametrize
+import torch
+from torch.distributed.device_mesh import init_device_mesh
 
 from xtuner._testing import DeterministicDDPTestCase
+from xtuner.v1.loss.ce_loss import CELossConfig, CELossContext
+from xtuner.v1.model_core.moe import MoE, MoEConfig, SequenceContext
+from xtuner.v1.module.attention import MHAConfig
+from xtuner.v1.module.router import NoAuxRouterConfig
 from xtuner.v1.utils.compile import maybe_compile
-import parametrize
 
 
 class TestMoE:

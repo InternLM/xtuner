@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from xtuner.v1.model.compose.glm53.modeling_glm53 import Glm53ForConditionalGeneration
+from xtuner.v1.model.glm53.modeling import Glm53ForConditionalGeneration
 
 
 class TestGlm53SpliceValidation:
@@ -15,14 +15,19 @@ class TestGlm53SpliceValidation:
         self, shape: tuple[int, int], use_sp: bool, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         gather = Mock(side_effect=AssertionError("Shape validation must precede SP collectives"))
-        monkeypatch.setattr("xtuner.v1.model.compose.glm53.modeling_glm53.dist.all_gather", gather)
+        monkeypatch.setattr("xtuner.v1.model.glm53.modeling.dist.all_gather", gather)
         mesh = Mock() if use_sp else None
         if mesh is not None:
             mesh.size.return_value = 2
 
         with pytest.raises(ValueError, match="pack lost modality alignment"):
             Glm53ForConditionalGeneration._splice(
-                None, torch.zeros(1, 4, 2), torch.zeros(shape, dtype=torch.long), torch.zeros(1, 2), {1: 1}, mesh
+                None,  # type: ignore[arg-type]
+                torch.zeros(1, 4, 2),
+                torch.zeros(shape, dtype=torch.long),
+                torch.zeros(1, 2),
+                {1: 1},
+                mesh,  # type: ignore[arg-type]
             )
         gather.assert_not_called()
 
@@ -32,7 +37,7 @@ class TestGlm53SpliceValidation:
         features = torch.tensor([[10.0, 11.0], [20.0, 21.0]], requires_grad=True)
         ids = torch.tensor([[0, 1, 0, 2]])
 
-        result = Glm53ForConditionalGeneration._splice(None, embeds, ids, features, {1: 1, 2: 1})
+        result = Glm53ForConditionalGeneration._splice(None, embeds, ids, features, {1: 1, 2: 1})  # type: ignore[arg-type]
 
         torch.testing.assert_close(result[ids == 0], original[ids == 0])
         torch.testing.assert_close(result[ids == 1], features[:1])

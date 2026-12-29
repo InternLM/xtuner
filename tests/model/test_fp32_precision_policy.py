@@ -15,9 +15,10 @@ from torch.distributed.tensor import DTensor, Replicate
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model.compose.base import BaseComposeModel
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense, Qwen3DenseConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense, Qwen3DenseConfig
+from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model_core.compose import BaseComposeModel
+from xtuner.v1.model_hf import bind_hf_checkpoint_io
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig
 
 
@@ -45,6 +46,7 @@ class _WeightOnlyModel(BaseModel):
 
     def __init__(self) -> None:
         super().__init__(XTunerBaseModelConfig())
+        bind_hf_checkpoint_io(self)
         self.weight = nn.Parameter(torch.ones(4, dtype=torch.float32))
         self.bias = nn.Parameter(torch.ones(4, dtype=torch.float32))
         self.register_buffer("running_stat", torch.ones(4, dtype=torch.float32))
@@ -59,6 +61,7 @@ class _WeightOnlyModel(BaseModel):
 class _GatedDeltaNetHolder(BaseModel):
     def __init__(self) -> None:
         super().__init__(XTunerBaseModelConfig())
+        bind_hf_checkpoint_io(self)
         self.self_attn = GatedDeltaNetConfig(
             num_value_heads=2,
             num_key_heads=1,

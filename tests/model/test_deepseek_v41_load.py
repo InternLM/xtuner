@@ -5,7 +5,7 @@ the reference or the released weights.
 A tiny XTuner model with random weights is stored the way the release stores it, under the released
 names, next to tensors of the parts XTuner does not build. The model must then load it strictly and hold
 exactly what an independent decoding of the stored tensors says: the decoding here walks one element at a
-time and shares no code with ``xtuner.v1.module.decoder_layer.deepseek_v41``. The same checks against the reference
+time and shares no code with ``xtuner.v1.model.deepseek_v41``. The same checks against the reference
 decoding live in ``test_deepseek_v41_reference_parity.py``; that file is skipped wherever the
 reference is not installed, this one is not.
 """
@@ -20,6 +20,7 @@ from safetensors.torch import save_file
 
 from xtuner._testing.deepseek_v41_checkpoint import released_directory, released_from_xtuner
 from xtuner._testing.deepseek_v41_vision_checkpoint import released_vision_raw
+from xtuner.v1.config import FSDPConfig
 from xtuner.v1.model import DeepseekV41Config
 from xtuner.v1.utils import Config
 
@@ -192,11 +193,9 @@ def test_a_load_rebuilds_the_hash_buffers_left_as_uninitialized_memory(tmp_path)
 def test_cpu_offload_is_refused_for_the_split_engram_tables(tmp_path):
     """The Engram tables are split outside FSDP and stay on the device, which CPU offload cannot
     move: refused before anything is sharded."""
-    from torch.distributed.fsdp import CPUOffloadPolicy
-
     model = build(DeepseekV41Config.from_hf(checkpoint_of(tmp_path)[0]))
     with pytest.raises(NotImplementedError, match="CPU offload"):
-        model._fully_shard(None, True, CPUOffloadPolicy())
+        model.fully_shard(FSDPConfig(cpu_offload=True, torch_compile=False))
 
 
 class TestSFTResume:

@@ -1,28 +1,26 @@
+import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import parametrize
 import torch
+import torch.distributed as dist
 from packaging.version import Version
+from safetensors import safe_open
+
+from transformers import AutoTokenizer
 from transformers import __version__ as transformers_version
 from xtuner._testing import DeterministicDDPTestCase
-from transformers import AutoTokenizer
-import torch.distributed as dist
-from xtuner.v1.model import Qwen3_5_VLMoE35BA3Config
-from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model.moe.moe import SequenceContext, MTPConfig
-from xtuner.v1.utils.test_utils import init_data_mesh
-from xtuner.v1.datasets import Qwen3VLTokenizeFnConfig
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model.compose.qwen3_vl.modeling_vision import init_world_mesh
 from xtuner.v1.data_proto.utils import pad_to_multiple_of
-
-
-import tempfile
-from pathlib import Path
-import json
-from safetensors import safe_open
+from xtuner.v1.datasets import Qwen3VLTokenizeFnConfig
+from xtuner.v1.model import Qwen3_5_VLMoE35BA3Config
+from xtuner.v1.model.qwen3_vl.vision import init_world_mesh
+from xtuner.v1.model_core.moe import MTPConfig, SequenceContext
+from xtuner.v1.utils.test_utils import init_data_mesh
 
 
 VIDEO_ROOT = os.environ["VIDEO_ROOT"]
@@ -32,12 +30,12 @@ def clear_fp32_declarations(model: torch.nn.Module) -> None:
     """Drop every `fp32_param_names` declaration so the model computes all weights in its runtime dtype."""
     for module in model.modules():
         if getattr(module, "fp32_param_names", ()):
-            module.fp32_param_names = ()
+            module.fp32_param_names = ()  # type: ignore[assignment]
 
 
 @unittest.skipIf(
     Version(transformers_version) < Version("5.2.0"),
-    f"transformers >= 5.2.0 is required, but got {transformers_version}"
+    f"transformers >= 5.2.0 is required, but got {transformers_version}",
 )
 class TestQwen3_5_VL(DeterministicDDPTestCase):
     @staticmethod
@@ -61,8 +59,7 @@ class TestQwen3_5_VL(DeterministicDDPTestCase):
 
     def _patch_xtuner_fast_pos_embed_interpolate(self) -> None:
         from transformers.vision_utils import get_vision_bilinear_indices_and_weights
-
-        from xtuner.v1.model.compose.qwen3_vl.modeling_vision import Qwen3VLVisionModel
+        from xtuner.v1.model.qwen3_vl.vision import Qwen3VLVisionModel
 
         def _fast_pos_embed_interpolate(self, grid_thw):
             # Transformers 5.14 accumulates interpolation in fp32 and casts in its
@@ -74,96 +71,139 @@ class TestQwen3_5_VL(DeterministicDDPTestCase):
             )
             return (self.pos_embed(indices) * weights[:, :, None]).sum(0).to(self.pos_embed.weight.dtype)
 
-        Qwen3VLVisionModel.fast_pos_embed_interpolate = _fast_pos_embed_interpolate
+        Qwen3VLVisionModel.fast_pos_embed_interpolate = _fast_pos_embed_interpolate  # type: ignore[method-assign]
 
     def _forward(self, model, type, device, sp_size):
         QWEN3_VL_MOE_PATH = os.environ["QWEN3_5_MOE_PATH"]
-        if type == 'image':
+        if type == "image":
             tokenizer = AutoTokenizer.from_pretrained(QWEN3_VL_MOE_PATH)
             tokenize_fn = Qwen3VLTokenizeFnConfig(processor_path=QWEN3_VL_MOE_PATH, add_vision_id=True).build(
-                tokenizer)
+                tokenizer
+            )
 
-            raw_data = {"id": 3, "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {
-                "url": "tests/resource/mscoco_twocat_000000039769.jpg", "image_wh": [640, 480]}}, {"type": "image_url",
-                                                                                                   "image_url": {
-                                                                                                       "url": "tests/resource/mscoco_dog_000000319154.jpg",
-                                                                                                       "image_wh": [375,
-                                                                                                                    500]}},
-                                                                           {"type": "text",
-                                                                            "text": "<IMG_CONTEXT>\n<IMG_CONTEXT>\n请描述下第二幅图片中的狗是什么颜色？"}]},
-                                              {"role": "assistant", "content": "图片中的狗是棕色的。"}]}
-            tokenized_data = tokenize_fn(raw_data)
-            input_ids = torch.tensor(tokenized_data['input_ids'])[None].cuda()
-            labels = torch.tensor(tokenized_data['labels'])[None].cuda()
-            pixel_values = tokenized_data['pixel_values'].cuda()
-            image_grid_thw = tokenized_data['image_grid_thw'].cuda()
-            position_ids = tokenized_data['position_ids'].cuda()
-        elif type == 'video':
-            tokenizer = AutoTokenizer.from_pretrained(QWEN3_VL_MOE_PATH)
-            tokenize_fn = Qwen3VLTokenizeFnConfig(processor_path=QWEN3_VL_MOE_PATH, rand_video_max_frames=14,
-                                                  add_vision_id=True).build(tokenizer)
-
-            raw_data = {"id": 9, "messages": [{"role": "user", "content": [{"type": "video_url",
-                                                                            "video_url": {"url": "tennis_frames_4fps/",
-                                                                                          "image_wh": [1280, 720],
-                                                                                          "origin_video_length": 182,
-                                                                                          "origin_fps": 30.0,
-                                                                                          "processed_video_length": 23,
-                                                                                          "processed_fps": 4}},
-                                                                           {"type": "video_url",
-                                                                            "video_url": {"url": "tennis_frames_2fps/",
-                                                                                          "image_wh": [1280, 720],
-                                                                                          "origin_video_length": 182,
-                                                                                          "origin_fps": 30.0,
-                                                                                          "processed_video_length": 13,
-                                                                                          "processed_fps": 2}},
-                                                                           {"type": "text",
-                                                                            "text": "<VIDEO_CONTEXT><VIDEO_CONTEXT>两个视频中都在做什么？"}]},
-                                              {"role": "assistant", "content": "打网球"}]}
-
-            tokenized_data = tokenize_fn(raw_data, media_root=VIDEO_ROOT)
-            input_ids = torch.tensor(tokenized_data['input_ids'])[None].cuda()
-            labels = torch.tensor(tokenized_data['labels'])[None].cuda()
-            pixel_values = tokenized_data['pixel_values'].cuda()
-            image_grid_thw = tokenized_data['image_grid_thw'].cuda()
-            position_ids = tokenized_data['position_ids'].cuda()
-        else:
-            tokenizer = AutoTokenizer.from_pretrained(QWEN3_VL_MOE_PATH)
-            tokenize_fn = Qwen3VLTokenizeFnConfig(processor_path=QWEN3_VL_MOE_PATH, rand_video_max_frames=14,
-                                                  add_vision_id=True).build(tokenizer)
             raw_data = {
-                "id": 3, "messages": [
+                "id": 3,
+                "messages": [
                     {
-                        "role": "user", "content": [
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "tests/resource/mscoco_twocat_000000039769.jpg",
+                                    "image_wh": [640, 480],
+                                },
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "tests/resource/mscoco_dog_000000319154.jpg",
+                                    "image_wh": [375, 500],
+                                },
+                            },
                             {
                                 "type": "text",
-                                "text": "Translate this into chinese: Where my eyes gaze, only memories remain; where my heart strays, only yesterday's pain; where my sight stays, only regret's refrain."
-                            }
-                        ]
+                                "text": "<IMG_CONTEXT>\n<IMG_CONTEXT>\n请描述下第二幅图片中的狗是什么颜色？",
+                            },
+                        ],
                     },
-                    {"role": "assistant", "content": "目之所及，唯余旧忆；心之所向，唯余昨痛；眸之所留，唯余悔声。"}
-                ]
+                    {"role": "assistant", "content": "图片中的狗是棕色的。"},
+                ],
             }
             tokenized_data = tokenize_fn(raw_data)
-            input_ids = torch.tensor(tokenized_data['input_ids'])[None].cuda()
-            labels = torch.tensor(tokenized_data['labels'])[None].cuda()
+            input_ids = torch.tensor(tokenized_data["input_ids"])[None].cuda()
+            labels = torch.tensor(tokenized_data["labels"])[None].cuda()
+            pixel_values = tokenized_data["pixel_values"].cuda()
+            image_grid_thw = tokenized_data["image_grid_thw"].cuda()
+            position_ids = tokenized_data["position_ids"].cuda()
+        elif type == "video":
+            tokenizer = AutoTokenizer.from_pretrained(QWEN3_VL_MOE_PATH)
+            tokenize_fn = Qwen3VLTokenizeFnConfig(
+                processor_path=QWEN3_VL_MOE_PATH, rand_video_max_frames=14, add_vision_id=True
+            ).build(tokenizer)
+
+            raw_data = {
+                "id": 9,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "video_url",
+                                "video_url": {
+                                    "url": "tennis_frames_4fps/",
+                                    "image_wh": [1280, 720],
+                                    "origin_video_length": 182,
+                                    "origin_fps": 30.0,
+                                    "processed_video_length": 23,
+                                    "processed_fps": 4,
+                                },
+                            },
+                            {
+                                "type": "video_url",
+                                "video_url": {
+                                    "url": "tennis_frames_2fps/",
+                                    "image_wh": [1280, 720],
+                                    "origin_video_length": 182,
+                                    "origin_fps": 30.0,
+                                    "processed_video_length": 13,
+                                    "processed_fps": 2,
+                                },
+                            },
+                            {"type": "text", "text": "<VIDEO_CONTEXT><VIDEO_CONTEXT>两个视频中都在做什么？"},
+                        ],
+                    },
+                    {"role": "assistant", "content": "打网球"},
+                ],
+            }
+
+            tokenized_data = tokenize_fn(raw_data, media_root=VIDEO_ROOT)
+            input_ids = torch.tensor(tokenized_data["input_ids"])[None].cuda()
+            labels = torch.tensor(tokenized_data["labels"])[None].cuda()
+            pixel_values = tokenized_data["pixel_values"].cuda()
+            image_grid_thw = tokenized_data["image_grid_thw"].cuda()
+            position_ids = tokenized_data["position_ids"].cuda()
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(QWEN3_VL_MOE_PATH)
+            tokenize_fn = Qwen3VLTokenizeFnConfig(
+                processor_path=QWEN3_VL_MOE_PATH, rand_video_max_frames=14, add_vision_id=True
+            ).build(tokenizer)
+            raw_data = {
+                "id": 3,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Translate this into chinese: Where my eyes gaze, only memories remain; where my heart strays, only yesterday's pain; where my sight stays, only regret's refrain.",
+                            }
+                        ],
+                    },
+                    {"role": "assistant", "content": "目之所及，唯余旧忆；心之所向，唯余昨痛；眸之所留，唯余悔声。"},
+                ],
+            }
+            tokenized_data = tokenize_fn(raw_data)
+            input_ids = torch.tensor(tokenized_data["input_ids"])[None].cuda()
+            labels = torch.tensor(tokenized_data["labels"])[None].cuda()
             pixel_values = None
             image_grid_thw = None
             position_ids = None
 
         from transformers import Qwen3_5MoeForConditionalGeneration
+
         is_hf_model = isinstance(model, Qwen3_5MoeForConditionalGeneration)
 
         if is_hf_model:
             with torch.no_grad():
-                if type == 'video':
+                if type == "video":
                     output = model(
                         input_ids=input_ids,
                         labels=labels,
                         pixel_values_videos=pixel_values,
                         video_grid_thw=image_grid_thw,
                         position_ids=position_ids,
-                        use_cache = False
+                        use_cache=False,
                     )
                 else:
                     output = model(
@@ -172,7 +212,7 @@ class TestQwen3_5_VL(DeterministicDDPTestCase):
                         pixel_values=pixel_values,
                         image_grid_thw=image_grid_thw,
                         position_ids=position_ids,
-                        use_cache = False
+                        use_cache=False,
                     )
             dist.all_reduce(output.loss.div_(dist.get_world_size()), op=dist.ReduceOp.SUM)
             return output.loss
@@ -219,28 +259,29 @@ class TestQwen3_5_VL(DeterministicDDPTestCase):
     def test_qwen3_5_vl_run(self, device, sp_size, tol):
         self.create_pg(device)
         self._patch_xtuner_fast_pos_embed_interpolate()
-        
+
         from transformers import Qwen3_5MoeForConditionalGeneration
+
         QWEN3_VL_MOE_PATH = os.environ["QWEN3_5_MOE_PATH"]
 
         with self._patch_hf_router_keep_fp32_topk_weights():
             hf_model = Qwen3_5MoeForConditionalGeneration.from_pretrained(
-                        QWEN3_VL_MOE_PATH,
-                        dtype=torch.bfloat16,
-                        attn_implementation="flash_attention_2",
-                        device_map="cuda",
-                        trust_remote_code=True
-                    ).eval()
+                QWEN3_VL_MOE_PATH,
+                dtype=torch.bfloat16,
+                attn_implementation="flash_attention_2",
+                device_map="cuda",
+                trust_remote_code=True,
+            ).eval()
             # Cannot understand, but must accept. Once there is no this code, it will appear cuda access illegal memory error in multi-GPU
             torch.distributed.barrier()
 
-            loss_hf_text = self._forward(hf_model, type='text', device=device, sp_size=sp_size)
-            loss_hf_image = self._forward(hf_model, type='image', device=device, sp_size=sp_size)
+            loss_hf_text = self._forward(hf_model, type="text", device=device, sp_size=sp_size)
+            loss_hf_image = self._forward(hf_model, type="image", device=device, sp_size=sp_size)
             # loss_hf_video = self._forward(hf_model, type='video', device=device, sp_size=sp_size)
 
         del hf_model
         torch.cuda.empty_cache()
- 
+
         with torch.device("meta"):
             model_cfg = Qwen3_5_VLMoE35BA3Config(compile_cfg=False)
             model_cfg.text_config.router_compute_dtype = "native"
@@ -254,10 +295,10 @@ class TestQwen3_5_VL(DeterministicDDPTestCase):
         qwen3vl_model.from_hf(QWEN3_VL_MOE_PATH)
         qwen3vl_model.eval()
 
-        loss_xtuner_text = self._forward(qwen3vl_model, type='text',device=device, sp_size=sp_size)
-        loss_xtuner_image = self._forward(qwen3vl_model, type='image',device=device, sp_size=sp_size)
-        loss_xtuner_video = self._forward(qwen3vl_model, type='video',device=device, sp_size=sp_size)
-        
+        loss_xtuner_text = self._forward(qwen3vl_model, type="text", device=device, sp_size=sp_size)
+        loss_xtuner_image = self._forward(qwen3vl_model, type="image", device=device, sp_size=sp_size)
+        loss_xtuner_video = self._forward(qwen3vl_model, type="video", device=device, sp_size=sp_size)
+
         self.assertTrue(
             torch.allclose(loss_xtuner_text, loss_hf_text.to(loss_xtuner_text.dtype), atol=tol, rtol=tol),
             f"Text loss mismatch: XTuner={loss_xtuner_text.item()}, HF={loss_hf_text.item()}",
@@ -267,7 +308,7 @@ class TestQwen3_5_VL(DeterministicDDPTestCase):
             f"Image loss mismatch: XTuner={loss_xtuner_image.item()}, HF={loss_hf_image.item()}",
         )
         # self.assertTrue(torch.allclose(loss_xtuner_video, loss_hf_video.to(loss_xtuner_video.dtype), atol=tol, rtol=tol))
-        
+
         del qwen3vl_model
         torch.cuda.empty_cache()
 
@@ -287,10 +328,10 @@ class TestQwen3_5_VL(DeterministicDDPTestCase):
         qwen3vl_model.fully_shard(fsdp_config=fsdp_config)
         qwen3vl_model.from_hf(QWEN3_VL_MOE_PATH)
         qwen3vl_model.eval()
-        
-        loss_xtuner_text_fsdp = self._forward(qwen3vl_model, type='text',device=device, sp_size=sp_size)
-        loss_xtuner_image_fsdp = self._forward(qwen3vl_model, type='image',device=device, sp_size=sp_size)
-        loss_xtuner_video_fsdp = self._forward(qwen3vl_model, type='video',device=device, sp_size=sp_size)
+
+        loss_xtuner_text_fsdp = self._forward(qwen3vl_model, type="text", device=device, sp_size=sp_size)
+        loss_xtuner_image_fsdp = self._forward(qwen3vl_model, type="image", device=device, sp_size=sp_size)
+        loss_xtuner_video_fsdp = self._forward(qwen3vl_model, type="video", device=device, sp_size=sp_size)
         self.assertTrue(torch.allclose(loss_xtuner_text_fsdp, loss_xtuner_text, atol=tol, rtol=tol))
         self.assertTrue(torch.allclose(loss_xtuner_image_fsdp, loss_xtuner_image, atol=tol, rtol=tol))
         self.assertTrue(torch.allclose(loss_xtuner_video_fsdp, loss_xtuner_video, atol=tol, rtol=tol))
@@ -345,17 +386,13 @@ class TestQwen3_5_VL(DeterministicDDPTestCase):
         for key, loss in losses.items():
             self.assertTrue(
                 torch.allclose(
-                    loss, torch.tensor(
-                        loss_reference[key],
-                        device=loss_xtuner_text.device,
-                        dtype=loss_xtuner_text.dtype
-                    ),
+                    loss,
+                    torch.tensor(loss_reference[key], device=loss_xtuner_text.device, dtype=loss_xtuner_text.dtype),
                     atol=tol,
-                    rtol=tol
+                    rtol=tol,
                 ),
-                f"Expected {key} loss around {loss_reference[key]}, but got {loss.item()}"
+                f"Expected {key} loss around {loss_reference[key]}, but got {loss.item()}",
             )
-
 
     @parametrize.parametrize(
         "device,sp_size",

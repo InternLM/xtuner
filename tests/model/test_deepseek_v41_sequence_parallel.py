@@ -28,10 +28,10 @@ from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
-from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
-from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.module.decoder_layer.deepseek_v41.engram import EngramConfig, compressed_token_map
-from xtuner.v1.module.decoder_layer.deepseek_v41.router import DeepseekV41NoAuxRouterConfig
+from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.model.deepseek_v41.engram import EngramConfig, compressed_token_map
+from xtuner.v1.model.deepseek_v41.router import DeepseekV41NoAuxRouterConfig
+from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
 from xtuner.v1.utils.test_utils import init_data_mesh
 
 
@@ -109,7 +109,7 @@ def build(router=None):
         n_routed_experts=4,
         n_shared_experts=1,
         num_experts_per_tok=2,
-        router=router if router is not None else DeepseekV41Config.model_fields["router"].default,
+        router=router if router is not None else DeepseekV41Config().router,
         engram=tiny_engram_config(),
     )
     with patch("torch.cuda.Stream"):

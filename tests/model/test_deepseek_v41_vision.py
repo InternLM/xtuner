@@ -116,28 +116,27 @@ from xtuner._testing.deepseek_v41_automodel import automodel_deepseek_v41_availa
 from xtuner._testing.deepseek_v41_vision_checkpoint import DELIMITERS, write_vision_checkpoint
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.model import BaseModel
-from xtuner.v1.model.base import XTunerBaseModelConfig
-from xtuner.v1.model.compose.base import BaseComposeConfig, BaseComposeModel, init_world_mesh
-from xtuner.v1.model.compose.deepseek_v41 import (
-    DeepseekV41Aligner,
+from xtuner.v1.model.deepseek_v41 import (
     DeepseekV41AlignerConfig,
     DeepseekV41VisionConfig,
-    DeepseekV41VisionModel,
 )
-from xtuner.v1.model.compose.deepseek_v41.modeling_aligner import _merge_image
-from xtuner.v1.model.compose.deepseek_v41.modeling_vision import (
+from xtuner.v1.model.deepseek_v41.aligner import DeepseekV41Aligner, _merge_image
+from xtuner.v1.model.deepseek_v41.vision import (
+    DeepseekV41VisionModel,
     DeepseekV41VisionRMSNorm,
     apply_vision_rotary,
     vision_cos_sin,
 )
-from xtuner.v1.model.compose.deepseek_v41.vision_utils import (
+from xtuner.v1.model.deepseek_v41.vision_utils import (
     check_image_grid,
     empty_image_patch,
     encode_aligned_images,
     host_grid,
     merged_tokens,
 )
-from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
+from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
+from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel, init_world_mesh
+from xtuner.v1.model_core.types import XTunerBaseModelConfig
 
 
 RELEASED_WEIGHTS = "XTUNER_TEST_DEEPSEEK_V41_WEIGHTS"
@@ -242,11 +241,11 @@ class _TowerUnderAShardingParent(BaseModel):
         self.fsdp_config = fsdp_config
         self.vision_tower.fully_shard(fsdp_config)
         self.fsdp_mesh = init_world_mesh()
-        self._world_mesh = self.fsdp_mesh
+        self._fsdp.world_mesh = self.fsdp_mesh
         self.precision.set_default_mp_policy(
             MixedPrecisionPolicy(param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype)
         )
-        self._fully_shard(
+        self._fsdp.shard_module(
             mesh=self.fsdp_mesh, reshard_after_forward=fsdp_config.reshard_after_forward, offload_policy=None
         )
         return self
@@ -303,8 +302,8 @@ def save_on_cpu(model, target):
     class profiles accelerator memory while saving and empties the accelerator
     cache before the save; a CPU-only process has neither."""
     with (
-        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
-        patch("xtuner.v1.model.base.DEVICE_MODULE", SimpleNamespace(empty_cache=lambda: None)),
+        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model_hf.checkpoint_io.DEVICE_MODULE", SimpleNamespace(empty_cache=lambda: None)),
     ):
         model.save_hf(target)
 
@@ -927,13 +926,15 @@ class TestAlignerOnGpus(DeterministicDDPTestCase):
         aligner = initialized(aligner_config(fully_shard=True).build()).to("cuda")
         aligner.fully_shard(FSDPConfig(param_dtype=torch.bfloat16, reduce_dtype=torch.float32, torch_compile=False))
 
-        assert aligner._world_mesh is aligner.fsdp_mesh
+        assert aligner._fsdp.world_mesh is aligner.fsdp_mesh
         assert set(aligner.load_spec_mapping) == set(ref_state)
         for name, spec in aligner.load_spec_mapping.items():
             assert spec.is_sharded, name
 
         reconstructed = {}
-        for names, tensors in aligner._get_hf_param(aligner._load_spec_params(), dtype=torch.bfloat16, device="cpu"):
+        for names, tensors in aligner._get_hf_param(
+            aligner._require_checkpoint_io()._load_spec_params(), dtype=torch.bfloat16, device="cpu"
+        ):
             reconstructed.update(zip(names, tensors, strict=True))
 
         expected_hf = {hf_key: ref_state[name] for name in ref_state for hf_key in aligner._model_hf_keys(name)}

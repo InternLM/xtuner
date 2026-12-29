@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense, Qwen3DenseConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense, Qwen3DenseConfig
 from xtuner.v1.module.attention import MHAConfig
 
 

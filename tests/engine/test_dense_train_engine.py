@@ -1,20 +1,21 @@
 import os
-import tempfile
 import shutil
+import tempfile
 import time
+
 import parametrize
 import torch
 import torch.distributed as dist
-from xtuner._testing import DeterministicDDPTestCase
-from transformers import AutoTokenizer
-
-from xtuner.v1.model.moe.moe import SequenceContext
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense8BConfig
-from xtuner.v1.model.base import ModelItem
-from xtuner.v1.loss.ce_loss import CELossConfig 
-from xtuner.v1.config import FSDPConfig, LRConfig, AdamWConfig
-from xtuner.v1.engine.train_engine import TrainEngine
 from torch.optim.lr_scheduler import LambdaLR
+
+from transformers import AutoTokenizer
+from xtuner._testing import DeterministicDDPTestCase
+from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
+from xtuner.v1.engine.train_engine import TrainEngine
+from xtuner.v1.loss.ce_loss import CELossConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense8BConfig
+from xtuner.v1.model_core.base import ModelItem
+from xtuner.v1.model_core.moe import SequenceContext
 from xtuner.v1.utils import pad_to_max_length
 from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.test_utils import init_data_mesh

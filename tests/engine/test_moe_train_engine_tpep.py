@@ -39,14 +39,14 @@ from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model.base import ModelItem
-from xtuner.v1.model.moe.moe import SequenceContext
-from xtuner.v1.model.moe.qwen3 import Qwen3MoEConfig
+from xtuner.v1.model.qwen3 import Qwen3MoEConfig
+from xtuner.v1.model_core.base import ModelItem
+from xtuner.v1.model_core.moe import SequenceContext
 from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.dispatcher.base import NaiveDispatcher
-from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllDispatcher
-from xtuner.v1.module.grouped_linear.moe_group_linear import GroupedLinear
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
+from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher
+from xtuner.v1.module_core.dispatcher.torch_all2all import TorchAll2AllDispatcher
+from xtuner.v1.module_core.grouped_linear.moe_group_linear import GroupedLinear
 from xtuner.v1.utils.device import get_device
 
 

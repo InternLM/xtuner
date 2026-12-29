@@ -1,27 +1,25 @@
 import os
-import tempfile
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
 import parametrize
 import torch
 import torch.distributed as dist
-from xtuner._testing import DeterministicDDPTestCase
-from transformers import AutoTokenizer
+from torch.optim.lr_scheduler import LambdaLR
 
-from xtuner.v1.model.moe.moe import SequenceContext
+from transformers import AutoTokenizer
+from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
 from xtuner.v1.engine.train_engine import TrainEngine
-from xtuner.v1.float8.config import ScalingGranularity, Float8Config
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE30BA3Config
-from xtuner.v1.utils import pad_to_max_length
-from torch.optim.lr_scheduler import LambdaLR
-from xtuner.v1.utils.device import get_device
-from xtuner.v1.model.base import ModelItem
+from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model.moe.moe import MOE_BLOCK_FORWARD, BalancingLossConfig
-
+from xtuner.v1.model.qwen3 import Qwen3MoE30BA3Config
+from xtuner.v1.model_core.base import ModelItem
+from xtuner.v1.model_core.moe import MOE_BLOCK_FORWARD, BalancingLossConfig, SequenceContext
+from xtuner.v1.utils import pad_to_max_length
+from xtuner.v1.utils.device import get_device
 
 
 # Qwen3 30B A3

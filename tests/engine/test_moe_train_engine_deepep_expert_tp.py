@@ -13,8 +13,8 @@ from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
-from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllDispatcher
+from xtuner.v1.module_core.dispatcher.deepep import DeepEPDispatcher
+from xtuner.v1.module_core.dispatcher.torch_all2all import TorchAll2AllDispatcher
 
 from .test_moe_train_engine_tpep import (
     _build_tiny_moe_cfg,

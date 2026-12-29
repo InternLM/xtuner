@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DeepSeek-V4.1 VL compose onboarding for Layer 1 ``ModelConformanceSuite``.
+"""DeepSeek-V4.1 VL compose onboarding for Layer 1 ``SyntheticModelConformanceSuite``.
 
 TestDeepseekV41ComposeConformance
     test_hf_save_load_byte_equal_roundtrip: 非对称权重经 save_hf -> from_hf -> save_hf 字节级一致（继承门禁）
@@ -7,9 +7,11 @@ TestDeepseekV41ComposeConformance
     test_activation_checkpointing_preserves_cross_layer_carry_grads: 真实层栈重入 AC 的 loss 与全部参数梯度一致（自定义 hook）
     test_fsdp2_non_dataclass_hygiene: SequenceContext/StaticMeta/Carry/V41ImageMarkersExtra 过 FSDP2 非 dataclass 卫生门禁（继承门禁）
     test_sequence_parallel_matches_single_rank: 2-GPU SP=2 前向 loss/logits 与聚合参数梯度对齐单卡（自定义 2-GPU 子进程门禁）
-    test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd: XTUNER_HF_IMPL=true 参考数值下裁层 VLM 的 logits/loss/pixel 梯度对齐 AutoModel Twin
-    test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf: 2-GPU FSDP2 生产路径多样本 token 加权 loss/logits/6 子系统探针梯度对齐 AutoModel Twin
     test_m3_key_grad_probe_mapping: CPU 小模型核对 6 个 M3 探针参数存在且 load_spec_mapping 映射到预期 HF key
+    test_dcp_save_load_roundtrip: I6 post-3B DCP round-trip 与 pre-3B 遗留目录拒绝（默认 default_dcp_roundtrip_check）
+TestDeepseekV41VLAutoModelParity
+    test_vlm_m2_automodel_parity: FP32 XTUNER_HF_IMPL=true 下带图样本 logits/loss/pixel_values 梯度对齐 AutoModel Twin
+    test_vlm_fsdp2_m3_automodel_parity: 2-GPU FSDP2 生产内核下 loss/logits/6 组探针梯度对齐 AutoModel Twin
 TestDeepseekV41FSDPConformance
     test_fully_sharded_compose_sp_and_weight_iterator: 2-GPU FSDP fully_shard（含 DeepseekV41Aligner.fully_shard）下 SP 前反向与 WeightIterator 桶导出对齐 save_hf
 """
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import importlib
 import json
 import os
@@ -44,7 +47,11 @@ from torch.distributed.tensor import DTensor
 
 from xtuner._testing.deepseek_v41_automodel import automodel_deepseek_v41_available, load_automodel_deepseek_v41
 from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
-from xtuner._testing.model_conformance import ModelConformanceSpec, ModelConformanceSuite
+from xtuner._testing.synthetic_conformance import (
+    SyntheticModelConformanceSpec,
+    SyntheticModelConformanceSuite,
+    default_dcp_roundtrip_check,
+)
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import ModalityId, SequenceContext
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
@@ -53,20 +60,17 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     V41ImageMarkersExtra,
     image_span,
 )
-from xtuner.v1.model.compose.base import BaseComposeModel
-from xtuner.v1.model.compose.deepseek_v41 import (
+from xtuner.v1.model.deepseek_v41 import (
     DeepseekV41AlignerConfig,
     DeepseekV41BaseConfig,
+    DeepseekV41Config,
     DeepseekV41VisionConfig,
 )
-from xtuner.v1.model.moe.deepseek_v41 import (
-    DeepseekV41Config,
-    _DeepseekV41Carry,
-    _DeepseekV41StaticMeta,
-)
-from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
-from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.module.attention.csa2.sequence import initial_state
+from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.model.deepseek_v41.csa2.sequence import initial_state
+from xtuner.v1.model.deepseek_v41.text import _DeepseekV41Carry, _DeepseekV41StaticMeta
+from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
+from xtuner.v1.model_core.compose import BaseComposeModel
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.rl.weight_update.data import RolloutWeightUpdateInfo, RolloutWeightUpdateTarget
 from xtuner.v1.rl.weight_update.weight_iterator import WeightIterator
@@ -233,15 +237,19 @@ def _build_sample_inputs(model: Any) -> tuple[SequenceContext, Any]:
     return ctx, loss_ctx
 
 
-def _ac_carry_check(spec: ModelConformanceSpec) -> None:
+def _ac_carry_check(spec: SyntheticModelConformanceSpec) -> None:
     with (
         torch_moe_path(),
         patch("xtuner.v1.loss.ce_loss.DEVICE", "cpu"),
-        patch("xtuner.v1.model.base.DEVICE", "cpu"),
-        patch("xtuner.v1.model.moe.moe.DEVICE", "cpu"),
+        patch("xtuner.v1.loss.moe_loss.DEVICE", "cpu"),
+        patch("xtuner.v1.model_core.base.DEVICE", "cpu"),
+        patch("xtuner.v1.model_core.backbone.DEVICE", "cpu"),
+        patch("xtuner.v1.model_core.fsdp_topology.DEVICE", "cpu"),
+        patch("xtuner.v1.model_core.moe.DEVICE", "cpu"),
+        patch("xtuner.v1.model_core.types.DEVICE", "cpu"),
     ):
-        model_eager = _build_cpu_model(spec.seed)
-        model_ac = _build_cpu_model(spec.seed)
+        model_eager = _build_cpu_model(2026)
+        model_ac = _build_cpu_model(2026)
         model_ac.load_state_dict(copy.deepcopy(model_eager.state_dict()))
         for key in list(model_ac.language_model.layers.keys()):
             model_ac.language_model.layers[key] = apply_activation_checkpointing(
@@ -320,17 +328,15 @@ def _build_cuda_model_for_suite(seed: int) -> Any:
     return model
 
 
-class TestDeepseekV41ComposeConformance(ModelConformanceSuite):
-    """继承 ModelConformanceSuite 门禁并在合成小 VL 模型上声明 SPEC 与公开行为 hook。"""
+class TestDeepseekV41ComposeConformance(SyntheticModelConformanceSuite):
+    """继承 SyntheticModelConformanceSuite 门禁并在合成小 VL 模型上声明 SPEC 与公开行为 hook。"""
 
-    SPEC = ModelConformanceSpec(
+    SPEC = SyntheticModelConformanceSpec(
         name="DeepseekV41VLCompose",
         build_tiny_config=lambda: _build_cuda_model_for_suite(2026),
         build_sample_inputs=_build_sample_inputs,
         ac_carry_check_fn=_ac_carry_check,
         sp_check_fn=lambda spec: _spawn_workers("sp_mode"),
-        m2_check_fn=lambda spec: _m2_vlm_twin_check(spec),
-        m3_check_fn=lambda spec: _m3_vlm_fsdp2_check(spec),
         build_extra_hygiene_samples=lambda: [
             _DeepseekV41StaticMeta(initial_state(_sample_row("cpu")[0]), None),
             _DeepseekV41Carry(pre_mix=torch.ones(1, 4, 4)),
@@ -343,22 +349,24 @@ class TestDeepseekV41ComposeConformance(ModelConformanceSuite):
         supports_domino=False,
         supports_ep=False,
         supports_compile=False,
+        supports_dcp_roundtrip=True,
+        dcp_check_fn=lambda spec: default_dcp_roundtrip_check(
+            dataclasses.replace(spec, build_tiny_config=lambda: _build_cpu_model(2026), device="cpu")
+        ),
         device="cuda",
         save_dtype=torch.bfloat16,
         rtol=1e-4,
         atol=1e-5,
         ac_rtol=1e-5,
         ac_atol=1e-6,
-        m2_rtol=1e-4,
-        m2_atol=1e-5,
     )
 
     def test_hf_save_load_byte_equal_roundtrip(self) -> None:
-        # HF save/load 字节级 round-trip 门禁（继承自 ModelConformanceSuite）
+        # HF save/load 字节级 round-trip 门禁（继承自 SyntheticModelConformanceSuite）
         super().test_hf_save_load_byte_equal_roundtrip()
 
     def test_rl_weight_iterator_hf_parity(self) -> None:
-        # RL WeightIterator HF-bucket 导出键/形状/dtype/数值与 save_hf 一致（继承自 ModelConformanceSuite）
+        # RL WeightIterator HF-bucket 导出键/形状/dtype/数值与 save_hf 一致（原生运行 super()）
         super().test_rl_weight_iterator_hf_parity()
 
     def test_activation_checkpointing_preserves_cross_layer_carry_grads(self) -> None:
@@ -373,18 +381,34 @@ class TestDeepseekV41ComposeConformance(ModelConformanceSuite):
         # 2 卡 SP 前向 logits/loss 与聚合参数梯度和单卡一致（2-GPU 子进程门禁）
         super().test_sequence_parallel_matches_single_rank()
 
-    def test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd(self) -> None:
-        # M2 外部 Gold 门禁：XTUNER_HF_IMPL=true + reference_numerics 下带图样本全词表 logits、文本 CE loss 与 dL/d(pixel_values) 对齐 AutoModel Twin
-        super().test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd()
-
-    def test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf(self) -> None:
-        # M3 外部 Gold 门禁：2-GPU FSDP2 生产内核下 2 条不同 VL 样本 token 加权 loss/logits 与 6 组关键参数还原梯度对齐 AutoModel Twin
-        super().test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf()
-
     def test_m3_key_grad_probe_mapping(self) -> None:
         # CPU 静态核对 6 个探针在 tiny VLM named_parameters 与 load_spec_mapping 中都存在且映射到预期 HF key
         model = _build_cpu_model(self.SPEC.seed)
         assert _m3_probe_hf_keys(model) == EXPECTED_M3_PROBE_HF_KEYS
+
+    def test_dcp_save_load_roundtrip(self) -> None:
+        # I6 DCP 保存/扰动重载逐位恢复并拒绝 pre-3B 扁平遗留目录（CPU tiny 模型执行）
+        super().test_dcp_save_load_roundtrip()
+
+
+class TestDeepseekV41VLAutoModelParity:
+    """DeepSeek-V4.1 VL 合成小模型上的 AutoModel 外部参考门禁（独立于 Tier 1 代数等价套件）。"""
+
+    def test_vlm_m2_automodel_parity(self) -> None:
+        # 带图样本在 XTUNER_HF_IMPL=true 的 FP32 oracle 下 logits/loss/pixel_values 梯度对齐 AutoModel Twin；与挂载 M2 一致走 HF oracle。
+        prev = os.environ.get("XTUNER_HF_IMPL")
+        os.environ["XTUNER_HF_IMPL"] = "true"
+        try:
+            _m2_vlm_twin_check()
+        finally:
+            if prev is None:
+                os.environ.pop("XTUNER_HF_IMPL", None)
+            else:
+                os.environ["XTUNER_HF_IMPL"] = prev
+
+    def test_vlm_fsdp2_m3_automodel_parity(self) -> None:
+        # 2 卡 FSDP2 生产内核下 2 条不同 VL 样本 loss/logits/6 组探针梯度对齐 AutoModel Twin
+        _m3_vlm_fsdp2_check()
 
 
 def _spawn_workers(mode: str) -> None:
@@ -807,8 +831,8 @@ def _m3_xt_probe_grads_to_hf(
     return converted
 
 
-def _m2_vlm_twin_check(spec: ModelConformanceSpec) -> None:
-    # M2 需要 CUDA 与 AutoModel 源码；XTUNER_HF_IMPL=true 已由 ModelConformanceSuite.test_m2_* 设置并在 finally 中恢复。
+def _m2_vlm_twin_check() -> None:
+    # M2 需要 CUDA 与 AutoModel 源码；调用方（挂载 M2 套件或独立 AutoModel 门禁）负责设置 XTUNER_HF_IMPL=true。
     if not torch.cuda.is_available() or not automodel_deepseek_v41_available():
         raise unittest.SkipTest("M2 VLM twin gate requires CUDA and the AutoModel DeepSeek-V4.1 reference")
 
@@ -830,7 +854,7 @@ def _m2_vlm_twin_check(spec: ModelConformanceSpec) -> None:
         ):
             with tempfile.TemporaryDirectory() as tmp:
                 ckpt_dir = Path(tmp) / "vl_ckpt"
-                _export_fp32_vlm_checkpoint(ckpt_dir, seed=spec.seed)
+                _export_fp32_vlm_checkpoint(ckpt_dir, seed=2026)
                 base_cfg = DeepseekV41BaseConfig.from_hf(ckpt_dir)
                 cfg = base_cfg.model_copy(
                     update={
@@ -838,9 +862,7 @@ def _m2_vlm_twin_check(spec: ModelConformanceSpec) -> None:
                             update={"attn_impl": "eager_attention", "fully_shard": False, "compile_cfg": False}
                         ),
                         "projector_config": base_cfg.projector_config.model_copy(update={"fully_shard": False}),
-                        "text_config": base_cfg.text_config.model_copy(
-                            update={"reference_numerics": True, "compile_cfg": False}
-                        ),
+                        "text_config": base_cfg.text_config.model_copy(update={"compile_cfg": False}),
                     }
                 )
                 mine = cfg.build().to(device)
@@ -849,7 +871,7 @@ def _m2_vlm_twin_check(spec: ModelConformanceSpec) -> None:
                 theirs = _load_automodel_twin_from_ckpt(reference, backend, ckpt_dir, device)
 
                 # 无 padding 的单文档双图样本：全词表 logits 可在整行比较；labels 仅在相邻纯文本位置监督。
-                ctx_cpu = vl.image_row([vl.WITH_TWO_IMAGES], seed=spec.seed, padding=0)
+                ctx_cpu = vl.image_row([vl.WITH_TWO_IMAGES], seed=2026, padding=0)
                 extra = ctx_cpu.get_extra("v41_image_markers", V41ImageMarkersExtra)
                 assert extra is not None and ctx_cpu.pixel_values is not None
                 labels = _text_next_token_labels(ctx_cpu, extra.markers)
@@ -882,7 +904,7 @@ def _m2_vlm_twin_check(spec: ModelConformanceSpec) -> None:
                 ref_logits = theirs_logits.detach()[0]
                 # 与 test_deepseek_v41_vision_language.py check_row 相同的外部 Twin 比对界限。
                 parity.check_logits(mine_logits, ref_logits, "M2 VLM twin logits")
-                torch.testing.assert_close(mine_logits, ref_logits, rtol=spec.m2_rtol, atol=spec.m2_atol)
+                torch.testing.assert_close(mine_logits, ref_logits, rtol=1e-4, atol=1e-5)
                 torch.testing.assert_close(
                     out.loss.detach().float(), theirs_loss.detach().float(), rtol=1e-5, atol=1e-6
                 )
@@ -898,14 +920,14 @@ def _m2_vlm_twin_check(spec: ModelConformanceSpec) -> None:
         torch.use_deterministic_algorithms(prev_deterministic, warn_only=prev_warn_only)
 
 
-def _m3_vlm_fsdp2_check(spec: ModelConformanceSpec) -> None:
+def _m3_vlm_fsdp2_check() -> None:
     # M3 需要 2 张 CUDA 卡与 AutoModel 源码；具体 FSDP2 子进程门禁复用 _spawn_workers("m3_fsdp_mode")。
     if torch.cuda.device_count() < 2 or not automodel_deepseek_v41_available():
         raise unittest.SkipTest("M3 VLM FSDP2 gate requires >=2 CUDA devices and the AutoModel reference")
     env = {
-        "XTUNER_V41_M3_LOSS_RTOL": str(spec.m3_loss_rtol),
-        "XTUNER_V41_M3_LOGITS_REL_L2_TOL": str(spec.m3_logits_rel_l2_tol),
-        "XTUNER_V41_M3_GRAD_REL_L2_TOL": str(spec.m3_grad_rel_l2_tol),
+        "XTUNER_V41_M3_LOSS_RTOL": "3e-2",
+        "XTUNER_V41_M3_LOGITS_REL_L2_TOL": "5e-2",
+        "XTUNER_V41_M3_GRAD_REL_L2_TOL": "6e-2",
     }
     with patch.dict(os.environ, env):
         _spawn_workers("m3_fsdp_mode")
@@ -939,9 +961,7 @@ def _m3_fsdp_worker(rank: int, port: int, out_dir: str) -> None:
                         update={"attn_impl": "sdpa", "fully_shard": True, "compile_cfg": False}
                     ),
                     "projector_config": base_cfg.projector_config.model_copy(update={"fully_shard": True}),
-                    "text_config": base_cfg.text_config.model_copy(
-                        update={"compile_cfg": False, "reference_numerics": False, "ep_size": 1}
-                    ),
+                    "text_config": base_cfg.text_config.model_copy(update={"compile_cfg": False, "ep_size": 1}),
                 }
             )
             model = cfg.build().to(device)

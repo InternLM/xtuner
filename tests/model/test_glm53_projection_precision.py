@@ -6,12 +6,12 @@ import torch
 from torch.nn import functional as F
 
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
-from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
+from xtuner.v1.model.glm53.text import Glm53TextMoEConfig
 from xtuner.v1.module.attention.kda import KDAConfig
-from xtuner.v1.module.decoder_layer.mhc import MHCConfig, hc_pre
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEGate
 from xtuner.v1.module.mtp import MTPConfig
+from xtuner.v1.module.residual.mhc import MHCConfig, hc_pre
 from xtuner.v1.module.router import NoAuxRouterConfig
+from xtuner.v1.module_core.decoder_layer.moe_components import MoEGate
 
 
 class TestProjectionPrecision:
@@ -35,17 +35,17 @@ class TestProjectionPrecision:
         layer = model.layers["0"]
         assert layer.self_attn.sp_impl == sp_impl
         assert layer.self_attn.gate_projection_block_size == 64
-        assert layer.mhc_cfg.projection_block_size == 64
-        assert layer.gate.router_projection_block_size == 64
+        assert layer.attn_residual.projection_block_size == 64
+        assert layer.mlp.gate.router_projection_block_size == 64
         assert len(model.mtp_block.layers) == 1
-        assert model.mtp_block.layers[0].decoder_layer.gate.router_projection_block_size == 64
+        assert model.mtp_block.layers[0].decoder_layer.mlp.gate.router_projection_block_size == 64
 
     @pytest.mark.gpu
     @pytest.mark.parametrize("full_rank", [False, True])
     def test_kda_excludes_only_sensitive_gates_from_fp8(self, full_rank):
-        cfg = KDAConfig(num_heads=4, head_dim=16, use_full_rank_gate=full_rank, gate_projection_block_size=64)
+        cfg = KDAConfig(num_heads=8, head_dim=16, use_full_rank_gate=full_rank, gate_projection_block_size=64)
         module = (
-            cfg.build(hidden_size=64, float8_cfg=Float8Config(scaling_granularity_gemm=ScalingGranularity.TILEWISE))
+            cfg.build(hidden_size=128, float8_cfg=Float8Config(scaling_granularity_gemm=ScalingGranularity.TILEWISE))
             .cuda()
             .to(torch.bfloat16)
         )
@@ -54,7 +54,7 @@ class TestProjectionPrecision:
         assert "Float8" not in type(module.f_b_proj).__name__
         assert "Float8" in type(module.b_proj).__name__
         assert "Float8" in type(module.o_proj).__name__
-        x = torch.randn(1, 131, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        x = torch.randn(1, 131, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         y = module._gate_output(x)
         if full_rank:
             expected = F.linear(x.double(), module.g_proj.weight.double())

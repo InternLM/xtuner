@@ -33,7 +33,7 @@ import pytest
 import torch
 from torch.testing._internal.common_distributed import DistributedTestBase
 
-from xtuner.v1.model.compose.glm53 import (
+from xtuner.v1.model.glm53 import (
     Glm53ProjectorConfig,
     Glm53VisionConfig,
     flatten_video_grid_thw,
@@ -424,9 +424,9 @@ class TestGlm53VisionProductionAttention:
 
         out = patch_embed(x)
         with torch.no_grad():
-            ref = patch_embed.proj(
-                x.detach().view(-1, IN_CHANNELS, TEMPORAL_PATCH_SIZE, PATCH_SIZE, PATCH_SIZE)
-            ).view(-1, HIDDEN)
+            ref = patch_embed.proj(x.detach().view(-1, IN_CHANNELS, TEMPORAL_PATCH_SIZE, PATCH_SIZE, PATCH_SIZE)).view(
+                -1, HIDDEN
+            )
         tol = 1e-2 if dtype is torch.bfloat16 else 1e-5
         torch.testing.assert_close(out, ref, rtol=tol, atol=tol)
 

@@ -5,8 +5,9 @@ TestDSparkConfig:
     test_dspark_config_validation_and_from_hf  模型默认关闭草稿，显式启用时读取并验证原生配置
     test_dspark_hf_keys_and_fp32_pinning  检查草稿层权重映射和需要保留 FP32 的参数
     test_muon_routes_mixed_expert_counts_and_markov_head  核对混合专家数、Markov 查表和两个输出投影的更新规则
+    test_hf_oracle_aligns_norms_in_fp32  XTUNER_HF_IMPL=true 下主干与草稿 RMSNorm 均按 FP32 单次舍入并移除死属性
+    test_hf_oracle_overrides_projection_block_size  XTUNER_HF_IMPL=true 下固定 projection_block_size 允许构建且被 oracle 覆盖
     test_markov_and_confidence_leaves_init_once  Markov/Confidence 叶子权重按非默认 initializer_range 由 default_init_weights 各初始化一次
-    test_reference_numerics_patches_all_rms_norms_and_guards_projection_blocks  reference_numerics 覆盖全部非 zero-centered RMSNorm 并拒绝分块投影
 TestDSparkLoading:
     test_quantized_and_unquantized_mtp_checkpoints_load_strictly  严格加载量化与未量化的三层草稿权重
     test_missing_mtp_scale_or_unknown_mtp_key_fails_strict_load  拒绝缺少缩放张量或包含未知草稿权重的检查点
@@ -41,10 +42,12 @@ TestDSparkExpertParallel:
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import subprocess
 import sys
+import weakref
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,18 +83,19 @@ from xtuner.v1.model import (
     DeepseekV41MTPConfig,
     get_model_config_from_hf,
 )
-from xtuner.v1.model.base import HeadConfig
-from xtuner.v1.model.utils.checkpointing import clean_checkpoint_fqn, unwrap_checkpoint
-from xtuner.v1.module import RMSNorm
-from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.module.decoder_layer.deepseek_v41 import dequantize_released_weight, reference
-from xtuner.v1.module.decoder_layer.deepseek_v41.dspark import (
+from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.model.deepseek_v41.dspark import (
     DeepseekV41DSparkHeadInputs,
     build_dspark_attention_mask,
     build_dspark_position_ids,
     derive_packing_and_loss_mask,
     sample_anchor_positions,
 )
+from xtuner.v1.model.deepseek_v41.weight_dequant import dequantize_released_weight
+from xtuner.v1.model_core.base import HeadConfig
+from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn, unwrap_checkpoint
+from xtuner.v1.module import RMSNorm
+from xtuner.v1.ops.act_fn import ClampedSwiGLUFP32Op
 
 
 VOCAB = 32
@@ -184,9 +188,13 @@ def cpu_runtime_devices():
     targets = (
         "xtuner.v1.loss.ce_loss.DEVICE",
         "xtuner.v1.loss.moe_loss.DEVICE",
-        "xtuner.v1.model.base.DEVICE",
-        "xtuner.v1.model.moe.moe.DEVICE",
-        "xtuner.v1.module.decoder_layer.deepseek_v41.dspark.DEVICE",
+        "xtuner.v1.model_core.base.DEVICE",
+        "xtuner.v1.model_core.backbone.DEVICE",
+        "xtuner.v1.model_core.fsdp_topology.DEVICE",
+        "xtuner.v1.model_core.moe.DEVICE",
+        "xtuner.v1.model_core.types.DEVICE",
+        "xtuner.v1.model.deepseek_v41.text.DEVICE",
+        "xtuner.v1.model.deepseek_v41.dspark.DEVICE",
     )
     with ExitStack() as stack:
         for target in targets:
@@ -196,7 +204,7 @@ def cpu_runtime_devices():
 
 def load_on_cpu(model, source):
     with (
-        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
         patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
     ):
         return model.from_hf(source, strict=True)
@@ -313,6 +321,23 @@ class TestDSparkConfig:
         assert not any(key.startswith("mtp.0.norm") or key.startswith("mtp.0.markov_head") for key in key_set)
         assert "mtp.0.ffn.experts.2.w1.weight" not in key_set
 
+        # F13: 真实 nn.Module 草稿头直接挂载于 self.mtp，state_dict / named_parameters 键名零漂移。
+        from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead
+
+        assert isinstance(model.mtp, torch.nn.ModuleList) and isinstance(model.mtp, DraftHead)
+        assert model.get_draft_head() is model.mtp
+        assert model.mtp.iter_stages() == list(model.mtp)
+        assert {f"mtp.{key}" for key in model.mtp.state_dict()} == {
+            key for key in model.state_dict() if key.startswith("mtp.")
+        }
+        # F9: Engram/FP8 私有钩子全部经显式 CheckpointExtension 派发，DeepseekV41 不再暴露反射钩子。
+        from xtuner.v1.model.deepseek_v41.engram_io import DeepseekV41CheckpointExtension
+        from xtuner.v1.model.deepseek_v41.text import DeepseekV41
+
+        assert isinstance(model._require_checkpoint_io().extension, DeepseekV41CheckpointExtension)
+        for hook_name in ("_prepare_hf_save_params", "_prepare_head_load", "_load_hf_param", "_read_hf_tensor"):
+            assert hook_name not in DeepseekV41.__dict__, hook_name
+
         pinned = model.precision.param_names
         assert "mtp.0.self_attn.attn_sink" in pinned
         assert "mtp.0.attn_hc.fn" in pinned
@@ -330,10 +355,18 @@ class TestDSparkConfig:
             assert not state_tensor.is_meta and bool(torch.isfinite(state_tensor).all()), state_name
 
     def test_muon_routes_mixed_expert_counts_and_markov_head(self) -> None:
-        # 主干和草稿按各自专家数分组，Markov 词表和两个输出投影按 NeMo Dion 约定更新。
+        # 主干和草稿按各自专家数分组；Markov 查表走 embedding、词表头走 lm_head、置信度投影走 adamw，均不进 Muon。
         model = build_model()
         with patch("xtuner.v1.config.optim.Muon") as muon_cls, patch("xtuner.v1.config.optim.dist"):
-            MuonConfig(moe_gate_up_joint=False, embed_lr=2e-5, embed_weight_decay=0.0).build(model)
+            MuonConfig(
+                moe_gate_up_joint=False,
+                embed_lr=2e-5,
+                embed_weight_decay=0.0,
+                lm_head_lr=3e-5,
+                lm_head_weight_decay=0.01,
+                adamw_params_lr=4e-5,
+                adamw_params_weight_decay=0.02,
+            ).build(model)
         groups = {id(p): group for group in muon_cls.call_args.args[0] for p in group["params"]}
 
         # Backbone has 4 routed experts -> fused_w1w3 gets 8, fused_w2 gets 4.
@@ -347,8 +380,10 @@ class TestDSparkConfig:
         assert "num_experts" not in groups[id(model.mtp[0].main_proj.weight)]
         lookup = groups[id(model.mtp[2].markov_head.embed.weight)]
         assert lookup["algorithm"] == "adamw" and lookup["lr"] == 2e-5 and lookup["weight_decay"] == 0.0
-        assert groups[id(model.mtp[2].markov_head.head.weight)] is groups[id(model.mtp[0].main_proj.weight)]
-        assert groups[id(model.mtp[2].confidence_head.proj.weight)] is groups[id(model.mtp[0].main_proj.weight)]
+        head = groups[id(model.mtp[2].markov_head.head.weight)]
+        assert head["algorithm"] == "adamw" and head["lr"] == 3e-5 and head["weight_decay"] == 0.01
+        confidence = groups[id(model.mtp[2].confidence_head.proj.weight)]
+        assert confidence["algorithm"] == "adamw" and confidence["lr"] == 4e-5 and confidence["weight_decay"] == 0.02
 
         # Draft-only training (`freeze_backbone=True`) builds Muon groups with only `mtp.*` parameters.
         frozen_backbone_model = build_model(tiny_mtp_config(freeze_backbone=True))
@@ -385,10 +420,11 @@ class TestDSparkConfig:
         for name, values in stds.items():
             assert values == [0.05], (name, values)
 
-    def test_reference_numerics_patches_all_rms_norms_and_guards_projection_blocks(self) -> None:
-        # reference_numerics 下主干 final norm 与全部草稿层后建 RMSNorm 均使用参考实现，且拒绝固定分块投影。
-        with patch("torch.cuda.Stream"):
-            model: Any = tiny_mtp_config(reference_numerics=True).build()
+    def test_hf_oracle_aligns_norms_in_fp32(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # XTUNER_HF_IMPL=true 下主干 final norm 与草稿 RMSNorm 均按 FP32 归一化后单次舍入，且无 rms_norm 死属性。
+        monkeypatch.setenv("XTUNER_HF_IMPL", "true")
+        model: Any = build_model(tiny_mtp_config())
+        model = model.to(torch.bfloat16)
         norms = [
             (name, mod) for name, mod in model.named_modules() if isinstance(mod, RMSNorm) and not mod.zero_centered
         ]
@@ -397,17 +433,58 @@ class TestDSparkConfig:
         for idx in range(3):
             expected_norms.update({f"mtp.{idx}.self_attn.q_norm", f"mtp.{idx}.self_attn.kv_norm"})
         assert expected_norms <= names
-        assert norms and all(mod.rms_norm_fn is reference.rms_norm for _, mod in norms)
+        assert norms and all(not hasattr(mod, "rms_norm_fn") for _, mod in norms)
 
-        for field in ("projection_block_size", "router_projection_block_size"):
-            base = tiny_mtp_config(reference_numerics=True)
-            cfg = (
-                base.model_copy(update={"hc": base.hc.model_copy(update={"projection_block_size": 4})})
-                if field == "projection_block_size"
-                else base.model_copy(update={"router_projection_block_size": 4})
-            )
-            with pytest.raises(ValueError, match="projection blocks"), patch("torch.cuda.Stream"):
-                cfg.build()
+        x = torch.randn(1, 8, model.config.hidden_size, dtype=torch.bfloat16)
+        for name, norm in (
+            ("norm", model.norm),
+            ("mtp.0.main_norm", model.mtp[0].main_norm),
+            ("mtp.2.norm", model.mtp[2].norm),
+        ):
+            assert norm is not None
+            xf = x.float()
+            normed = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + norm.variance_epsilon)
+            expected = (norm.weight.float() * normed).to(torch.bfloat16)
+            torch.testing.assert_close(norm(x), expected, atol=0, rtol=0, msg=name)
+
+    def test_hf_oracle_overrides_projection_block_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # XTUNER_HF_IMPL=true 下固定 projection_block_size 允许构建且前向被 oracle 覆盖为 0 行分块。
+        monkeypatch.setenv("XTUNER_HF_IMPL", "true")
+        base = tiny_mtp_config()
+        cfg = base.model_copy(
+            update={
+                "hc": base.hc.model_copy(update={"projection_block_size": 8}),
+                "moe_ffn_cfg": base.moe_ffn_cfg.model_copy(update={"router_projection_block_size": 8}),
+            }
+        )
+        model = build_model(cfg)
+        assert model.config.hc.projection_block_size == 8
+        assert model.config.moe_ffn_cfg.router_projection_block_size == 8
+
+        import xtuner.v1.model.deepseek_v41.router as router_mod
+        import xtuner.v1.module.residual.hyper_connection as hc_mod
+        import xtuner.v1.module_core.decoder_layer.moe_components as moe_comp_mod
+
+        recorded: list[int] = []
+        for mod, attr in (
+            (hc_mod, "fp32_linear"),
+            (router_mod, "fp32_linear"),
+            (moe_comp_mod, "fp32_linear"),
+        ):
+            original = getattr(mod, attr)
+
+            def _record(*args: Any, _original=original, **kwargs: Any) -> torch.Tensor:
+                recorded.append(int(kwargs["block_size"]))
+                return _original(*args, **kwargs)
+
+            monkeypatch.setattr(mod, attr, _record)
+
+        batch = _packed_sft_batch(pack_max_length=20)
+        with cpu_runtime_devices(), torch_moe_path():
+            loss_ctx = model.build_loss_ctx_batch(batch)[0]
+            out = model(batch[0]["seq_ctx"], loss_ctx)
+        assert recorded and all(block == 0 for block in recorded)
+        assert torch.isfinite(out.loss) and torch.isfinite(out.mtp_loss)
 
 
 # --------------------------------------------------------------------------- strict checkpoint I/O
@@ -770,15 +847,13 @@ class TestDSparkTraining:
             model.config.dspark.anchor_mode = "fixed"
             assert torch.equal(sample(8, 9), anchors[:1].expand(2, -1))
 
-    @pytest.mark.parametrize("reference", [False, True])
-    def test_uneven_rows_preserve_loss_arithmetic(self, reference: bool) -> None:
+    @pytest.mark.parametrize("hf_oracle", [False, True])
+    def test_uneven_rows_preserve_loss_arithmetic(self, hf_oracle: bool, monkeypatch: pytest.MonkeyPatch) -> None:
         # 7 行各 80 个有效位置，另一行有 78 个。两种等价的平均方式在 FP32 反向舍入时会不同。
+        monkeypatch.setenv("XTUNER_HF_IMPL", "true" if hf_oracle else "false")
         with cpu_runtime_devices():
             model = build_model(
-                tiny_mtp_config(
-                    dspark=tiny_dspark_cfg(num_anchors=16, l1_loss_alpha=0, confidence_head_alpha=0),
-                    reference_numerics=reference,
-                )
+                tiny_mtp_config(dspark=tiny_dspark_cfg(num_anchors=16, l1_loss_alpha=0, confidence_head_alpha=0))
             )
             batch = [_packed_sft_batch()[0] for _ in range(8)]
             for item in batch:
@@ -794,7 +869,7 @@ class TestDSparkTraining:
             total = torch.nn.functional.cross_entropy(
                 logits.flatten(0, 2), ctx.loss_kwargs.target_ids.flatten(), reduction="none"
             ).sum()
-            expected = total / 80 * ((80 + 1e-6) / (638 + 1e-6)) if reference else total / 638
+            expected = total / 80 * ((80 + 1e-6) / (638 + 1e-6)) if hf_oracle else total / 638
             torch.testing.assert_close(loss, expected, rtol=0, atol=0)
             actual_grad = torch.autograd.grad(loss, logits)[0]
             expected_grad = torch.autograd.grad(expected, logits)[0]
@@ -858,7 +933,7 @@ class TestDSparkTraining:
             assert float(out_after.mtp_loss.detach()) < float(out_before.mtp_loss.detach())
 
     def test_captured_targets_cleared_after_forward_and_errors(self) -> None:
-        # detach_target_features=False 时，前向返回或中途抛错后 StackHooks 都不残留目标特征与捕获开关。
+        # detach_target_features=False 时，主干不在实例上留存 carry，前向结束或中途抛错后捕获特征被回收。
         batch = _packed_sft_batch(pack_max_length=20)
         seq_ctx = batch[0]["seq_ctx"]
         with cpu_runtime_devices(), torch_moe_path():
@@ -867,18 +942,48 @@ class TestDSparkTraining:
             loss_ctx = model.build_loss_ctx_batch(batch)[0]
             hooks = model.stack_hooks
 
-            out = model(seq_ctx, loss_ctx)
-            assert hooks.captured_dspark_targets == [] and hooks.dspark_capture_enabled is False
-            out.mtp_loss.backward()
+            seen_ids: set[int] = set()
+            target_refs: list[weakref.ref[torch.Tensor]] = []
+            orig_after_layer = hooks.after_layer
 
-            with patch.object(model.norm, "forward", side_effect=RuntimeError("boom")):
-                with pytest.raises(RuntimeError, match="boom"):
-                    model(seq_ctx, loss_ctx)
-            assert hooks.captured_dspark_targets == [] and hooks.dspark_capture_enabled is False
+            def spy_after_layer(*args: Any, **kwargs: Any) -> Any:
+                hidden, next_carry = orig_after_layer(*args, **kwargs)
+                for tensor in next_carry.dspark_targets:
+                    if tensor is not None and id(tensor) not in seen_ids:
+                        seen_ids.add(id(tensor))
+                        target_refs.append(weakref.ref(tensor))
+                return hidden, next_carry
+
+            # 直接赋值普通函数而非 MagicMock，避免 mock 的 call_args_list 自身持有 carry/layer_out 干扰弱引用回收。
+            hooks.after_layer = spy_after_layer  # type: ignore[method-assign]
+            try:
+                out = model(seq_ctx, loss_ctx)
+                assert not hasattr(model, "_last_stack_static_carry")
+                assert len(target_refs) == 3
+                expected_mtp = out.mtp_loss.detach().clone()
+                out.mtp_loss.backward()
+                del out
+                gc.collect()
+                assert all(ref() is None for ref in target_refs)
+
+                target_refs.clear()
+                seen_ids.clear()
+                with patch.object(model.norm, "forward", side_effect=RuntimeError("boom")):
+                    with pytest.raises(RuntimeError, match="boom"):
+                        model(seq_ctx, loss_ctx)
+                assert not hasattr(model, "_last_stack_static_carry")
+                assert len(target_refs) == 3
+                gc.collect()
+                assert all(ref() is None for ref in target_refs)
+            finally:
+                hooks.after_layer = orig_after_layer
+
+            out_retry = model(seq_ctx, loss_ctx)
+            torch.testing.assert_close(out_retry.mtp_loss, expected_mtp, rtol=0, atol=0)
 
     def test_activation_checkpointing_matches_uncheckpointed_mtp(self) -> None:
         # 重计算前后草稿损失和梯度一致。
-        from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
+        from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
 
         batch = _packed_sft_batch(pack_max_length=18)
         seq_ctx = batch[0]["seq_ctx"]
@@ -889,10 +994,10 @@ class TestDSparkTraining:
         ckpt_model.load_state_dict(eager_model.state_dict())
         ckpt_model.fsdp_config = FSDPConfig(recompute_ratio=1.0, torch_compile=False)
         for idx in list(ckpt_model.layers.keys()):
-            if ckpt_model._should_recompute(int(idx), None):
+            if ckpt_model._fsdp._should_recompute(int(idx), None):
                 ckpt_model.layers[idx] = apply_activation_checkpointing(ckpt_model.layers[idx])
         for mtp_idx in range(len(ckpt_model.mtp)):
-            if ckpt_model._should_recompute(None, mtp_idx):
+            if ckpt_model._fsdp._should_recompute(None, mtp_idx):
                 ckpt_model.mtp[mtp_idx] = apply_activation_checkpointing(ckpt_model.mtp[mtp_idx])
 
         with cpu_runtime_devices(), torch_moe_path():
@@ -921,8 +1026,9 @@ def _check_router_counts(model, output) -> None:
     assert (counts.sum(dim=-1) > 0).all()
 
 
-def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str, reference: bool = False) -> None:
+def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str, hf_oracle: bool = False) -> None:
     torch.set_num_threads(1)
+    os.environ["XTUNER_HF_IMPL"] = "true" if hf_oracle else "false"
     dist.init_process_group(
         backend="gloo",
         store=dist.FileStore(store_path, world_size),
@@ -934,9 +1040,8 @@ def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str, 
         sp_mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("sp",))
         cfg = tiny_mtp_config(
             dspark=tiny_dspark_cfg(
-                anchor_seed=29, anchor_mode="fixed" if reference else "dynamic", detach_target_features=False
+                anchor_seed=29, anchor_mode="fixed" if hf_oracle else "dynamic", detach_target_features=False
             ),
-            reference_numerics=reference,
         )
         model = build_model(cfg, device="cpu")
         state_file = f"{out_path}.init.pt"
@@ -1032,9 +1137,12 @@ class TestDSparkSequenceParallel:
         finally:
             dist.destroy_process_group()
 
-    @pytest.mark.parametrize("reference", [False, True])
-    def test_fsdp2_and_sequence_parallel_match_single_rank_in_fp32(self, tmp_path: Path, reference: bool) -> None:
+    @pytest.mark.parametrize("hf_oracle", [False, True])
+    def test_fsdp2_and_sequence_parallel_match_single_rank_in_fp32(
+        self, tmp_path: Path, hf_oracle: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # 常规及参考路径下，分片和序列并行恢复的 FP32 结果与单进程一致。
+        monkeypatch.setenv("XTUNER_HF_IMPL", "true" if hf_oracle else "false")
         world_size = 2
         store_path = str(tmp_path / "gloo_store")
         out_path = str(tmp_path / "sp_result.pt")
@@ -1050,7 +1158,7 @@ class TestDSparkSequenceParallel:
                     str(world_size),
                     store_path,
                     out_path,
-                    str(int(reference)),
+                    str(int(hf_oracle)),
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1074,8 +1182,7 @@ class TestDSparkSequenceParallel:
         single = build_model(
             tiny_mtp_config(
                 # 参考回放保持基础种子，训练对照则重放第 8 行的种子。
-                dspark=tiny_dspark_cfg(anchor_seed=29 if reference else 29 + 8, detach_target_features=False),
-                reference_numerics=reference,
+                dspark=tiny_dspark_cfg(anchor_seed=29 if hf_oracle else 29 + 8, detach_target_features=False),
             ),
             device="cpu",
         )
@@ -1149,7 +1256,7 @@ def _reference_target_features(
 class TestAutoModelDSparkParity:
     """FP32 forward, loss, and parameter-gradient parity against NVIDIA NeMo AutoModel."""
 
-    def _build_pair(self, *, detach_target: bool = True, reference: bool = False):
+    def _build_pair(self, *, detach_target: bool = True):
         from nemo_automodel.components.models.common import BackendConfig
 
         ref = load_automodel_deepseek_v41()
@@ -1227,7 +1334,6 @@ class TestAutoModelDSparkParity:
                 hf_tensors[k] = v
 
         xt_cfg = tiny_mtp_config(
-            reference_numerics=reference,
             dspark=tiny_dspark_cfg(
                 num_anchors=2,
                 attn_backend="eager",
@@ -1245,10 +1351,13 @@ class TestAutoModelDSparkParity:
 
         return ref, ref_target, ref_draft, xt_model
 
-    @pytest.mark.parametrize("reference", [False, True])
-    def test_single_and_packed_forward_loss_and_gradients_match_automodel(self, reference: bool) -> None:
+    @pytest.mark.parametrize("hf_oracle", [False, True])
+    def test_single_and_packed_forward_loss_and_gradients_match_automodel(
+        self, hf_oracle: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # 对照 AutoModel 的单文档及打包样本前向、损失和梯度。
-        ref, ref_target, ref_draft, xt_model = self._build_pair(reference=reference)
+        monkeypatch.setenv("XTUNER_HF_IMPL", "true" if hf_oracle else "false")
+        ref, ref_target, ref_draft, xt_model = self._build_pair()
         ref_target.eval()
 
         # Case 1: Single unpacked sequence with fixed anchors.
@@ -1481,7 +1590,7 @@ class TestAutoModelDSparkParity:
         if not weights_dir or not Path(weights_dir).is_dir():
             pytest.skip("XTUNER_TEST_DEEPSEEK_V41_WEIGHTS is not set")
         ref = load_automodel_deepseek_v41()
-        root = Path(weights_dir)
+        root = Path(weights_dir)  # type: ignore[arg-type]
         weight_map = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
         sample_keys = (
             "mtp.0.main_proj.weight",
@@ -1513,12 +1622,10 @@ class TestDSparkGPU:
     @torch.no_grad()
     def test_reference_shared_experts_round_alike(self) -> None:
         # 两个输入在 BF16 中均可精确表示，激活结果非常接近两个相邻 BF16 值的中点。
-        from xtuner.v1.module.decoder_layer.deepseek_v41.reference import shared_swiglu
-
-        model = build_model(tiny_mtp_config(reference_numerics=True, freeze_backbone=True))
+        model = build_model(tiny_mtp_config(freeze_backbone=True))
         gate = torch.full((1, 2, 16), 0.0004444122314453125, device="cuda", dtype=torch.bfloat16)
         up = torch.full_like(gate, 0.490234375)
-        expected = shared_swiglu(gate, up, limit=model.config.swiglu_limit)
+        expected = ClampedSwiGLUFP32Op(limit=model.config.swiglu_limit).call_split(gate, up)
         for block in [*model.layers.values(), *model.mtp]:
             actual = block.shared_experts.act_fn(gate, up)
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -1556,7 +1663,7 @@ class TestDSparkGPU:
 
         source_dir = released_directory(tmp_path / "src", vocab_size=VOCAB, with_engram=False, with_mtp=True)
         saved_dir = tmp_path / "saved"
-        model._hf_path = source_dir
+        model.set_hf(source_dir)
         model.save_hf(saved_dir)
 
         reloaded = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(attn_backend="sdpa")), device="cpu")
@@ -1642,7 +1749,7 @@ def _ep_fsdp_muon_gpu_worker(rank: int, world_size: int, store_path: str, out_di
                 if rank == 0:
                     released_directory(src_dir, vocab_size=VOCAB, with_engram=False, with_mtp=True)
                 dist.barrier()
-                model._hf_path = src_dir
+                model.set_hf(src_dir)
                 model.save_hf(saved_dir)
                 dist.barrier()
         if rank == 0:

@@ -41,16 +41,17 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     image_span,
 )
 from xtuner.v1.datasets.collator import deepseek_v41_vl_sft_collator
-from xtuner.v1.model.compose.deepseek_v41 import (
+from xtuner.v1.model.deepseek_v41 import (
+    DeepseekV41,
     DeepseekV41AlignerConfig,
     DeepseekV41BaseConfig,
-    modeling_vision,
+    DeepseekV41Config,
     vision_utils,
 )
-from xtuner.v1.model.compose.deepseek_v41.modeling_aligner import AlignedImages
-from xtuner.v1.model.compose.deepseek_v41.modeling_vision import DeepseekV41VisionBlock
-from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41, DeepseekV41Config
-from xtuner.v1.module.decoder_layer.deepseek_v41.engram import EngramConfig, compressed_token_map
+from xtuner.v1.model.deepseek_v41 import vision as modeling_vision
+from xtuner.v1.model.deepseek_v41.aligner import AlignedImages
+from xtuner.v1.model.deepseek_v41.engram import EngramConfig, compressed_token_map
+from xtuner.v1.model.deepseek_v41.vision import DeepseekV41VisionBlock
 from xtuner.v1.utils.compile import is_compiled_function
 from xtuner.v1.utils.test_utils import init_data_mesh
 
@@ -117,7 +118,9 @@ VISION_PARAMETERS = ("model.vision.", "model.aligner.", "model.image_start", "mo
 
 
 def _vision_router(text: DeepseekV41Config) -> DeepseekV41Config:
-    return text.model_copy(update={"router": text.router.model_copy(update={"vision_bias": True})})
+    updated = text.model_copy()
+    updated.router = text.router.model_copy(update={"vision_bias": True})
+    return updated
 
 
 def vision_language_config(
@@ -528,7 +531,7 @@ class TestReadingTheGrid:
     def test_the_tower_and_the_aligner_read_a_copy_of_the_grid_on_the_host(self, monkeypatch):
         model = build()
         ctx = image_row([WITH_TWO_IMAGES])
-        from xtuner.v1.model.compose.deepseek_v41 import modeling_aligner
+        from xtuner.v1.model.deepseek_v41 import aligner as modeling_aligner
 
         modules = (vision_utils, modeling_vision, modeling_aligner)
         read = []
@@ -599,10 +602,11 @@ class TestRouterBias:
         assert not hasattr(model.layers["0"].gate.router, "e_score_correction_bias_vl")
 
     def test_vision_bias_config_builds_image_bias_router(self):
-        from xtuner.v1.module.decoder_layer.deepseek_v41.router import DeepseekV41NoAuxRouterConfig
+        from xtuner.v1.model.deepseek_v41.router import DeepseekV41NoAuxRouterConfig
 
         base = tiny_xtuner_config()
-        cfg = base.model_copy(update={"router": base.router.model_copy(update={"vision_bias": True})})
+        cfg = base.model_copy()
+        cfg.router = base.router.model_copy(update={"vision_bias": True})
         model = build_xtuner(cfg)
         router = model.layers["0"].gate.router
         r_cfg = cast(DeepseekV41NoAuxRouterConfig, cfg.router)

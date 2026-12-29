@@ -22,10 +22,10 @@ TestKDAFLASequenceParallel / TestKDAFLASequenceParallel4 / TestKDAFLASequencePar
     test_layout_validation_and_inference_offsets          分片校验与 inference offsets
 """
 
-import importlib
 import inspect
 import math
 from copy import deepcopy
+from typing import cast
 
 import parametrize
 import pytest
@@ -36,7 +36,7 @@ from torch.testing._internal.common_distributed import DistributedTestBase
 from torch.utils.checkpoint import checkpoint
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
+from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
 from xtuner.v1.module.attention.kda import KDAConfig, KimiDeltaAttention, fused_kda_gate
 from xtuner.v1.utils.test_utils import init_data_mesh
 
@@ -158,9 +158,11 @@ class TestKDAKernelDispatch:
         torch.manual_seed(0)
         module = _build_xtuner_kda().cuda().train(training)
         hidden_states = torch.randn(1, seq_len, 64, device="cuda", requires_grad=True)
-        seq_ctx = SequenceContext.from_input_ids((torch.zeros(1, seq_len, dtype=torch.long),), device="cuda")
+        seq_ctx = SequenceContext.from_input_ids(
+            (cast(torch.LongTensor, torch.zeros(1, seq_len, dtype=torch.long)),), device="cuda"
+        )
 
-        output = module(hidden_states, seq_ctx)["projected_output"]
+        output = module(hidden_states, seq_ctx).projected_output
         assert torch.isfinite(output).all()
         (output * torch.randn_like(output)).sum().backward()
 
@@ -183,11 +185,13 @@ class TestKDAKernelDispatch:
         module = _build_xtuner_kda().cuda().train(training)
         _copy_hf_weights_into_xtuner(hf_module, module)
         hidden_states = torch.randn(1, seq_len, 64, device="cuda")
-        seq_ctx = SequenceContext.from_input_ids((torch.zeros(1, seq_len, dtype=torch.long),), device="cuda")
+        seq_ctx = SequenceContext.from_input_ids(
+            (cast(torch.LongTensor, torch.zeros(1, seq_len, dtype=torch.long)),), device="cuda"
+        )
 
         with torch.inference_mode() if inference else torch.no_grad():
             expected = hf_module(hidden_states)
-            output = module(hidden_states, seq_ctx)["projected_output"]
+            output = module(hidden_states, seq_ctx).projected_output
 
         assert not output.requires_grad
         assert torch.isfinite(expected).all()
@@ -207,14 +211,16 @@ class TestKDAKernelDispatch:
         replay_module = deepcopy(plain_module)
         hidden_states = torch.randn(1, seq_len, 64, device="cuda", requires_grad=True)
         checkpointed_hidden = hidden_states.detach().clone().requires_grad_()
-        seq_ctx = SequenceContext.from_input_ids((torch.zeros(1, seq_len, dtype=torch.long),), device="cuda")
+        seq_ctx = SequenceContext.from_input_ids(
+            (cast(torch.LongTensor, torch.zeros(1, seq_len, dtype=torch.long)),), device="cuda"
+        )
 
-        expected = plain_module(hidden_states, seq_ctx)["projected_output"]
+        expected = plain_module(hidden_states, seq_ctx).projected_output
         if checkpoint_api == "xtuner":
-            output = apply_activation_checkpointing(replay_module)(checkpointed_hidden, seq_ctx)["projected_output"]
+            output = apply_activation_checkpointing(replay_module)(checkpointed_hidden, seq_ctx).projected_output
         else:
             output = checkpoint(
-                lambda x: replay_module(x, seq_ctx)["projected_output"],
+                lambda x: replay_module(x, seq_ctx).projected_output,
                 checkpointed_hidden,
                 use_reentrant=checkpoint_api == "torch-reentrant",
             )
@@ -252,7 +258,7 @@ class TestKDAModuleParity:
             hf_out = hf_module(hidden_states)  # returns a single tensor, not a tuple
 
             seq_ctx = SequenceContext.from_input_ids((torch.zeros(1, 37, dtype=torch.long),), device="cuda")
-            xtuner_out = xtuner_module(hidden_states, seq_ctx)["projected_output"]
+            xtuner_out = xtuner_module(hidden_states, seq_ctx).projected_output
 
         torch.testing.assert_close(xtuner_out, hf_out, atol=2e-2, rtol=2e-2)
 
@@ -268,9 +274,11 @@ class TestKDAModuleParity:
 
         hf_hidden = torch.randn(1, seq_len, 64, device="cuda", requires_grad=True)
         xtuner_hidden = hf_hidden.detach().clone().requires_grad_()
-        seq_ctx = SequenceContext.from_input_ids((torch.zeros(1, seq_len, dtype=torch.long),), device="cuda")
+        seq_ctx = SequenceContext.from_input_ids(
+            (cast(torch.LongTensor, torch.zeros(1, seq_len, dtype=torch.long)),), device="cuda"
+        )
         hf_out = hf_module(hf_hidden)
-        xtuner_out = xtuner_module(xtuner_hidden, seq_ctx)["projected_output"]
+        xtuner_out = xtuner_module(xtuner_hidden, seq_ctx).projected_output
         upstream = torch.randn_like(hf_out)
         hf_out.backward(upstream)
         xtuner_out.backward(upstream)
@@ -302,15 +310,15 @@ class TestKDAModuleParity:
 
         with torch.no_grad():
             seq_ctx1 = SequenceContext.from_input_ids((torch.zeros(1, 20, dtype=torch.long),), device="cuda")
-            out1 = xtuner_module(doc1, seq_ctx1)["projected_output"]
+            out1 = xtuner_module(doc1, seq_ctx1).projected_output
             seq_ctx2 = SequenceContext.from_input_ids((torch.zeros(1, 33, dtype=torch.long),), device="cuda")
-            out2 = xtuner_module(doc2, seq_ctx2)["projected_output"]
+            out2 = xtuner_module(doc2, seq_ctx2).projected_output
 
             packed_hidden = torch.cat([doc1, doc2], dim=1)
             packed_seq_ctx = SequenceContext.from_input_ids(
                 (torch.zeros(1, 20, dtype=torch.long), torch.zeros(1, 33, dtype=torch.long)), device="cuda"
             )
-            packed_out = xtuner_module(packed_hidden, packed_seq_ctx)["projected_output"]
+            packed_out = xtuner_module(packed_hidden, packed_seq_ctx).projected_output
 
         expected = torch.cat([out1, out2], dim=1)
         torch.testing.assert_close(packed_out, expected, atol=1e-4, rtol=1e-4)
@@ -338,7 +346,7 @@ class TestKDAModuleParity:
         for context in (gpu_context, cpu_context):
             module.zero_grad(set_to_none=True)
             x = hidden.detach().clone().requires_grad_()
-            output = module(x, context)["projected_output"]
+            output = module(x, context).projected_output
             output.backward(upstream)
             results.append(
                 (
@@ -366,7 +374,8 @@ def _check_ulysses_packed_parity(mesh: DeviceMesh, *, triton_pack: bool, token_m
         triton_pack: Value of the all-to-all module's Triton pack flag.
         token_major: Value of the all-to-all module's token-major flag.
     """
-    a2a_module = importlib.import_module("xtuner.v1.ops.comm.all_to_all")
+    import xtuner.v1.ops_core.comm.all_to_all as a2a_module
+
     original_pack = a2a_module._A2A_TRITON_PACK
     original_token_major = a2a_module._A2A_TOKEN_MAJOR
     sp_mesh, dp_mesh = mesh["sp"], mesh["dp"]
@@ -396,7 +405,8 @@ def _check_ulysses_packed_parity(mesh: DeviceMesh, *, triton_pack: bool, token_m
                     # KDA's output all-to-all breaks the graph to avoid 512K slice-backward overflow.
                     runner = torch.compile(module, fullgraph=False) if compiled else module
                     context = SequenceContext.from_input_ids(
-                        tuple(torch.zeros(1, length, dtype=torch.long) for length in lengths), device=device
+                        tuple(cast(torch.LongTensor, torch.zeros(1, length, dtype=torch.long)) for length in lengths),
+                        device=device,
                     )
                     local_context = context.copy().split(sp_mesh)
                     assert local_context.sp_rank == rank
@@ -418,8 +428,8 @@ def _check_ulysses_packed_parity(mesh: DeviceMesh, *, triton_pack: bool, token_m
                             ), f"DP replicas share {name}"
                     selection = slice(rank * local_length, (rank + 1) * local_length)
                     local_hidden = hidden.detach()[:, selection].clone().requires_grad_()
-                    expected = reference(hidden, context)["projected_output"]
-                    actual = runner(local_hidden, local_context)["projected_output"]
+                    expected = reference(hidden, context).projected_output
+                    actual = runner(local_hidden, local_context).projected_output
                     _assert_fla_sp_parity(actual, expected[:, selection], dtype, "Ulysses output")
                     expected.backward(upstream)
                     actual.backward(upstream[:, selection].contiguous())
@@ -479,7 +489,7 @@ class TestKDASequenceParallel(DistributedTestBase):
             (torch.zeros(1, seq_len_per_rank * sp_size, dtype=torch.long),), device=device
         )
         with torch.no_grad():
-            non_sp_out = module(full_hidden, seq_ctx_non_sp)["projected_output"]
+            non_sp_out = module(full_hidden, seq_ctx_non_sp).projected_output
 
         data_mesh = init_data_mesh(device, sp_size)
         sp_mesh = data_mesh["sp"]
@@ -492,7 +502,7 @@ class TestKDASequenceParallel(DistributedTestBase):
         seq_ctx_sp = seq_ctx_sp.split(sequence_parallel_mesh=sp_mesh)
 
         with torch.no_grad():
-            sp_out = module(local_hidden, seq_ctx_sp)["projected_output"]
+            sp_out = module(local_hidden, seq_ctx_sp).projected_output
 
         expected_local = non_sp_out[:, rank * seq_len_per_rank : (rank + 1) * seq_len_per_rank, :]
         torch.testing.assert_close(sp_out, expected_local, atol=2e-2, rtol=2e-2)
@@ -552,7 +562,8 @@ class TestKDAUlyssesSequenceParallel8(DistributedTestBase):
         lengths = (63, 65, 381)
         context = (
             SequenceContext.from_input_ids(
-                tuple(torch.zeros(1, length, dtype=torch.long) for length in lengths), device="cpu"
+                tuple(cast(torch.LongTensor, torch.zeros(1, length, dtype=torch.long)) for length in lengths),
+                device="cpu",
             )
             .to(device)
             .split(mesh)
@@ -595,8 +606,8 @@ class TestKDAUlyssesSequenceParallel8(DistributedTestBase):
         full_hidden.requires_grad_()
         local_slice = slice(rank * 64, (rank + 1) * 64)
         local_hidden = full_hidden.detach()[:, local_slice].clone().requires_grad_()
-        expected = reference(full_hidden, full_context)["projected_output"]
-        actual = module(local_hidden, context)["projected_output"]
+        expected = reference(full_hidden, full_context).projected_output
+        actual = module(local_hidden, context).projected_output
         _assert_fla_sp_parity(actual, expected[:, local_slice], full_hidden.dtype, "SP8 output")
 
         upstream = torch.randn_like(expected)
@@ -667,7 +678,7 @@ def _assert_fla_sp_parity(actual, expected, dtype, name, limit=None):
 
 
 class TestKDAFLASequenceParallel(DistributedTestBase):
-    parity_dtypes = (torch.float32, torch.bfloat16)
+    parity_dtypes: tuple[torch.dtype, ...] = (torch.float32, torch.bfloat16)
 
     @pytest.mark.gpu
     def test_layout_validation_and_inference_offsets(self, device="cuda"):
@@ -686,7 +697,7 @@ class TestKDAFLASequenceParallel(DistributedTestBase):
                 (torch.zeros(1, 8 * self.world_size, dtype=torch.long),), device=device
             ).split(sp_mesh)
             hidden = torch.randn(1, 8, 64, device=device)
-            assert torch.isfinite(module(hidden, ctx)["projected_output"]).all()
+            assert torch.isfinite(module(hidden, ctx).projected_output).all()
             ctx._shard_size = 7
             with pytest.raises(ValueError, match="equal contiguous shards"):
                 module(hidden, ctx)
@@ -730,7 +741,8 @@ class TestKDAFLASequenceParallel(DistributedTestBase):
                     module.dt_bias.data = module.dt_bias.data.float()
                 reference = deepcopy(module)
                 seq_ctx = SequenceContext.from_input_ids(
-                    tuple(torch.zeros(1, length, dtype=torch.long) for length in lengths), device=device
+                    tuple(cast(torch.LongTensor, torch.zeros(1, length, dtype=torch.long)) for length in lengths),
+                    device=device,
                 )
                 local_ctx = seq_ctx.copy().split(sequence_parallel_mesh=sp_mesh)
                 total = int(local_ctx.cu_seq_lens_q[-1])
@@ -744,8 +756,8 @@ class TestKDAFLASequenceParallel(DistributedTestBase):
                 local_hidden = (
                     full_hidden.detach()[:, rank * local_length : (rank + 1) * local_length].clone().requires_grad_()
                 )
-                expected = reference(full_hidden, reference_ctx)["projected_output"]
-                output = module(local_hidden, local_ctx)["projected_output"]
+                expected = reference(full_hidden, reference_ctx).projected_output
+                output = module(local_hidden, local_ctx).projected_output
                 _assert_fla_sp_parity(
                     output, expected[:, rank * local_length : (rank + 1) * local_length], dtype, "output"
                 )
@@ -791,7 +803,8 @@ class TestKDAFLASequenceParallel(DistributedTestBase):
         for dtype in self.parity_dtypes:
             for lengths in ([total], [local_length - 2, total - local_length + 2]):
                 ctx = SequenceContext.from_input_ids(
-                    tuple(torch.zeros(1, length, dtype=torch.long) for length in lengths), device=device
+                    tuple(cast(torch.LongTensor, torch.zeros(1, length, dtype=torch.long)) for length in lengths),
+                    device=device,
                 ).split(sp_mesh)
                 for training in (True, False):
                     for compile_module in (False, True):
@@ -815,8 +828,8 @@ class TestKDAFLASequenceParallel(DistributedTestBase):
                         checkpointed = apply_activation_checkpointing(forward_module)
                         hidden = torch.randn(1, local_length, 64, device=device, dtype=dtype, requires_grad=True)
                         replay_hidden = hidden.detach().clone().requires_grad_()
-                        expected = plain_module(hidden, ctx)["projected_output"]
-                        actual = checkpointed(replay_hidden, ctx)["projected_output"]
+                        expected = plain_module(hidden, ctx).projected_output
+                        actual = checkpointed(replay_hidden, ctx).projected_output
                         _assert_fla_sp_parity(actual, expected, dtype, "checkpointed output")
                         # The last document crosses ranks; its last-rank loss must reach earlier states.
                         expected_loss = expected.float().square().sum()
@@ -848,8 +861,8 @@ class TestKDAFLASequenceParallel(DistributedTestBase):
         ctx = SequenceContext.from_input_ids((torch.zeros(1, 256, dtype=torch.long),), device=device).split(sp_mesh)
         hidden = torch.randn(1, 256 // self.world_size, 64, device=device, requires_grad=True)
         replay_hidden = hidden.detach().clone().requires_grad_()
-        expected = module(hidden, ctx)["projected_output"]
-        actual = compiled(replay_hidden, ctx)["projected_output"]
+        expected = module(hidden, ctx).projected_output
+        actual = compiled(replay_hidden, ctx).projected_output
         _assert_fla_sp_parity(actual, expected, hidden.dtype, "compiled output")
         expected.square().sum().backward()
         actual.square().sum().backward()
@@ -918,11 +931,11 @@ class TestKDADTensorParameters(DistributedTestBase):
             hidden = torch.randn(1, 37, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
             replay_hidden = hidden.detach().clone().requires_grad_()
             context = SequenceContext.from_input_ids((torch.zeros(1, 37, dtype=torch.long),), device=device)
-            expected = reference(hidden, context)["projected_output"]
+            expected = reference(hidden, context).projected_output
             if compiled:
                 torch._dynamo.reset()
             runner = torch.compile(actual, fullgraph=True) if compiled else actual
-            output = runner(replay_hidden, context)["projected_output"]
+            output = runner(replay_hidden, context).projected_output
             check(output, expected, "output")
             expected.float().square().mean().backward()
             output.float().square().mean().backward()

@@ -12,9 +12,9 @@ from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.engine.train_engine import TrainEngine, TrainStepInfo
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model.base import ModelItem
-from xtuner.v1.model.moe.moe import SequenceContext
-from xtuner.v1.model.moe.qwen3 import Qwen3MoEConfig
+from xtuner.v1.model.qwen3 import Qwen3MoEConfig
+from xtuner.v1.model_core.base import ModelItem
+from xtuner.v1.model_core.moe import SequenceContext
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router import NoAuxRouterConfig
 
@@ -138,9 +138,10 @@ def _make_items(n_micro_batches: int) -> list[ModelItem]:
         ids = torch.randint(0, _VOCAB_SIZE, (1, _SEQ_LEN), device="cuda")
         seq_ctx_list.append(SequenceContext.from_input_ids((ids[:, :-1],), device="cuda"))
         loss_ctx_list.append(loss_cfg.build(data={"shifted_labels": ids[:, 1:]}, sp_mesh=None))
-    loss_ctx_list = loss_cfg.loss_ctx_cls.build_batches(loss_ctx_list)
+    loss_ctx_list = loss_cfg.loss_ctx_cls.build_batches(loss_ctx_list)  # type: ignore[arg-type, assignment]
     return [
-        ModelItem(seq_ctx=seq_ctx, loss_ctx={"lm": loss_ctx}) for seq_ctx, loss_ctx in zip(seq_ctx_list, loss_ctx_list)
+        ModelItem(seq_ctx=seq_ctx, loss_ctx={"lm": loss_ctx})  # type: ignore[dict-item]
+        for seq_ctx, loss_ctx in zip(seq_ctx_list, loss_ctx_list)
     ]
 
 

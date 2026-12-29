@@ -18,6 +18,7 @@ from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
 from xtuner._testing import DeterministicDDPTestCase
+from xtuner.v1.model_hf import bind_hf_checkpoint_io
 from xtuner.v1.utils.interleaved_shard import (
     InterleavedShard,
     RuntimeLayout,
@@ -76,7 +77,7 @@ class TestInterleavedShard2D(DeterministicDDPTestCase):
     def test_hf_round_trip(self) -> None:
         """Exercise the public BaseModel HF save/load path."""
         from transformers import PretrainedConfig
-        from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
+        from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
 
         class _ToyConfig(XTunerBaseModelConfig):
             @property
@@ -86,6 +87,7 @@ class TestInterleavedShard2D(DeterministicDDPTestCase):
         class _ToyModel(BaseModel):
             def __init__(self, weight: DTensor):
                 super().__init__(_ToyConfig())
+                bind_hf_checkpoint_io(self)
                 self.weight = nn.Parameter(weight)
                 self._init_load_spec()
 

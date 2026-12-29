@@ -27,8 +27,8 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.loss.ce_loss import CELossConfig
 from xtuner.v1.model import get_model_config_from_hf
-from xtuner.v1.model.base import ModelItem
-from xtuner.v1.model.moe.moe import SequenceContext
+from xtuner.v1.model_core.base import ModelItem
+from xtuner.v1.model_core.moe import SequenceContext
 from xtuner.v1.optim.swap_adamw import SwapAdamW
 from xtuner.v1.utils.device import get_device
 

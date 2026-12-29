@@ -103,8 +103,8 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.loss import LogProbConfig
 from xtuner.v1.model import Qwen3Dense4BConfig, Qwen3MoE30BA3Config
-from xtuner.v1.model.compose.base import BaseComposeModel
-from xtuner.v1.model.compose.qwen3_vl import Qwen3VLDense4BConfig
+from xtuner.v1.model.qwen3_vl import Qwen3VLDense4BConfig
+from xtuner.v1.model_core.compose import BaseComposeModel
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.rl import model_utils as model_utils_module
 from xtuner.v1.rl.distillation import (
@@ -1090,9 +1090,11 @@ class TestDeviceMeshReuse(unittest.TestCase):
 
         real_init_device_mesh = dist_utils_module.init_device_mesh
         with (
-            patch("xtuner.v1.model.base.DEVICE", "cpu"),
-            patch("xtuner.v1.model.dense.dense.DEVICE", "cpu"),
-            patch("xtuner.v1.model.moe.moe.DEVICE", "cpu"),
+            patch("xtuner.v1.model_hf.checkpoint_io.DEVICE", "cpu"),
+            patch("xtuner.v1.model_core.fsdp_topology.DEVICE", "cpu"),
+            patch("xtuner.v1.model_core.backbone.DEVICE", "cpu"),
+            patch("xtuner.v1.model_core.dense.DEVICE", "cpu"),
+            patch("xtuner.v1.model_core.moe.DEVICE", "cpu"),
             patch("xtuner.v1.rl.distillation.train_teacher_manager.DEVICE", "cpu"),
             patch("torch.cuda.Stream", return_value=MagicMock()),
             patch.object(dist_utils_module, "init_device_mesh", wraps=real_init_device_mesh) as init_mesh_spy,
@@ -1965,8 +1967,8 @@ class TestCollectTargets(unittest.TestCase):
         # 行为：KDA FLA SP 下界按 ceil(pack_max_length/sp_size) >= conv_kernel_size-1 统一判定
         # (SP=16,k=4 时 32 拒/47 过),inactive Teacher 不拦截当前 batch,
         # 且本地 0 包但全局 active 的 Teacher 在模型激活前同步 fail-fast。
-        from xtuner.v1.model.compose.glm53.glm53_config import Glm53BaseConfig
-        from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
+        from xtuner.v1.model.glm53.config import Glm53BaseConfig
+        from xtuner.v1.model.glm53.text import Glm53TextMoEConfig
         from xtuner.v1.module.attention.kda import KDAConfig
 
         def kda(kernel: int, sp_impl: str) -> KDAConfig:
@@ -2134,8 +2136,8 @@ class TestCollectTargets(unittest.TestCase):
         # 真实 chunk 与 dummy 都回退固定 pack_max_length（避免 cuBLASLt 16 对齐与 Triton per-shape
         # 重编译），显式关闭 torch.compile 的 BF16 Teacher 仍按真实长度动态 pad。
         from xtuner.v1.float8.config import Float8Config, ScalingGranularity
-        from xtuner.v1.model.compose.glm53.glm53_config import Glm53BaseConfig
-        from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
+        from xtuner.v1.model.glm53.config import Glm53BaseConfig
+        from xtuner.v1.model.glm53.text import Glm53TextMoEConfig
 
         float8_cfgs = (
             Qwen3Dense4BConfig(float8_cfg=Float8Config(scaling_granularity_gemm=ScalingGranularity.TENSORWISE)),
@@ -2203,8 +2205,8 @@ class TestCollectTargets(unittest.TestCase):
     def test_agrs_teacher_falls_back_to_fixed_pack_max_length(self) -> None:
         # 行为：使用 AGRS dispatcher 的 Teacher(含 compose 包装)自动回退固定 pack_max_length,
         # 真实包与 dummy 包均保持等长通信,避免跨 EP rank all_gather/all_to_all 报错或挂死。
-        from xtuner.v1.model.compose.glm53.glm53_config import Glm53BaseConfig
-        from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
+        from xtuner.v1.model.glm53.config import Glm53BaseConfig
+        from xtuner.v1.model.glm53.text import Glm53TextMoEConfig
 
         pack_max_length, sp_size = 256, 16
         sp_mesh = SimpleNamespace(size=lambda: sp_size, get_local_rank=lambda: 0, get_group=lambda: None)

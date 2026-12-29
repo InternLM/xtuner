@@ -9,7 +9,7 @@ import torch
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model.dense.qwen3_5_text import Qwen3_5_VLTextDenseConfig
+from xtuner.v1.model.qwen3_5 import Qwen3_5_VLTextDenseConfig
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig
 from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.module.rope import RopeParametersConfig
@@ -179,7 +179,7 @@ def test_frozen_mtp_survives_fsdp_optimizer_and_weight_publication(tmp_path, tin
 
     from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
     from xtuner.v1.engine.train_engine import TrainEngine
-    from xtuner.v1.model.base import ModelItem
+    from xtuner.v1.model_core import ModelItem
     from xtuner.v1.rl.loss import GRPOLossConfig
     from xtuner.v1.rl.rollout.worker import RolloutConfig
     from xtuner.v1.rl.trainer import WorkerConfig

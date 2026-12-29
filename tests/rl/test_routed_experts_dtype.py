@@ -35,7 +35,7 @@ import torch
 from xtuner.v1.data_proto import sequence_context as sequence_context_module
 from xtuner.v1.data_proto.rl_data import RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import _prepare_rollout_routed_experts_for_router
+from xtuner.v1.module_core.decoder_layer.moe_components import _prepare_rollout_routed_experts_for_router
 from xtuner.v1.rl.distillation.trainer_adapter import DistillationTrainerAdapter
 from xtuner.v1.rl.trainer.pack import RankPlan
 from xtuner.v1.rl.trainer.train_batch import (

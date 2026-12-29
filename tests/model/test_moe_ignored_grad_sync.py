@@ -14,7 +14,7 @@ from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model.moe.qwen3 import Qwen3MoEConfig
+from xtuner.v1.model.qwen3 import Qwen3MoEConfig
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 from xtuner.v1.utils.interleaved_shard import InterleavedShard
@@ -122,7 +122,7 @@ class TestMoEIgnoredGradSync(DeterministicDDPTestCase):
         data_mesh = init_device_mesh(
             "cuda", (self.world_size // sp_size, sp_size), mesh_dim_names=(f"data{ep_size}{sp_size}", "sp")
         )
-        sample_rank, sequence_rank = data_mesh.get_coordinate()
+        sample_rank, sequence_rank = data_mesh.get_coordinate()  # type: ignore[misc]
         tokens = torch.arange(1, self.world_size * 4 + 1, device="cuda", dtype=torch.float32)
         local_tokens = tokens.reshape(self.world_size // sp_size, 4 * sp_size)[sample_rank].chunk(sp_size)[
             sequence_rank
@@ -135,9 +135,9 @@ class TestMoEIgnoredGradSync(DeterministicDDPTestCase):
             (parameter.to_local() * coefficient).sum().backward()
             for protected in (regular, expert, interleaved):
                 protected.grad = DTensor.from_local(
-                    torch.full_like(protected.to_local(), float(self.rank + 1)),
-                    protected.device_mesh,
-                    protected.placements,
+                    torch.full_like(protected.to_local(), float(self.rank + 1)),  # type: ignore[union-attr]
+                    protected.device_mesh,  # type: ignore[union-attr]
+                    protected.placements,  # type: ignore[union-attr]
                     run_check=False,
                 )
             model.scale_and_reduce_grad()
@@ -152,7 +152,10 @@ class TestMoEIgnoredGradSync(DeterministicDDPTestCase):
                 expert.grad.to_local(), torch.full_like(expert.to_local(), (self.rank + 1) / ep_size), rtol=0, atol=0
             )
             torch.testing.assert_close(
-                interleaved.grad.to_local(), torch.full_like(interleaved.to_local(), self.rank + 1), rtol=0, atol=0
+                interleaved.grad.to_local(),  # type: ignore[union-attr, attr-defined]
+                torch.full_like(interleaved.to_local(), self.rank + 1),  # type: ignore[union-attr, attr-defined]
+                rtol=0,
+                atol=0,  # type: ignore[attr-defined, union-attr]
             )
             optimizer.step()
             expected_parameter -= 0.01 * expected_gradient

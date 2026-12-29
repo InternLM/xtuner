@@ -7,7 +7,7 @@ import torch
 
 from transformers import Glm5NextConfig, Glm5NextForConditionalGeneration, Glm5NextTextConfig, Glm5NextVisionConfig
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.compose.glm53 import Glm53BaseConfig
+from xtuner.v1.model.glm53 import Glm53BaseConfig
 
 
 class TestGlm53CheckpointParity:
@@ -73,4 +73,4 @@ class TestGlm53CheckpointParity:
         with torch.no_grad():
             expected = hf_model(input_ids=tokens, use_cache=False).logits
             actual = model(seq_ctx=seq_ctx, loss_ctx=None).logits
-        torch.testing.assert_close(actual.float(), expected.float(), atol=1e-4, rtol=1e-3)
+        torch.testing.assert_close(actual.float(), expected.float(), atol=1e-4, rtol=1e-3)  # type: ignore[union-attr]

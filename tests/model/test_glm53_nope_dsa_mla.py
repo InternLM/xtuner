@@ -22,7 +22,7 @@ import pytest
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.moe.glm53 import NoPEDSAMLAConfig
+from xtuner.v1.model.glm53 import NoPEDSAMLAConfig
 
 
 HIDDEN = 32
@@ -130,7 +130,7 @@ class TestNoPEDSAMultiLatentAttentionMatchesHF:
         hf_out, _, _ = hf_module(hidden_states, attention_mask=attention_mask)
 
         seq_ctx = SequenceContext.from_input_ids((torch.zeros(1, seq_len, dtype=torch.long),), device="cpu")
-        xtuner_out = xtuner_module(hidden_states, position_embeddings=None, seq_ctx=seq_ctx)["projected_output"]
+        xtuner_out = xtuner_module(hidden_states, position_embeddings=None, seq_ctx=seq_ctx).projected_output
 
         torch.testing.assert_close(xtuner_out, hf_out, atol=1e-4, rtol=1e-4)
 
@@ -160,12 +160,12 @@ class TestNoPEDSAMultiLatentAttentionMatchesHF:
             (torch.zeros(1, len0, dtype=torch.long), torch.zeros(1, len1, dtype=torch.long)), device="cpu"
         )
         with torch.no_grad():
-            out_a = xtuner_module(torch.cat([doc0_a, doc1], dim=1), position_embeddings=None, seq_ctx=packed_ctx)[
-                "projected_output"
-            ]
-            out_b = xtuner_module(torch.cat([doc0_b, doc1], dim=1), position_embeddings=None, seq_ctx=packed_ctx)[
-                "projected_output"
-            ]
+            out_a = xtuner_module(
+                torch.cat([doc0_a, doc1], dim=1), position_embeddings=None, seq_ctx=packed_ctx
+            ).projected_output
+            out_b = xtuner_module(
+                torch.cat([doc0_b, doc1], dim=1), position_embeddings=None, seq_ctx=packed_ctx
+            ).projected_output
 
         torch.testing.assert_close(out_a[:, len0:], out_b[:, len0:], atol=1e-6, rtol=1e-6)
 
@@ -235,17 +235,25 @@ class TestNoPEDSAMLAConfigIndexerChunking:
         assert indexer.indexer_backend == "tilelang_cooperative"
         assert indexer.balance_sp is True
         assert indexer.sp_full_pool_work_ratio == 0.25
+        assert indexer.kpool_op.name == "tilelang_cooperative"
         captured = {}
 
-        def selector(*args, **kwargs):
-            captured.update(kwargs)
-            return torch.full((4, 1, 8), -1, dtype=torch.int32)
+        class _StubKPoolOp:
+            name = "stub"
 
-        indexer._topk_indices_fn = selector
+            def oracle_op(self):
+                return self
+
+            def __call__(self, *args, **kwargs):
+                captured.update(kwargs)
+                return torch.full((4, 1, 8), -1, dtype=torch.int32)
+
+        indexer.kpool_op = _StubKPoolOp()
         ctx = SequenceContext.from_input_ids((torch.zeros(1, 4, dtype=torch.long),), device="cpu")
         indexer(torch.randn(1, 4, HIDDEN), torch.randn(1, 4, Q_LORA_RANK), ctx)
         assert captured["balance_sp"] is True
         assert captured["sp_full_pool_work_ratio"] == 0.25
+        assert captured["query_chunk_size"] == 64
 
     def test_defaults_to_1024_query_chunks(self):
         assert _xtuner_module().indexer.topk_query_chunk_size == 1024
@@ -317,8 +325,18 @@ class TestExplicitKPoolConfig:
     @pytest.mark.parametrize("backend", ["torch", "tilelang", "lmdeploy_fp8", "lmdeploy_bf16"])
     def test_serialized_config_records_effective_precision(self, monkeypatch, backend):
         checked = []
+
+        def record_require(self, device="cuda"):
+            checked.append(self.precision)
+
         monkeypatch.setattr(
-            "xtuner.v1.model.moe.glm53.nope_dsa_mla.ensure_lmdeploy_kpool_runtime_available", checked.append
+            "xtuner.v1.model.glm53.ops.lmdeploy_kpool.LMDeployBF16KPoolOp.require_available", record_require
+        )
+        monkeypatch.setattr(
+            "xtuner.v1.model.glm53.ops.lmdeploy_kpool.LMDeployFP8KPoolOp.require_available", record_require
+        )
+        monkeypatch.setattr(
+            "xtuner.v1.model.glm53.ops.kpool.TileLangKPoolOp.require_available", lambda self, device="cuda": None
         )
         config = self._config(backend)
         serving = backend.startswith("lmdeploy_")
@@ -349,19 +367,26 @@ class TestExplicitKPoolConfig:
     )
     def test_rejects_unsupported_geometry_before_optional_imports(self, monkeypatch, backend, bad_config):
         monkeypatch.setattr(
-            "xtuner.v1.model.moe.glm53.nope_dsa_mla.ensure_lmdeploy_kpool_runtime_available",
-            lambda *args: pytest.fail("geometry must be checked first"),
+            "xtuner.v1.model.glm53.ops.lmdeploy_kpool.LMDeployBF16KPoolOp.require_available",
+            lambda *args, **kwargs: pytest.fail("geometry must be checked first"),
+        )
+        monkeypatch.setattr(
+            "xtuner.v1.model.glm53.ops.lmdeploy_kpool.LMDeployFP8KPoolOp.require_available",
+            lambda *args, **kwargs: pytest.fail("geometry must be checked first"),
         )
         with pytest.raises(ValueError, match="LMDeploy KPool"):
             self._config(backend, **bad_config).build(hidden_size=HIDDEN)
 
     @pytest.mark.parametrize("backend", ["lmdeploy_fp8", "lmdeploy_bf16"])
     def test_dependency_error_surfaces_during_build(self, monkeypatch, backend):
-        def unavailable(precision):
-            raise RuntimeError(f"missing {precision} runtime")
+        def unavailable(self, device="cuda"):
+            raise RuntimeError(f"missing {self.precision} runtime")
 
         monkeypatch.setattr(
-            "xtuner.v1.model.moe.glm53.nope_dsa_mla.ensure_lmdeploy_kpool_runtime_available", unavailable
+            "xtuner.v1.model.glm53.ops.lmdeploy_kpool.LMDeployBF16KPoolOp.require_available", unavailable
+        )
+        monkeypatch.setattr(
+            "xtuner.v1.model.glm53.ops.lmdeploy_kpool.LMDeployFP8KPoolOp.require_available", unavailable
         )
         with pytest.raises(RuntimeError, match="missing.*runtime"):
             self._config(backend).build(hidden_size=HIDDEN)

@@ -30,16 +30,16 @@ from xtuner.v1.config.optim import MuonConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8 import Float8Config, ScalingGranularity
 from xtuner.v1.model import DeepseekV41Config, get_model_config, get_model_config_from_hf
-from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
-from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.module.decoder_layer.deepseek_v41 import DeepseekV41LayerCtx
-from xtuner.v1.module.decoder_layer.deepseek_v41.engram import EngramConfig, compressed_token_map
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
-from xtuner.v1.module.decoder_layer.residual_connector import SinglePassHCConfig
-from xtuner.v1.module.dispatcher import NaiveDispatcher, TorchAll2AllDispatcher
+from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.model.deepseek_v41.decoder_layer import DeepseekV41LayerCtx
+from xtuner.v1.model.deepseek_v41.engram import EngramConfig, compressed_token_map
+from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
 from xtuner.v1.module.mtp import MTPConfig
+from xtuner.v1.module.residual.hyper_connection import SinglePassHCConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
+from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
+from xtuner.v1.module_core.dispatcher import NaiveDispatcher, TorchAll2AllDispatcher
 
 
 TINY_ATTENTION = {
@@ -215,15 +215,19 @@ def run_two_layers(model, checkpointed=()):
         streams,
         position_embeddings=pos,
         seq_ctx=ctx,
-        layer_ctx=DeepseekV41LayerCtx(pre_mix=None, csa2_state=model._row_state(ctx, None)),
+        layer_ctx=DeepseekV41LayerCtx(pre_mix=None, static_meta=model._row_state(ctx, None), carry=None),
     )
     second = model.layers["3"](
         first.hidden_states,
         position_embeddings=pos,
         seq_ctx=ctx,
-        layer_ctx=DeepseekV41LayerCtx(pre_mix=first.layer_extra.pre_mix, csa2_state=first.layer_extra.csa2_state),
+        layer_ctx=DeepseekV41LayerCtx(
+            pre_mix=first.layer_extra.pre_mix,
+            static_meta=model._row_state(ctx, None),
+            carry=first.layer_extra.csa2_carry,
+        ),
     )
-    main_kv = first.layer_extra.csa2_state.compressed_kv
+    main_kv = first.layer_extra.csa2_carry.compressed_kv
     objective = second.hidden_states.square().sum() + second.layer_extra.pre_mix.sum() + main_kv.square().sum()
     objective.backward()
     gradients = {clean_checkpoint_fqn(name): parameter.grad for name, parameter in model.named_parameters()}
@@ -350,6 +354,16 @@ def test_projection_block_sizes_reach_the_router_and_the_mixing_coefficients():
     assert DeepseekV41Config().hc.projection_block_size == 0
 
 
+def test_layer_ctx_drops_static_router_layout_and_reuses_moe_ffn_cfg():
+    # F8.2: 非张量静态布局移出 LayerCtx PyTree，层构件直接复用 config.moe_ffn_cfg 单一真源。
+    assert "router_layout" not in DeepseekV41LayerCtx._fields
+    config = tiny_config()
+    config.moe_ffn_cfg = config.moe_ffn_cfg.model_copy(update={"hidden_factor": 0.5})
+    with patch("torch.cuda.Stream"):
+        model = config.build()
+    assert model.layers["0"].mlp.hidden_factor == 0.5
+
+
 def test_meta_device_build_then_init_weights_runs():
     # The production path: build on meta, materialize on the device, initialize.
     with patch("torch.cuda.Stream"), torch.device("meta"):
@@ -458,7 +472,7 @@ def run_traced(model, ctx, replay=None):
         tuple[torch.Tensor, dict]: The detached logits, and the scores, candidate-block masks and
             selections of every indexer call in call order.
     """
-    from xtuner.v1.module.attention.csa2 import indexer
+    from xtuner.v1.model.deepseek_v41.csa2 import indexer
 
     record = {"scores": [], "candidates": [], "selections": []}
     functions = (indexer.indexer_scores, indexer.select_candidate_blocks, indexer.select_topk)
@@ -845,24 +859,16 @@ def _run_with_replicated_parameters(rank, world_size, store, output):
     """One process of two: every non-expert parameter replicated on the mesh, as expert parallelism
     has it, and plain activations all the way."""
 
-    import types
-
     import torch.distributed as dist
     import torch.nn as nn
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import DTensor, Replicate, distribute_tensor
-
-    from xtuner.v1.model.moe.moe import MoE
 
     dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world_size)
     try:
         mesh = init_device_mesh("cpu", (world_size,))
         torch.manual_seed(0)
         model = build(tiny_config(vocab_size=9, engram=tiny_engram_config()))
-        # `fully_shard` replaces the embedding forward with one that hands out plain activations.
-        for module in model.modules():
-            if isinstance(module, nn.Embedding):
-                module.forward = types.MethodType(MoE.patched_emb_forward, module)
         for name, parameter in list(model.named_parameters()):
             if ".experts." in name:  # the expert parameters are sharded and belong to the dispatcher
                 continue
@@ -965,7 +971,7 @@ def _run_dispatcher_selection(rank, world_size, store, output):
             assert all2all._router_weight_in_activation is True
 
             if is_installed("deep_ep"):
-                from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
+                from xtuner.v1.module_core.dispatcher.deepep import DeepEPDispatcher
 
                 assert not isinstance(default, DeepEPDispatcher)
                 deepep = (
@@ -1196,7 +1202,7 @@ def test_save_and_reload_round_trip_within_the_saved_dtype(tmp_path):
     source = released_config(tmp_path / "source")
     target = tmp_path / "saved"
     model = build(device="cuda")
-    model._hf_path = source  # `save_hf` copies the released non-weight files from the source
+    model.set_hf(source)  # `save_hf` copies the released non-weight files from the source
     model.save_hf(target)
     assert (target / "config.json").is_file()
     reloaded = build()

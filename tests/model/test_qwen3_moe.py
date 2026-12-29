@@ -1,33 +1,46 @@
-import os
-import json
-import unittest
+"""Qwen3 MoE 挂载盘 8 卡训练/保存集成测试。
+
+- TestQwen3MoE  Qwen3 MoE 训练/保存集成测试（需挂载 QWEN3_MOE_PATH/QWEN3_MOE_FOPE_PATH 权重）
+  - test_qwen3_moe_run 多 dispatcher/EP/loss_mode/FoPE 组合训练 loss 曲线与基线一致
+  - test_fsdp_accuracy FSDP 训练 loss 曲线与基线一致
+  - test_sliding_windows 滑动窗口层配置的窗口尺寸与前向保存/加载数值一致
+  - test_save_hf 训练后 save_hf 落盘权重与官方 checkpoint 逐张量一致
+  - test_async_save_hf async_save_hf 保存权重与同步 save_hf 结果一致
+  - test_fope_auto_config_with_remote_code FoPE remote-code HF 配置自动加载并命中 patch 缓存路径
+  - test_save_hf_fope FoPE 模型 save_hf 后重载 logits 与保存前一致
+"""
+
+from __future__ import annotations
 
 import inspect
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
 import parametrize
 import torch
 import torch.distributed as dist
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from transformers import AutoConfig
-from packaging.version import Version
-from transformers import __version__ as transformers_version
-import tempfile
-from pathlib import Path
 from safetensors import safe_open
 
-from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.model.moe.moe import SequenceContext
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE30BA3Config
+from model.test_qwen3_moe_roundtrip import check_dict_equal, create_model_from_hf
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from xtuner._testing import DeterministicDDPTestCase, patch_hf_rms_norm, patch_hf_rope
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.utils.compile import maybe_compile
+from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner._testing import patch_hf_rms_norm, patch_hf_rope, DeterministicDDPTestCase
-from xtuner.v1.model import get_model_config_from_hf, Qwen3MoEConfig
+from xtuner.v1.model import get_model_config_from_hf
+from xtuner.v1.model.qwen3 import (
+    Qwen3MoE30BA3Config,
+)
+from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.utils.misc import HF_PATCH_MODULES_CACHE_PREFIX
 
 
-# Qwen3 30B A3
-QWEN3_MOE_PATH = os.environ["QWEN3_MOE_PATH"]
-QWEN3_MOE_FOPE_PATH = os.environ["QWEN3_MOE_FOPE_PATH"]
+# Qwen3 30B A3 (lazy lookup avoids collection-time KeyError when mounted weights are not configured)
+QWEN3_MOE_PATH = os.environ.get("QWEN3_MOE_PATH")
+QWEN3_MOE_FOPE_PATH = os.environ.get("QWEN3_MOE_FOPE_PATH")
 
 
 class TestQwen3MoE(DeterministicDDPTestCase):
@@ -47,6 +60,8 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             ("cuda", "all2all", 8, False, 1e-2, "eager", "qwen3_moe_fope"),
         ],
     )
+    @unittest.skipUnless(QWEN3_MOE_PATH, "QWEN3_MOE_PATH not set")
+    @unittest.skipUnless(QWEN3_MOE_FOPE_PATH, "QWEN3_MOE_FOPE_PATH not set")
     def test_qwen3_moe_run(self, device, dispatcher, ep_size, compile, tol, loss_mode, model_type):
         assert model_type in ["qwen3_moe", "qwen3_moe_fope"]
         os.environ["TRITON_CACHE_DIR"] = str(Path(self.temp_dir.name) / "triton_cache")
@@ -54,10 +69,7 @@ class TestQwen3MoE(DeterministicDDPTestCase):
 
         hf_model_path = QWEN3_MOE_PATH if model_type == "qwen3_moe" else QWEN3_MOE_FOPE_PATH
         hf_model = AutoModelForCausalLM.from_pretrained(
-            hf_model_path,
-            torch_dtype=torch.bfloat16,
-            trust_remote_code=True,
-            device_map="cuda"
+            hf_model_path, torch_dtype=torch.bfloat16, trust_remote_code=True, device_map="cuda"
         )
         patch_hf_rms_norm(hf_model)
 
@@ -97,7 +109,7 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             input_ids = tokenizer(text, return_tensors="pt").input_ids.to("cuda")
             shift_input_ids = input_ids[:, :-1]
             shifted_labels = input_ids[:, 1:]
-            seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+            seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
             loss_cfg = CELossConfig(mode=loss_mode)
             seq_ctx_list = [seq_ctx]
             LossContext = loss_cfg.loss_ctx_cls
@@ -114,7 +126,12 @@ class TestQwen3MoE(DeterministicDDPTestCase):
                 )
             loss = output["loss"]
             losses.append(loss)
-        self._check_loss_curve( losses=torch.tensor(losses), losses_ref=torch.tensor(expected_losses), sim_tol=tol, rtol=tol,)
+        self._check_loss_curve(
+            losses=torch.tensor(losses),
+            losses_ref=torch.tensor(expected_losses),
+            sim_tol=tol,
+            rtol=tol,
+        )
 
     @parametrize.parametrize(
         "device,dispatcher,ep_size,model_type",
@@ -126,16 +143,15 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             ("cuda", "all2all", 4, "qwen3_moe_fope"),
         ],
     )
+    @unittest.skipUnless(QWEN3_MOE_PATH, "QWEN3_MOE_PATH not set")
+    @unittest.skipUnless(QWEN3_MOE_FOPE_PATH, "QWEN3_MOE_FOPE_PATH not set")
     def test_fsdp_accuracy(self, device, dispatcher, ep_size, model_type):
         assert model_type in ["qwen3_moe", "qwen3_moe_fope"]
         self.create_pg(device)
 
         hf_model_path = QWEN3_MOE_PATH if model_type == "qwen3_moe" else QWEN3_MOE_FOPE_PATH
         hf_model = AutoModelForCausalLM.from_pretrained(
-            hf_model_path,
-            torch_dtype=torch.bfloat16,
-            trust_remote_code=True,
-            device_map="cuda"
+            hf_model_path, torch_dtype=torch.bfloat16, trust_remote_code=True, device_map="cuda"
         )
         patch_hf_rms_norm(hf_model)
         patch_hf_rope(hf_model)
@@ -181,7 +197,7 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             input_ids = tokenizer(text, return_tensors="pt").input_ids.to("cuda")
             shift_input_ids = input_ids[:, :-1]
             shifted_labels = input_ids[:, 1:]
-            seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+            seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
             loss_cfg = CELossConfig()
             seq_ctx_list = [seq_ctx]
             LossContext = loss_cfg.loss_ctx_cls
@@ -199,7 +215,9 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             loss = output["loss"]
             losses.append(loss)
 
-        self._check_loss_curve(losses=torch.tensor(losses), losses_ref=torch.tensor(expected_losses), sim_tol=3e-2, rtol=3e-2)
+        self._check_loss_curve(
+            losses=torch.tensor(losses), losses_ref=torch.tensor(expected_losses), sim_tol=3e-2, rtol=3e-2
+        )
 
     @parametrize.parametrize(
         "use_sliding_window, max_window_layers, sliding_window",
@@ -209,19 +227,24 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             (True, 4, 2048),
         ],
     )
+    @unittest.skipUnless(QWEN3_MOE_PATH, "QWEN3_MOE_PATH not set")
     def test_sliding_windows(self, use_sliding_window, max_window_layers, sliding_window):
-        self.create_pg('cuda')
+        self.create_pg("cuda")
         with torch.device("meta"):
             num_hidden_layers = 6
-            attention = MHAConfig(num_attention_heads=32,
-                                  num_key_value_heads=4,
-                                  head_dim=128,
-                                  qk_norm=True,
-                                  sliding_window=sliding_window)
-            cfg = Qwen3MoE30BA3Config(num_hidden_layers=num_hidden_layers,
-                                      use_sliding_window=use_sliding_window,
-                                      max_window_layers=max_window_layers,
-                                      attention=attention)
+            attention = MHAConfig(
+                num_attention_heads=32,
+                num_key_value_heads=4,
+                head_dim=128,
+                qk_norm=True,
+                sliding_window=sliding_window,
+            )
+            cfg = Qwen3MoE30BA3Config(
+                num_hidden_layers=num_hidden_layers,
+                use_sliding_window=use_sliding_window,
+                max_window_layers=max_window_layers,
+                attention=attention,
+            )
             qwen_model = cfg.build()._to_device_dtype(dtype=torch.bfloat16, skip_buffers_dtype=True)
         loss_cfg = CELossConfig()
 
@@ -229,8 +252,9 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             expected_sliding_window_size_list = [(-1, -1) for _ in range(num_hidden_layers)]
         else:
             expected_sliding_window_size_list = [(-1, -1) for _ in range(max_window_layers)]
-            expected_sliding_window_size_list += [(sliding_window, sliding_window) for _ in
-                                                  range(num_hidden_layers - max_window_layers)]
+            expected_sliding_window_size_list += [
+                (sliding_window, sliding_window) for _ in range(num_hidden_layers - max_window_layers)
+            ]
 
         model_sliding_window_size_list = []
         for layer in qwen_model.layers.values():
@@ -242,15 +266,19 @@ class TestQwen3MoE(DeterministicDDPTestCase):
         if use_sliding_window is True:
             with torch.device("meta"):
                 num_hidden_layers = 6
-                attention = MHAConfig(num_attention_heads=32,
-                                      num_key_value_heads=4,
-                                      head_dim=128,
-                                      qk_norm=True,
-                                      sliding_window=sliding_window)
-                cfg = Qwen3MoE30BA3Config(num_hidden_layers=num_hidden_layers,
-                                          use_sliding_window=use_sliding_window,
-                                          max_window_layers=max_window_layers,
-                                          attention=attention)
+                attention = MHAConfig(
+                    num_attention_heads=32,
+                    num_key_value_heads=4,
+                    head_dim=128,
+                    qk_norm=True,
+                    sliding_window=sliding_window,
+                )
+                cfg = Qwen3MoE30BA3Config(
+                    num_hidden_layers=num_hidden_layers,
+                    use_sliding_window=use_sliding_window,
+                    max_window_layers=max_window_layers,
+                    attention=attention,
+                )
                 qwen_model = cfg.build()._to_device_dtype(dtype=torch.bfloat16, skip_buffers_dtype=True)
 
             fsdp_config = FSDPConfig()
@@ -258,7 +286,7 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             input_ids = tokenizer("吃葡萄不吐葡萄皮", return_tensors="pt").input_ids.to("cuda")
             shift_input_ids = input_ids[:, :-1]
             shifted_labels = input_ids[:, 1:]
-            seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+            seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
             seq_ctx_list = [seq_ctx]
             LossContext = loss_cfg.loss_ctx_cls
             loss_ctx = loss_cfg.build(data={"shifted_labels": shifted_labels}, sp_mesh=None)
@@ -286,6 +314,7 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             ("cuda", "all2all", 2, 2),
         ],
     )
+    @unittest.skipUnless(QWEN3_MOE_PATH, "QWEN3_MOE_PATH not set")
     def test_save_hf(self, device, dispatcher, ep_size, expert_tp_size):
         self.create_pg(device)
         with torch.device("meta"):
@@ -359,6 +388,7 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             ("cuda", "all2all", 8),
         ],
     )
+    @unittest.skipUnless(QWEN3_MOE_PATH, "QWEN3_MOE_PATH not set")
     def test_async_save_hf(self, device, dispatcher, ep_size):
         self.create_pg(device)
 
@@ -494,9 +524,11 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             torch.cuda.empty_cache()
 
             dist.barrier()
-    
+
+    @unittest.skipUnless(QWEN3_MOE_PATH, "QWEN3_MOE_PATH not set")
+    @unittest.skipUnless(QWEN3_MOE_FOPE_PATH, "QWEN3_MOE_FOPE_PATH not set")
     def test_fope_auto_config_with_remote_code(self):
-        self.create_pg('cuda')
+        self.create_pg("cuda")
 
         fope_hf_path = QWEN3_MOE_FOPE_PATH
         cfg = AutoConfig.from_pretrained(fope_hf_path, trust_remote_code=True)
@@ -506,7 +538,6 @@ class TestQwen3MoE(DeterministicDDPTestCase):
 
         dist.destroy_process_group()
 
-    
     @parametrize.parametrize(
         "device,dispatcher,ep_size",
         [
@@ -515,13 +546,15 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             ("cuda", "all2all", 8),
         ],
     )
+    @unittest.skipUnless(QWEN3_MOE_PATH, "QWEN3_MOE_PATH not set")
+    @unittest.skipUnless(QWEN3_MOE_FOPE_PATH, "QWEN3_MOE_FOPE_PATH not set")
     def test_save_hf_fope(self, device, dispatcher, ep_size):
         self.create_pg(device)
         with tempfile.TemporaryDirectory() as tmpdir:
             load_from = Path(QWEN3_MOE_FOPE_PATH)
-            # 1. create 
+            # 1. create
             qwen_model_fope = create_model_from_hf(load_from, dispatcher, ep_size)
-            # 2. operate 
+            # 2. operate
             syncdir = [tmpdir]
             dist.broadcast_object_list(syncdir, src=0)
             tmpdir = Path(syncdir[0])
@@ -535,7 +568,7 @@ class TestQwen3MoE(DeterministicDDPTestCase):
                     origin_config = json.load(f)
                 with open(saved_config_path, "r") as f:
                     saved_config = json.load(f)
-                
+
                 assert check_dict_equal(origin_config, saved_config)
                 print(f"origin_config: {origin_config}")
                 print(f"saved_config: {saved_config}")
@@ -548,8 +581,8 @@ class TestQwen3MoE(DeterministicDDPTestCase):
                 with open(saved_index_path, "r") as f:
                     saved_index = json.load(f)
                 # check rotary_emb.sin_coef and rotary_emb.cos_coef are saved
-                assert 'model.rotary_emb.sin_coef' in saved_index["weight_map"]
-                assert 'model.rotary_emb.cos_coef' in saved_index["weight_map"]
+                assert "model.rotary_emb.sin_coef" in saved_index["weight_map"]
+                assert "model.rotary_emb.cos_coef" in saved_index["weight_map"]
 
                 # check all saved tensors equal to the origin tensors
                 assert len(origin_index["weight_map"]) == len(saved_index["weight_map"])
@@ -584,8 +617,8 @@ class TestQwen3MoE(DeterministicDDPTestCase):
                 self.assertListEqual(safetensor_keys, model_index_keys)
 
                 # check the python files are saved
-                origin_python_files = sorted([file.name for file in load_from.glob("*.py") ])
-                saved_python_files = sorted([file.name for file in tmpdir.glob("*.py") ])
+                origin_python_files = sorted([file.name for file in load_from.glob("*.py")])
+                saved_python_files = sorted([file.name for file in tmpdir.glob("*.py")])
                 print(f"saved_python_files: {saved_python_files}")
                 self.assertListEqual(origin_python_files, saved_python_files)
 
@@ -598,56 +631,9 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             sin_coef2, cos_coef2 = qwen_model_fope2.rotary_emb.sin_coef, qwen_model_fope2.rotary_emb.cos_coef
             assert torch.equal(sin_coef, sin_coef2)
             assert torch.equal(cos_coef, cos_coef2)
-            
+
             dist.barrier()
 
     @property
     def world_size(self) -> int:
         return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "8"))
-
-
-def create_model_from_hf(load_from: Path, dispatcher: str, ep_size: int):
-    with torch.device("meta"):
-        cfg : Qwen3MoEConfig = get_model_config_from_hf(load_from)
-        cfg.compile_cfg = False
-        cfg.dispatcher = dispatcher
-        cfg.ep_size = ep_size
-        qwen_model = cfg.build()
-
-    fsdp_config = FSDPConfig(
-        ep_size=ep_size,
-        cpu_offload=False,
-    )
-    qwen_model.fully_shard(fsdp_config=fsdp_config)
-    qwen_model.from_hf(load_from)
-    return qwen_model
-
-def check_dict_equal(dict1: dict, dict2: dict) -> bool:
-    # for config["transformers_version"]
-    if "transformers_version" in dict1: dict1.pop("transformers_version")
-    if "transformers_version" in dict2: dict2.pop("transformers_version")
-
-    # for config["dtype"]
-    if "torch_dtype" in dict1: dict1["dtype"] = dict1.pop("torch_dtype")
-    if "torch_dtype" in dict2: dict2["dtype"] = dict2.pop("torch_dtype")
-
-    # for config["rope_scaling"]["type"]
-    if "rope_type" in dict1: dict1["type"] = dict1.pop("rope_type")
-    if "rope_type" in dict2: dict2["type"] = dict2.pop("rope_type")
-
-    for key, value in dict2.items():
-        if key not in dict1 and value is not None:
-            print(f"[ERROR] key {key} not in dict1 with non-none value: {value}")
-            return False
-    for key, value in dict1.items():
-        if value is None: continue
-        if key not in dict2:
-            print(f"[ERROR] key {key} not in dict2")
-            return False
-        if isinstance(dict1[key], dict):
-            if not check_dict_equal(dict1[key], dict2[key]):
-                return False
-        elif dict1[key] != dict2[key]:
-            print(f"[ERROR] key {key} value is not equal")
-            return False
-    return True

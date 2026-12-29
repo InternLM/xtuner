@@ -21,7 +21,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from xtuner._testing.deepseek_v41_checkpoint import RELEASED_TEXT
-from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41Config
+from xtuner.v1.model.deepseek_v41 import DeepseekV41Config
 
 
 SCRIPT = Path("xtuner/tools/model_converters/make_deepseek_v41_crop.py")

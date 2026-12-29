@@ -1,8 +1,8 @@
 from unittest import TestCase
 
+from xtuner.v1.model.qwen3 import Qwen3MoE
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router import GreedyRouterConfig
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE
 
 
 class TestBuildModel(TestCase):

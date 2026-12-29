@@ -75,11 +75,11 @@ from xtuner._testing.deepseek_v41_torch_moe import plain_routed_experts, torch_m
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
-from xtuner.v1.model.utils.checkpointing import unwrap_checkpoint
-from xtuner.v1.module.attention.csa2.config import CSA2Config
-from xtuner.v1.module.decoder_layer.deepseek_v41 import dequantize_released_weight
-from xtuner.v1.module.decoder_layer.mhc import _hc_post_eager
-from xtuner.v1.ops.kv_cache_quant import quantize_cache
+from xtuner.v1.model.deepseek_v41.csa2.config import CSA2Config
+from xtuner.v1.model.deepseek_v41.ops import quantize_cache
+from xtuner.v1.model.deepseek_v41.weight_dequant import dequantize_released_weight
+from xtuner.v1.model_core.checkpointing import unwrap_checkpoint
+from xtuner.v1.module.residual.mhc import _hc_post_eager
 from xtuner.v1.utils.dtensor import is_sharded_placement
 from xtuner.v1.utils.loader import HFCheckpointLoader
 
@@ -378,7 +378,7 @@ class _Audit:
         self._hooks = []
 
     def install(self):
-        import xtuner.v1.module.decoder_layer.residual_connector as residual_connector_module
+        import xtuner.v1.module.residual.mhc as residual_connector_module
 
         original_hc_post = residual_connector_module.hc_post
 
@@ -432,8 +432,8 @@ class _Audit:
             call = dict(
                 position_embeddings=kwargs["position_embeddings"],
                 seq_ctx=kwargs["seq_ctx"],
-                csa2_state=kwargs["csa2_state"],
-                reference_numerics=kwargs.get("reference_numerics", False),
+                static_meta=kwargs["static_meta"],
+                carry=kwargs["carry"],
             )
             values = {}
             for backend in (TORCH, KERNEL):
@@ -831,8 +831,8 @@ def _bypassed_quantizers():
     """
     import nemo_automodel.components.models.deepseek_v41.attention as reference_attention
 
-    import xtuner.v1.module.attention.csa2.attention as xtuner_attention
-    import xtuner.v1.module.attention.csa2.indexer as xtuner_indexer
+    import xtuner.v1.model.deepseek_v41.csa2.attention as xtuner_attention
+    import xtuner.v1.model.deepseek_v41.csa2.indexer as xtuner_indexer
 
     def bypass(values, *, format, block_size):
         return values
@@ -1094,7 +1094,7 @@ class TestFourLayersAgainstAutoModelOnCPU(unittest.TestCase):
             if any(parameter.is_meta for parameter in module.parameters(recurse=False)):
                 module.to_empty(device="cpu")
         with (
-            patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+            patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
             patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
         ):
             loaded, unloaded, missing = mine.from_hf(cropped, strict=True)

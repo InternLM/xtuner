@@ -15,8 +15,9 @@ import pytest
 import torch
 import torch.nn as nn
 
-from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model.compose.base import BaseComposeConfig, BaseComposeModel, TowerSpec
+from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel, TowerSpec
+from xtuner.v1.model_hf import bind_hf_checkpoint_io
 from xtuner.v1.rl.weight_update.data import (
     RolloutBackend,
     RolloutWeightUpdateInfo,
@@ -39,6 +40,7 @@ class _ParamConfig(XTunerBaseModelConfig):
 class _ParamModel(BaseModel):
     def __init__(self, config: _ParamConfig) -> None:
         super().__init__(config)
+        bind_hf_checkpoint_io(self)
         self.config: _ParamConfig = config
         setattr(self, config.param_name, nn.Parameter(torch.full((3, 2), config.fill, device=get_device())))
         self._init_load_spec()

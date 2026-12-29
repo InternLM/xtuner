@@ -2,7 +2,7 @@
 
 import pytest
 
-from xtuner.v1.model.moe.glm52.indexer_chunk import (
+from xtuner.v1.model.glm52.indexer_chunk import (
     DEFAULT_INDEXER_TOPK_QUERY_CHUNK_SIZE,
     resolve_indexer_topk_query_chunk_size,
 )
