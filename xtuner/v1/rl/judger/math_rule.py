@@ -173,7 +173,9 @@ def _strip_latex_wrappers(text: str) -> str:
 
 def _normalize_number_text(text: str) -> str:
     out = _strip_latex_wrappers(text)
-    out = out.replace(",", "").replace(" ", "")
+    # 只移除千分位逗号，避免把 “1, 2” 拼成正确答案 “12”。
+    out = re.sub(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?![\d,])", lambda m: m[0].replace(",", ""), out)
+    out = out.replace(" ", "")
     out = re.sub(r"\\d?frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", out)
     out = out.replace("\\times10^", "e").replace("\\cdot10^", "e")
     out = re.sub(r"\\times\s*10\^\{([^{}]+)\}", r"e\1", out)
@@ -247,6 +249,11 @@ def _to_fraction(text: str) -> Fraction | None:
 
 
 def _sympy_equal(left: str, right: str) -> bool | None:
+    # SymPy 可能只解析 “1, 2” 的首项，不能让它重新接受分组错误的数字。
+    for value in (left, right):
+        if "," in value and re.fullmatch(r"[+-]?[\d.,\s]+", value) and _to_fraction(value) is None:
+            return None
+
     try:
         from sympy import simplify
         from sympy.parsing.latex import parse_latex
