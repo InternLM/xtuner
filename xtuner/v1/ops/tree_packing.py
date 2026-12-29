@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+import numpy as np
 import torch
 from torch.nn.attention.flex_attention import BlockMask
 
@@ -130,53 +131,165 @@ def eager_tree_attention_from_meta(
     return torch.matmul(probs, v).transpose(1, 2).contiguous()
 
 
-class _TrieNode:
+class _RadixSeg:
     __slots__ = (
-        "token_id",
-        "next_token_id",
-        "depth",
         "parent",
-        "children",
-        "child_buckets",
-        "subtree_mass",
+        "depth",
+        "length",
+        "tok_in",
+        "tok_next",
+        "exp_u8",
+        "routed_experts",
         "shifted_label",
         "loss_weight",
         "advantage",
         "rollout_logprob",
-        "routed_experts",
-        "owner_count",
-        "phys_idx",
-        "seg_id",
         "src_sample",
         "src_offset",
+        "owner_count",
+        "children",
+        "child_buckets",
+        "subtree_mass",
+        "split_next",
+        "phys_start",
+        "final_id",
     )
 
     def __init__(
         self,
-        token_id: int,
-        next_token_id: int,
+        *,
+        parent: _RadixSeg | None,
         depth: int,
+        tok_in: np.ndarray,
+        tok_next: np.ndarray,
+        exp_u8: np.ndarray | None,
         routed_experts: torch.Tensor | None,
-        parent: _TrieNode | None = None,
-        ignore_idx: int = -100,
+        ignore_idx: int,
+        b_idx: int,
+        start_offset: int,
+        has_logprobs: bool,
     ) -> None:
-        self.token_id = token_id
-        self.next_token_id = next_token_id
-        self.depth = depth
         self.parent = parent
-        self.children: list[_TrieNode] = []
-        self.child_buckets: dict[tuple, list[_TrieNode]] = {}
-        self.subtree_mass = 0
-        self.shifted_label = ignore_idx
-        self.loss_weight = 0.0
-        self.advantage = 0.0
-        self.rollout_logprob = 0.0
+        self.depth = depth
+        length = int(tok_in.shape[0])
+        self.length = length
+        self.tok_in = tok_in
+        self.tok_next = tok_next
+        self.exp_u8 = exp_u8
         self.routed_experts = routed_experts
-        self.owner_count = 0
-        self.phys_idx = -1
-        self.seg_id = -1
-        self.src_sample = -1
-        self.src_offset = -1
+        self.shifted_label = np.full(length, ignore_idx, dtype=np.int64)
+        self.loss_weight = np.zeros(length, dtype=np.float64)
+        self.advantage = np.zeros(length, dtype=np.float32)
+        self.rollout_logprob = np.zeros(length, dtype=np.float32) if has_logprobs else None
+        self.src_sample = np.full(length, b_idx, dtype=np.int64)
+        self.src_offset = np.arange(start_offset, start_offset + length, dtype=np.int64)
+        self.owner_count = np.zeros(length, dtype=np.int32)
+        self.children: list[_RadixSeg] = []
+        self.child_buckets: dict[tuple, list[_RadixSeg]] = {}
+        self.subtree_mass = 0
+        self.split_next: _RadixSeg | None = None
+        self.phys_start = -1
+        self.final_id = -1
+
+
+def _edge_key_value(
+    tok_in: int,
+    tok_next: int,
+    exp_key: bytes | None,
+    rl_mode: bool,
+    has_experts: bool,
+) -> tuple:
+    if rl_mode:
+        return (tok_in, exp_key) if has_experts else (tok_in,)
+    return (tok_in, tok_next, exp_key) if has_experts else (tok_in, tok_next)
+
+
+def _seg_edge_key(seg: _RadixSeg, rl_mode: bool, has_experts: bool) -> tuple:
+    if has_experts:
+        if seg.exp_u8 is None:
+            raise RuntimeError("Internal error: routed_experts missing on a radix segment")
+        exp_key: bytes | None = seg.exp_u8[0].tobytes()
+    else:
+        exp_key = None
+    tok_next = 0 if rl_mode else int(seg.tok_next[0])
+    return _edge_key_value(int(seg.tok_in[0]), tok_next, exp_key, rl_mode, has_experts)
+
+
+def _split_radix_seg(seg: _RadixSeg, k: int, rl_mode: bool, has_experts: bool) -> _RadixSeg:
+    suffix = _RadixSeg.__new__(_RadixSeg)
+    suffix.parent = seg
+    suffix.depth = seg.depth + k
+    suffix.length = seg.length - k
+    suffix.tok_in = seg.tok_in[k:]
+    seg.tok_in = seg.tok_in[:k]
+    suffix.tok_next = seg.tok_next[k:]
+    seg.tok_next = seg.tok_next[:k]
+    if seg.exp_u8 is not None:
+        suffix.exp_u8 = seg.exp_u8[k:]
+        seg.exp_u8 = seg.exp_u8[:k]
+    else:
+        suffix.exp_u8 = None
+    if seg.routed_experts is not None:
+        suffix.routed_experts = seg.routed_experts[k:]
+        seg.routed_experts = seg.routed_experts[:k]
+    else:
+        suffix.routed_experts = None
+    suffix.shifted_label = seg.shifted_label[k:]
+    seg.shifted_label = seg.shifted_label[:k]
+    suffix.loss_weight = seg.loss_weight[k:]
+    seg.loss_weight = seg.loss_weight[:k]
+    suffix.advantage = seg.advantage[k:]
+    seg.advantage = seg.advantage[:k]
+    if seg.rollout_logprob is not None:
+        suffix.rollout_logprob = seg.rollout_logprob[k:]
+        seg.rollout_logprob = seg.rollout_logprob[:k]
+    else:
+        suffix.rollout_logprob = None
+    suffix.src_sample = seg.src_sample[k:]
+    seg.src_sample = seg.src_sample[:k]
+    suffix.src_offset = seg.src_offset[k:]
+    seg.src_offset = seg.src_offset[:k]
+    suffix.owner_count = seg.owner_count[k:]
+    seg.owner_count = seg.owner_count[:k]
+    suffix.children = seg.children
+    suffix.child_buckets = seg.child_buckets
+    for child in suffix.children:
+        child.parent = suffix
+    suffix.split_next = seg.split_next
+    suffix.subtree_mass = 0
+    suffix.phys_start = -1
+    suffix.final_id = -1
+    seg.children = [suffix]
+    seg.child_buckets = {_seg_edge_key(suffix, rl_mode, has_experts): [suffix]}
+    seg.split_next = suffix
+    seg.length = k
+    seg.subtree_mass = 0
+    return suffix
+
+
+def _seg_sort_key(seg: _RadixSeg) -> tuple[int, int, int, int, int]:
+    return (
+        -seg.subtree_mass,
+        int(seg.tok_in[0]),
+        int(seg.tok_next[0]),
+        int(seg.src_sample[0]),
+        int(seg.src_offset[0]),
+    )
+
+
+def _compute_subtree_masses(roots: Sequence[_RadixSeg]) -> None:
+    stack: list[tuple[_RadixSeg, bool]] = [(root, False) for root in reversed(roots)]
+    while stack:
+        seg, visited = stack.pop()
+        if visited:
+            mass = seg.length
+            for child in seg.children:
+                mass += child.subtree_mass
+            seg.subtree_mass = mass
+        else:
+            stack.append((seg, True))
+            for child in reversed(seg.children):
+                stack.append((child, False))
 
 
 @dataclass
@@ -604,78 +717,56 @@ class TreePackedOutput:
     suggest_fallback: bool
 
 
-def _dfs_preorder(roots: Sequence[_TrieNode]) -> list[_TrieNode]:
-    ordered: list[_TrieNode] = []
-    stack: list[_TrieNode] = list(reversed(roots))
-    while stack:
-        node = stack.pop()
-        ordered.append(node)
-        children = sorted(
-            node.children,
-            key=lambda child: (
-                -child.subtree_mass,
-                child.token_id,
-                child.next_token_id,
-                child.src_sample,
-                child.src_offset,
-            ),
-        )
-        stack.extend(reversed(children))
-    return ordered
-
-
-def _decompose_level_layout(
-    all_nodes: list[_TrieNode],
-    roots: Sequence[_TrieNode],
+def _decompose_radix_layout(
+    roots: list[_RadixSeg],
+    total_real_tokens: int,
     pack_max_length: int,
     index_kpool: int,
-) -> tuple[TreeAttentionMeta, list[_TrieNode]]:
-    """Decompose a trie into maximal unary-chain segments in topological level
-    order.
+) -> tuple[TreeAttentionMeta, list[_RadixSeg]]:
+    """Decompose a compressed radix tree into maximal unary-chain physical
+    segments in topological level order."""
+    num_padding = pack_max_length - total_real_tokens
 
-    Sets ``node.phys_idx`` for every real node and returns the level-order metadata plus the
-    real nodes sorted by physical index.
-    """
-    total_real = len(all_nodes)
-    num_padding = pack_max_length - total_real
-    preorder = _dfs_preorder(roots)
-    if len(preorder) != total_real:
-        raise RuntimeError("Trie pre-order traversal did not visit every node")
-
-    # 1. Maximal unary-chain segments, created in DFS pre-order.
-    segments: list[list[_TrieNode]] = []
-    for node in preorder:
-        if node.seg_id != -1:
-            continue
-        seg_id = len(segments)
-        chain: list[_TrieNode] = []
-        cur = node
-        while True:
-            if cur.seg_id != -1:
+    # 1. Maximal unary-chain final segments, created in DFS pre-order.
+    final_chains: list[list[_RadixSeg]] = []
+    stack: list[_RadixSeg] = list(reversed(roots))
+    while stack:
+        seg = stack.pop()
+        if seg.final_id != -1:
+            raise RuntimeError("Segment chain revisited an assigned node")
+        chain: list[_RadixSeg] = [seg]
+        cur = seg
+        while len(cur.children) == 1:
+            cur = cur.children[0]
+            if cur.final_id != -1:
                 raise RuntimeError("Segment chain revisited an assigned node")
-            cur.seg_id = seg_id
             chain.append(cur)
-            if len(cur.children) == 1:
-                cur = cur.children[0]
-            else:
-                break
-        segments.append(chain)
-    n_seg = len(segments)
+        fid = len(final_chains)
+        for radix in chain:
+            radix.final_id = fid
+        final_chains.append(chain)
+        last = chain[-1]
+        sorted_children = sorted(last.children, key=_seg_sort_key)
+        for child in reversed(sorted_children):
+            stack.append(child)
+    n_seg = len(final_chains)
     if n_seg == 0:
         raise RuntimeError("Tree pack has zero concrete tokens")
 
+    seg_lengths = [sum(radix.length for radix in chain) for chain in final_chains]
+    seg_start_depth = [final_chains[s][0].depth for s in range(n_seg)]
     seg_parent = [-1] * n_seg
     seg_level = [0] * n_seg
     seg_children: list[list[int]] = [[] for _ in range(n_seg)]
     seg_roots: list[int] = []
-    for s, chain in enumerate(segments):
-        first = chain[0]
-        if first.parent is None:
+    for s, chain in enumerate(final_chains):
+        head = chain[0]
+        if head.parent is None:
             seg_parent[s] = -1
             seg_level[s] = 0
             seg_roots.append(s)
         else:
-            parent_seg = first.parent.seg_id
+            parent_seg = head.parent.final_id
             if parent_seg < 0 or parent_seg >= s:
                 raise RuntimeError("Segment parent must precede child in DFS pre-order")
             seg_parent[s] = parent_seg
@@ -687,17 +778,17 @@ def _decompose_level_layout(
     seg_tout = [0] * n_seg
     euler_counter = 0
     for root_s in seg_roots:
-        stack: list[tuple[int, bool]] = [(root_s, False)]
-        while stack:
-            s, exiting = stack.pop()
+        euler_stack: list[tuple[int, bool]] = [(root_s, False)]
+        while euler_stack:
+            s, exiting = euler_stack.pop()
             if exiting:
                 seg_tout[s] = euler_counter
                 continue
             seg_tin[s] = euler_counter
             euler_counter += 1
-            stack.append((s, True))
+            euler_stack.append((s, True))
             for child_s in reversed(seg_children[s]):
-                stack.append((child_s, False))
+                euler_stack.append((child_s, False))
     if euler_counter != n_seg:
         raise RuntimeError("Segment Euler tour did not visit every segment")
 
@@ -706,20 +797,20 @@ def _decompose_level_layout(
     levels_seg_ids: list[list[int]] = []
     seg_phys_start = [0] * n_seg
     seg_phys_end = [0] * n_seg
-    phys_nodes: list[_TrieNode] = []
+    phys_segs: list[_RadixSeg] = []
     cursor = 0
     for level in range(max_level + 1):
         ids = sorted((s for s in range(n_seg) if seg_level[s] == level), key=lambda s: seg_tin[s])
         levels_seg_ids.append(ids)
         for s in ids:
             seg_phys_start[s] = cursor
-            for node in segments[s]:
-                node.phys_idx = cursor
-                phys_nodes.append(node)
-                cursor += 1
+            for radix in final_chains[s]:
+                radix.phys_start = cursor
+                phys_segs.append(radix)
+                cursor += radix.length
             seg_phys_end[s] = cursor
-    if cursor != total_real:
-        raise RuntimeError(f"Level-order cursor mismatch: {cursor} != {total_real}")
+    if cursor != total_real_tokens:
+        raise RuntimeError(f"Level-order cursor mismatch: {cursor} != {total_real_tokens}")
 
     # 4. Token Euler intervals (padding tokens get unique singleton intervals).
     length = pack_max_length
@@ -731,14 +822,11 @@ def _decompose_level_layout(
         tok_tout[start:end] = seg_tout[s]
     if num_padding > 0:
         pad_offsets = torch.arange(num_padding, dtype=torch.int32)
-        tok_tin[total_real:] = n_seg + pad_offsets
-        tok_tout[total_real:] = n_seg + pad_offsets + 1
+        tok_tin[total_real_tokens:] = n_seg + pad_offsets
+        tok_tout[total_real_tokens:] = n_seg + pad_offsets + 1
 
     # 5. Gap-free physical segment offsets (plus trailing padding segment).
-    flat_lengths: list[int] = []
-    for ids in levels_seg_ids:
-        for s in ids:
-            flat_lengths.append(seg_phys_end[s] - seg_phys_start[s])
+    flat_lengths = [seg_lengths[s] for ids in levels_seg_ids for s in ids]
     if num_padding > 0:
         flat_lengths.append(num_padding)
     cu_vals = [0]
@@ -753,7 +841,7 @@ def _decompose_level_layout(
     level_metas: list[TreeLevelMeta] = []
     level_local_maps: list[dict[int, int]] = []
     for level, ids in enumerate(levels_seg_ids):
-        lengths = [seg_phys_end[s] - seg_phys_start[s] for s in ids]
+        lengths = [seg_lengths[s] for s in ids]
         cu: list[int] = [0]
         for seg_len in lengths:
             cu.append(cu[-1] + seg_len)
@@ -781,6 +869,20 @@ def _decompose_level_layout(
             )
         )
 
+    def ancestor_phys(seg_id: int, local_off: int, back: int) -> int:
+        cur_seg = seg_id
+        cur_off = local_off
+        for _ in range(back):
+            if cur_off > 0:
+                cur_off -= 1
+            else:
+                parent_seg = seg_parent[cur_seg]
+                if parent_seg < 0:
+                    return -1
+                cur_seg = parent_seg
+                cur_off = seg_lengths[parent_seg] - 1
+        return seg_phys_start[cur_seg] + cur_off
+
     # 7. Conv boundary patch windows (<= 3 leading tokens of every non-root segment).
     patch_pos: list[int] = []
     patch_windows: list[list[int]] = []
@@ -788,16 +890,13 @@ def _decompose_level_layout(
         for s in ids:
             if seg_parent[s] < 0:
                 continue
-            chain = segments[s]
-            for local_offset in range(min(3, len(chain))):
-                node = chain[local_offset]
-                ancestors: list[int] = []
-                parent_node = node.parent
-                for _ in range(3):
-                    ancestors.append(parent_node.phys_idx if parent_node is not None else -1)
-                    parent_node = parent_node.parent if parent_node is not None else None
-                patch_pos.append(node.phys_idx)
-                patch_windows.append([ancestors[2], ancestors[1], ancestors[0], node.phys_idx])
+            for local_offset in range(min(3, seg_lengths[s])):
+                pidx = seg_phys_start[s] + local_offset
+                anc1 = ancestor_phys(s, local_offset, 1)
+                anc2 = ancestor_phys(s, local_offset, 2)
+                anc3 = ancestor_phys(s, local_offset, 3)
+                patch_pos.append(pidx)
+                patch_windows.append([anc3, anc2, anc1, pidx])
     conv_patch_pos = torch.tensor(patch_pos, dtype=torch.int64) if patch_pos else torch.empty((0,), dtype=torch.int64)
     conv_patch_win = (
         torch.tensor(patch_windows, dtype=torch.int64) if patch_windows else torch.empty((0, 4), dtype=torch.int64)
@@ -805,34 +904,56 @@ def _decompose_level_layout(
 
     # 8. Cross-fork exact KPool tables (depth % index_kpool == index_kpool - 1).
     kpool = index_kpool
-    pool_rows: list[list[int]] = []
-    pool_tin_vals: list[int] = []
-    pool_tout_vals: list[int] = []
-    pool_end_vals: list[int] = []
-    seg_pool_ids: list[list[int]] = [[] for _ in range(n_seg)]
-    for node in phys_nodes:
-        if node.depth % kpool != kpool - 1:
-            continue
-        ancestors_nodes = [node]
-        parent_node = node.parent
-        for _ in range(kpool - 1):
-            if parent_node is None:
-                raise RuntimeError("Complete KPool anchor lacks enough ancestors")
-            ancestors_nodes.append(parent_node)
-            parent_node = parent_node.parent
-        ancestors_nodes.reverse()
-        pool_id = len(pool_rows)
-        pool_rows.append([n.phys_idx for n in ancestors_nodes])
-        pool_tin_vals.append(seg_tin[node.seg_id])
-        pool_tout_vals.append(seg_tout[node.seg_id])
-        pool_end_vals.append(node.phys_idx)
-        seg_pool_ids[node.seg_id].append(pool_id)
-    pool_index = (
-        torch.tensor(pool_rows, dtype=torch.int32) if pool_rows else torch.empty((0, kpool), dtype=torch.int32)
-    )
-    pool_tin = torch.tensor(pool_tin_vals, dtype=torch.int32)
-    pool_tout = torch.tensor(pool_tout_vals, dtype=torch.int32)
-    pool_end_tok = torch.tensor(pool_end_vals, dtype=torch.int32)
+    tail_width = kpool - 1
+    pool_row_parts: list[torch.Tensor] = []
+    pool_tin_parts: list[torch.Tensor] = []
+    pool_tout_parts: list[torch.Tensor] = []
+    pool_end_parts: list[torch.Tensor] = []
+    seg_pool_ids: list[torch.Tensor] = [torch.empty((0,), dtype=torch.int32) for _ in range(n_seg)]
+    pool_count = 0
+    for s in (s for ids in levels_seg_ids for s in ids):
+        start = seg_phys_start[s]
+        end = seg_phys_end[s]
+        seg_len = seg_lengths[s]
+        d0 = seg_start_depth[s]
+        base = pool_count
+        row_parts: list[torch.Tensor] = []
+        end_parts: list[torch.Tensor] = []
+        r = (kpool - 1 - d0) % kpool
+        if r < kpool - 1 and r < seg_len:
+            row_vals = []
+            for c in range(kpool):
+                anc = ancestor_phys(s, r, kpool - 1 - c)
+                if anc < 0:
+                    raise RuntimeError("Complete KPool anchor lacks enough ancestors")
+                row_vals.append(anc)
+            row_parts.append(torch.tensor([row_vals], dtype=torch.int32))
+            end_parts.append(torch.tensor([start + r], dtype=torch.int32))
+        first_interior = r if r >= kpool - 1 else r + kpool
+        if first_interior < seg_len:
+            anchors = torch.arange(start + first_interior, end, step=kpool, dtype=torch.int32)
+            rows = anchors.unsqueeze(1) - torch.arange(kpool - 1, -1, -1, dtype=torch.int32).unsqueeze(0)
+            row_parts.append(rows)
+            end_parts.append(anchors)
+        if row_parts:
+            rows_s = torch.cat(row_parts, dim=0)
+            ends_s = torch.cat(end_parts, dim=0)
+            count = int(ends_s.numel())
+            pool_row_parts.append(rows_s)
+            pool_tin_parts.append(torch.full((count,), seg_tin[s], dtype=torch.int32))
+            pool_tout_parts.append(torch.full((count,), seg_tout[s], dtype=torch.int32))
+            pool_end_parts.append(ends_s)
+            seg_pool_ids[s] = torch.arange(base, base + count, dtype=torch.int32)
+            pool_count += count
+        else:
+            seg_pool_ids[s] = torch.empty((0,), dtype=torch.int32)
+    if pool_row_parts:
+        pool_index = torch.cat(pool_row_parts, dim=0)
+    else:
+        pool_index = torch.empty((0, kpool), dtype=torch.int32)
+    pool_tin = torch.cat(pool_tin_parts, dim=0) if pool_tin_parts else torch.tensor([], dtype=torch.int32)
+    pool_tout = torch.cat(pool_tout_parts, dim=0) if pool_tout_parts else torch.tensor([], dtype=torch.int32)
+    pool_end_tok = torch.cat(pool_end_parts, dim=0) if pool_end_parts else torch.tensor([], dtype=torch.int32)
 
     path_ids: list[torch.Tensor] = []
     anc_pool_nums: list[int] = []
@@ -843,36 +964,46 @@ def _decompose_level_layout(
             ancestor_segs.append(cur_seg)
             cur_seg = seg_parent[cur_seg]
         ancestor_segs.reverse()
-        ancestor_pools: list[int] = []
+        path_parts: list[torch.Tensor] = []
+        anc_num = 0
         for ancestor_seg in ancestor_segs:
-            ancestor_pools.extend(seg_pool_ids[ancestor_seg])
-        own_pools = seg_pool_ids[s]
-        path_ids.append(torch.tensor(ancestor_pools + own_pools, dtype=torch.int32))
-        anc_pool_nums.append(len(ancestor_pools))
+            ancestor_ids = seg_pool_ids[ancestor_seg]
+            path_parts.append(ancestor_ids)
+            anc_num += int(ancestor_ids.numel())
+        path_parts.append(seg_pool_ids[s])
+        path_ids.append(torch.cat(path_parts, dim=0))
+        anc_pool_nums.append(anc_num)
 
-    tail_width = kpool - 1
-    tail_tokens = (
-        torch.full((length, tail_width), -1, dtype=torch.int32)
-        if tail_width > 0
-        else torch.empty((length, 0), dtype=torch.int32)
-    )
     if tail_width > 0:
-        for node in phys_nodes:
-            tail_count = (node.depth + 1) % kpool
-            if tail_count == 0:
-                continue
-            tail_nodes = [node]
-            parent_node = node.parent
-            for _ in range(tail_count - 1):
-                if parent_node is None:
-                    raise RuntimeError("Tail window lacks enough ancestors")
-                tail_nodes.append(parent_node)
-                parent_node = parent_node.parent
-            tail_nodes.reverse()
-            for slot, tail_node in enumerate(tail_nodes):
-                tail_tokens[node.phys_idx, slot] = tail_node.phys_idx
+        tail_tokens = torch.full((length, tail_width), -1, dtype=torch.int32)
+        for s in range(n_seg):
+            start = seg_phys_start[s]
+            end = seg_phys_end[s]
+            seg_len = seg_lengths[s]
+            d0 = seg_start_depth[s]
+            max_boundary = min(kpool - 2, seg_len - 1)
+            for off in range(max_boundary + 1):
+                tail_count = (d0 + off + 1) % kpool
+                if tail_count == 0:
+                    continue
+                pidx = start + off
+                for c in range(tail_count):
+                    anc = ancestor_phys(s, off, tail_count - 1 - c)
+                    if anc < 0:
+                        raise RuntimeError("Tail window lacks enough ancestors")
+                    tail_tokens[pidx, c] = anc
+            for rem in range(1, kpool):
+                base_off = (rem - 1 - d0) % kpool
+                first_off = base_off if base_off >= kpool - 1 else base_off + kpool
+                if first_off >= seg_len:
+                    continue
+                idxs = torch.arange(start + first_off, end, step=kpool, dtype=torch.int64)
+                for c in range(rem):
+                    tail_tokens[idxs, c] = (idxs - (rem - 1 - c)).to(torch.int32)
         if num_padding > 0:
-            tail_tokens[total_real:, 0] = torch.arange(total_real, length, dtype=torch.int32)
+            tail_tokens[total_real_tokens:, 0] = torch.arange(total_real_tokens, length, dtype=torch.int32)
+    else:
+        tail_tokens = torch.empty((length, 0), dtype=torch.int32)
 
     kpool_meta = TreeKPoolMeta(
         index_kpool=kpool,
@@ -884,13 +1015,16 @@ def _decompose_level_layout(
         seg_anc_pool_num=tuple(anc_pool_nums),
         seg_tok_start=tuple(seg_phys_start),
         seg_tok_end=tuple(seg_phys_end),
-        seg_start_depth=tuple(segments[s][0].depth for s in range(n_seg)),
+        seg_start_depth=tuple(seg_start_depth),
         tail_tokens=tail_tokens,
     )
 
-    visible_kv_area = sum(node.depth + 1 for node in all_nodes)
+    visible_kv_area = 0
+    for s in range(n_seg):
+        seg_len = seg_lengths[s]
+        visible_kv_area += seg_len * (seg_start_depth[s] + 1) + seg_len * (seg_len - 1) // 2
     meta = TreeAttentionMeta(
-        num_real_tokens=total_real,
+        num_real_tokens=total_real_tokens,
         num_padding=num_padding,
         num_segments=n_seg,
         visible_kv_area=visible_kv_area,
@@ -903,7 +1037,7 @@ def _decompose_level_layout(
         conv_patch_win=conv_patch_win,
         kpool_meta=kpool_meta,
     )
-    return meta, phys_nodes
+    return meta, phys_segs
 
 
 def pack_samples_to_tree(
@@ -986,140 +1120,163 @@ def pack_samples_to_tree(
         raise ValueError("routed_experts must be all-present or all-absent")
     rl_mode = advantages_list is not None or rollout_logprobs_list is not None
 
-    root_nodes: list[_TrieNode] = []
-    root_buckets: dict[tuple, list[_TrieNode]] = {}
-    all_nodes: list[_TrieNode] = []
-    sample_nodes: list[list[_TrieNode]] = []
+    root_segs: list[_RadixSeg] = []
+    root_buckets: dict[tuple, list[_RadixSeg]] = {}
+    sample_raw_spans: list[list[tuple[_RadixSeg, int]]] = []
+    total_real_tokens = 0
     linear_tokens = 0
 
     for b_idx in range(num_samples):
-        ids = _as_int_list(full_tokens_list[b_idx])
-        labels = _as_int_list(full_labels_list[b_idx])
-        num_tokens = len(ids)
-        if num_tokens < 2 or len(labels) != num_tokens:
+        ids_all = _as_int_array(full_tokens_list[b_idx])
+        labels_all = _as_int_array(full_labels_list[b_idx])
+        num_tokens = int(ids_all.shape[0])
+        if num_tokens < 2 or int(labels_all.shape[0]) != num_tokens:
             raise ValueError(f"Sample {b_idx} needs at least 2 tokens and matching labels")
-        shifted_labels = labels[1:]
-        n_grad = sum(1 for label in shifted_labels if label != ignore_idx)
+        num_edges = num_tokens - 1
+        ids_in = ids_all[:num_edges]
+        ids_next = ids_all[1:]
+        shifted_labels = labels_all[1:]
+        sup_mask = shifted_labels != ignore_idx
+        n_grad = int(np.count_nonzero(sup_mask))
         base_w = _sample_loss_weight(loss_reduction, n_grad)
-        adv_values = _normalize_aux_values(
+        adv_arr = _normalize_aux_array(
             advantages_list[b_idx] if advantages_list is not None else None, num_tokens, b_idx, "advantage"
         )
         lp_source = rollout_logprobs_list[b_idx] if rollout_logprobs_list is not None else None
-        lp_values = _normalize_aux_values(lp_source if has_logprobs else None, num_tokens, b_idx, "rollout_logprobs")
+        lp_arr = _normalize_aux_array(lp_source if has_logprobs else None, num_tokens, b_idx, "rollout_logprobs")
         routed_source = routed_experts_list[b_idx] if routed_experts_list is not None else None
-        expert_rows, expert_keys = _normalize_routed_experts(routed_source if has_experts else None, num_tokens, b_idx)
+        expert_tensor, exp_u8_all = _normalize_routed_experts_array(
+            routed_source if has_experts else None, num_tokens, b_idx
+        )
+        bad_positions = np.flatnonzero(sup_mask & (shifted_labels != ids_next))
+        if bad_positions.size:
+            bad_t = int(bad_positions[0])
+            raise ValueError(
+                f"Sample {b_idx} position {bad_t}: shifted label {int(shifted_labels[bad_t])} "
+                f"does not match next token {int(ids_next[bad_t])}"
+            )
 
-        cur_children = root_nodes
-        cur_buckets = root_buckets
-        cur_node: _TrieNode | None = None
-        refs: list[_TrieNode] = []
-        for t in range(num_tokens - 1):
-            tok_in = ids[t]
-            tok_next = ids[t + 1]
-            exp_row = expert_rows[t] if expert_rows is not None else None
-            exp_key = expert_keys[t] if expert_keys is not None else None
-            label = shifted_labels[t]
-            supervised = label != ignore_idx
-            if supervised and label != tok_next:
-                raise ValueError(
-                    f"Sample {b_idx} position {t}: shifted label {label} does not match next token {tok_next}"
-                )
+        def apply_supervised(seg: _RadixSeg, start: int, span: int) -> None:
+            idx = np.flatnonzero(sup_mask[start : start + span])
+            if not idx.size:
+                return
+            seg.src_sample[idx] = b_idx
+            seg.src_offset[idx] = start + idx
+            seg.shifted_label[idx] = shifted_labels[start + idx]
+            seg.loss_weight[idx] += base_w
+            if adv_arr is not None:
+                seg.advantage[idx] = adv_arr[start + idx]
+            else:
+                seg.advantage[idx] = 0.0
+            if has_logprobs:
+                assert lp_arr is not None and seg.rollout_logprob is not None
+                seg.rollout_logprob[idx] = lp_arr[start + idx]
             if rl_mode:
-                edge_key = (tok_in, exp_key) if exp_key is not None else (tok_in,)
-                bucket = cur_buckets.get(edge_key)
-                node = None
+                seg.owner_count[idx] = 1
+            else:
+                seg.owner_count[idx] += 1
+
+        spans: list[tuple[_RadixSeg, int]] = []
+        cur_seg: _RadixSeg | None = None
+        cur_children: list[_RadixSeg] = root_segs
+        cur_buckets: dict[tuple, list[_RadixSeg]] = root_buckets
+        t = 0
+        while t < num_edges:
+            supervised = bool(sup_mask[t])
+            exp_bytes_t = exp_u8_all[t].tobytes() if exp_u8_all is not None else None
+            key0 = _edge_key_value(
+                int(ids_in[t]),
+                int(ids_next[t]) if not rl_mode else 0,
+                exp_bytes_t,
+                rl_mode,
+                has_experts,
+            )
+            bucket = cur_buckets.get(key0)
+            cand: _RadixSeg | None = None
+            if rl_mode:
                 if not supervised:
                     if bucket:
                         if len(bucket) == 1:
-                            node = bucket[0]
+                            cand = bucket[0]
                         else:
-                            if t + 1 < num_tokens - 1:
-                                next_key = (
-                                    (ids[t + 1], expert_keys[t + 1]) if expert_keys is not None else (ids[t + 1],)
-                                )
-                                for cand in reversed(bucket):
-                                    if next_key in cand.child_buckets:
-                                        node = cand
+                            if t + 1 < num_edges:
+                                next_tok = int(ids_in[t + 1])
+                                next_exp_bytes = exp_u8_all[t + 1].tobytes() if exp_u8_all is not None else None
+                                next_key = _edge_key_value(next_tok, 0, next_exp_bytes, True, has_experts)
+                                for c in reversed(bucket):
+                                    if c.length > 1:
+                                        if int(c.tok_in[1]) != next_tok:
+                                            continue
+                                        if exp_u8_all is not None:
+                                            assert c.exp_u8 is not None
+                                            if not np.array_equal(c.exp_u8[1], exp_u8_all[t + 1]):
+                                                continue
+                                        cand = c
                                         break
-                            if node is None:
-                                node = bucket[-1]
-                    else:
-                        node = _TrieNode(tok_in, tok_next, t, exp_row, parent=cur_node, ignore_idx=ignore_idx)
-                        node.src_sample = b_idx
-                        node.src_offset = t
-                        cur_children.append(node)
-                        cur_buckets.setdefault(edge_key, []).append(node)
-                        all_nodes.append(node)
+                                    if next_key in c.child_buckets:
+                                        cand = c
+                                        break
+                            if cand is None:
+                                cand = bucket[-1]
                 else:
                     if bucket:
-                        for cand in bucket:
-                            if cand.owner_count == 0:
-                                node = cand
+                        for c in bucket:
+                            if int(c.owner_count[0]) == 0:
+                                cand = c
                                 break
-                    if node is None:
-                        node = _TrieNode(tok_in, tok_next, t, exp_row, parent=cur_node, ignore_idx=ignore_idx)
-                        node.src_sample = b_idx
-                        node.src_offset = t
-                        cur_children.append(node)
-                        cur_buckets.setdefault(edge_key, []).append(node)
-                        all_nodes.append(node)
-                    node.src_sample = b_idx
-                    node.src_offset = t
-                    node.shifted_label = label
-                    node.loss_weight += base_w
-                    node.advantage = adv_values[t] if adv_values is not None else 0.0
-                    if has_logprobs:
-                        assert lp_values is not None
-                        node.rollout_logprob = lp_values[t]
-                    node.owner_count = 1
             else:
-                sft_edge_key = (tok_in, tok_next, exp_key) if exp_key is not None else (tok_in, tok_next)
-                bucket = cur_buckets.get(sft_edge_key)
-                node = bucket[0] if bucket else None
-                if node is None:
-                    node = _TrieNode(tok_in, tok_next, t, exp_row, parent=cur_node, ignore_idx=ignore_idx)
-                    node.src_sample = b_idx
-                    node.src_offset = t
-                    cur_children.append(node)
-                    cur_buckets.setdefault(sft_edge_key, []).append(node)
-                    all_nodes.append(node)
-                if supervised:
-                    node.src_sample = b_idx
-                    node.src_offset = t
-                    node.shifted_label = label
-                    node.loss_weight += base_w
-                    node.advantage = adv_values[t] if adv_values is not None else 0.0
-                    if has_logprobs:
-                        assert lp_values is not None
-                        node.rollout_logprob = lp_values[t]
-                    node.owner_count += 1
-            refs.append(node)
-            cur_node = node
-            cur_children = node.children
-            cur_buckets = node.child_buckets
-        sample_nodes.append(refs)
-        linear_tokens += num_tokens - 1
-
-    total_real_tokens = len(all_nodes)
+                if bucket:
+                    cand = bucket[0]
+            if cand is None:
+                remaining = num_edges - t
+                new_seg = _RadixSeg(
+                    parent=cur_seg,
+                    depth=t,
+                    tok_in=ids_in[t:],
+                    tok_next=ids_next[t:],
+                    exp_u8=exp_u8_all[t:] if exp_u8_all is not None else None,
+                    routed_experts=expert_tensor[t:] if expert_tensor is not None else None,
+                    ignore_idx=ignore_idx,
+                    b_idx=b_idx,
+                    start_offset=t,
+                    has_logprobs=has_logprobs,
+                )
+                cur_children.append(new_seg)
+                cur_buckets.setdefault(key0, []).append(new_seg)
+                total_real_tokens += new_seg.length
+                apply_supervised(new_seg, t, remaining)
+                spans.append((new_seg, new_seg.length))
+                break
+            remaining = num_edges - t
+            m = min(cand.length, remaining)
+            eq = cand.tok_in[:m] == ids_in[t : t + m]
+            if exp_u8_all is not None:
+                assert cand.exp_u8 is not None
+                eq &= np.all(cand.exp_u8[:m] == exp_u8_all[t : t + m], axis=1)
+            if not rl_mode:
+                eq &= cand.tok_next[:m] == ids_next[t : t + m]
+            else:
+                eq &= ~((cand.owner_count[:m] > 0) & sup_mask[t : t + m])
+            mismatch = np.flatnonzero(~eq)
+            k = int(mismatch[0]) if mismatch.size else m
+            if k < 1:
+                raise RuntimeError("Radix segment mismatch at offset 0 despite matching edge key")
+            if k < cand.length:
+                _split_radix_seg(cand, k, rl_mode, has_experts)
+            apply_supervised(cand, t, k)
+            spans.append((cand, k))
+            t += k
+            cur_seg = cand
+            cur_children = cand.children
+            cur_buckets = cand.child_buckets
+        sample_raw_spans.append(spans)
+        linear_tokens += num_edges
     if total_real_tokens > pack_max_length:
         raise ValueError(f"Tree packed tokens ({total_real_tokens}) exceed pack_max_length ({pack_max_length})")
 
-    for node in reversed(all_nodes):
-        node.subtree_mass = 1 + sum(child.subtree_mass for child in node.children)
-
-    root_list = sorted(
-        root_nodes,
-        key=lambda node: (
-            -node.subtree_mass,
-            node.token_id,
-            node.next_token_id,
-            node.src_sample,
-            node.src_offset,
-        ),
-    )
-    tree_meta, phys_nodes = _decompose_level_layout(all_nodes, root_list, pack_max_length, index_kpool)
-    if len(phys_nodes) != total_real_tokens:
-        raise RuntimeError("Level layout lost real trie nodes")
+    _compute_subtree_masses(root_segs)
+    root_list = sorted(root_segs, key=_seg_sort_key)
+    tree_meta, phys_segs = _decompose_radix_layout(root_list, total_real_tokens, pack_max_length, index_kpool)
 
     input_ids = torch.full((1, pack_max_length), pad_token_id, dtype=torch.long)
     position_ids = torch.zeros((1, pack_max_length), dtype=torch.long)
@@ -1129,34 +1286,54 @@ def pack_samples_to_tree(
     rollout_logprobs_t = torch.zeros((1, pack_max_length), dtype=torch.float32) if has_logprobs else None
     src_sample_t = torch.full((pack_max_length,), -1, dtype=torch.long)
     src_offset_t = torch.full((pack_max_length,), -1, dtype=torch.long)
-    expert_rows_out: list[torch.Tensor] = []
+    expert_chunks: list[torch.Tensor] = []
 
-    for node in phys_nodes:
-        pidx = node.phys_idx
-        input_ids[0, pidx] = node.token_id
-        position_ids[0, pidx] = node.depth
-        shifted_labels_t[0, pidx] = node.shifted_label
-        loss_weight_t[0, pidx] = node.loss_weight
-        advantages_t[0, pidx] = node.advantage
-        src_sample_t[pidx] = node.src_sample
-        src_offset_t[pidx] = node.src_offset
+    for seg in phys_segs:
+        p0 = seg.phys_start
+        p1 = p0 + seg.length
+        input_ids[0, p0:p1] = torch.from_numpy(seg.tok_in)
+        position_ids[0, p0:p1] = torch.arange(seg.depth, seg.depth + seg.length, dtype=torch.long)
+        shifted_labels_t[0, p0:p1] = torch.from_numpy(seg.shifted_label)
+        loss_weight_t[0, p0:p1] = torch.from_numpy(seg.loss_weight.astype(np.float32))
+        advantages_t[0, p0:p1] = torch.from_numpy(seg.advantage)
+        src_sample_t[p0:p1] = torch.from_numpy(seg.src_sample)
+        src_offset_t[p0:p1] = torch.from_numpy(seg.src_offset)
         if rollout_logprobs_t is not None:
-            rollout_logprobs_t[0, pidx] = node.rollout_logprob
+            assert seg.rollout_logprob is not None
+            rollout_logprobs_t[0, p0:p1] = torch.from_numpy(seg.rollout_logprob)
         if has_experts:
-            if node.routed_experts is None:
+            if seg.routed_experts is None:
                 raise RuntimeError("Internal error: routed_experts missing on a real trie node")
-            expert_rows_out.append(node.routed_experts)
+            expert_chunks.append(seg.routed_experts)
 
     num_padding = pack_max_length - total_real_tokens
     routed_experts_t: torch.Tensor | None = None
     if has_experts:
-        real_experts = torch.stack(expert_rows_out, dim=0)
+        real_experts = torch.cat(expert_chunks, dim=0)
         if num_padding > 0:
             pad_experts = real_experts.new_zeros((num_padding, *real_experts.shape[1:]))
             real_experts = torch.cat([real_experts, pad_experts], dim=0)
         routed_experts_t = real_experts
 
-    sample_token_indices = [torch.tensor([node.phys_idx for node in refs], dtype=torch.long) for refs in sample_nodes]
+    sample_token_indices: list[torch.Tensor] = []
+    for spans in sample_raw_spans:
+        parts: list[torch.Tensor] = []
+        for seg, span_len in spans:
+            remaining_span = span_len
+            cur: _RadixSeg | None = seg
+            while remaining_span > 0:
+                if cur is None:
+                    raise RuntimeError("Internal error: sample span split chain ended early")
+                take = min(remaining_span, cur.length)
+                parts.append(torch.arange(cur.phys_start, cur.phys_start + take, dtype=torch.long))
+                remaining_span -= take
+                cur = cur.split_next
+        if len(parts) == 1:
+            sample_token_indices.append(parts[0])
+        elif parts:
+            sample_token_indices.append(torch.cat(parts, dim=0))
+        else:
+            sample_token_indices.append(torch.empty((0,), dtype=torch.long))
     compression_ratio = linear_tokens / total_real_tokens
     return TreePackedOutput(
         input_ids=input_ids,
@@ -1171,17 +1348,24 @@ def pack_samples_to_tree(
         tree_node_source=(src_sample_t, src_offset_t),
         num_real_tokens=total_real_tokens,
         num_padding=num_padding,
-        visible_kv_area=sum(node.depth + 1 for node in all_nodes),
+        visible_kv_area=tree_meta.visible_kv_area,
         linear_tokens=linear_tokens,
         compression_ratio=compression_ratio,
         suggest_fallback=compression_ratio < fallback_compression_ratio,
     )
 
 
-def _as_int_list(values: Sequence[int] | torch.Tensor) -> list[int]:
+def _as_int_array(values: Sequence[int] | torch.Tensor) -> np.ndarray:
     if isinstance(values, torch.Tensor):
-        return [int(x) for x in values.detach().reshape(-1).tolist()]
-    return [int(x) for x in values]
+        tensor = values.detach().reshape(-1)
+        if tensor.device.type != "cpu":
+            tensor = tensor.cpu()
+        if tensor.dtype != torch.int64:
+            tensor = tensor.to(torch.int64)
+        if not tensor.is_contiguous():
+            tensor = tensor.contiguous()
+        return np.asarray(tensor.numpy(), dtype=np.int64)
+    return np.asarray(values, dtype=np.int64)
 
 
 def _sample_loss_weight(loss_reduction: str, n_grad: int) -> float:
@@ -1196,34 +1380,41 @@ def _sample_loss_weight(loss_reduction: str, n_grad: int) -> float:
     raise NotImplementedError(f"Unsupported loss_reduction: {loss_reduction}")
 
 
-def _normalize_aux_values(
+def _normalize_aux_array(
     values: float | int | Sequence[float] | torch.Tensor | None,
     num_tokens: int,
     sample_idx: int,
     name: str,
-) -> list[float] | None:
+) -> np.ndarray | None:
     if values is None:
         return None
+    num_edges = num_tokens - 1
     if isinstance(values, (int, float)):
-        return [float(values)] * (num_tokens - 1)
+        return np.full(num_edges, float(values), dtype=np.float32)
     if isinstance(values, torch.Tensor) and values.ndim == 0:
-        return [float(values.item())] * (num_tokens - 1)
+        return np.full(num_edges, float(values.item()), dtype=np.float32)
     if isinstance(values, torch.Tensor):
-        raw = [float(x) for x in values.detach().reshape(-1).tolist()]
+        tensor = values.detach().reshape(-1)
+        if tensor.device.type != "cpu":
+            tensor = tensor.cpu()
+        if not tensor.is_contiguous():
+            tensor = tensor.contiguous()
+        raw = np.asarray(tensor.numpy(), dtype=np.float32)
     else:
-        raw = [float(x) for x in values]
-    if len(raw) == num_tokens:
+        raw = np.asarray(values, dtype=np.float64).astype(np.float32)
+    raw_len = int(raw.shape[0]) if raw.ndim > 0 else 0
+    if raw_len == num_tokens:
         return raw[1:]
-    if len(raw) == num_tokens - 1:
+    if raw_len == num_edges:
         return raw
-    raise ValueError(f"Sample {sample_idx} {name} length {len(raw)} must be {num_tokens} or {num_tokens - 1}")
+    raise ValueError(f"Sample {sample_idx} {name} length {raw_len} must be {num_tokens} or {num_tokens - 1}")
 
 
-def _normalize_routed_experts(
+def _normalize_routed_experts_array(
     experts: torch.Tensor | None,
     num_tokens: int,
     sample_idx: int,
-) -> tuple[list[torch.Tensor] | None, list[bytes] | None]:
+) -> tuple[torch.Tensor | None, np.ndarray | None]:
     if experts is None:
         return None, None
     if not isinstance(experts, torch.Tensor):
@@ -1239,7 +1430,9 @@ def _normalize_routed_experts(
             f"Sample {sample_idx} routed_experts has {experts.shape[0]} rows; expected {num_tokens} "
             f"(raw chain with leading dummy) or {num_tokens - 1} (already unshifted)"
         )
-    aligned = aligned.detach().cpu()
-    rows = [aligned[idx] for idx in range(aligned.shape[0])]
-    keys = [row.contiguous().numpy().tobytes() for row in rows]
-    return rows, keys
+    aligned = aligned.detach().cpu().contiguous()
+    arr = aligned.numpy()
+    num_rows = int(arr.shape[0])
+    row_bytes = int(np.prod(arr.shape[1:])) * arr.dtype.itemsize if arr.ndim > 1 else 0
+    exp_u8 = np.ascontiguousarray(arr).view(np.uint8).reshape(num_rows, row_bytes)
+    return aligned, exp_u8

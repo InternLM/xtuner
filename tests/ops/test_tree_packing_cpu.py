@@ -10,6 +10,7 @@ conflicts, Liger precomputed weights, non-default ``ignore_idx`` and single ``tr
 
 from __future__ import annotations
 
+import math
 import warnings
 from unittest.mock import Mock
 
@@ -1453,3 +1454,395 @@ class TestAttentionBackendGuards:
         torch.testing.assert_close(
             compiled(q, k, v), eager_tree_attention_from_meta(q, k, v, tree.tree_meta), atol=1e-6, rtol=1e-5
         )
+
+
+# ---------------------------------------------------------------------------
+# 8. Compressed radix-segment vectorization edge cases
+# ---------------------------------------------------------------------------
+
+
+def _assert_kpool_matches_oracle(tree, index_kpool: int) -> None:
+    meta = tree.tree_meta
+    km = meta.kpool_meta
+    assert km is not None and km.index_kpool == index_kpool
+    pack_len = int(tree.input_ids.shape[1])
+    num_real = tree.num_real_tokens
+    parent = _parent_map_from_tree(tree)
+    depths = tree.position_ids[0, :num_real].tolist()
+
+    anchors: list[int] = []
+    rows: list[list[int]] = []
+    for pidx in range(num_real):
+        if depths[pidx] % index_kpool != index_kpool - 1:
+            continue
+        ancestors = [pidx]
+        cur = pidx
+        for _ in range(index_kpool - 1):
+            cur = parent[cur]
+            ancestors.append(cur)
+        ancestors.reverse()
+        anchors.append(pidx)
+        rows.append(ancestors)
+    expected_pool = torch.tensor(rows, dtype=torch.int32) if rows else torch.empty((0, index_kpool), dtype=torch.int32)
+    assert torch.equal(km.pool_index, expected_pool)
+    assert km.pool_end_tok.tolist() == anchors
+    if anchors:
+        assert torch.equal(km.pool_tin, meta.tok_tin[anchors].to(torch.int32))
+        assert torch.equal(km.pool_tout, meta.tok_tout[anchors].to(torch.int32))
+    else:
+        assert km.pool_tin.numel() == 0 and km.pool_tout.numel() == 0
+
+    seg_of = [-1] * num_real
+    for seg_id, (start, end) in enumerate(zip(km.seg_tok_start, km.seg_tok_end)):
+        for pidx in range(start, end):
+            assert seg_of[pidx] == -1
+            seg_of[pidx] = seg_id
+    assert all(seg_id >= 0 for seg_id in seg_of)
+    own_pools: list[list[int]] = [[] for _ in range(meta.num_segments)]
+    for pool_id, pidx in enumerate(anchors):
+        own_pools[seg_of[pidx]].append(pool_id)
+    seg_parent = [-1] * meta.num_segments
+    for seg_id, start in enumerate(km.seg_tok_start):
+        if start in parent:
+            seg_parent[seg_id] = seg_of[parent[start]]
+    for seg_id in range(meta.num_segments):
+        ancestor_segs: list[int] = []
+        cur_seg = seg_parent[seg_id]
+        while cur_seg >= 0:
+            ancestor_segs.append(cur_seg)
+            cur_seg = seg_parent[cur_seg]
+        ancestor_segs.reverse()
+        ancestor_pools: list[int] = []
+        for ancestor_seg in ancestor_segs:
+            ancestor_pools.extend(own_pools[ancestor_seg])
+        expected_ids = torch.tensor(ancestor_pools + own_pools[seg_id], dtype=torch.int32)
+        assert torch.equal(km.seg_path_pool_ids[seg_id], expected_ids)
+        assert km.seg_anc_pool_num[seg_id] == len(ancestor_pools)
+
+    assert km.tail_tokens.shape == (pack_len, index_kpool - 1)
+    if index_kpool == 1:
+        assert km.tail_tokens.numel() == 0
+        return
+    for pidx in range(num_real):
+        tail_count = (depths[pidx] + 1) % index_kpool
+        expected_row = [-1] * (index_kpool - 1)
+        if tail_count > 0:
+            tail_vals = [pidx]
+            cur = pidx
+            for _ in range(tail_count - 1):
+                cur = parent[cur]
+                tail_vals.append(cur)
+            tail_vals.reverse()
+            expected_row[:tail_count] = tail_vals
+        assert km.tail_tokens[pidx].tolist() == expected_row
+    for pidx in range(num_real, pack_len):
+        assert km.tail_tokens[pidx].tolist() == [pidx] + [-1] * (index_kpool - 2)
+
+
+class TestRadixSegmentEdgeCases:
+    def test_nested_segment_splits_sample_indices_and_node_source(self):
+        prompt = [1, 2, 3, 4, 5, 6]
+        leaves = [
+            prompt + [100, 101, 102, 103],
+            prompt + [100, 101, 200],
+            prompt[:3] + [300, 301],
+            prompt + [100, 101],
+        ]
+        labels = [list(tokens) for tokens in leaves]
+        tree = _make_tree(leaves, labels, pack_max_length=64)
+        assert tree.num_real_tokens == 12
+        assert tree.tree_meta.num_segments == 5
+        idx_a, idx_b, idx_c, idx_d = [indices.tolist() for indices in tree.sample_token_indices]
+        assert idx_a == [0, 1, 2, 3, 4, 5, 6, 9, 10]
+        assert idx_b == [0, 1, 2, 3, 4, 5, 6, 11]
+        assert idx_c == [0, 1, 7, 8]
+        assert idx_d == [0, 1, 2, 3, 4, 5, 6]
+        for tokens, indices in zip(leaves, tree.sample_token_indices):
+            assert torch.equal(tree.input_ids[0, indices], torch.tensor(tokens[:-1], dtype=torch.long))
+        assert sorted(set(idx_a + idx_b + idx_c + idx_d)) == list(range(tree.num_real_tokens))
+        assert idx_a[:7] == idx_b[:7] == idx_d[:7]
+        assert idx_a[:2] == idx_c[:2]
+        assert idx_a[2] != idx_c[2]
+        assert tree.input_ids[0, idx_a[2]].item() == tree.input_ids[0, idx_c[2]].item() == 3
+        assert idx_a[7] != idx_b[7]
+        assert tree.input_ids[0, idx_a[7]].item() == tree.input_ids[0, idx_b[7]].item() == 101
+        src_sample, src_offset = tree.tree_node_source
+        shared = torch.tensor(idx_a[:7], dtype=torch.long)
+        assert src_sample[shared].tolist() == [3] * 7
+        assert src_offset[shared].tolist() == list(range(7))
+        assert (src_sample[idx_a[7]].item(), src_offset[idx_a[7]].item()) == (0, 7)
+        assert (src_sample[idx_a[8]].item(), src_offset[idx_a[8]].item()) == (0, 8)
+        assert (src_sample[idx_b[7]].item(), src_offset[idx_b[7]].item()) == (1, 7)
+        assert (src_sample[idx_c[2]].item(), src_offset[idx_c[2]].item()) == (2, 2)
+        assert (src_sample[idx_c[3]].item(), src_offset[idx_c[3]].item()) == (2, 3)
+
+    def test_rl_dual_supervision_splits_and_one_token_lookahead(self):
+        leaf_a = [0, 10, 11, 12]
+        leaf_b = [0, 20, 21, 22]
+        leaf_c = [0, 5, 6, 7]
+        leaf_g = [0, 5, 88]
+        leaf_e = [0, 10, 99]
+        leaf_f = [0, 77]
+        leaves = [leaf_a, leaf_b, leaf_c, leaf_g, leaf_e, leaf_f]
+        labels = [
+            list(leaf_a),
+            [IGNORE_IDX] * len(leaf_b),
+            list(leaf_c),
+            [IGNORE_IDX] * len(leaf_g),
+            [IGNORE_IDX] * len(leaf_e),
+            [IGNORE_IDX] * len(leaf_f),
+        ]
+        advantages = [0.5, -0.5, 0.25, -0.125, 0.75, -0.375]
+        logprobs = [[-0.01 * (j + 1) for j in range(len(tokens) - 1)] for tokens in leaves]
+        tree = _make_tree(
+            leaves,
+            labels,
+            pack_max_length=64,
+            advantages_list=advantages,
+            rollout_logprobs_list=logprobs,
+        )
+        assert tree.num_real_tokens == 8
+        assert tree.tree_meta.num_segments == 4
+        idx_a, idx_b, idx_c, idx_g, idx_e, idx_f = [indices.tolist() for indices in tree.sample_token_indices]
+        assert idx_a == [0, 4, 5]
+        assert idx_b == [0, 6, 7]
+        assert idx_c == [1, 2, 3]
+        # G uses the length>1 candidate tok_in[1] lookahead and splits C's segment at 2.
+        assert idx_g == [1, 2]
+        # E skips the mismatching length>1 sibling, matches P's child_buckets at length 1,
+        # then continues across the segment boundary into A's suffix.
+        assert idx_e == [0, 4]
+        # F is the last edge (t + 1 == num_edges), so it falls back to bucket[-1].
+        assert idx_f == [1]
+        assert tree.input_ids[0, :8].tolist() == [0, 0, 5, 6, 10, 11, 20, 21]
+        assert tree.position_ids[0, :8].tolist() == [0, 0, 1, 2, 1, 2, 1, 2]
+        assert tree.shifted_labels[0, :8].tolist() == [10, 5, 6, 7, 11, 12, IGNORE_IDX, IGNORE_IDX]
+        assert tree.loss_weight[0, :8].tolist() == [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]
+        assert tree.advantages[0, :8].tolist() == [0.5, 0.25, 0.25, 0.25, 0.5, 0.5, 0.0, 0.0]
+        assert torch.equal(
+            tree.rollout_logprobs[0, :8],
+            torch.tensor([-0.01, -0.01, -0.02, -0.03, -0.02, -0.03, 0.0, 0.0], dtype=torch.float32),
+        )
+        # Shared unsupervised nodes keep the original owner's supervision and labels.
+        assert idx_a[0] == idx_b[0] == idx_e[0] == 0
+        for tokens, indices in zip(leaves, tree.sample_token_indices):
+            assert torch.equal(tree.input_ids[0, indices], torch.tensor(tokens[:-1], dtype=torch.long))
+
+    def test_sft_multi_owner_weight_accumulation_on_partial_splits(self):
+        base = [1, 2, 3, 4, 5, 6, 7, 8]
+        leaves = [
+            base + [10, 11, 12],
+            base[:5] + [20, 21],
+            base[:5] + [22, 23, 24],
+            base[:6],
+        ]
+        labels = [list(tokens) for tokens in leaves]
+        tree = _make_tree(leaves, labels, pack_max_length=64, loss_reduction="token")
+        assert tree.num_real_tokens == 15
+        idx0, idx1, idx2, idx3 = [indices.tolist() for indices in tree.sample_token_indices]
+        assert idx0 == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        assert idx1 == [0, 1, 2, 3, 13, 14]
+        assert idx2 == [0, 1, 2, 3, 10, 11, 12]
+        assert idx3 == [0, 1, 2, 3, 4]
+        assert torch.equal(
+            tree.loss_weight[0, :15],
+            torch.tensor([4.0] * 4 + [2.0] + [1.0] * 10, dtype=torch.float32),
+        )
+        assert bool((tree.loss_weight[0, tree.num_real_tokens :] == 0).all())
+
+        n_grads = [10, 6, 7, 5]
+        for loss_reduction in ("sample", "square"):
+            tree = pack_samples_to_tree(leaves, labels, 64, loss_reduction=loss_reduction)
+            if loss_reduction == "sample":
+                base_ws = [1.0 / n for n in n_grads]
+            else:
+                base_ws = [1.0 / math.sqrt(n) for n in n_grads]
+            expected = torch.tensor(
+                [sum(base_ws)] * 4
+                + [base_ws[0] + base_ws[3]]
+                + [base_ws[0]] * 5
+                + [base_ws[2]] * 3
+                + [base_ws[1]] * 2,
+                dtype=torch.float32,
+            )
+            assert torch.equal(tree.loss_weight[0, :15], expected)
+
+    def test_r3_routed_experts_splits_sft_and_rl(self):
+        prompt = [1, 2, 3]
+        leaf_a = prompt + [10, 11, 12, 13]
+        leaf_b = prompt + [10, 11, 14, 15]
+        leaf_c = prompt + [10, 21, 22, 23]
+        leaves = [leaf_a, leaf_b, leaf_c]
+        num_layers, topk, n_experts = 2, 2, 4
+
+        def make_raw(tokens: list[int], mutate_edge: int | None = None) -> torch.Tensor:
+            raw = torch.zeros((len(tokens), num_layers, topk), dtype=torch.long)
+            for t in range(len(tokens) - 1):
+                token = tokens[t]
+                row = [[(token + layer + j) % n_experts for j in range(topk)] for layer in range(num_layers)]
+                if mutate_edge is not None and t == mutate_edge:
+                    row[0][0] = (row[0][0] + 1) % n_experts
+                raw[t + 1] = torch.tensor(row, dtype=torch.long)
+            return raw
+
+        exps = [make_raw(leaf_a), make_raw(leaf_b, mutate_edge=2), make_raw(leaf_c)]
+        labels_sft = [list(tokens) for tokens in leaves]
+        tree = _make_tree(leaves, labels_sft, pack_max_length=64, routed_experts_list=exps)
+        assert tree.num_real_tokens == 13
+        assert tree.tree_meta.num_segments == 5
+        idx_a, idx_b, idx_c = [indices.tolist() for indices in tree.sample_token_indices]
+        assert idx_a == [0, 1, 2, 7, 8, 9]
+        assert idx_b == [0, 1, 3, 4, 5, 6]
+        assert idx_c == [0, 1, 2, 10, 11, 12]
+        assert tree.routed_experts is not None
+        for sample_idx, indices in enumerate(tree.sample_token_indices):
+            assert torch.equal(tree.routed_experts[indices], exps[sample_idx][1:])
+        assert torch.equal(
+            tree.routed_experts[tree.num_real_tokens :], torch.zeros((51, num_layers, topk), dtype=torch.long)
+        )
+        src_sample, src_offset = tree.tree_node_source
+        for pidx in range(tree.num_real_tokens):
+            assert torch.equal(
+                tree.routed_experts[pidx],
+                exps[int(src_sample[pidx].item())][1 + int(src_offset[pidx].item())],
+            )
+        aligned_tree = pack_samples_to_tree(leaves, labels_sft, 64, routed_experts_list=[e[1:] for e in exps])
+        assert torch.equal(tree.routed_experts, aligned_tree.routed_experts)
+        assert torch.equal(tree.input_ids, aligned_tree.input_ids)
+        for lhs, rhs in zip(tree.sample_token_indices, aligned_tree.sample_token_indices):
+            assert torch.equal(lhs, rhs)
+
+        # Expert mismatch at offset 0 creates a separate root sibling.
+        exps_diff0 = [exps[0], exps[1], make_raw(leaf_c, mutate_edge=0)]
+        tree_diff0 = pack_samples_to_tree(leaves, labels_sft, 64, routed_experts_list=exps_diff0)
+        first_a = int(tree_diff0.sample_token_indices[0][0].item())
+        first_c = int(tree_diff0.sample_token_indices[2][0].item())
+        assert first_a != first_c
+        assert int(tree_diff0.input_ids[0, first_a].item()) == int(tree_diff0.input_ids[0, first_c].item()) == 1
+        assert torch.equal(tree_diff0.routed_experts[first_c], exps_diff0[2][1])
+        assert not torch.equal(tree_diff0.routed_experts[first_a], tree_diff0.routed_experts[first_c])
+
+        labels_rl = [[IGNORE_IDX] * 4 + tokens[4:] for tokens in leaves]
+        tree_rl = _make_tree(
+            leaves,
+            labels_rl,
+            pack_max_length=64,
+            advantages_list=[0.5, -0.5, 0.25],
+            rollout_logprobs_list=[[-0.01 * (j + 1) for j in range(len(t) - 1)] for t in leaves],
+            routed_experts_list=exps,
+        )
+        assert tree_rl.num_real_tokens == 13
+        idx_rl_a, idx_rl_b, idx_rl_c = [indices.tolist() for indices in tree_rl.sample_token_indices]
+        assert idx_rl_a == [0, 1, 2, 7, 8, 9]
+        assert idx_rl_b == [0, 1, 3, 4, 5, 6]
+        assert idx_rl_c == [0, 1, 2, 10, 11, 12]
+        assert tree_rl.shifted_labels[0, :13].tolist() == [
+            IGNORE_IDX,
+            IGNORE_IDX,
+            IGNORE_IDX,
+            IGNORE_IDX,
+            11,
+            14,
+            15,
+            11,
+            12,
+            13,
+            21,
+            22,
+            23,
+        ]
+        assert tree_rl.advantages[0, :13].tolist() == [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            -0.5,
+            -0.5,
+            -0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.25,
+            0.25,
+            0.25,
+        ]
+        assert tree_rl.routed_experts is not None
+        for sample_idx, indices in enumerate(tree_rl.sample_token_indices):
+            assert torch.equal(tree_rl.routed_experts[indices], exps[sample_idx][1:])
+        src_sample_rl, src_offset_rl = tree_rl.tree_node_source
+        for pidx in range(tree_rl.num_real_tokens):
+            assert torch.equal(
+                tree_rl.routed_experts[pidx],
+                exps[int(src_sample_rl[pidx].item())][1 + int(src_offset_rl[pidx].item())],
+            )
+
+    @pytest.mark.parametrize("index_kpool", [1, 2, 4, 8])
+    def test_kpool_matches_oracle_for_kpool_sizes(self, index_kpool):
+        chain = list(range(100, 100 + 45))
+        leaves = [
+            chain,
+            chain[:20] + [900, 901, 902, 903],
+            chain[:10] + [910] + chain[11:35],
+            list(range(700, 709)),
+        ]
+        labels = [list(tokens) for tokens in leaves]
+        tree_sft = _make_tree(leaves, labels, pack_max_length=128, index_kpool=index_kpool)
+        _assert_kpool_matches_oracle(tree_sft, index_kpool)
+        tree_rl = _make_tree(
+            leaves,
+            labels,
+            pack_max_length=128,
+            index_kpool=index_kpool,
+            advantages_list=[0.5, -0.5, 0.25, 0.75],
+        )
+        _assert_kpool_matches_oracle(tree_rl, index_kpool)
+        # Short pack without a complete kpool anchor for k > 3.
+        short = [[1, 2, 3, 4, 5]]
+        short_labels = [[IGNORE_IDX] * 4 + [5]]
+        short_tree = pack_samples_to_tree(short, short_labels, 16, index_kpool=index_kpool)
+        _assert_kpool_matches_oracle(short_tree, index_kpool)
+
+    def test_ignore_idx_negative_one_and_shifted_label_errors(self):
+        tokens = [[1, 2, 3, 10, 11], [1, 2, 3, 12, 13], [1, 2, 3, 10, 14]]
+        labels = [[-1, -1, -1, 10, 11], [-1, -1, -1, 12, 13], [-1, -1, -1, 10, 14]]
+        tree = pack_samples_to_tree(tokens, labels, 32, ignore_idx=-1)
+        num_real = tree.num_real_tokens
+        assert bool((tree.shifted_labels[0, num_real:] == -1).all())
+        assert bool((tree.loss_weight[0, num_real:] == 0).all())
+        real_labels = tree.shifted_labels[0, :num_real]
+        real_weights = tree.loss_weight[0, :num_real]
+        assert set(real_labels[real_weights > 0].tolist()) == {10, 11, 12, 13, 14}
+        assert bool(((real_weights == 0) == (real_labels == -1)).all())
+        assert float(real_weights.sum().item()) == 6.0
+        assert float(real_weights.max().item()) == 2.0
+        tree_rl = pack_samples_to_tree(
+            tokens,
+            labels,
+            32,
+            ignore_idx=-1,
+            advantages_list=[0.5, -0.5, 0.25],
+            rollout_logprobs_list=[[0.0] * (len(t) - 1) for t in tokens],
+        )
+        assert bool((tree_rl.shifted_labels[0, tree_rl.num_real_tokens :] == -1).all())
+        assert set(
+            tree_rl.shifted_labels[0, : tree_rl.num_real_tokens][
+                tree_rl.loss_weight[0, : tree_rl.num_real_tokens] > 0
+            ].tolist()
+        ) == {
+            10,
+            11,
+            12,
+            13,
+            14,
+        }
+        assert float(tree_rl.loss_weight.sum().item()) == 6.0
+        assert float(tree_rl.loss_weight.max().item()) <= 1.0
+        with pytest.raises(ValueError, match="Sample 1 position 1: shifted label 9 does not match next token 3"):
+            pack_samples_to_tree(
+                [[1, 2, 3, 4], [1, 2, 3, 4]],
+                [[-1, -1, 3, -1], [-1, -1, 9, 4]],
+                16,
+                ignore_idx=-1,
+            )
+        with pytest.raises(ValueError, match="Sample 0 position 2: shifted label 99 does not match next token 4"):
+            pack_samples_to_tree([[1, 2, 3, 4, 5]], [[IGNORE_IDX, IGNORE_IDX, 3, 99, 5]], 16)
