@@ -3,7 +3,7 @@
 """AST + tokenize static gate for XTuner model-adapter PRs.
 
 Checks modified Python files for high-signal anti-patterns learned from real adaptations:
-1. Unilateral length check (`shape[1] < len(...)` or `.size(1) < len(...)`).
+1. Unilateral length check (comparing tensor dim 0/1 `< len(...)` without strict equality).
 2. `dict.get("content_blocks", fallback)` 2-arg trap (fails when key exists with value `None`).
 3. Unversioned `@lru_cache` on a single-argument `tokenizer` helper (stale after `add_tokens`).
 4. Model-name string branching inside shared model-agnostic dataset/collator modules.
