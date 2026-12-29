@@ -9,6 +9,20 @@ import torch
 from xtuner.v1.config.optim import LRConfig
 
 
+def warmup_steps(lr_cfg: LRConfig, total_steps: int) -> int:
+    """Return the number of warmup updates for a schedule.
+
+    Args:
+        lr_cfg (LRConfig): Learning-rate configuration.
+        total_steps (int): Total scheduler steps of the horizon.
+
+    Returns:
+        int: Warmup updates applied before the schedule body starts.
+    """
+    steps = int(lr_cfg.warmup_ratio * total_steps) if lr_cfg.warmup_ratio < 1 else int(lr_cfg.warmup_ratio)
+    return min(steps, total_steps)
+
+
 def build_lr_scheduler(
     optimizer: torch.optim.Optimizer,
     lr_cfg: LRConfig,
@@ -21,17 +35,16 @@ def build_lr_scheduler(
     """
     if total_steps <= 0:
         raise ValueError(f"scheduler total_steps must be positive, got {total_steps}")
-    warmup_steps = int(lr_cfg.warmup_ratio * total_steps) if lr_cfg.warmup_ratio < 1 else int(lr_cfg.warmup_ratio)
-    warmup_steps = min(warmup_steps, total_steps)
+    warmup = warmup_steps(lr_cfg, total_steps)
     base_lr = float(optimizer.defaults["lr"])
     min_factor = float(lr_cfg.lr_min) / base_lr if base_lr > 0 else 1.0
 
     def lr_factor(step: int) -> float:
-        if warmup_steps > 0 and step < warmup_steps:
-            return max(step, 1) / warmup_steps
+        if warmup > 0 and step < warmup:
+            return max(step, 1) / warmup
         if lr_cfg.lr_type == "constant":
             return 1.0
-        progress = min(max((step - warmup_steps) / max(total_steps - warmup_steps, 1), 0.0), 1.0)
+        progress = min(max((step - warmup) / max(total_steps - warmup, 1), 0.0), 1.0)
         if lr_cfg.lr_type == "linear":
             return 1.0 - progress * (1.0 - min_factor)
         if lr_cfg.lr_type == "cosine":
@@ -39,6 +52,21 @@ def build_lr_scheduler(
         raise ValueError(f"Unsupported lr type: {lr_cfg.lr_type}")
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
+
+
+def rates_at(scheduler: torch.optim.lr_scheduler.LambdaLR, step: int) -> list[float]:
+    """Return the learning rate each parameter group prescribes at ``step``.
+
+    Args:
+        scheduler (torch.optim.lr_scheduler.LambdaLR): Scheduler built by :func:`build_lr_scheduler`.
+        step (int): Scheduler step, the number of updates already made.
+
+    Returns:
+        list[float]: Learning rate per parameter group at that step.
+    """
+    return [
+        float(base_lr) * float(lr_lambda(step)) for base_lr, lr_lambda in zip(scheduler.base_lrs, scheduler.lr_lambdas)
+    ]
 
 
 def partition_indices(indices: list[int], max_updates: int) -> list[list[int]]:

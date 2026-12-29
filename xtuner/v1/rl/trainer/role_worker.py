@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,7 @@ from xtuner.v1.rl.loss import BaseRLLossConfig
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_device_module
 
+from .schedule import rates_at, warmup_steps
 from .train_batch import PackSpec
 
 
@@ -220,6 +222,11 @@ class RoleWorker(ABC):
     def resume(self, path: Path, cfg: LoadCheckpointConfig) -> None:
         """Restore the role checkpoint under ``path``.
 
+        With ``load_scheduler`` the saved scheduler definition must match the
+        current one, except that a constant schedule whose horizon was only
+        extended is accepted once the saved step is past both warmups and every
+        parameter group runs at its saved rate.
+
         Args:
             path (Path): Role directory chosen by the host.
             cfg (LoadCheckpointConfig): Optimizer/scheduler loading switches.
@@ -240,7 +247,9 @@ class RoleWorker(ABC):
             raise FileNotFoundError(f"Role checkpoint at {path} has no role_state.pt.")
         state = torch.load(state_file, weights_only=True)
         if cfg.load_scheduler and self.lr_scheduler is not None:
-            if state["scheduler_config"] != self._scheduler_config():
+            if state["scheduler_config"] != self._scheduler_config() and not self._can_extend_constant_schedule(
+                state["scheduler_config"], state["scheduler"]
+            ):
                 raise ValueError("Scheduler configuration changed; explicitly choose load_scheduler=False")
             self.lr_scheduler.load_state_dict(state["scheduler"])
         self._global_train_step = state["global_train_step"]
@@ -279,6 +288,34 @@ class RoleWorker(ABC):
         if self.lr_scheduler is None:
             return None
         return {"lr_cfg": self.config.lr_cfg.model_dump(), "scheduler_steps": self.config.scheduler_steps}
+
+    def _can_extend_constant_schedule(self, saved_config: dict | None, saved_state: dict | None) -> bool:
+        if not saved_config or saved_state is None:
+            return False
+        current_config = self._scheduler_config()
+        if current_config is None or saved_config["lr_cfg"] != current_config["lr_cfg"]:
+            return False
+        if current_config["lr_cfg"].get("lr_type") != "constant":
+            return False
+        saved_steps = saved_config["scheduler_steps"]
+        current_steps = current_config["scheduler_steps"]
+        if current_steps <= saved_steps:
+            return False
+        step = int(saved_state["last_epoch"])
+        saved_warmup = warmup_steps(self.config.lr_cfg, saved_steps)
+        current_warmup = warmup_steps(self.config.lr_cfg, current_steps)
+        if step < saved_warmup or step < current_warmup:
+            return False
+        saved_lrs = saved_state.get("_last_lr")
+        if saved_lrs is None:
+            return False
+        current_lrs = rates_at(cast(torch.optim.lr_scheduler.LambdaLR, self.lr_scheduler), step)
+        if len(saved_lrs) != len(current_lrs):
+            return False
+        return all(
+            math.isclose(rate, float(saved_lr), rel_tol=1e-6, abs_tol=0.0)
+            for rate, saved_lr in zip(current_lrs, saved_lrs)
+        )
 
     def _pack_spec(
         self,
