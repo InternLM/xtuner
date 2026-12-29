@@ -54,12 +54,11 @@ def offload_to_pinned_cpu(module: nn.Module) -> None:
     for identity, tensor in tensors.items():
         local = tensor._local_tensor if isinstance(tensor, DTensor) else tensor
         fsdp_param = fsdp_params.get(identity)
-        tilewise = type(local) is WeightWithDynamicTilewiseFloat8CastTensor
-        source = local._tensor if tilewise else local
+        source = local._tensor if type(local) is WeightWithDynamicTilewiseFloat8CastTensor else local
         if not _is_plain_cuda_tensor(source):
             continue
         if fsdp_param is not None:
-            if tilewise:
+            if type(local) is WeightWithDynamicTilewiseFloat8CastTensor:
                 # FSDP rebuilds wrapper backing from the local view and re-pads uneven shards outside the pool.
                 if local.shape != fsdp_param.padded_sharded_param_size:
                     continue
