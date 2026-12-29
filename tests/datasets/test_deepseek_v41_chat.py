@@ -22,7 +22,7 @@ from tokenizers import Tokenizer, models
 from tokenizers.pre_tokenizers import Whitespace
 
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
-from xtuner._testing.deepseek_v41_vision import WORDS, tiny_tokenizer
+from xtuner._testing.deepseek_v41_vision import WORDS, tiny_tokenizer, write_checkpoint_config
 from xtuner.v1.data_proto.messages import DeepseekV41ChatMessages
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     ASSISTANT,
@@ -44,8 +44,8 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     tokenize_deepseek_v41_chat,
 )
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
+from xtuner.v1.datasets.mllm_tokenize_fn import DeepseekV41VLTokenizeFnConfig, DeepseekV41VLTokenizeFunction
 from xtuner.v1.datasets.sft_tokenize_fn.openai import (
-    DeepseekV41TokenizeFunction,
     OpenaiTokenizeFunction,
     OpenaiTokenizeFunctionConfig,
 )
@@ -243,10 +243,14 @@ def test_pieces_tokenize_like_the_whole_conversation():
         assert tokenize_deepseek_v41_chat(tokenizer, messages)[0] == whole
 
 
-def test_sft_tokenize_function_uses_the_template():
+def test_sft_tokenize_function_uses_the_template(tmp_path: Path):
+    # 统一 VL SFT 分词入口对纯文本对话的编码与 chat 模式截断与底层模板一致。
     tokenizer = tiny_tokenizer()
-    function = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer, tokenizer_hash="test")
-    assert isinstance(function, DeepseekV41TokenizeFunction)
+    model_path = write_checkpoint_config(tmp_path / "checkpoint", tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER))
+    function = DeepseekV41VLTokenizeFnConfig(model_path=str(model_path)).build(
+        tokenizer, anno_name="a.jsonl", tokenizer_hash="test"
+    )
+    assert isinstance(function, DeepseekV41VLTokenizeFunction)
     item = {"messages": CONVERSATIONS["system_and_one_turn"]}
     tokenized = function(item)
     expected_ids, expected_labels = tokenize_deepseek_v41_chat(tokenizer, item["messages"])
@@ -254,7 +258,9 @@ def test_sft_tokenize_function_uses_the_template():
     assert tokenized["num_tokens"] == len(expected_ids)
     item["thinking_mode"] = "chat"
     expected_ids, expected_labels = tokenize_deepseek_v41_chat(tokenizer, item["messages"], thinking_mode="chat")
-    truncated = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=5).build(tokenizer)(item)
+    truncated = DeepseekV41VLTokenizeFnConfig(model_path=str(model_path), max_length=5).build(
+        tokenizer, anno_name="a.jsonl"
+    )(item)
     assert truncated["input_ids"] == expected_ids[:5] and truncated["labels"] == expected_labels[:5]
 
 
@@ -266,10 +272,8 @@ def test_the_entry_point_of_the_other_templates_keeps_its_hash():
         for method in (OpenaiTokenizeFunction.__call__, OpenaiTokenizeFunction.__init__)
     )
     assert source_hash == "03f39bf4364d3db106466b9f0237573b"
-    tokenizer = tiny_tokenizer()
-    others = OpenaiTokenizeFunction(tokenizer, "qwen3", tokenizer_hash="test").hash()
-    deepseek = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer, tokenizer_hash="test")
-    assert deepseek.hash() != others and deepseek.hash().endswith("_deepseek_v41_chat_v7_None")
+    with pytest.raises(ValueError, match="DeepseekV41VLTokenizeFnConfig"):
+        OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1")
 
 
 def test_ordered_messages_not_stale_and_none_content_blocks_fall_back():
@@ -376,9 +380,6 @@ class TestImageBlocks:
             tokenize_deepseek_v41_chat(tokenizer, messages)
         with pytest.raises(NotImplementedError, match="takes no images"):
             DeepseekV41ChatMessages(messages=messages).tokenize(tokenizer)
-        # The configuration picks the tokenizer function of the template.
-        with pytest.raises(NotImplementedError, match="takes no images"):
-            OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer)({"messages": messages})
 
     @pytest.mark.parametrize("loss", [True, False])
     def test_system_and_assistant_images(self, loss):
