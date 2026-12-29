@@ -52,6 +52,8 @@ class EngramConfig(BaseModel):
             row sharding and at least two groups. By default requests go directly to owners.
         fsdp_shard_table (bool): With a lookup group size, shard each group-local owner table
             over hosts with FSDP2 instead of forwarding requests to the second group.
+        fp32_row_accumulation (bool): Accumulate repeated rows in FP32 for BF16 row-sharded
+            tables. Only requested rows need an FP32 buffer. The gradient remains dense BF16.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -70,6 +72,7 @@ class EngramConfig(BaseModel):
     shard_rows: bool = True
     lookup_group_size: int | None = Field(default=None, ge=2)
     fsdp_shard_table: bool = False
+    fp32_row_accumulation: bool = False
 
 
 def compressed_token_map(tokenizer: Any) -> tuple[tuple[int, ...], int]:
@@ -377,6 +380,7 @@ class _OwnerShardedEmbedding(torch.autograd.Function):
         rows_per_rank: int,
         dtype: torch.dtype,
         group: dist.ProcessGroup | DeviceMesh,
+        fp32_row_accumulation: bool,
     ) -> torch.Tensor:
         requests = rows.reshape(-1).long()
         routes: list[_RowRoute] = []
@@ -406,20 +410,26 @@ class _OwnerShardedEmbedding(torch.autograd.Function):
         ctx.world_size = world_size
         ctx.weight_shape = tuple(weight.shape)
         ctx.weight_dtype = weight.dtype
+        ctx.fp32_row_accumulation = fp32_row_accumulation and weight.dtype == torch.bfloat16
         return values.reshape(*rows.shape, weight.shape[1])
 
     @staticmethod
-    def backward(ctx, gradient: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:
+    def backward(ctx, gradient: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None, None]:
         incoming_rows, *orders = ctx.saved_tensors
         owned = gradient.reshape(-1, gradient.shape[-1])
         for order, route in zip(orders, ctx.routes, strict=True):
             owned = route.exchange(owned.index_select(0, order).to(ctx.weight_dtype))
-        weight_gradient = torch.zeros(ctx.weight_shape, dtype=ctx.weight_dtype, device=gradient.device).index_add_(
-            0, incoming_rows - ctx.local_rows, owned
-        )
-        # Match FSDP by averaging once across all owners, regardless of the number of hops.
-        weight_gradient.div_(ctx.world_size)
-        return weight_gradient, None, None, None, None
+        local_ids = incoming_rows - ctx.local_rows
+        weight_gradient = owned.new_zeros(ctx.weight_shape)
+        # Average once over owners. With outer FSDP, reduce-scatter averages across groups.
+        if ctx.fp32_row_accumulation:
+            rows, inverse = torch.unique(local_ids, return_inverse=True)
+            sums = owned.new_zeros((rows.numel(), owned.size(1)), dtype=torch.float32)
+            sums.index_add_(0, inverse, owned.float())
+            weight_gradient.index_copy_(0, rows, sums.div_(ctx.world_size).to(ctx.weight_dtype))
+        else:
+            weight_gradient.index_add_(0, local_ids, owned).div_(ctx.world_size)
+        return weight_gradient, None, None, None, None, None
 
 
 # Rows a table draws at a time when it initializes itself: a block is what a rank materializes instead of the table.
@@ -479,13 +489,22 @@ class EngramTable(nn.Module):
         embedding_dim (int): Width of one row.
         initializer_range (float): Standard deviation of the from-scratch initialization of one
             row; the released configuration carries the field.
+        fp32_row_accumulation (bool): Sum duplicate BF16 row gradients in FP32 before averaging.
     """
 
-    def __init__(self, num_embeddings: int, embedding_dim: int, initializer_range: float = 0.02) -> None:
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        initializer_range: float = 0.02,
+        *,
+        fp32_row_accumulation: bool = False,
+    ) -> None:
         super().__init__()
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
         self.initializer_range = initializer_range
+        self.fp32_row_accumulation = fp32_row_accumulation
         self.weight = nn.Parameter(torch.empty((num_embeddings, embedding_dim)))
         # Rows each rank of the group that splits the table takes; the whole table until then.
         self.rows_per_rank = num_embeddings
@@ -612,6 +631,7 @@ class EngramTable(nn.Module):
                 self.rows_per_rank,
                 dtype or weight.dtype,
                 self.lookup_mesh if self.lookup_mesh is not None else weight.device_mesh.get_group(),
+                self.fp32_row_accumulation,
             )
         return F.embedding(rows, materialize_full(weight, name="engram.embed")).to(dtype=dtype)
 
@@ -661,7 +681,10 @@ class DeepseekV41Engram(nn.Module):
         self.hash_heads = (config.max_ngram_size - 1) * config.n_heads
         self.eps = rms_norm_eps
         self.embed = EngramTable(
-            config.num_embeddings[self.layer_hash_index], config.head_dim, initializer_range=config.initializer_range
+            config.num_embeddings[self.layer_hash_index],
+            config.head_dim,
+            initializer_range=config.initializer_range,
+            fp32_row_accumulation=config.fp32_row_accumulation,
         )
         self.wkv = build_linear(self.hash_heads * config.head_dim, hidden_size * (hc_mult + 1), bias=False)
         self.q_weight = nn.Parameter(torch.empty((hc_mult, hidden_size)))

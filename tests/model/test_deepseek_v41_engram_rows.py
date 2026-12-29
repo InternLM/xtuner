@@ -760,6 +760,18 @@ def _check_fsdp_owners(mesh, source):
         dist.all_reduce(expected)
         assert torch.equal(table.weight.grad.full_tensor(), expected / mesh.size())
         assert table.weight.to_local().shape == (29, 4)
+    # 重复命中同一行时先以 FP32 累加，未收到请求的 owner 也必须正常返回零梯度。
+    config = _tiny_config(lookup_group_size=2, fsdp_shard_table=True)
+    config.engram.fp32_row_accumulation = True
+    table = _split_model(config, mesh).layers["1"].engram.embed
+    table.bfloat16()
+    rows = torch.zeros(513, dtype=torch.long)
+    values = table(rows)
+    assert values.dtype == torch.bfloat16
+    values.sum().backward()
+    expected = torch.zeros(116, 4, dtype=torch.bfloat16)
+    expected[0] = 513
+    assert torch.equal(table.weight.grad.full_tensor(), expected)
     _check_released_table_is_loaded_by_rows(mesh, source, shard_owners=True)
     _check_fsdp_resume(source, shard_owners=True)
 
