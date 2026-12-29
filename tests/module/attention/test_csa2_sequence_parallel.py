@@ -12,8 +12,8 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module.attention.csa2.sequence import aligned_row_maps, shard_aligned_row
-from xtuner.v1.module.attention.csa2.sequence_parallel import all_gather_stretch
+from xtuner.v1.model.deepseek_v41.csa2.sequence import aligned_row_maps, shard_aligned_row
+from xtuner.v1.model.deepseek_v41.csa2.sequence_parallel import all_gather_stretch
 
 
 def row(lengths, padding=0):

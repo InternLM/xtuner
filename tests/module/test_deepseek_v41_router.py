@@ -18,33 +18,23 @@ import pytest
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.base import BaseModel, TransformerConfig
-from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.decoder_layer.deepseek_v41.router import (
+from xtuner.v1.model.deepseek_v41.router import (
     DeepseekV41Gate,
     DeepseekV41NoAuxRouter,
     DeepseekV41NoAuxRouterConfig,
 )
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
-from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig
+from xtuner.v1.model_core.base import BaseModel, TransformerConfig
+from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router.noaux_router import NoAuxGroupedRouter, NoAuxRouterConfig
+from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
+from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig
 from xtuner.v1.ops.fp32_linear import fp32_linear
-from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
 
 
 def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
     """仅在 CPU 下替换系统内核边界的 permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock 走真实路径。"""
     if torch.cuda.is_available():
         return
-
-    def _group_gemm_cpu(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
-        outs = []
-        offset = 0
-        for i, count in enumerate(split_sizes.to(torch.long).tolist()):
-            if count > 0:
-                outs.append(torch.nn.functional.linear(x[offset : offset + count], weight[i]))
-            offset += count
-        return torch.cat(outs, dim=0) if outs else x.new_empty((0, weight.shape[1]))
 
     orig_histc = torch.histc
 
@@ -53,9 +43,6 @@ def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
             return torch.bincount(input.reshape(-1).long(), minlength=bins).to(torch.float32)[:bins]
         return orig_histc(input, bins=bins, min=min, max=max)
 
-    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.permute", cuda_token_permute_torch)
-    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.unpermute", cuda_token_unpermute_torch)
-    monkeypatch.setattr("xtuner.v1.module.grouped_linear.moe_group_linear.group_gemm", _group_gemm_cpu)
     monkeypatch.setattr(torch, "histc", _histc_cpu)
 
 

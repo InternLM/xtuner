@@ -8,9 +8,9 @@ from torch.nn import functional as F
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8 import Float8Config, ScalingGranularity
-from xtuner.v1.module.attention.csa2.attention import GroupedLinear
-from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.module.attention.csa2.sparse import sparse_attention
+from xtuner.v1.model.deepseek_v41.csa2.attention import GroupedLinear
+from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.model.deepseek_v41.csa2.sparse import sparse_attention
 from xtuner.v1.module.rope import RopeParametersConfig
 
 
@@ -89,12 +89,11 @@ def test_full_layer_returns_the_projection_and_the_shared_state():
     ctx = seq_ctx(12)
     out = attention(torch.randn(1, 12, HIDDEN), None, ctx)
     assert out["projected_output"].shape == (1, 12, HIDDEN)
-    state = out["csa2_state"]
-    assert state.compressed_kv.shape == (1, 6, 8)
-    assert state.index_keys.shape == (1, 6, 8)
-    assert state.topk_indices.shape == (1, 12, 2)
-    assert state.compression_ratio == 2
-    assert state.compressed_kv.requires_grad and state.compressed_kv.grad_fn is not None
+    carry = out["csa2_carry"]
+    assert carry.compressed_kv.shape == (1, 6, 8)
+    assert carry.index_keys.shape == (1, 6, 8)
+    assert carry.topk_indices.shape == (1, 12, 2)
+    assert carry.compressed_kv.requires_grad and carry.compressed_kv.grad_fn is not None
 
 
 def test_more_than_one_row_is_refused():
@@ -109,11 +108,11 @@ def test_reuse_layer_consumes_the_same_main_kv_and_selection():
     full, reuse = build(2), build(3)
     x = torch.randn(1, 12, HIDDEN)
     ctx = seq_ctx(12)
-    shared = full(x, None, ctx)["csa2_state"]
-    out = reuse(x, None, ctx, csa2_state=shared)
-    assert out["csa2_state"].compressed_kv is shared.compressed_kv
-    assert out["csa2_state"].topk_indices is shared.topk_indices
-    assert out["csa2_state"].index_keys is shared.index_keys
+    shared = full(x, None, ctx)["csa2_carry"]
+    out = reuse(x, None, ctx, carry=shared)
+    assert out["csa2_carry"].compressed_kv is shared.compressed_kv
+    assert out["csa2_carry"].topk_indices is shared.topk_indices
+    assert out["csa2_carry"].index_keys is shared.index_keys
     assert out["projected_output"].shape == (1, 12, HIDDEN)
 
 
@@ -122,10 +121,9 @@ def test_new_full_layer_replaces_the_main_kv_and_the_selection():
     first, second = build(2), build(4)
     x = torch.randn(1, 12, HIDDEN)
     ctx = seq_ctx(12)
-    shared = first(x, None, ctx)["csa2_state"]
-    replaced = second(x, None, ctx, csa2_state=shared)["csa2_state"]
+    shared = first(x, None, ctx)["csa2_carry"]
+    replaced = second(x, None, ctx, carry=shared)["csa2_carry"]
     assert replaced.compressed_kv is not shared.compressed_kv
-    assert replaced.compression_ratio == 1
     assert replaced.compressed_kv.shape == (1, 12, 8)
 
 
@@ -142,15 +140,15 @@ def test_an_incomplete_trailing_group_gets_no_main_kv_slot():
     attention = build(2)
     x = torch.randn(1, 11, HIDDEN)
     out = attention(x, None, seq_ctx(11))
-    state = out["csa2_state"]
-    assert state.compressed_kv.shape == (1, 5, 8)
-    assert state.compressed_valid.tolist() == [[True] * 5]
-    assert state.topk_indices.shape == (1, 11, 2)
-    assert bool((state.topk_indices[0, 10] >= 0).all())
+    carry = out["csa2_carry"]
+    assert carry.compressed_kv.shape == (1, 5, 8)
+    assert carry.compressed_valid.tolist() == [[True] * 5]
+    assert carry.topk_indices.shape == (1, 11, 2)
+    assert bool((carry.topk_indices[0, 10] >= 0).all())
     # The complete groups are unaffected by the incomplete one.
     shorter = attention(x[:, :10], None, seq_ctx(10))
     torch.testing.assert_close(out["projected_output"][0, :10], shorter["projected_output"][0], rtol=1e-5, atol=1e-6)
-    torch.testing.assert_close(state.compressed_kv, shorter["csa2_state"].compressed_kv, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(carry.compressed_kv, shorter["csa2_carry"].compressed_kv, rtol=1e-5, atol=1e-6)
 
 
 def test_a_window_only_layer_after_a_full_layer_reads_no_main_kv():
@@ -160,10 +158,10 @@ def test_a_window_only_layer_after_a_full_layer_reads_no_main_kv():
     full = schedule.build(hidden_size=HIDDEN, layer_idx=2)
     window = schedule.build(hidden_size=HIDDEN, layer_idx=3)
     x, ctx = torch.randn(1, 12, HIDDEN), seq_ctx(12)
-    state = full(x, None, ctx)["csa2_state"]
-    assert state.topk_indices is not None
+    carry = full(x, None, ctx)["csa2_carry"]
+    assert carry.topk_indices is not None
     torch.testing.assert_close(
-        window(x, None, ctx, csa2_state=state)["projected_output"],
+        window(x, None, ctx, carry=carry)["projected_output"],
         window(x, None, ctx)["projected_output"],
         rtol=0,
         atol=0,
@@ -176,8 +174,8 @@ def test_padding_queries_return_zeros_and_no_slots():
     ctx = seq_ctx(12, padding=3)
     out = attention(torch.randn(1, 12, HIDDEN), None, ctx)
     assert torch.equal(out["projected_output"][0, 9:], torch.zeros(3, HIDDEN))
-    assert bool((out["csa2_state"].topk_indices[0, 9:] == -1).all())
-    assert out["csa2_state"].compressed_valid.tolist() == [[True] * 4 + [False] * 2]
+    assert bool((out["csa2_carry"].topk_indices[0, 9:] == -1).all())
+    assert out["csa2_carry"].compressed_valid.tolist() == [[True] * 4 + [False] * 2]
 
 
 def test_gradient_reaches_the_full_layer_compressor_through_a_reuse_layer():
@@ -185,8 +183,8 @@ def test_gradient_reaches_the_full_layer_compressor_through_a_reuse_layer():
     full, reuse = build(2), build(3)
     x = torch.randn(1, 12, HIDDEN, requires_grad=True)
     ctx = seq_ctx(12)
-    shared = full(x, None, ctx)["csa2_state"]
-    reuse(x, None, ctx, csa2_state=shared)["projected_output"].square().sum().backward()
+    shared = full(x, None, ctx)["csa2_carry"]
+    reuse(x, None, ctx, carry=shared)["projected_output"].square().sum().backward()
     assert full.compressor.wkv.weight.grad is not None
     assert float(full.compressor.wkv.weight.grad.abs().sum()) > 0
     assert full.compressor.wgate.weight.grad is not None
@@ -353,9 +351,8 @@ def test_the_kernel_backend_needs_its_runtime_and_a_nondeterministic_run(monkeyp
 
     import xtuner.v1.utils as utils
 
-    # ``from xtuner.v1.ops import sparse_mla`` names the function the package exports; the module
-    # itself, which holds the availability check, is taken from ``sys.modules``.
-    sparse_mla = importlib.import_module("xtuner.v1.ops.sparse_mla")
+    # CSA2Config.build 经 resolve_sparse_mla_op("flash_mla_cudnn").require_available 调用该叶子模块检查。
+    sparse_mla = importlib.import_module("xtuner.v1.ops.sparse_mla.flash_mla_cudnn")
 
     def missing(**kwargs):
         raise RuntimeError("FlashMLA is not installed")
@@ -376,6 +373,26 @@ def test_the_kernel_backend_needs_its_runtime_and_a_nondeterministic_run(monkeyp
         build_kernel()
     monkeypatch.setattr(utils, "XTUNER_DETERMINISTIC", False)
     assert build_kernel() is not None
+
+
+def test_the_kernel_backend_builds_under_hf_oracle_even_when_deterministic(monkeypatch):
+    import importlib
+
+    import xtuner.v1.utils as utils
+
+    # XTUNER_HF_IMPL=true 下 flash_mla_cudnn 解析回退 Torch oracle，即使确定性模式为真也无需探测 FlashMLA 运行时。
+    sparse_mla = importlib.import_module("xtuner.v1.ops.sparse_mla.flash_mla_cudnn")
+    monkeypatch.setenv("XTUNER_HF_IMPL", "true")
+    monkeypatch.setattr(utils, "XTUNER_DETERMINISTIC", True)
+
+    def _must_not_probe(**kwargs):
+        raise AssertionError("HF oracle fallback must not probe the FlashMLA runtime")
+
+    monkeypatch.setattr(sparse_mla, "ensure_flash_mla_cudnn_runtime_available", _must_not_probe)
+    attention = CSA2Config(**RELEASED, sparse_attn_backend="flash_mla_cudnn").build(
+        hidden_size=RELEASED_HIDDEN, layer_idx=0
+    )
+    assert attention.config.sparse_attn_backend == "flash_mla_cudnn"
 
 
 def test_an_unknown_backend_stops_at_the_dispatch():
@@ -478,7 +495,7 @@ def test_kernel_backend_matches_the_torch_backend(layer_idx, monkeypatch):
 
     from xtuner.v1.ops.sparse_mla import cudnn_dsa
 
-    sparse_mla = importlib.import_module("xtuner.v1.ops.sparse_mla")
+    sparse_mla = importlib.import_module("xtuner.v1.ops.sparse_mla.flash_mla_cudnn")
 
     # The conftest default, deterministic mode, has no backward for a sink; the configuration
     # refuses the kernel backend under it, so lift it where both read it.

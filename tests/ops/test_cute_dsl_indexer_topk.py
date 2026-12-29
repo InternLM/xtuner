@@ -1,13 +1,14 @@
 """NVIDIA CuTe DSL fused DSA indexer public behavior tests."""
 
 import importlib.util
+from typing import cast
 
 import pytest
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.ops.sparse_mla import dsa_topk_indices, get_dsa_topk_indices
-from xtuner.v1.ops.sparse_mla.cute_dsl_indexer_topk import indexer_topk_interface
+from xtuner.v1.ops.sparse_mla._cute_dsl_indexer_topk import indexer_topk_interface
 
 
 def _has_cute_dsl_sm90() -> bool:
@@ -71,8 +72,8 @@ def test_cute_dsl_indexer_matches_torch_for_packed_causal_ranges(compiled: bool)
     offsets = torch.tensor([0, 1024, kv_len], device="cuda", dtype=torch.int32)
     seq_ctx = SequenceContext(
         input_ids=None,
-        cu_seq_lens_q=offsets,
-        cu_seq_lens_k=offsets,
+        cu_seq_lens_q=cast("torch.IntTensor", offsets),
+        cu_seq_lens_k=cast("torch.IntTensor", offsets),
         max_length_q=1024,
         max_length_k=1024,
         shard_start=1020,
@@ -127,8 +128,8 @@ def test_cute_dsl_multi_merge_specialization_handles_short_ranges(kv_len: int, i
     offsets = torch.tensor([0, 512, kv_len], device="cuda", dtype=torch.int32)
     seq_ctx = SequenceContext(
         input_ids=None,
-        cu_seq_lens_q=offsets,
-        cu_seq_lens_k=offsets,
+        cu_seq_lens_q=cast("torch.IntTensor", offsets),
+        cu_seq_lens_k=cast("torch.IntTensor", offsets),
         max_length_q=kv_len - 512,
         max_length_k=kv_len - 512,
         shard_start=509,
@@ -186,8 +187,8 @@ def test_cute_dsl_indexer_matches_torch_for_production_topk(kv_len: int, index_t
     offsets = torch.tensor([0, kv_len], device="cuda", dtype=torch.int32)
     seq_ctx = SequenceContext(
         input_ids=None,
-        cu_seq_lens_q=offsets,
-        cu_seq_lens_k=offsets,
+        cu_seq_lens_q=cast("torch.IntTensor", offsets),
+        cu_seq_lens_k=cast("torch.IntTensor", offsets),
         max_length_q=kv_len,
         max_length_k=kv_len,
         shard_start=kv_len - query_len,
@@ -234,8 +235,8 @@ def test_cute_dsl_relative_candidate_ids_handle_nonzero_k_start():
     offsets = torch.tensor([0, 32768, kv_len], device="cuda", dtype=torch.int32)
     seq_ctx = SequenceContext(
         input_ids=None,
-        cu_seq_lens_q=offsets,
-        cu_seq_lens_k=offsets,
+        cu_seq_lens_q=cast("torch.IntTensor", offsets),
+        cu_seq_lens_k=cast("torch.IntTensor", offsets),
         max_length_q=32768,
         max_length_k=32768,
         shard_start=kv_len - query_len,
@@ -289,8 +290,8 @@ def test_cute_dsl_online_compaction_handles_full_candidate_batches(index_topk: i
     offsets = torch.tensor([0, kv_len], device="cuda", dtype=torch.int32)
     seq_ctx = SequenceContext(
         input_ids=None,
-        cu_seq_lens_q=offsets,
-        cu_seq_lens_k=offsets,
+        cu_seq_lens_q=cast("torch.IntTensor", offsets),
+        cu_seq_lens_k=cast("torch.IntTensor", offsets),
         max_length_q=kv_len,
         max_length_k=kv_len,
         shard_start=kv_len - query_len,

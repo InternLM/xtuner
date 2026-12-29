@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from xtuner.v1.ops.kda.causal_conv1d import CausalConv1dFunction, causal_conv1d
-from xtuner.v1.ops.kda.chunk_kda import ChunkKDAFunction, chunk_kda
+from xtuner.v1.ops.causal_conv1d.fla_triton import CausalConv1dFunction, causal_conv1d
+from xtuner.v1.ops.kda._chunk_kda import ChunkKDAFunction, chunk_kda
 
 
 @pytest.fixture(params=["conv", "chunk"])

@@ -5,8 +5,15 @@ TestHCPostFused
     test_forward_no_worse_than_old_bf16_rounding_vs_fp32  相对 fp32 真值不劣于旧 BF16 舍入策略
     test_backward_matches_reference               反向四个梯度与 eager 参考一致
     test_compile_fullgraph                        可在 fullgraph 编译区内使用
+TestHCPostPrewarm
+    test_resolve_hc_post_fused_prewarms_and_reuses_cache  冷态编译中调用报可操作预热错误且预热后缓存复用
+    test_compile_cold_hc_post_fails_fast_with_prewarm_hint  未预热 fullgraph 编译快速失败并提示预热
+    test_compile_prewarmed_hc_post_fullgraph_succeeds  预热后 fullgraph 编译可追踪
+TestHCPostHFOrPrimitive
+    test_oracle_branch_uses_fp32_broadcast_sum_and_bypasses_fused  XTUNER_HF_IMPL=true 下 FP32 广播求和并绕过 hc_post_fused
 """
 
+import importlib
 from unittest.mock import Mock
 
 import pytest
@@ -116,7 +123,7 @@ class TestHCPostFused:
 class TestHCPostFP32Precision:
     @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
     def test_coefficients_survive_cancellation(self, device: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        from xtuner.v1.module.decoder_layer.mhc import hc_post
+        from xtuner.v1.module.residual.mhc import hc_post
 
         if device == "cuda":
             from xtuner.v1.ops.hc_post import is_available
@@ -124,7 +131,7 @@ class TestHCPostFP32Precision:
             if not is_available():
                 pytest.skip("Fused hc_post requires Triton")
             monkeypatch.setattr(
-                "xtuner.v1.module.decoder_layer.mhc._hc_post_eager",
+                "xtuner.v1.module.residual.mhc._hc_post_eager",
                 Mock(side_effect=AssertionError("CUDA BF16 hc_post must use the fused kernel")),
             )
 
@@ -151,7 +158,7 @@ class TestHCPostFP32Precision:
     @pytest.mark.parametrize("noncontiguous", [False, True])
     @pytest.mark.parametrize("impl", ["fused", "eager"])
     def test_forward_and_all_gradients_against_fp64(self, H: int, D: int, noncontiguous: bool, impl: str) -> None:
-        from xtuner.v1.module.decoder_layer.mhc import _hc_post_eager
+        from xtuner.v1.module.residual.mhc import _hc_post_eager
         from xtuner.v1.ops.hc_post import hc_post_fused, is_available
 
         if impl == "fused" and not is_available():
@@ -188,7 +195,7 @@ class TestHCPostFP32Precision:
     @pytest.mark.gpu
     @pytest.mark.parametrize("compiled", [False, True])
     def test_hc_pre_post_parameter_gradients(self, compiled: bool) -> None:
-        from xtuner.v1.module.decoder_layer.mhc import hc_post, hc_pre
+        from xtuner.v1.module.residual.mhc import hc_post, hc_pre
 
         torch.manual_seed(29)
         H, D = 4, 64
@@ -246,3 +253,95 @@ class TestHCPostFP32Precision:
                 assert error.max() <= 1e-2 * expected.float().abs().max()
             else:
                 torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-2)
+
+
+class TestHCPostHFOrPrimitive:
+    """验证 XTUNER_HF_IMPL=true 下 hc_post 走 FP32 广播求和并绕过融合核。"""
+
+    @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+    def test_oracle_branch_uses_fp32_broadcast_sum_and_bypasses_fused(
+        self, device: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 验证 oracle 分支在 CPU/CUDA 上精确等于 FP32 广播求和，且 CUDA BF16 也不调用 hc_post_fused
+        import xtuner.v1.ops.hc_post as hc_post_ops
+        from xtuner.v1.module.residual.mhc import hc_post
+
+        monkeypatch.setenv("XTUNER_HF_IMPL", "true")
+
+        def _forbidden_fused(*args, **kwargs):
+            raise AssertionError("hc_post_fused must be bypassed under XTUNER_HF_IMPL=true")
+
+        monkeypatch.setattr(hc_post_ops, "hc_post_fused", _forbidden_fused)
+
+        torch.manual_seed(4)
+        x = torch.randn(2, 3, 8, device=device, dtype=torch.bfloat16, requires_grad=True)
+        residual = torch.randn(2, 3, 4, 8, device=device, dtype=torch.bfloat16, requires_grad=True)
+        post = torch.rand(2, 3, 4, device=device, dtype=torch.float32, requires_grad=True)
+        comb = torch.softmax(torch.randn(2, 3, 4, 4, device=device, dtype=torch.float32), dim=-1).requires_grad_(True)
+        out = hc_post(x, residual, post, comb)
+        mixed = (comb.float().unsqueeze(-1) * residual.float().unsqueeze(-2)).sum(dim=-3)
+        expected = (post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + mixed).to(residual.dtype)
+        assert torch.equal(out, expected)
+
+        grad_out = torch.randn_like(out)
+        grads = torch.autograd.grad(out, (x, residual, post, comb), grad_out)
+        ref_inputs = [t.detach().clone().requires_grad_(True) for t in (x, residual, post, comb)]
+        ref_out = (
+            ref_inputs[2].float().unsqueeze(-1) * ref_inputs[0].float().unsqueeze(-2)
+            + (ref_inputs[3].float().unsqueeze(-1) * ref_inputs[1].float().unsqueeze(-2)).sum(dim=-3)
+        ).to(residual.dtype)
+        ref_grads = torch.autograd.grad(ref_out, ref_inputs, grad_out)
+        for actual, ref_grad in zip(grads, ref_grads, strict=True):
+            torch.testing.assert_close(actual, ref_grad, atol=0, rtol=0)
+
+
+class TestHCPostPrewarm:
+    """验证 hc_post_fused 预热缓存与冷态 fullgraph 编译保护契约。"""
+
+    def test_resolve_hc_post_fused_prewarms_and_reuses_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 验证冷态编译中调用报可操作预热错误，编译外预热后缓存复用且再次在编译态调用不再报错
+        hc_post_module = importlib.import_module("xtuner.v1.ops.hc_post")
+        monkeypatch.setattr(hc_post_module, "_hc_post_fused_impl", None)
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+        with pytest.raises(RuntimeError, match="resolve_hc_post_fused"):
+            hc_post_module.resolve_hc_post_fused()
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+        impl = hc_post_module.resolve_hc_post_fused()
+        assert callable(impl)
+        assert hc_post_module._hc_post_fused_impl is impl
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+        assert hc_post_module.resolve_hc_post_fused() is impl
+
+    def test_compile_cold_hc_post_fails_fast_with_prewarm_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 验证未预热时 torch.compile(fullgraph=True) 追踪 hc_post_fused 快速失败并提示预热
+        hc_post_module = importlib.import_module("xtuner.v1.ops.hc_post")
+        monkeypatch.setattr(hc_post_module, "_hc_post_fused_impl", None)
+        x = torch.randn(1, 1, 4)
+        residual = torch.randn(1, 1, 2, 4)
+        post = torch.randn(1, 1, 2)
+        comb = torch.randn(1, 1, 2, 2)
+
+        def cold_call(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+            return hc_post_module.hc_post_fused(x, residual, post, comb)
+
+        with pytest.raises(Exception, match="resolve_hc_post_fused"):
+            torch.compile(cold_call, fullgraph=True)(x, residual, post, comb)
+
+    def test_compile_prewarmed_hc_post_fullgraph_succeeds(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 验证预热缓存后 hc_post_fused 在 fullgraph=True 编译区内可正常追踪执行
+        hc_post_module = importlib.import_module("xtuner.v1.ops.hc_post")
+
+        def fake_impl(x, residual, post, comb):
+            return residual + post.unsqueeze(-1) * x.unsqueeze(-2)
+
+        monkeypatch.setattr(hc_post_module, "_hc_post_fused_impl", fake_impl)
+        x = torch.randn(1, 1, 4)
+        residual = torch.randn(1, 1, 2, 4)
+        post = torch.randn(1, 1, 2)
+        comb = torch.randn(1, 1, 2, 2)
+
+        def warm_call(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+            return hc_post_module.hc_post_fused(x, residual, post, comb)
+
+        compiled = torch.compile(warm_call, fullgraph=True)
+        torch.testing.assert_close(compiled(x, residual, post, comb), fake_impl(x, residual, post, comb))

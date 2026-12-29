@@ -3,8 +3,8 @@ import pytest
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.ops.sparse_mla import get_kpool_topk_indices, kpool_topk_indices
-from xtuner.v1.ops.sparse_mla.cooperative_kpool import cooperative_kpool_topk
+from xtuner.v1.model.glm53.ops import get_kpool_topk_indices, kpool_topk_indices
+from xtuner.v1.model.glm53.ops.cooperative_kpool import cooperative_kpool_topk
 
 
 @pytest.mark.gpu

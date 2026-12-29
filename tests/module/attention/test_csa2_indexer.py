@@ -12,10 +12,10 @@ TestFusedIndexerScores
 import pytest
 import torch
 
-from xtuner.v1.module.attention.csa2.config import CSA2Config
-from xtuner.v1.module.attention.csa2.indexer import CSA2Indexer, indexer_scores, select_candidate_blocks, select_topk
-from xtuner.v1.module.attention.csa2.rope import rope_angles
-from xtuner.v1.module.attention.csa2.state import CSA2State
+from xtuner.v1.model.deepseek_v41.csa2.config import CSA2Config
+from xtuner.v1.model.deepseek_v41.csa2.indexer import CSA2Indexer, indexer_scores, select_candidate_blocks, select_topk
+from xtuner.v1.model.deepseek_v41.csa2.rope import rope_angles
+from xtuner.v1.model.deepseek_v41.csa2.sequence import CSA2Carry, CSA2StaticMeta
 
 
 def _naive_scores(queries, keys, weights, allowed):
@@ -136,13 +136,12 @@ def _inputs(seed, sequence=12, ratio=2):
     )
 
 
-def _base_state(ratio):
-    """The per-forward fields of one unpacked row of 12 tokens."""
-    return CSA2State(
+def _base_meta():
+    """The per-forward static metadata of one unpacked row of 12 tokens."""
+    return CSA2StaticMeta(
         token_valid=torch.ones(1, 12, dtype=torch.bool),
         seq_ids=torch.ones(1, 12, dtype=torch.long),
         doc_offsets=(0, 12),
-        compression_ratio=ratio,
     )
 
 
@@ -157,12 +156,12 @@ def test_full_layer_publishes_keys_and_a_causal_selection():
     indexer = CSA2Indexer(16, config, layer_idx=2)
     _randomize(indexer)
     inputs = _inputs(0)
-    state = indexer(state=_base_state(2), **inputs)
-    assert state.index_keys.shape == (1, 6, 8)
-    assert state.topk_indices.shape == (1, 12, 3)
+    carry = indexer(static_meta=_base_meta(), carry=CSA2Carry(), **inputs)
+    assert carry.index_keys.shape == (1, 6, 8)
+    assert carry.topk_indices.shape == (1, 12, 3)
     for position in range(12):
         visible = (position + 1) // 2
-        chosen = [int(k) for k in state.topk_indices[0, position].tolist() if k >= 0]
+        chosen = [int(k) for k in carry.topk_indices[0, position].tolist() if k >= 0]
         assert all(0 <= key < visible for key in chosen)
         assert chosen == sorted(chosen)
         # A query with fewer visible keys than index_topk gets -1 slots.
@@ -175,16 +174,16 @@ def test_candidate_pool_is_built_once_and_bounds_the_reindex_selection():
     full = CSA2Indexer(16, config, layer_idx=4)
     _randomize(full)
     inputs = _inputs(1, ratio=1)
-    state = full(state=_base_state(1), **inputs)
-    assert state.candidates.shape == (1, 12, 6)
+    carry = full(static_meta=_base_meta(), carry=CSA2Carry(), **inputs)
+    assert carry.candidates.shape == (1, 12, 6)
     reindex = CSA2Indexer(16, config, layer_idx=5)
     _randomize(reindex)
-    reindexed = reindex(state=state, **inputs)
-    assert reindexed.index_keys is state.index_keys
-    assert reindexed.candidates is state.candidates
+    reindexed = reindex(static_meta=_base_meta(), carry=carry, **inputs)
+    assert reindexed.index_keys is carry.index_keys
+    assert reindexed.candidates is carry.candidates
     block_of_key = torch.arange(12) // 2  # the block each of the 12 keys belongs to
     for position in range(12):
-        kept = state.candidates[0, position, block_of_key]
+        kept = carry.candidates[0, position, block_of_key]
         for key in reindexed.topk_indices[0, position].tolist():
             assert key == -1 or bool(kept[key]), (position, key)
         assert int(kept.sum()) <= 2 * 2  # at most one candidate block of two keys
@@ -195,18 +194,18 @@ def test_reindex_selection_equals_the_full_selection_when_every_block_is_a_candi
     full = CSA2Indexer(16, config, layer_idx=4)
     _randomize(full)
     inputs = _inputs(2, ratio=1)
-    state = full(state=_base_state(1), **inputs)
+    carry = full(static_meta=_base_meta(), carry=CSA2Carry(), **inputs)
     # Every block that holds a visible key is a candidate; later blocks score -inf and are not.
     block_of_key = torch.arange(12) // 2
     for position in range(12):
         visible_blocks = block_of_key[: position + 1].unique()
-        assert bool(state.candidates[0, position, visible_blocks].all()), position
+        assert bool(carry.candidates[0, position, visible_blocks].all()), position
     reindex = CSA2Indexer(16, config, layer_idx=5)
     reindex.load_state_dict(
         {name: value for name, value in full.state_dict().items() if not name.startswith(("wk", "k_norm"))}
     )
-    reindexed = reindex(state=state, **inputs)
-    assert torch.equal(reindexed.topk_indices, state.topk_indices)
+    reindexed = reindex(static_meta=_base_meta(), carry=carry, **inputs)
+    assert torch.equal(reindexed.topk_indices, carry.topk_indices)
 
 
 def test_reindex_layer_needs_keys_from_a_full_layer():
@@ -214,18 +213,18 @@ def test_reindex_layer_needs_keys_from_a_full_layer():
     reindex = CSA2Indexer(16, config, layer_idx=5)
     assert not hasattr(reindex, "wk")
     with pytest.raises(ValueError, match="index keys"):
-        reindex(state=_base_state(1), **_inputs(3, ratio=1))
+        reindex(static_meta=_base_meta(), carry=CSA2Carry(), **_inputs(3, ratio=1))
 
 
 def test_reindex_layer_needs_a_candidate_pool():
     config = _config()
     full = CSA2Indexer(16, config, layer_idx=2)  # index source before the candidate source layer
     _randomize(full)
-    state = full(state=_base_state(2), **_inputs(4))
+    carry = full(static_meta=_base_meta(), carry=CSA2Carry(), **_inputs(4))
     reindex = CSA2Indexer(16, config, layer_idx=5)
     _randomize(reindex)
     with pytest.raises(ValueError, match="candidate pool"):
-        reindex(state=state, **_inputs(4))
+        reindex(static_meta=_base_meta(), carry=carry, **_inputs(4))
 
 
 def test_documents_must_start_on_a_compression_group():
@@ -234,31 +233,30 @@ def test_documents_must_start_on_a_compression_group():
     _randomize(indexer)
     # Two documents, the second one starting at token 3: not a boundary of 2-token groups.
     inputs = {**_inputs(5), "offsets": (0, 3, 12)}
-    state = CSA2State(
+    meta = CSA2StaticMeta(
         token_valid=torch.ones(1, 12, dtype=torch.bool),
         seq_ids=torch.tensor([[1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2]]),
         doc_offsets=(0, 3, 12),
-        compression_ratio=2,
     )
     with pytest.raises(ValueError, match="compression groups"):
-        indexer(state=state, **inputs)
+        indexer(static_meta=meta, carry=CSA2Carry(), **inputs)
 
 
 def test_more_than_one_row_is_refused():
     # 接口的形状写着 batch，实现只处理一行：给了两行就明确报错，不是悄悄只算第一行。
-    from dataclasses import replace
-
     indexer = CSA2Indexer(16, _config(), layer_idx=2)
     _randomize(indexer)
     inputs = {
         name: torch.cat([value, value]) if torch.is_tensor(value) and value.shape[0] == 1 else value
         for name, value in _inputs(0).items()
     }
-    state = replace(
-        _base_state(2), token_valid=torch.ones(2, 12, dtype=torch.bool), seq_ids=torch.ones(2, 12, dtype=torch.long)
+    meta = CSA2StaticMeta(
+        token_valid=torch.ones(2, 12, dtype=torch.bool),
+        seq_ids=torch.ones(2, 12, dtype=torch.long),
+        doc_offsets=(0, 12),
     )
     with pytest.raises(NotImplementedError, match="one row"):
-        indexer(state=state, **inputs)
+        indexer(static_meta=meta, carry=CSA2Carry(), **inputs)
 
 
 class TestFusedIndexerScores:

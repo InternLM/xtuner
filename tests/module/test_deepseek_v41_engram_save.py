@@ -18,8 +18,8 @@ from safetensors import safe_open
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Shard
 
-from xtuner.v1.module.decoder_layer.deepseek_v41.engram import shard_row_range
-from xtuner.v1.module.decoder_layer.deepseek_v41.engram_save import save_engram_rows
+from xtuner.v1.model.deepseek_v41.engram import shard_row_range
+from xtuner.v1.model.deepseek_v41.engram_save import save_engram_rows
 
 
 TABLE_KEY = "model.layers.1.engram.embed.weight"

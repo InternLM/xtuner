@@ -8,7 +8,7 @@ import pytest
 
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.float8.float8_gmm_tile_wise import ADAPTIVEGEMM_INSTALLED, TileWiseFloat8GroupedLinear
-from xtuner.v1.module.grouped_linear.moe_group_linear import GroupedLinear, build_grouped_linear
+from xtuner.v1.module_core.grouped_linear.moe_group_linear import GroupedLinear, build_grouped_linear
 
 
 class TestGroupedLinearFactory:

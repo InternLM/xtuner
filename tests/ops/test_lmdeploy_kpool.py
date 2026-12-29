@@ -11,18 +11,20 @@ import torch
 from torch import Tensor
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.ops.sparse_mla import get_kpool_topk_indices
-from xtuner.v1.ops.sparse_mla.kpool import (
+from xtuner.v1.model.glm53.ops import get_kpool_topk_indices
+from xtuner.v1.model.glm53.ops.kpool import (
     build_pool_index,
     build_pools,
     kpool_topk_indices,
     pool_causal_ranges,
 )
-from xtuner.v1.ops.sparse_mla.lmdeploy_kpool import (
+from xtuner.v1.model.glm53.ops.lmdeploy_kpool import (
+    _check_lmdeploy_runtime as ensure_lmdeploy_kpool_runtime_available,
+)
+from xtuner.v1.model.glm53.ops.lmdeploy_kpool import (
     _compress_storage,
     _score_chunk_size,
     build_pools_lmdeploy_bf16,
-    ensure_lmdeploy_kpool_runtime_available,
     lmdeploy_fp8_kpool_topk_indices,
     require_lmdeploy_kpool_device,
 )
@@ -173,7 +175,7 @@ class TestKPoolCompression:
 class TestLMDeployKPoolAvailability:
     @pytest.mark.parametrize("precision", ["fp8", "bf16"])
     def test_missing_dependencies_raise_instead_of_falling_back(self, monkeypatch, precision):
-        adapter = importlib.import_module("xtuner.v1.ops.sparse_mla.lmdeploy_kpool")
+        adapter = importlib.import_module("xtuner.v1.model.glm53.ops.lmdeploy_kpool")
 
         def unavailable(name):
             raise ModuleNotFoundError("LMDeploy intentionally unavailable")
@@ -194,7 +196,7 @@ class TestLMDeployKPoolAvailability:
     )
     @pytest.mark.parametrize("precision", ["fp8", "bf16"])
     def test_build_checks_required_interfaces_without_cuda(self, monkeypatch, precision, missing):
-        adapter = importlib.import_module("xtuner.v1.ops.sparse_mla.lmdeploy_kpool")
+        adapter = importlib.import_module("xtuner.v1.model.glm53.ops.lmdeploy_kpool")
 
         def compress(*args, out_dtype=None, **kwargs):
             pass
@@ -298,7 +300,7 @@ class TestLMDeployKPoolAvailability:
             columns = torch.arange(topk)[None]
             return torch.where(columns < (ends - starts)[:, None], columns + starts[:, None], -1).int()
 
-        implementation = importlib.import_module("xtuner.v1.ops.sparse_mla.kpool")
+        implementation = importlib.import_module("xtuner.v1.model.glm53.ops.kpool")
         monkeypatch.setattr(implementation, "tilelang_indexer_topk_from_ranges", original_selector)
         ctx = SequenceContext.from_input_ids((torch.zeros(1, 9, dtype=torch.long),), device="cpu")
         q = torch.randn(1, 9, 32, 128)
@@ -362,15 +364,23 @@ class TestLMDeployKPoolIndexer:
         q = torch.randn(1, tokens, heads, 128, dtype=torch.bfloat16, device="cuda")
         k = torch.randn(1, tokens, 128, dtype=torch.bfloat16, device="cuda")
         result = get_kpool_topk_indices(backend)(
-            q, k, torch.randn_like(k), torch.randn(1, tokens, heads, device="cuda"),
-            torch.randn(4, 128, device="cuda"), ctx, index_head_dim=128, index_topk=topk, query_chunk_size=7,
+            q,
+            k,
+            torch.randn_like(k),
+            torch.randn(1, tokens, heads, device="cuda"),
+            torch.randn(4, 128, device="cuda"),
+            ctx,
+            index_head_dim=128,
+            index_topk=topk,
+            query_chunk_size=7,
         )
         start = 0
         for length in lengths:
             for row in range(start, start + length):
                 valid = result[row, 0][result[row, 0] >= 0].sort().values
-                torch.testing.assert_close(valid, torch.arange(start, row + 1, dtype=torch.int32, device="cuda"),
-                                           rtol=0, atol=0)
+                torch.testing.assert_close(
+                    valid, torch.arange(start, row + 1, dtype=torch.int32, device="cuda"), rtol=0, atol=0
+                )
             start += length
 
     @pytest.mark.parametrize("backend", ["torch", "tilelang", "lmdeploy_fp8", "lmdeploy_bf16"])
@@ -378,7 +388,7 @@ class TestLMDeployKPoolIndexer:
     @pytest.mark.parametrize("autocast", [False, True])
     @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
     def test_explicit_preparation_and_fp64_norm_oracle(self, monkeypatch, backend, fp32_prep, autocast, device):
-        from xtuner.v1.model.moe.glm53.nope_dsa_mla import KPoolIndexer
+        from xtuner.v1.model.glm53.nope_dsa_mla import KPoolIndexer
 
         if device == "cuda" and not torch.cuda.is_available():
             pytest.skip("CUDA required")
@@ -397,8 +407,13 @@ class TestLMDeployKPoolIndexer:
                     indexer_kpool_fp32_prep=False,
                 )
             return
-        adapter = importlib.import_module("xtuner.v1.ops.sparse_mla.lmdeploy_kpool")
+        adapter = importlib.import_module("xtuner.v1.model.glm53.ops.lmdeploy_kpool")
         monkeypatch.setattr(adapter, "require_lmdeploy_kpool_device", lambda *args: None)
+        from xtuner.v1.model.glm53.ops.kpool import TileLangKPoolOp
+        from xtuner.v1.model.glm53.ops.lmdeploy_kpool import LMDeployBF16KPoolOp, LMDeployFP8KPoolOp
+
+        for cls in (TileLangKPoolOp, LMDeployBF16KPoolOp, LMDeployFP8KPoolOp):
+            monkeypatch.setattr(cls, "require_available", lambda self, device="cuda": None)
         torch.manual_seed(85)
         module = KPoolIndexer(
             hidden_size=16,
@@ -423,7 +438,7 @@ class TestLMDeployKPoolIndexer:
             captured.update(keys=k, weights=weights)
             return torch.zeros(9, 1, 2560, dtype=torch.int32, device=device)
 
-        module._topk_indices_fn = capture
+        module.kpool_op = capture
         ctx = SequenceContext.from_input_ids((torch.zeros(1, 9, dtype=torch.long),), device=device)
         with torch.autocast(device, dtype=torch.bfloat16, enabled=autocast):
             projected = module.wk(hidden)
@@ -445,8 +460,12 @@ class TestLMDeployKPoolIndexer:
             torch.testing.assert_close(captured["weights"], native_weights, rtol=0, atol=0)
 
     @pytest.mark.parametrize("backend", ["lmdeploy_fp8", "lmdeploy_bf16"])
-    def test_direct_indexer_rejects_cpu_execution(self, backend):
-        from xtuner.v1.model.moe.glm53.nope_dsa_mla import KPoolIndexer
+    def test_direct_indexer_rejects_cpu_execution(self, monkeypatch, backend):
+        from xtuner.v1.model.glm53.nope_dsa_mla import KPoolIndexer
+        from xtuner.v1.model.glm53.ops.lmdeploy_kpool import LMDeployBF16KPoolOp, LMDeployFP8KPoolOp
+
+        for cls in (LMDeployBF16KPoolOp, LMDeployFP8KPoolOp):
+            monkeypatch.setattr(cls, "require_available", lambda self, device="cuda": None)
 
         indexer = KPoolIndexer(
             hidden_size=16,
@@ -466,7 +485,8 @@ class TestLMDeployKPoolIndexer:
 
     def test_native_selector_does_not_import_lmdeploy(self, monkeypatch):
         import builtins
-        from xtuner.v1.model.moe.glm53.nope_dsa_mla import _prepare_fp32, _prepare_native
+
+        from xtuner.v1.model.glm53.nope_dsa_mla import _prepare_fp32, _prepare_native
 
         original = builtins.__import__
 

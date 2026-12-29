@@ -1,8 +1,9 @@
 from unittest import TestCase
 
-import torch
-from xtuner.v1.module.dispatcher.base import NaiveDispatcher
 import parametrize
+import torch
+
+from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher
 
 
 def mock_experts(hidden_states: torch.Tensor, tokens_per_exprts: torch.Tensor):

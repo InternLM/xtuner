@@ -10,8 +10,10 @@ import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.ops.sparse_mla import get_kpool_topk_indices
-from xtuner.v1.ops.sparse_mla.lmdeploy_kpool import ensure_lmdeploy_kpool_runtime_available
+from xtuner.v1.model.glm53.ops import get_kpool_topk_indices
+from xtuner.v1.model.glm53.ops.lmdeploy_kpool import (
+    _check_lmdeploy_runtime as ensure_lmdeploy_kpool_runtime_available,
+)
 
 
 def _sp_worker(rank: int, init_path: str, backend: str) -> None:
@@ -20,7 +22,7 @@ def _sp_worker(rank: int, init_path: str, backend: str) -> None:
     device = torch.device("cuda", rank)
     dist.init_process_group("nccl", rank=rank, world_size=2, init_method=f"file://{init_path}")
     try:
-        select = get_kpool_topk_indices(backend)
+        select = get_kpool_topk_indices(backend)  # type: ignore[arg-type]
         mesh = init_device_mesh("cuda", (2,))
         # First case: pool [4, 5, 6, 7] straddles the shard seam at token 6.
         # Other cases place a document boundary at/before the seam and exercise
@@ -40,7 +42,7 @@ def _sp_worker(rank: int, init_path: str, backend: str) -> None:
             local_ctx = full_ctx.copy(sequence_parallel_mesh=mesh, shard_start=rank * shard, shard_size=shard)
             local = slice(rank * shard, (rank + 1) * shard)
             arguments = {"index_head_dim": 128, "index_topk": 2048, "query_chunk_size": 257}
-            expected = select(q, k, gates, weights, ape, full_ctx, **arguments)
+            expected = select(q, k, gates, weights, ape, full_ctx, **arguments)  # type: ignore[arg-type]
             actual = select(
                 q[:, local].contiguous(),
                 k[:, local].contiguous(),
@@ -48,7 +50,7 @@ def _sp_worker(rank: int, init_path: str, backend: str) -> None:
                 weights[:, local].contiguous(),
                 ape,
                 local_ctx,
-                **arguments,
+                **arguments,  # type: ignore[arg-type]
             )
             torch.testing.assert_close(actual, expected[local], atol=0, rtol=0)
             assert actual.shape == (shard, 1, 2560)

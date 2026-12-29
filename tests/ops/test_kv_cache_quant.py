@@ -7,7 +7,7 @@ import math
 import pytest
 import torch
 
-from xtuner.v1.ops.kv_cache_quant import quantize_cache
+from xtuner.v1.model.deepseek_v41.ops import quantize_cache
 
 
 FP4_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)

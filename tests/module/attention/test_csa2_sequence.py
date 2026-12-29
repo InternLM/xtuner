@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module.attention.csa2.sequence import compression_aligned_row, document_offsets
+from xtuner.v1.model.deepseek_v41.csa2.sequence import compression_aligned_row, document_offsets
 
 
 def row(lengths, padding=0):

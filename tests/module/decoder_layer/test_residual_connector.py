@@ -14,15 +14,11 @@ import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate, distribute_tensor
 
-from xtuner.v1.model.base import BaseModel, TransformerConfig
+from xtuner.v1.model_core.base import BaseModel, TransformerConfig
 from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.decoder_layer.mhc import MHCConfig, hc_post, hc_pre
-from xtuner.v1.module.decoder_layer.residual_connector import (
-    HyperConnection,
-    PlainResidual,
-    ResidualConnector,
-    SinglePassHC,
-)
+from xtuner.v1.module.residual.hyper_connection import HyperConnection, SinglePassHC
+from xtuner.v1.module.residual.mhc import MHCConfig, hc_post, hc_pre
+from xtuner.v1.module_core.decoder_layer.residual_connector import PlainResidual, ResidualConnector
 
 
 def _tiny_transformer_config() -> TransformerConfig:

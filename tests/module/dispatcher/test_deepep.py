@@ -1,17 +1,14 @@
-from unittest.mock import Mock
+import os
 from typing import cast
+from unittest.mock import Mock
 
+import parametrize
 import torch
 import torch.distributed as dist
 from torch.testing._internal.common_distributed import DistributedTestBase
 
-from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
-from xtuner.v1.model.base import TransformerConfig
-from xtuner.v1.module.dispatcher.base import NaiveDispatcher, GenericDispatcher
-import parametrize
-
-
-import os
+from xtuner.v1.module_core.dispatcher.base import GenericDispatcher, NaiveDispatcher
+from xtuner.v1.module_core.dispatcher.deepep import DeepEPDispatcher
 
 
 def mock_experts(hidden_states: torch.Tensor, tokens_per_exprts: torch.Tensor):

@@ -16,7 +16,7 @@ TestDequantizeReleasedWeight
 import pytest
 import torch
 
-from xtuner.v1.module.decoder_layer.deepseek_v41.weight_dequant import dequantize_released_weight
+from xtuner.v1.model.deepseek_v41.weight_dequant import dequantize_released_weight
 
 
 FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)

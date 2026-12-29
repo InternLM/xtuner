@@ -1,12 +1,13 @@
-from threading import local
-from torch.testing._internal.common_distributed import DistributedTestBase
-import torch
-import torch.distributed as dist
 import os
+import time
+from threading import local
 
 import parametrize
-from xtuner.v1.ops.comm.foreach_allgather import foreach_all_gather
-import time
+import torch
+import torch.distributed as dist
+from torch.testing._internal.common_distributed import DistributedTestBase
+
+from xtuner.v1.ops_core.comm.foreach_allgather import foreach_all_gather
 
 
 class TestMoETorchAll2AllDispatcher(DistributedTestBase):

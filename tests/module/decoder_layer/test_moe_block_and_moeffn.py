@@ -35,9 +35,10 @@ from torch.utils._pytree import tree_flatten
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.utils import apply_activation_checkpointing, reuse_during_recompute
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEBlock
-from xtuner.v1.module.decoder_layer.moe_ffn import (
+from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, reuse_during_recompute
+from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouterConfig, RouterResults
+from xtuner.v1.module_core.decoder_layer.moe_components import MoEBlock
+from xtuner.v1.module_core.decoder_layer.moe_ffn import (
     DispatchTicket,
     LayerForwardOutput,
     MoEFFN,
@@ -45,20 +46,8 @@ from xtuner.v1.module.decoder_layer.moe_ffn import (
     PreMLPStep,
     forward_domino_moe_layer,
 )
-from xtuner.v1.module.dispatcher.base import NaiveDispatcher
-from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouterConfig, RouterResults
-from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
+from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher
 from xtuner.v1.utils.compile import is_compiled_function
-
-
-def _group_gemm_cpu(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
-    outs = []
-    offset = 0
-    for i, count in enumerate(split_sizes.to(torch.long).tolist()):
-        if count > 0:
-            outs.append(torch.nn.functional.linear(x[offset : offset + count], weight[i]))
-        offset += count
-    return torch.cat(outs, dim=0) if outs else x.new_empty((0, weight.shape[1]))
 
 
 def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,13 +55,14 @@ def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
     orig_histc = torch.histc
 
     def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
-        if input.device.type == "cpu" and not input.is_floating_point():
-            return torch.bincount(input.reshape(-1).long(), minlength=bins).to(torch.float32)[:bins]
+        if input.device.type == "cpu":
+            # 路由 top-k 计数为整数 id；用静态 bins 形状的 scatter_add 保持 fullgraph 可追踪
+            idx = input.reshape(-1).long().clamp(0, bins - 1)
+            counts = torch.zeros(bins, dtype=torch.float32, device=input.device)
+            counts.scatter_add_(0, idx, torch.ones_like(idx, dtype=torch.float32))
+            return counts
         return orig_histc(input, bins=bins, min=min, max=max)
 
-    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.permute", cuda_token_permute_torch)
-    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.unpermute", cuda_token_unpermute_torch)
-    monkeypatch.setattr("xtuner.v1.module.grouped_linear.moe_group_linear.group_gemm", _group_gemm_cpu)
     monkeypatch.setattr(torch, "histc", _histc_cpu)
 
 
@@ -188,7 +178,7 @@ class TestMoEFFNSeams:
             "router_weights": torch.randn(4, 4),
             "topk_weights": torch.randn(4, 2),
             "topk_ids": torch.zeros(4, 2, dtype=torch.long),
-            "topkens_per_expert": torch.zeros(4, dtype=torch.long),
+            "tokens_per_expert": torch.zeros(4, dtype=torch.long),
         }
         extra = torch.randn(1, 4, 8)
         out = LayerForwardOutput(h, rr, extra)
@@ -876,7 +866,7 @@ class TestMoEFFNSeams:
                 return None
 
         monkeypatch.setattr(
-            "xtuner.v1.module.grouped_linear.moe_group_linear.distribute_tensor",
+            "xtuner.v1.module_core.grouped_linear.moe_group_linear.distribute_tensor",
             lambda weight, *args, **kwargs: weight,
         )
         md_calls: list[tuple[tuple[int, ...], int]] = []

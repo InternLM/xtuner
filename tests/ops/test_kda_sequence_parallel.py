@@ -5,9 +5,9 @@ import torch.nn.functional as F
 from fla.ops.kda import chunk_kda as fla_chunk_kda
 from torch.testing._internal.common_distributed import DistributedTestBase
 
+from xtuner.v1.ops.causal_conv1d.fla_triton import causal_conv1d
 from xtuner.v1.ops.fla_compat import fla_state_layout_kwargs
-from xtuner.v1.ops.kda.causal_conv1d import causal_conv1d
-from xtuner.v1.ops.kda.sequence_parallel import sequence_causal_conv1d, sequence_chunk_kda
+from xtuner.v1.ops.kda._sequence_parallel import sequence_causal_conv1d, sequence_chunk_kda
 from xtuner.v1.utils.test_utils import init_data_mesh
 
 

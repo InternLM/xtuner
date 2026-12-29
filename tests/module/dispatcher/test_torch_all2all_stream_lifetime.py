@@ -6,8 +6,8 @@ import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 
-import xtuner.v1.module.dispatcher.torch_all2all as all2all
-from xtuner.v1.module.dispatcher.torch_all2all import _AsyncCombine, _AsyncDispatch, _record_stream
+import xtuner.v1.module_core.dispatcher.torch_all2all as all2all
+from xtuner.v1.module_core.dispatcher.torch_all2all import _AsyncCombine, _AsyncDispatch, _record_stream
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -17,17 +17,17 @@ def test_record_stream_does_not_wait_for_collective(wrapped: bool, monkeypatch: 
     output = funcol.AsyncCollectiveTensor(tensor) if wrapped else tensor
     recorded = []
     waits = []
-    monkeypatch.setattr(funcol, "wait_tensor", lambda value: waits.append(value) or value)
+    monkeypatch.setattr(funcol, "wait_tensor", lambda value: waits.append(value) or value)  # type: ignore[func-returns-value]
     library = torch.library.Library("aten", "IMPL", "CPU")
     try:
         library.impl("record_stream", lambda value, stream: recorded.append(value))
-        _record_stream(output, torch.Stream(device="cpu"))
+        _record_stream(output, torch.Stream(device="cpu"))  # type: ignore[arg-type]
     finally:
         library._destroy()
     assert not waits
     assert len(recorded) == 1 and recorded[0] is tensor
     if wrapped:
-        assert not output.completed
+        assert not output.completed  # type: ignore[attr-defined]
 
 
 @pytest.mark.gpu
@@ -115,7 +115,16 @@ class TestAsyncAll2AllStreamLifetime:
 
         monkeypatch.setattr(all2all, "all_to_all_single_autograd", fake_collective)
         output = _AsyncCombine.forward(
-            SimpleNamespace(), hidden_states, [], [], previous, finished, None, None, comm_stream, None
+            SimpleNamespace(),
+            hidden_states,
+            [],
+            [],
+            previous,
+            finished,
+            None,  # type: ignore[arg-type]
+            None,  # type: ignore[arg-type]
+            comm_stream,
+            None,  # type: ignore[arg-type]
         )
         assert not output.completed
         compute_stream.wait_event(finished)
@@ -153,10 +162,10 @@ class TestAsyncAll2AllStreamLifetime:
 
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-        fill = torch.utils.deterministic.fill_uninitialized_memory
+        fill = torch.utils.deterministic.fill_uninitialized_memory  # type: ignore[attr-defined]
         try:
             torch.use_deterministic_algorithms(True)
-            torch.utils.deterministic.fill_uninitialized_memory = True
+            torch.utils.deterministic.fill_uninitialized_memory = True  # type: ignore[attr-defined]
             with torch.cuda.stream(comm_stream):
                 reused = torch.empty_like(hidden_states)
             # In the regression, this allocation reuses the activation and fills it with NaN.
@@ -166,5 +175,5 @@ class TestAsyncAll2AllStreamLifetime:
             assert all(value.item() == hidden_states.numel() for value in sums)
         finally:
             torch.cuda.synchronize()
-            torch.utils.deterministic.fill_uninitialized_memory = fill
+            torch.utils.deterministic.fill_uninitialized_memory = fill  # type: ignore[attr-defined]
             torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)

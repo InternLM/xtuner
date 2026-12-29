@@ -30,10 +30,12 @@ import torch.distributed as dist
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.moe.glm52 import DSAMLAConfig
-from xtuner.v1.model.moe.glm52.decoder_layer import GLM52DenseDecoderLayer
-from xtuner.v1.model.utils import apply_activation_checkpointing
+from xtuner.v1.model.glm52 import DSAMLAConfig
+from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
 from xtuner.v1.module.attention.mla import mla_apply_rotary_pos_emb
+from xtuner.v1.module_core.decoder_layer.dense_mlp import DenseMLPConfig
+from xtuner.v1.module_core.decoder_layer.standard_decoder_layer import StandardDecoderLayer
+from xtuner.v1.module_core.rms_norm import RMSNorm
 from xtuner.v1.ops.sparse_mla import dsa_topk_indices, sparse_mla
 from xtuner.v1.utils.test_utils import init_data_mesh
 
@@ -130,13 +132,13 @@ def _tiny_dsa_config(indexer_types: list[str] | None = None) -> DSAMLAConfig:
     )
 
 
-def _tiny_dsa_decoder(indexer_types: list[str], layer_idx: int) -> GLM52DenseDecoderLayer:
-    return GLM52DenseDecoderLayer(
-        hidden_size=4,
-        intermediate_size=8,
-        hidden_act="silu",
-        attention_config=_tiny_dsa_config(indexer_types),
+def _tiny_dsa_decoder(indexer_types: list[str], layer_idx: int) -> StandardDecoderLayer:
+    return StandardDecoderLayer(
         layer_idx=layer_idx,
+        attention=_tiny_dsa_config(indexer_types).build(hidden_size=4, layer_idx=layer_idx),
+        mlp=DenseMLPConfig(hidden_size=4, intermediate_size=8, hidden_act="silu").build(),
+        input_layernorm=RMSNorm(4, eps=1e-6),
+        post_attention_layernorm=RMSNorm(4, eps=1e-6),
     )
 
 
@@ -308,13 +310,13 @@ class TestDSAAttention:
         position_embeddings = (torch.ones(1, 5, 2), torch.zeros(1, 5, 2))
 
         outputs = attention(hidden_states, position_embeddings, seq_ctx)
-        outputs["projected_output"].square().mean().backward()
+        outputs.projected_output.square().mean().backward()
 
-        assert outputs["projected_output"].shape == (1, 5, 4)
-        assert outputs["raw_output"].shape == (1, 5, 6)
-        assert torch.isfinite(outputs["projected_output"]).all()
+        assert outputs.projected_output.shape == (1, 5, 4)
+        assert outputs.raw_output.shape == (1, 5, 6)
+        assert torch.isfinite(outputs.projected_output).all()
         assert torch.isfinite(hidden_states.grad).all()
-        topk = outputs["dsa_topk_ids"]
+        topk = outputs.layer_extra
         assert topk.dtype == torch.int32
         assert topk.is_contiguous()
         for token_idx, seq_start in [(0, 0), (1, 0), (2, 2), (3, 2), (4, 2)]:
@@ -343,16 +345,16 @@ class TestDSAAttention:
         seq_ctx = SequenceContext.from_input_ids((torch.tensor([[1, 2, 3, 4]]),), device="cpu")
 
         source_outputs = source_attention(hidden_states, position_embeddings, seq_ctx)
-        dsa_topk_ids = source_outputs["dsa_topk_ids"]
+        dsa_topk_ids = source_outputs.layer_extra
         shared_outputs = shared_attention(
             hidden_states,
             position_embeddings,
             seq_ctx,
-            dsa_topk_ids=dsa_topk_ids,
+            layer_ctx=dsa_topk_ids,
         )
 
-        assert torch.isfinite(shared_outputs["projected_output"]).all()
-        assert shared_outputs["dsa_topk_ids"] is dsa_topk_ids
+        assert torch.isfinite(shared_outputs.projected_output).all()
+        assert shared_outputs.layer_extra is dsa_topk_ids
         with pytest.raises(RuntimeError, match="requires dsa_topk_ids"):
             shared_attention(hidden_states, position_embeddings, seq_ctx)
 
@@ -378,16 +380,16 @@ class TestDSAAttention:
                 position_embeddings=position_embeddings,
                 seq_ctx=seq_ctx,
             )
-            source_ids = source_outputs["dsa_topk_ids"]
+            source_ids = source_outputs.layer_extra
             shared_outputs = shared_block(
-                source_outputs["hidden_states"],
+                source_outputs.hidden_states,
                 position_embeddings=position_embeddings,
                 seq_ctx=seq_ctx,
-                dsa_topk_ids=source_ids,
+                layer_ctx=source_ids,
             )
-            shared_ids = shared_outputs["dsa_topk_ids"]
+            shared_ids = shared_outputs.layer_extra
             assert shared_ids.untyped_storage().data_ptr() == source_ids.untyped_storage().data_ptr()
-            shared_outputs["hidden_states"].square().mean().backward()
+            shared_outputs.hidden_states.square().mean().backward()
         finally:
             hook.remove()
 
@@ -405,7 +407,7 @@ class TestDSAAttention:
         hidden_ref = hidden_states.clone().requires_grad_()
         hidden_states.requires_grad_()
 
-        actual = attention(hidden_states, position_embeddings, seq_ctx, dsa_topk_ids=topk_ids)["projected_output"]
+        actual = attention(hidden_states, position_embeddings, seq_ctx, layer_ctx=topk_ids).projected_output
         expected = _unabsorbed_mla(attention, hidden_ref, position_embeddings, topk_ids)
         grad_output = torch.randn_like(expected)
 
@@ -425,9 +427,9 @@ class TestDSAAttention:
         hidden_eager = hidden_states.clone().requires_grad_()
         hidden_compiled = hidden_states.clone().requires_grad_()
 
-        expected = attention(hidden_eager, position_embeddings, seq_ctx, dsa_topk_ids=topk_ids)["projected_output"]
-        actual = torch.compile(attention)(hidden_compiled, position_embeddings, seq_ctx, dsa_topk_ids=topk_ids)
-        actual = actual["projected_output"]
+        expected = attention(hidden_eager, position_embeddings, seq_ctx, layer_ctx=topk_ids).projected_output
+        actual = torch.compile(attention)(hidden_compiled, position_embeddings, seq_ctx, layer_ctx=topk_ids)
+        actual = actual.projected_output
         grad_output = torch.randn_like(expected)
 
         torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
@@ -463,8 +465,8 @@ class TestDSASequenceParallel(DeterministicDDPTestCase):
             position_embeddings=full_position_embeddings,
             seq_ctx=full_seq_ctx,
         )
-        expected_output = expected_outputs["projected_output"]
-        expected_topk = expected_outputs["dsa_topk_ids"].clone()
+        expected_output = expected_outputs.projected_output
+        expected_topk = expected_outputs.layer_extra.clone()
         expected_output.backward(full_output_grad)
         expected_input_grad = full_hidden_states.grad.clone()
         attention.zero_grad(set_to_none=True)
@@ -480,8 +482,8 @@ class TestDSASequenceParallel(DeterministicDDPTestCase):
             position_embeddings=tuple(x[:, shard_start:shard_end] for x in full_position_embeddings),
             seq_ctx=sp_seq_ctx,
         )
-        local_output = local_outputs["projected_output"]
-        local_topk = local_outputs["dsa_topk_ids"]
+        local_output = local_outputs.projected_output
+        local_topk = local_outputs.layer_extra
         local_output.backward(full_output_grad[:, shard_start:shard_end])
 
         gathered_output = [torch.empty_like(local_output) for _ in range(2)]
@@ -661,7 +663,7 @@ class TestAcceleratedSparseMLA:
                 indices,
                 scaling=scaling,
                 value_dim=512,
-                backend=backend,
+                backend=backend,  # type: ignore[arg-type]
             ).raw_output
 
         compiled_sparse_mla = torch.compile(compiled_sparse_mla, fullgraph=False)

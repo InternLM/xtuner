@@ -8,9 +8,9 @@ from importlib import import_module
 import pytest
 import torch
 
-import xtuner.v1.model.moe.glm52.dsa_mla as dsa_mla_module
+import xtuner.v1.model.glm52.dsa_mla as dsa_mla_module
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.moe.glm52 import DSAMLAConfig
+from xtuner.v1.model.glm52 import DSAMLAConfig
 from xtuner.v1.ops.sparse_mla import dsa_topk_indices
 from xtuner.v1.ops.sparse_mla.tilelang import _pad_tilelang_indexer_query_chunk, tilelang_dsa_topk_indices
 
@@ -82,7 +82,7 @@ def test_config_rejects_query_chunk_for_torch_selector():
 
 
 def test_config_wires_query_chunk_to_tilelang_indexer(monkeypatch):
-    monkeypatch.setattr(dsa_mla_module, "ensure_tilelang_runtime_available", lambda: None)
+    monkeypatch.setattr(tilelang_module, "ensure_tilelang_runtime_available", lambda: None)
     config = DSAMLAConfig(
         num_attention_heads=2,
         head_dim=2,
@@ -181,9 +181,7 @@ def test_query_chunk_orchestration_preserves_boundaries(monkeypatch, query_chunk
         assert torch.all(starts[:-1] <= starts[1:])
         assert torch.all(ends[:-1] <= ends[1:])
         valid_rows = (
-            query_len
-            if query_chunk_size is None
-            else min(query_chunk_size, query_len - call_idx * query_chunk_size)
+            query_len if query_chunk_size is None else min(query_chunk_size, query_len - call_idx * query_chunk_size)
         )
         if rows > valid_rows:
             # A padded tail is an empty range at the previous real end.

@@ -7,7 +7,8 @@ import math
 import pytest
 import torch
 
-from xtuner.v1.module.attention.csa2.sparse import plan_sparse_slots, sparse_attention, torch_sparse_attention
+from xtuner.v1.model.deepseek_v41.csa2.sparse import plan_sparse_slots, sparse_attention
+from xtuner.v1.ops.sparse_mla import torch_sparse_mla
 
 
 def _tokens(seq_ids, padding=0):
@@ -142,11 +143,18 @@ def test_gathered_attention_matches_a_naive_softmax_with_sink():
     slots[0, 2] = -1  # a query without any key
     sinks = torch.randn(3)
     scale = 8**-0.5
-    out, log_sum = torch_sparse_attention(query, kv, slots, sinks, scale, row_chunk=3)
+    out, log_sum = sparse_attention(query, kv, slots, sinks, scale, backend="torch")
     assert out.shape == query.shape
     torch.testing.assert_close(out.double(), _naive_attention(query, kv, slots, sinks, scale), rtol=1e-5, atol=1e-6)
     assert log_sum.shape == (2, 7, 3)  # [batch, sequence, heads]
     torch.testing.assert_close(out[0, 2], torch.zeros(3, 8), rtol=0, atol=0)
+    for b in range(2):
+        for row_chunk in (2, 3):
+            chunked = torch_sparse_mla(
+                query[b], kv[b].unsqueeze(1), slots[b].unsqueeze(1), scale, attn_sink=sinks, row_chunk=row_chunk
+            )
+            torch.testing.assert_close(chunked.raw_output, out[b], atol=0, rtol=0)
+            torch.testing.assert_close(chunked.softmax_lse, log_sum[b], atol=0, rtol=0)
 
 
 def test_gathered_attention_gradients_match_the_naive_autograd_path():
@@ -157,7 +165,12 @@ def test_gathered_attention_gradients_match_the_naive_autograd_path():
     slots = torch.tensor([[[0, 1, -1, 2], [1, 0, 3, -1], [2, 1, 0, -1], [3, 2, 1, 0], [-1, -1, -1, -1]]])
     scale = 6**-0.5
     gradient = torch.randn(1, 5, 2, 6)
-    torch_sparse_attention(query, kv, slots, sinks, scale, row_chunk=2)[0].backward(gradient)
+    sparse_out, _ = sparse_attention(query, kv, slots, sinks, scale, backend="torch")
+    chunked = torch_sparse_mla(
+        query[0], kv[0].unsqueeze(1), slots[0].unsqueeze(1), scale, attn_sink=sinks, row_chunk=2
+    )
+    torch.testing.assert_close(chunked.raw_output, sparse_out[0], atol=0, rtol=0)
+    chunked.raw_output.backward(gradient[0])
     grads = (query.grad.clone(), kv.grad.clone(), sinks.grad.clone())
     for tensor in (query, kv, sinks):
         tensor.grad = None
@@ -192,12 +205,12 @@ def test_backend_dispatch():
         torch.zeros(2),
     )
     eager, _ = sparse_attention(query, kv, slots, sinks, 8**-0.5, backend="torch")
-    direct, _ = torch_sparse_attention(query, kv, slots, sinks, 8**-0.5)
-    assert torch.equal(eager, direct)
+    direct = torch_sparse_mla(query[0], kv[0].unsqueeze(1), slots[0].unsqueeze(1), 8**-0.5, attn_sink=sinks)
+    assert torch.equal(eager, direct.raw_output.unsqueeze(0))
     # The kernel backend says what it cannot take before it reaches a kernel: CPU tensors, more than
     # one packed row. The GPU comparison of the two backends is in test_csa2_attention.py.
     kernel_shape = (1, 4, 64, 512)
-    with pytest.raises(RuntimeError, match="CUDA tensors"):
+    with pytest.raises(RuntimeError, match="CUDA tensors|FlashMLA|cuDNN"):
         sparse_attention(
             torch.randn(*kernel_shape),
             torch.randn(1, 6, 512),
@@ -215,3 +228,37 @@ def test_backend_dispatch():
             512**-0.5,
             backend="flash_mla_cudnn",
         )
+    empty_out, empty_lse = sparse_attention(
+        torch.empty(0, 4, 2, 8),
+        torch.empty(0, 6, 8),
+        torch.empty(0, 4, 4, dtype=torch.long),
+        sinks,
+        8**-0.5,
+        backend="torch",
+    )
+    assert empty_out.shape == (0, 4, 2, 8) and empty_lse.shape == (0, 4, 2)
+    assert empty_out.dtype == torch.float32 and empty_lse.dtype == torch.float32
+
+
+def test_hf_oracle_falls_back_to_torch_for_flash_mla_cudnn(monkeypatch):
+    # XTUNER_HF_IMPL=true 下 flash_mla_cudnn 统一回退 Torch SparseMLA，覆盖 batch=1/2 与全 -1 空行。
+    monkeypatch.setenv("XTUNER_HF_IMPL", "true")
+    torch.manual_seed(0)
+    query = torch.randn(2, 7, 3, 8, requires_grad=True)
+    kv = torch.randn(2, 11, 8, requires_grad=True)
+    slots = torch.randint(-1, 11, (2, 7, 6), dtype=torch.long)
+    slots[0, 2] = -1
+    sinks = torch.randn(3, requires_grad=True)
+    scale = 8**-0.5
+    expected_out, expected_lse = sparse_attention(query, kv, slots, sinks, scale, backend="torch")
+    actual_out, actual_lse = sparse_attention(query, kv, slots, sinks, scale, backend="flash_mla_cudnn")
+    torch.testing.assert_close(actual_out, expected_out, atol=0, rtol=0)
+    torch.testing.assert_close(actual_lse, expected_lse, atol=0, rtol=0)
+    single_out, single_lse = sparse_attention(query[:1], kv[:1], slots[:1], sinks, scale, backend="flash_mla_cudnn")
+    torch.testing.assert_close(single_out, expected_out[:1], atol=0, rtol=0)
+    torch.testing.assert_close(single_lse, expected_lse[:1], atol=0, rtol=0)
+    torch.testing.assert_close(actual_out[0, 2], torch.zeros(3, 8), atol=0, rtol=0)
+    grad = torch.randn_like(actual_out)
+    (actual_out * grad).sum().backward()
+    assert query.grad is not None and kv.grad is not None and sinks.grad is not None
+    assert torch.isfinite(query.grad).all() and torch.isfinite(kv.grad).all() and torch.isfinite(sinks.grad).all()

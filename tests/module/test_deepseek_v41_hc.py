@@ -21,16 +21,16 @@ import torch
 import torch.nn as nn
 
 from xtuner.v1.config.optim import MuonConfig
-from xtuner.v1.model.base import BaseModel, TransformerConfig
+from xtuner.v1.model_core.base import BaseModel, TransformerConfig
 from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.decoder_layer.mhc import hc_post, hc_split_sinkhorn, sinkhorn_normalize
-from xtuner.v1.module.decoder_layer.residual_connector import (
+from xtuner.v1.module.residual.hyper_connection import (
     HCMix,
     SinglePassHC,
     SinglePassHCConfig,
     hc_coefficients,
     hc_collapse,
 )
+from xtuner.v1.module.residual.mhc import hc_post, hc_split_sinkhorn, sinkhorn_normalize
 from xtuner.v1.ops.fp32_linear import fp32_linear
 
 
@@ -218,7 +218,7 @@ class TestSinglePassHCConnector:
         hc.init_weights()
         streams = torch.randn(1, 37, 4, 16)
 
-        with patch("xtuner.v1.module.decoder_layer.residual_connector.fp32_linear", wraps=fp32_linear) as spy:
+        with patch("xtuner.v1.module.residual.hyper_connection.fp32_linear", wraps=fp32_linear) as spy:
             _, st_zero = hc.pre(streams, projection_block_size=0)
             assert spy.call_args.kwargs["block_size"] == 0
             _, _ = hc.pre(streams, projection_block_size=None)

@@ -8,7 +8,7 @@ from tokenizers import Tokenizer, models
 from torch.distributed.tensor import DTensor
 
 from transformers import PreTrainedTokenizerFast
-from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
+from xtuner.v1.model.deepseek_v41.engram import (
     DeepseekV41Engram,
     EngramConfig,
     EngramNgramHash,
@@ -251,7 +251,7 @@ def test_a_split_table_initializes_its_rows_without_gathering_them(tmp_path, mon
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
 
-    from xtuner.v1.module.decoder_layer.deepseek_v41 import engram
+    from xtuner.v1.model.deepseek_v41 import engram
 
     # 块比表小：这张表跨四块，最后一块不满。
     monkeypatch.setattr(engram, "_ROWS_PER_BLOCK", 16, raising=False)

@@ -35,19 +35,17 @@ from torch.distributed.tensor import DTensor
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig, MoEBlock
-from xtuner.v1.module.decoder_layer.moe_ffn import (
+from xtuner.v1.module.router import NoAuxRouterConfig, RouterResults
+from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig, MoEBlock
+from xtuner.v1.module_core.decoder_layer.moe_ffn import (
     LayerForwardOutput,
     MoEFFN,
     MoEFFNConfig,
     PreMLPStep,
     forward_domino_moe_layer,
 )
-from xtuner.v1.module.dispatcher import (
-    PostDispatchResult,
-    build_dispatcher,
-)
-from xtuner.v1.module.dispatcher.agrs import (
+from xtuner.v1.module_core.dispatcher import PostDispatchResult, build_dispatcher
+from xtuner.v1.module_core.dispatcher.agrs import (
     MoEAGRSCombineResult,
     MoEAGRSDispatcher,
     MoEAGRSDispatchResult,
@@ -55,17 +53,15 @@ from xtuner.v1.module.dispatcher.agrs import (
     MoEAGRSPreCombineResult,
     MoEAGRSPreDispatchResult,
 )
-from xtuner.v1.module.dispatcher.base import NaiveDispatcher, NaivePostDispatchResult
-from xtuner.v1.module.dispatcher.deepep import DeepEPPostDispatchResult
-from xtuner.v1.module.dispatcher.torch_all2all import (
+from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher, NaivePostDispatchResult
+from xtuner.v1.module_core.dispatcher.deepep import DeepEPPostDispatchResult
+from xtuner.v1.module_core.dispatcher.torch_all2all import (
     TorchAll2AllDispatcher,
     TorchAll2AllDispatchResult,
     TorchAll2AllPostDispatchResult,
     TorchAll2AllPreDispatchResult,
 )
-from xtuner.v1.module.router import NoAuxRouterConfig, RouterResults
 from xtuner.v1.ops.act_fn import native_clamped_swiglu_fp32
-from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
 
 
 class TestPostDispatchResultContract:
@@ -206,12 +202,8 @@ class TestNaiveCPUAndGPUActivationWeights:
             assert gate.weight.grad is not None and gate.weight.grad.abs().sum() > 0
             return out, gate.weight.grad, x.grad
 
-        with (
-            mock.patch("xtuner.v1.module.dispatcher.base.permute", side_effect=cuda_token_permute_torch),
-            mock.patch("xtuner.v1.module.dispatcher.base.unpermute", side_effect=cuda_token_unpermute_torch),
-        ):
-            out_f, gw_f, xg_f = run_once(False)
-            out_t, gw_t, xg_t = run_once(True)
+        out_f, gw_f, xg_f = run_once(False)
+        out_t, gw_t, xg_t = run_once(True)
 
         torch.testing.assert_close(out_t, out_f, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(gw_t, gw_f, atol=1e-5, rtol=1e-5)
@@ -323,7 +315,7 @@ class _GroupAlignedGate(nn.Module):
             "router_weights": probs,
             "topk_weights": topk_w,
             "topk_ids": topk_ids,
-            "topkens_per_expert": torch.histc(
+            "tokens_per_expert": torch.histc(
                 topk_ids.float(), bins=self.n_routed_experts, min=0, max=self.n_routed_experts
             ),
         }
@@ -530,7 +522,7 @@ class TestDistributedRouterWeightInActivation(DeterministicDDPTestCase):
 
     def test_fp32_combine_precision_witness_dispatchers(self):
         # 验证 Naive/TorchAll2All/DeepEP/AGRS 在 RWA 下本地 combine 以 FP32 累加得 130.0，而非 BF16 逐次舍入的 128.0
-        from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
+        from xtuner.v1.module_core.dispatcher.deepep import DeepEPDispatcher
 
         pg = self.create_pg("cuda")
         rank = dist.get_rank()
@@ -747,7 +739,7 @@ class TestDistributedRouterWeightInActivation(DeterministicDDPTestCase):
     @unittest.skipUnless(is_installed("deep_ep"), "deep_ep is not installed")
     def test_deepep_sync_and_async_parity(self):
         # 验证 2-GPU DeepEP（recv_topk_weights 已可微）同步与异步微批前向及 router 梯度等价
-        from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
+        from xtuner.v1.module_core.dispatcher.deepep import DeepEPDispatcher
 
         pg = self.create_pg("cuda")
         rank = dist.get_rank()

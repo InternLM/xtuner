@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 from pydantic import ValidationError
 
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
+from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
 from xtuner.v1.ops.act_fn import get_gated_act_fn, native_clamped_swiglu, native_clamped_swiglu_fp32
 
 

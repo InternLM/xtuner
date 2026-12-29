@@ -6,8 +6,8 @@ import torch.distributed as dist
 from torch.testing._comparison import default_tolerances
 
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner.v1.module.dispatcher import build_dispatcher
-from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
+from xtuner.v1.module_core.dispatcher import build_dispatcher
+from xtuner.v1.module_core.dispatcher.deepep import DeepEPDispatcher
 
 
 BF16_RTOL, BF16_ATOL = default_tolerances(torch.bfloat16)

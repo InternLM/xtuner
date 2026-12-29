@@ -41,11 +41,11 @@ from torch.utils.checkpoint import checkpoint
 
 
 _DTYPES = (torch.float32, torch.bfloat16)
-_LAYOUTS = ("contiguous", "offset", "noncontiguous")
 _SWAP_SHAPES = ((37, 2, 17), (64, 1, 128), (65, 8, 32))
 _OPCHECK_TESTS = ("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic")
 _GATHER_TOKENS = 1024
 _Layout = Literal["contiguous", "offset", "noncontiguous"]
+_LAYOUTS: tuple[_Layout, ...] = ("contiguous", "offset", "noncontiguous")
 _LOG = logging.getLogger(__name__)
 
 
@@ -64,7 +64,7 @@ class _LayoutCase:
 
 class TestUlyssesCPU:
     def test_import_without_triton(self) -> None:
-        path = Path(__file__).resolve().parents[2] / "xtuner/v1/ops/comm/all_to_all.py"
+        path = Path(__file__).resolve().parents[2] / "xtuner/v1/ops_core/comm/all_to_all.py"
         script = """
 import builtins
 import runpy
@@ -108,6 +108,7 @@ class TestUlyssesDistributed(DistributedTestBase):
         return 2
 
     @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_fast_paths_forward_and_vjp(self, device: str = "cuda") -> None:
         self.create_pg(device)
         mesh = init_device_mesh(device, (self.world_size,), mesh_dim_names=("sp",))
@@ -197,7 +198,7 @@ class TestUlyssesLayout:
 
 def _a2a_module() -> ModuleType:
     # Delay CUDA/Triton dependencies until after pytest's CUDA skip.
-    return importlib.import_module("xtuner.v1.ops.comm.all_to_all")
+    return importlib.import_module("xtuner.v1.ops_core.comm.all_to_all")
 
 
 def _device() -> torch.device:
@@ -398,11 +399,9 @@ def _expected_backward(dy: torch.Tensor, mesh: DeviceMesh) -> torch.Tensor:
 def _layout_cases() -> Iterator[_LayoutCase]:
     # Cross all modes with each shape; rotate storage layouts to keep compilation
     # count modest while exercising both offset and arbitrary-stride inputs.
+    modes: tuple[tuple[int, _Layout], ...] = ((37, "contiguous"), (64, "offset"), (65, "noncontiguous"))
     shapes: list[tuple[int, int, _Layout]] = [
-        (tokens, channels, layout)
-        for (tokens, layout), channels in product(
-            ((37, "contiguous"), (64, "offset"), (65, "noncontiguous")), (128, 256)
-        )
+        (tokens, channels, layout) for (tokens, layout), channels in product(modes, (128, 256))
     ]
     if os.environ.get("A2A_TEST_LARGE") == "1":
         shapes.append((65536, 8192, "contiguous"))
@@ -471,7 +470,7 @@ def _check_layout(mesh: DeviceMesh, case: _LayoutCase) -> dict[str, object]:
         _assert_exact(y, expected, f"{case} forward", group=group, contiguous=True)
         del expected
         output_shape, output_stride = list(y.shape), list(y.stride())
-        grad_shape = (1, case.tokens, case.channels) if case.roundtrip else tuple(y.shape)
+        grad_shape = (1, case.tokens, case.channels) if case.roundtrip else (y.shape[0], y.shape[1], y.shape[2])
         dy = _random_tensor(grad_shape, case.dtype, x.device, seed + 1, "noncontiguous")
         if case.roundtrip:
             dy = dy.view(y.shape)

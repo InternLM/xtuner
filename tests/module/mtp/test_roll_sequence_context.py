@@ -25,6 +25,7 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module.mtp import MTPBlock, MTPConfig, MTPLayer, roll_packed_tensor, roll_sequence_context
+from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput
 
 
 class _PerTokenMTPDecoder(nn.Module):
@@ -40,9 +41,9 @@ class _PerTokenMTPDecoder(nn.Module):
         *,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         seq_ctx: SequenceContext,
-    ) -> dict[str, Any]:
+    ) -> LayerForwardOutput:
         out = torch.tanh(self.lin(hidden_states)) * seq_ctx.mask.unsqueeze(-1)
-        return {"hidden_states": out, "router_logits": None, "router_weights": None, "router_topk_ids": None}
+        return LayerForwardOutput(hidden_states=out)
 
 
 def _build_mtp_block(hidden_size: int, num_layers: int = 2) -> MTPBlock:

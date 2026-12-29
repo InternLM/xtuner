@@ -91,7 +91,7 @@ def _cpu_cooperative_selector(q, k, weights, cu, shard_start, pool_size, topk, c
         shard_start=shard_start,
         shard_size=q.shape[0],
     )
-    from xtuner.v1.ops.sparse_mla.kpool import build_pool_index, pool_causal_ranges
+    from xtuner.v1.model.glm53.ops.kpool import build_pool_index, pool_causal_ranges
 
     pool_index = build_pool_index(ctx, int(cu[-1]), pool_size, q.device)
     starts, ends = pool_causal_ranges(ctx, pool_index, q.shape[0], q.device)
@@ -118,8 +118,8 @@ def _distributed_cpu_worker(rank, world_size, init_path):
         torch.testing.assert_close(restored[0], rows)
         torch.testing.assert_close(restored[1], payload)
 
-        cooperative = importlib.import_module("xtuner.v1.ops.sparse_mla.cooperative_kpool")
-        kpool = importlib.import_module("xtuner.v1.ops.sparse_mla.kpool")
+        cooperative = importlib.import_module("xtuner.v1.model.glm53.ops.cooperative_kpool")
+        kpool = importlib.import_module("xtuner.v1.model.glm53.ops.kpool")
 
         kpool.tilelang_indexer_topk_from_ranges = _cpu_selector
         cooperative.cooperative_kpool_topk = _cpu_cooperative_selector

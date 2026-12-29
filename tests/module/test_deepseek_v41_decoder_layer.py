@@ -10,9 +10,9 @@ TestDeepseekV41DecoderLayerStructure:
   - test_single_batch_forward_hook_scope: 单批前向 self_attn 完成 hook 先于 mlp pre/post hook 触发（零回调反转）
 TestDeepseekV41DecoderLayerForward:
   - test_single_layer_forward_backward_and_dspark_capture: 单层前反向所有子模块梯度非零且 pre_mix 为 FP32、dspark 捕获可选 detach
-  - test_two_layer_pre_mix_handoff_and_state_chain: 两层 pre_mix 与 csa2_state 交接，loss 跨层回传到前层 HC 与 Engram
+  - test_two_layer_pre_mix_handoff_and_state_chain: 两层 pre_mix 与 csa2 carry 交接，loss 跨层回传到前层 HC 与 Engram
   - test_vision_bias_engram_mask_and_router_bias: vision_bias 下图像 token 不参与 Engram 注入且用 e_score_correction_bias_vl 选专家
-  - test_reference_numerics_matches_explicit_math: reference_numerics 与显式 reference 公式及纯 PyTorch 专家循环对齐
+  - test_hf_oracle_matches_explicit_math: XTUNER_HF_IMPL=true 与显式 FP32 公式及纯 PyTorch 专家循环对齐
   - test_domino_list_input_forward_and_backward: list[Tensor] 微批输入返回 list[LayerForwardOutput] 且逐微批 layer_ctx 与逐批结果一致
   - test_micro_batch_decoder_stack_integration: 接入真实 MoE._micro_batch_decoder_stack 消费 LayerForwardOutput、逐微批 dspark 开关与跨层状态交接
   - test_moe_backbone_helpers_find_layer_mlp: MoE 的 iter_moe_ffns/blocks、freeze_routers、update_bias 正确发现 layer.mlp
@@ -29,32 +29,31 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.base import BaseModel, TransformerConfig
-from xtuner.v1.model.moe.moe import MoE, MoEConfig, iter_moe_blocks, iter_moe_ffns
-from xtuner.v1.model.moe.stack_hooks import StackHooks
-from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.attention.csa2.attention import CSA2Attention
-from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.module.attention.csa2.state import CSA2State
-from xtuner.v1.module.decoder_layer.deepseek_v41 import (
+from xtuner.v1.model.deepseek_v41.csa2.attention import CSA2Attention
+from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.model.deepseek_v41.csa2.sequence import CSA2Carry, CSA2StaticMeta
+from xtuner.v1.model.deepseek_v41.decoder_layer import (
+    DeepseekV41DecoderLayer,
     DeepseekV41LayerCtx,
     DeepseekV41LayerExtra,
-    SinglePassHCConfig,
-    reference,
+    build_v41_layer_components,
 )
-from xtuner.v1.module.decoder_layer.deepseek_v41.decoder_layer import DeepseekV41DecoderLayer
-from xtuner.v1.module.decoder_layer.deepseek_v41.engram import EngramConfig, EngramNgramHash
-from xtuner.v1.module.decoder_layer.deepseek_v41.router import (
+from xtuner.v1.model.deepseek_v41.engram import EngramConfig, EngramNgramHash
+from xtuner.v1.model.deepseek_v41.router import (
     DeepseekV41Gate,
     DeepseekV41NoAuxRouter,
     DeepseekV41NoAuxRouterConfig,
 )
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig, MoEDecoderLayer
-from xtuner.v1.module.decoder_layer.moe_ffn import LayerForwardOutput, MoEFFN
-from xtuner.v1.module.decoder_layer.residual_connector import SinglePassHC, hc_coefficients
-from xtuner.v1.module.rms_norm import RMSNorm
+from xtuner.v1.model_core.base import BaseModel, TransformerConfig
+from xtuner.v1.model_core.moe import MoE, MoEConfig, iter_moe_blocks, iter_moe_ffns
+from xtuner.v1.model_core.stack_hooks import StackHooks
+from xtuner.v1.module.attention import MHAConfig
+from xtuner.v1.module.residual.hyper_connection import SinglePassHC, SinglePassHCConfig, hc_coefficients
 from xtuner.v1.module.rope import RopeParametersConfig
-from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
+from xtuner.v1.module_core.decoder_layer import DecoderLayerContract, MoEActFnConfig
+from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput, MoEFFN
+from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.ops.act_fn import ClampedSwiGLUFP32Op
 from xtuner.v1.utils.init_weight import default_init_weights
 
 
@@ -121,28 +120,48 @@ def _build_layer(
     compressed=True,
     engram=True,
     vision_bias=False,
-    reference_numerics=False,
     attn_cfg=None,
     initialize=True,
 ):
+    from types import SimpleNamespace
+
     cfg = attn_cfg or _attn_cfg(compressed=compressed)
-    layer = DeepseekV41DecoderLayer(
+    model_cfg = SimpleNamespace(
         hidden_size=HIDDEN,
+        intermediate_size=16,
         moe_intermediate_size=16,
-        attention_config=cfg,
-        hc_cfg=SinglePassHCConfig(hc_mult=HC_MULT),
-        engram_cfg=_engram_cfg() if engram else None,
-        router_config=_router_cfg(vision_bias=vision_bias),
+        attention=cfg,
+        hc=SinglePassHCConfig(hc_mult=HC_MULT),
+        engram=_engram_cfg() if engram else None,
+        router=_router_cfg(vision_bias=vision_bias),
         moe_act_fn_cfg=MoEActFnConfig(act_type="clamped_swiglu_fp32", clip_limit=10.0),
         swiglu_limit=10.0,
         rms_norm_eps=1e-5,
+        rms_norm_type="default",
         num_experts_per_tok=2,
         n_routed_experts=N_EXPERTS,
         n_shared_experts=1,
+        with_shared_expert_gate=False,
+        hidden_act="silu",
         hidden_factor=1.0,
-        layer_idx=layer_idx,
-        reference_numerics=reference_numerics,
+        mlp_bias=False,
+        gate_bias=False,
+        moe_bias=False,
+        initializer_range=0.02,
+        router_compute_dtype="float32",
+        router_projection_block_size=0,
+        dispatcher=None,
+        float8_cfg=None,
+        generate_config=None,
+        rope_scaling_cfg=None,
     )
+    components = build_v41_layer_components(
+        model_cfg,
+        layer_idx,
+        engram_cfg=model_cfg.engram,
+        layer_type="full_attention",
+    )
+    layer = DeepseekV41DecoderLayer(layer_idx, **components)
     if initialize:
         default_init_weights(layer)
     return layer
@@ -159,9 +178,9 @@ def _seq_and_hash(layer, seq_len=16, image_spans=(), device="cuda", seed=0):
     if layer.engram is not None:
         hash_mod = EngramNgramHash(_engram_cfg(), tuple(TOKEN_MAP)).to(device)
         hash_ids = hash_mod(ids, token_mask=ctx.mask & ~im, sequence_ids=None)
-        state = CSA2State(token_valid=ctx.mask, image_mask=im if image_spans else None, engram_hash_ids=hash_ids)
+        state = CSA2StaticMeta(token_valid=ctx.mask, image_mask=im if image_spans else None, engram_hash_ids=hash_ids)
     elif image_spans:
-        state = CSA2State(image_mask=im)
+        state = CSA2StaticMeta(image_mask=im)
     pos = (torch.zeros(1, seq_len, 4, device=device), torch.zeros(1, seq_len, 4, device=device))
     return ctx, pos, state, im
 
@@ -188,15 +207,6 @@ def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
     if torch.cuda.is_available():
         return
 
-    def _group_gemm_cpu(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
-        outs = []
-        offset = 0
-        for i, count in enumerate(split_sizes.to(torch.long).tolist()):
-            if count > 0:
-                outs.append(F.linear(x[offset : offset + count], weight[i]))
-            offset += count
-        return torch.cat(outs, dim=0) if outs else x.new_empty((0, weight.shape[1]))
-
     orig_histc = torch.histc
 
     def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
@@ -204,9 +214,6 @@ def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
             return torch.bincount(input.reshape(-1).long(), minlength=bins).to(torch.float32)[:bins]
         return orig_histc(input, bins=bins, min=min, max=max)
 
-    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.permute", cuda_token_permute_torch)
-    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.unpermute", cuda_token_unpermute_torch)
-    monkeypatch.setattr("xtuner.v1.module.grouped_linear.moe_group_linear.group_gemm", _group_gemm_cpu)
     monkeypatch.setattr(torch, "histc", _histc_cpu)
     # MoE.__init__ 无条件创建 offload_stream，但仅 activation/router offload 开启时才使用（本测试均关闭）
     monkeypatch.setattr(torch.cuda, "Stream", lambda *args, **kwargs: object())
@@ -218,14 +225,14 @@ def _device() -> str:
 
 class _DSV41Carry(NamedTuple):
     pre_mix: torch.Tensor | None
-    csa2_state: CSA2State | None
+    csa2_carry: CSA2Carry
 
 
 class _DSV41StackHooks(StackHooks[int, _DSV41Carry]):
-    """测试用跨层 hooks：逐微批交接 pre_mix/csa2_state，并按微批下发 dspark 捕获与 detach 开关。"""
+    """测试用跨层 hooks：逐微批交接 pre_mix/csa2 carry，并按微批下发 dspark 捕获与 detach 开关。"""
 
-    def __init__(self, init_states: list[CSA2State], capture: list[bool], detach: list[bool]) -> None:
-        self.init_states = init_states
+    def __init__(self, init_metas: list[CSA2StaticMeta | None], capture: list[bool], detach: list[bool]) -> None:
+        self.init_metas = init_metas
         self.capture = capture
         self.detach = detach
         self._next_mb = 0
@@ -236,7 +243,7 @@ class _DSV41StackHooks(StackHooks[int, _DSV41Carry]):
     ) -> tuple[torch.Tensor, int, _DSV41Carry]:
         mb = self._next_mb
         self._next_mb += 1
-        return hidden_states, mb, _DSV41Carry(None, self.init_states[mb])
+        return hidden_states, mb, _DSV41Carry(None, CSA2Carry())
 
     def build_layer_ctx(
         self, layer_idx: int, static_meta: int | None, carry: _DSV41Carry | None
@@ -244,7 +251,8 @@ class _DSV41StackHooks(StackHooks[int, _DSV41Carry]):
         assert static_meta is not None and carry is not None
         return DeepseekV41LayerCtx(
             pre_mix=carry.pre_mix,
-            csa2_state=carry.csa2_state,
+            static_meta=self.init_metas[static_meta],
+            carry=carry.csa2_carry,
             capture_dspark_feature=self.capture[static_meta],
             detach_dspark_feature=self.detach[static_meta],
         )
@@ -259,7 +267,7 @@ class _DSV41StackHooks(StackHooks[int, _DSV41Carry]):
     ) -> tuple[torch.Tensor, _DSV41Carry]:
         assert static_meta is not None and isinstance(layer_out.layer_extra, DeepseekV41LayerExtra)
         self.layer_outs.append((layer_idx, static_meta, layer_out))
-        return hidden_states, _DSV41Carry(layer_out.layer_extra.pre_mix, layer_out.layer_extra.csa2_state)
+        return hidden_states, _DSV41Carry(layer_out.layer_extra.pre_mix, layer_out.layer_extra.csa2_carry)
 
     def after_stack(
         self, hidden_states: torch.Tensor, static_meta: int | None, carry: _DSV41Carry | None
@@ -271,9 +279,9 @@ class TestDeepseekV41DecoderLayerStructure:
     """组合结构、初始化、精度声明、入参校验与单批 hook 作用域（纯 CPU）。"""
 
     def test_composition_and_default_contract(self):
-        # 验证层是 nn.Module 组合而非 MoEDecoderLayer 子类，mlp/HC/attention 挂载位置、默认配置与 NamedTuple 契约符合约定
+        # 验证层是 DecoderLayerContract 上的 nn.Module 组合，mlp/HC/attention 挂载位置、默认配置与 NamedTuple 契约符合约定
         layer = _build_layer(0)
-        assert isinstance(layer, nn.Module) and not isinstance(layer, MoEDecoderLayer)
+        assert isinstance(layer, DecoderLayerContract)
         assert layer.fsdp_cast_forward_inputs is False
         assert isinstance(layer.mlp, MoEFFN) and isinstance(layer.self_attn, CSA2Attention)
         assert isinstance(layer.attn_hc, SinglePassHC) and isinstance(layer.ffn_hc, SinglePassHC)
@@ -288,12 +296,12 @@ class TestDeepseekV41DecoderLayerStructure:
         assert issubclass(DeepseekV41LayerExtra, tuple) and not is_dataclass(DeepseekV41LayerExtra)
         assert DeepseekV41LayerCtx._fields == (
             "pre_mix",
-            "csa2_state",
+            "static_meta",
+            "carry",
             "capture_dspark_feature",
             "detach_dspark_feature",
-            "router_layout",
         )
-        assert DeepseekV41LayerExtra._fields == ("pre_mix", "csa2_state", "dspark_feature")
+        assert DeepseekV41LayerExtra._fields == ("pre_mix", "csa2_carry", "dspark_feature")
         assert LayerForwardOutput._fields == ("hidden_states", "router_results", "layer_extra")
         assert not hasattr(layer, "init_weights")
         assert "mlp.gate.weight" in layer.state_dict() and "gate.weight" not in layer.state_dict()
@@ -355,13 +363,13 @@ class TestDeepseekV41DecoderLayerStructure:
         pos = (torch.zeros(1, 16, 4), torch.zeros(1, 16, 4))
         x = torch.randn(1, 16, HC_MULT, HIDDEN)
         with pytest.raises(ValueError, match="Engram hash rows"):
-            layer(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(csa2_state=None))
+            layer(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(static_meta=None))
         with pytest.raises(ValueError, match="Engram hash rows"):
             layer(
                 x,
                 seq_ctx=ctx,
                 position_embeddings=pos,
-                layer_ctx=DeepseekV41LayerCtx(csa2_state=CSA2State(token_valid=ctx.mask)),
+                layer_ctx=DeepseekV41LayerCtx(static_meta=CSA2StaticMeta(token_valid=ctx.mask)),
             )
 
     def test_forward_argument_type_and_length_guards(self):
@@ -413,7 +421,7 @@ class TestDeepseekV41DecoderLayerStructure:
                 x,
                 seq_ctx=ctx,
                 position_embeddings=pos,
-                layer_ctx=DeepseekV41LayerCtx(csa2_state=state),
+                layer_ctx=DeepseekV41LayerCtx(static_meta=state),
             )
             assert isinstance(out, LayerForwardOutput)
             out.hidden_states.float().square().mean().backward()
@@ -442,14 +450,14 @@ class TestDeepseekV41DecoderLayerForward:
             x,
             seq_ctx=ctx,
             position_embeddings=pos,
-            layer_ctx=DeepseekV41LayerCtx(csa2_state=state, capture_dspark_feature=True, detach_dspark_feature=True),
+            layer_ctx=DeepseekV41LayerCtx(static_meta=state, capture_dspark_feature=True, detach_dspark_feature=True),
         )
         assert isinstance(out, LayerForwardOutput) and isinstance(out.layer_extra, DeepseekV41LayerExtra)
         assert out.router_results is not None
         assert out.hidden_states.shape == (1, 16, HC_MULT, HIDDEN)
         assert out.layer_extra.pre_mix.dtype == torch.float32 and out.layer_extra.pre_mix.shape == (1, 16, HC_MULT)
         assert (
-            isinstance(out.layer_extra.csa2_state, CSA2State) and out.layer_extra.csa2_state.compressed_kv is not None
+            isinstance(out.layer_extra.csa2_carry, CSA2Carry) and out.layer_extra.csa2_carry.compressed_kv is not None
         )
         assert out.router_results["logits"].shape == (16, N_EXPERTS)
         assert out.router_results["topk_ids"].shape == (16, 2)
@@ -482,12 +490,12 @@ class TestDeepseekV41DecoderLayerForward:
             x.detach(),
             seq_ctx=ctx,
             position_embeddings=pos,
-            layer_ctx=DeepseekV41LayerCtx(csa2_state=state, capture_dspark_feature=True, detach_dspark_feature=False),
+            layer_ctx=DeepseekV41LayerCtx(static_meta=state, capture_dspark_feature=True, detach_dspark_feature=False),
         )
         assert isinstance(out_att, LayerForwardOutput) and isinstance(out_att.layer_extra, DeepseekV41LayerExtra)
         assert out_att.layer_extra.dspark_feature is not None and out_att.layer_extra.dspark_feature.requires_grad
         out_none = layer(
-            x.detach(), seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(csa2_state=state)
+            x.detach(), seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(static_meta=state)
         )
         assert isinstance(out_none, LayerForwardOutput) and isinstance(out_none.layer_extra, DeepseekV41LayerExtra)
         assert out_none.layer_extra.dspark_feature is None
@@ -504,25 +512,29 @@ class TestDeepseekV41DecoderLayerForward:
         ctx, pos, state, _ = _seq_and_hash(l0, device=dev)
         x = torch.randn(1, 16, HC_MULT, HIDDEN, device=dev, dtype=torch.bfloat16, requires_grad=True)
 
-        o0 = l0(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(pre_mix=None, csa2_state=state))
+        o0 = l0(
+            x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(pre_mix=None, static_meta=state)
+        )
         assert isinstance(o0, LayerForwardOutput) and isinstance(o0.layer_extra, DeepseekV41LayerExtra)
         o1 = l1(
             o0.hidden_states,
             seq_ctx=ctx,
             position_embeddings=pos,
-            layer_ctx=DeepseekV41LayerCtx(pre_mix=o0.layer_extra.pre_mix, csa2_state=o0.layer_extra.csa2_state),
+            layer_ctx=DeepseekV41LayerCtx(
+                pre_mix=o0.layer_extra.pre_mix, static_meta=state, carry=o0.layer_extra.csa2_carry
+            ),
         )
         assert isinstance(o1, LayerForwardOutput) and isinstance(o1.layer_extra, DeepseekV41LayerExtra)
         # 第 1 层为纯 Reuse 层：主 KV 与选择按身份复用第 0 层结果
-        assert o1.layer_extra.csa2_state.compressed_kv is o0.layer_extra.csa2_state.compressed_kv
-        assert o1.layer_extra.csa2_state.topk_indices is o0.layer_extra.csa2_state.topk_indices
-        assert o0.layer_extra.csa2_state.compressed_kv is not None
+        assert o1.layer_extra.csa2_carry.compressed_kv is o0.layer_extra.csa2_carry.compressed_kv
+        assert o1.layer_extra.csa2_carry.topk_indices is o0.layer_extra.csa2_carry.topk_indices
+        assert o0.layer_extra.csa2_carry.compressed_kv is not None
 
         o1_default = l1(
             o0.hidden_states.detach(),
             seq_ctx=ctx,
             position_embeddings=pos,
-            layer_ctx=DeepseekV41LayerCtx(pre_mix=None, csa2_state=o0.layer_extra.csa2_state),
+            layer_ctx=DeepseekV41LayerCtx(pre_mix=None, static_meta=state, carry=o0.layer_extra.csa2_carry),
         )
         assert isinstance(o1_default, LayerForwardOutput)
         assert not torch.allclose(o1.hidden_states, o1_default.hidden_states, atol=1e-3)
@@ -562,9 +574,11 @@ class TestDeepseekV41DecoderLayerForward:
 
         handle = layer.input_layernorm.register_forward_pre_hook(_capture)
         try:
-            layer(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(csa2_state=state))
-            st_open = CSA2State(token_valid=state.token_valid, image_mask=None, engram_hash_ids=state.engram_hash_ids)
-            layer(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(csa2_state=st_open))
+            layer(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(static_meta=state))
+            st_open = CSA2StaticMeta(
+                token_valid=state.token_valid, image_mask=None, engram_hash_ids=state.engram_hash_ids
+            )
+            layer(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(static_meta=st_open))
         finally:
             handle.remove()
 
@@ -576,26 +590,36 @@ class TestDeepseekV41DecoderLayerForward:
             bias_vl[6] = 10.0
             bias_vl[7] = 9.0
             router.e_score_correction_bias_vl.copy_(bias_vl)
-        out_vl = layer(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(csa2_state=state))
+        out_vl = layer(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(static_meta=state))
         assert isinstance(out_vl, LayerForwardOutput) and out_vl.router_results is not None
         topk = out_vl.router_results["topk_ids"]
         assert set(topk[4:8].flatten().tolist()) == {6, 7}
         assert set(topk[:4].flatten().tolist()) != {6, 7}
         assert im[:, 4:8].all() and not im[:, :4].any()
 
-    def test_reference_numerics_matches_explicit_math(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证 reference_numerics=True 与显式 reference 公式及纯 torch 专家循环一致，并走通路由激活反向
+    def test_hf_oracle_matches_explicit_math(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证 XTUNER_HF_IMPL=true 与显式 FP32 公式及纯 torch 专家循环一致，并走通路由激活反向
+        monkeypatch.setenv("XTUNER_HF_IMPL", "true")
         _apply_cpu_moe_shims(monkeypatch)
         dev = _device()
         torch.manual_seed(9)
-        layer = _build_layer(0, reference_numerics=True, vision_bias=True, initialize=False).to(
-            device=dev, dtype=torch.bfloat16
-        )
+        layer = _build_layer(0, vision_bias=True, initialize=False).to(device=dev, dtype=torch.bfloat16)
         default_init_weights(layer)
         ctx, pos, state, _ = _seq_and_hash(layer, image_spans=((2, 5),), device=dev)
         x = torch.randn(1, 16, HC_MULT, HIDDEN, device=dev, dtype=torch.bfloat16, requires_grad=True)
 
-        out = layer(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(csa2_state=state))
+        def _oracle_rms_norm(tensor: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+            xf = tensor.float()
+            normed = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
+            return (weight.float() * normed).to(tensor.dtype)
+
+        def _oracle_hc_post(
+            delta: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor
+        ) -> torch.Tensor:
+            mixed = (comb.float().unsqueeze(-1) * residual.float().unsqueeze(-2)).sum(dim=-3)
+            return (post.float().unsqueeze(-1) * delta.float().unsqueeze(-2) + mixed).to(residual.dtype)
+
+        out = layer(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(static_meta=state))
         assert isinstance(out, LayerForwardOutput) and isinstance(out.layer_extra, DeepseekV41LayerExtra)
         assert out.router_results is not None
         out.hidden_states.float().square().mean().backward()
@@ -625,11 +649,9 @@ class TestDeepseekV41DecoderLayerForward:
             pre0 = torch.zeros(1, 16, HC_MULT, device=dev, dtype=torch.float32)
             pre0[..., 0] = 1.0
             collapsed = (pre0.unsqueeze(-1) * streams0.float()).sum(2).to(streams0.dtype)
-            q_in = reference.rms_norm(collapsed, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon)
-            attn_res = layer.self_attn(
-                q_in, position_embeddings=pos, seq_ctx=ctx, csa2_state=state, reference_numerics=True
-            )
-            streams1 = reference.hc_post(attn_res["projected_output"], streams0, attn_mix.post, attn_mix.comb)
+            q_in = _oracle_rms_norm(collapsed, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon)
+            attn_res = layer.self_attn(q_in, position_embeddings=pos, seq_ctx=ctx, static_meta=state, carry=None)
+            streams1 = _oracle_hc_post(attn_res["projected_output"], streams0, attn_mix.post, attn_mix.comb)
             ffn_mix = hc_coefficients(
                 streams1,
                 layer.ffn_hc.fn,
@@ -641,7 +663,7 @@ class TestDeepseekV41DecoderLayerForward:
                 eps=hc.hc_eps,
                 projection_block_size=hc.projection_block_size,
             )
-            moe_in = reference.rms_norm(
+            moe_in = _oracle_rms_norm(
                 (attn_mix.pre.unsqueeze(-1) * streams1.float()).sum(2).to(streams1.dtype),
                 layer.post_attention_layernorm.weight,
                 layer.post_attention_layernorm.variance_epsilon,
@@ -660,7 +682,7 @@ class TestDeepseekV41DecoderLayerForward:
                 w13 = experts.fused_w1w3.weight[e * 2 * inter : (e + 1) * 2 * inter]
                 w2 = experts.fused_w2.weight[e * hid : (e + 1) * hid]
                 gate_up = F.linear(flat_in[tok_idx], w13)
-                act = reference.routed_swiglu(gate_up, split_dim=-1, limit=10.0, router_weights=topk_w[tok_idx, slot])
+                act = ClampedSwiGLUFP32Op(limit=10.0)(gate_up, split_dim=-1, router_weights=topk_w[tok_idx, slot])
                 routed_ref.index_add_(0, tok_idx, F.linear(act, w2).float())
             routed_ref = routed_ref.to(moe_in.dtype).view_as(moe_in)
 
@@ -700,7 +722,7 @@ class TestDeepseekV41DecoderLayerForward:
             assert outs[i].hidden_states.shape == (1, 16, HC_MULT, HIDDEN)
             assert outs[i].router_results is not None
             assert outs[i].layer_extra.pre_mix.dtype == torch.float32
-            assert isinstance(outs[i].layer_extra.csa2_state, CSA2State)
+            assert isinstance(outs[i].layer_extra.csa2_carry, CSA2Carry)
         (outs[0].hidden_states.float().square().mean() + outs[1].hidden_states.float().square().mean()).backward()
         assert layer.mlp.gate.weight.grad is not None and layer.mlp.gate.weight.grad.abs().sum() > 0
         assert layer.attn_hc.fn.grad is not None and layer.attn_hc.fn.grad.abs().sum() > 0
@@ -721,7 +743,7 @@ class TestDeepseekV41DecoderLayerForward:
         )
 
     def test_micro_batch_decoder_stack_integration(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证真实 MoE._micro_batch_decoder_stack 消费 list[LayerForwardOutput]，逐微批捕获与跨层 pre_mix/csa2_state 交接正确
+        # 验证真实 MoE._micro_batch_decoder_stack 消费 list[LayerForwardOutput]，逐微批捕获与跨层 pre_mix/csa2 carry 交接正确
         _apply_cpu_moe_shims(monkeypatch)
         dev = _device()
         torch.manual_seed(21)
@@ -760,29 +782,29 @@ class TestDeepseekV41DecoderLayerForward:
         ctx1 = SequenceContext.from_input_ids((ids1,), device=dev)
         x0 = torch.randn(1, 16, HC_MULT, HIDDEN, device=dev, dtype=torch.bfloat16, requires_grad=True)
         x1 = torch.randn(1, 16, HC_MULT, HIDDEN, device=dev, dtype=torch.bfloat16, requires_grad=True)
-        st_init = [CSA2State(token_valid=ctx0.mask), CSA2State(token_valid=ctx1.mask)]
+        st_init = [CSA2StaticMeta(token_valid=ctx0.mask), CSA2StaticMeta(token_valid=ctx1.mask)]
 
         refs = []
         with torch.no_grad():
             for x, ctx, st in ((x0, ctx0, st_init[0]), (x1, ctx1, st_init[1])):
-                o0 = l0(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(csa2_state=st))
+                o0 = l0(x, seq_ctx=ctx, position_embeddings=pos, layer_ctx=DeepseekV41LayerCtx(static_meta=st))
                 assert isinstance(o0, LayerForwardOutput) and isinstance(o0.layer_extra, DeepseekV41LayerExtra)
                 o1 = l1(
                     o0.hidden_states,
                     seq_ctx=ctx,
                     position_embeddings=pos,
                     layer_ctx=DeepseekV41LayerCtx(
-                        pre_mix=o0.layer_extra.pre_mix, csa2_state=o0.layer_extra.csa2_state
+                        pre_mix=o0.layer_extra.pre_mix, static_meta=st, carry=o0.layer_extra.csa2_carry
                     ),
                 )
                 assert isinstance(o1, LayerForwardOutput)
                 refs.append(o1.hidden_states)
 
         for capture, detach in (([False, False], [True, True]), ([False, True], [True, False])):
-            hooks = _DSV41StackHooks(st_init, capture, detach)
+            hooks = _DSV41StackHooks(list(st_init), capture, detach)
             model.stack_hooks = hooks
             router_logits_list: list[dict[str, torch.Tensor]] = [{}, {}]
-            out = model._micro_batch_decoder_stack(
+            out, _, _ = model._micro_batch_decoder_stack(
                 hidden_states_list=[x0, x1],
                 position_embeddings_list=[pos, pos],
                 seq_ctx_list=[ctx0, ctx1],
@@ -803,7 +825,7 @@ class TestDeepseekV41DecoderLayerForward:
             for lidx, mb, lo in hooks.layer_outs:
                 assert isinstance(lo.layer_extra, DeepseekV41LayerExtra)
                 assert isinstance(lo.layer_extra.pre_mix, torch.Tensor)
-                assert isinstance(lo.layer_extra.csa2_state, CSA2State)
+                assert isinstance(lo.layer_extra.csa2_carry, CSA2Carry)
                 if capture[mb]:
                     assert isinstance(lo.layer_extra.dspark_feature, torch.Tensor)
                     assert lo.layer_extra.dspark_feature.requires_grad is (not detach[mb])

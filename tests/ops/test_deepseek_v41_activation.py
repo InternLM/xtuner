@@ -11,7 +11,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from xtuner.v1.module.decoder_layer.deepseek_v41.reference import shared_swiglu, swiglu
+from xtuner.v1.ops.act_fn import (
+    TRITON_CLAMPED_SWIGLU_FP32_ACT,
+    ClampedSwiGLUFP32Op,
+    TritonClampedSwiGLUFP32Op,
+    resolve_act_op,
+)
 
 
 class TestDeepseekV41Activation:
@@ -29,8 +34,15 @@ class TestDeepseekV41Activation:
         x.requires_grad_()
         gate, up = x.chunk(2, dim=-1)
         expected = F.silu(gate.float().clamp(max=limit)) * up.float().clamp(min=-limit, max=limit)
-        shared = shared_swiglu(gate, up, limit=limit)
-        routed = swiglu(x, router_weights=w, limit=limit)
+        shared_op = resolve_act_op("clamped_swiglu_fp32", device=device, limit=limit, respect_hf_oracle=False)
+        routed_op = resolve_act_op("clamped_swiglu_fp32", device=device, limit=limit, respect_hf_oracle=False)
+        if device == "cuda" and TRITON_CLAMPED_SWIGLU_FP32_ACT.is_available("cuda"):
+            assert isinstance(routed_op, TritonClampedSwiGLUFP32Op)
+            assert isinstance(shared_op.oracle_op(), ClampedSwiGLUFP32Op)
+        else:
+            assert isinstance(routed_op, ClampedSwiGLUFP32Op)
+        shared = shared_op.call_split(gate, up)
+        routed = routed_op(x, router_weights=w)
         weighted = (expected * w[:, None]).to(dtype)
         tol = {"rtol": 0.01, "atol": 1e-6} if dtype == torch.bfloat16 else {"rtol": 1e-5, "atol": 1e-6}
         torch.testing.assert_close(shared, expected.to(dtype), **tol)

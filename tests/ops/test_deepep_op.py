@@ -2,7 +2,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from xtuner.v1.ops.comm.deepep_op import dispatch_backward
+from xtuner.v1.ops_core.comm.deepep_op import dispatch_backward
 
 
 class TestDispatchBackwardEmptyTokens:
@@ -33,7 +33,7 @@ class TestDispatchBackwardEmptyTokens:
         )
 
         with patch(
-            "xtuner.v1.ops.comm.deepep_op.get_low_latency_buffer",
+            "xtuner.v1.ops_core.comm.deepep_op.get_low_latency_buffer",
             return_value=mock_buffer,
         ):
             combined_x, combined_weights, event = dispatch_backward(

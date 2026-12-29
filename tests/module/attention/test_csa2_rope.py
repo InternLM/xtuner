@@ -7,8 +7,8 @@ import math
 import pytest
 import torch
 
-from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING
-from xtuner.v1.module.attention.csa2.rope import apply_tail_rope, rope_angles
+from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING
+from xtuner.v1.model.deepseek_v41.csa2.rope import apply_tail_rope, rope_angles
 from xtuner.v1.module.rope import RopeParametersConfig
 
 
