@@ -8,6 +8,7 @@
 - TestModelBoundaryCheckerEndToEnd
   - test_run_all_checks_on_live_repo_is_clean, test_cli_main_pass_table_and_failure_format
   - test_checker_stdlib_only_and_executable, test_pre_commit_config_wires_model_boundaries
+  - test_ci_workflows_wire_full_model_boundaries_and_diff_guard
   - test_check_new_model_diff_core_zone_rejected_and_family_allowed, test_cold_start_hf_isolation_subprocess
 - TestMergedRuntimeBoundaryBehaviors
   - test_sequence_context_live_hygiene, test_deepseek_v41_reference_and_triton_import_checker
@@ -26,8 +27,8 @@ import sys
 from pathlib import Path
 
 import torch
-
 from model.test_boundaries_core_and_ops import _CONFORMANCE_SUITE_STUB, _load_checker, _write
+
 from xtuner.v1.data_proto import SequenceContext
 
 
@@ -263,7 +264,7 @@ class TestModelBoundaryCheckerR13R15Rules:
         assert violations == sorted(set(violations))
 
     def test_r14_moe_spec_classification_and_omitted_supports_ep(self) -> None:
-        # 验证 R14 按单个 spec 区分 qwen3 Dense/MoE 且省略 supports_ep 的 MoE spec 同样被拒绝
+        # 验证 R14 按单个 spec 区分 qwen3 与 qwen3_vl 的 Dense/MoE 且省略 supports_ep 的 MoE spec 同样被拒绝
         mod = _load_checker()
         root = Path(self._tmp.name)
         _write(
@@ -273,6 +274,15 @@ class TestModelBoundaryCheckerR13R15Rules:
             + "DENSE = ModelConformanceSpec(name='Qwen3Mounted', build_model_from_hf=_build_model_from_hf, "
             "supports_ep=False)\n"
             "MOE = ModelConformanceSpec(name='Qwen3MoEMounted', build_model_from_hf=_build_moe_model_from_hf, "
+            "supports_ep=False)\n",
+        )
+        _write(
+            root,
+            "tests/model/qwen3_vl/test_conformance.py",
+            _CONFORMANCE_SUITE_STUB
+            + "DENSE = ModelConformanceSpec(name='Qwen3VLMounted', build_model_from_hf=_build_model_from_hf, "
+            "supports_ep=False)\n"
+            "MOE = ModelConformanceSpec(name='Qwen3VLMoEMounted', build_model_from_hf=_build_moe_model_from_hf, "
             "supports_ep=False)\n",
         )
         _write(
@@ -289,6 +299,8 @@ class TestModelBoundaryCheckerR13R15Rules:
         r14 = mod.check_r14_conformance_hygiene(root)
         assert any("Qwen3MoEMounted" in v and "supports_ep=True" in v for v in r14), r14
         assert not any("Qwen3Mounted" in v for v in r14), r14
+        assert any("Qwen3VLMoEMounted" in v and "supports_ep=True" in v for v in r14), r14
+        assert not any("Qwen3VLMounted" in v for v in r14), r14
         assert any("FakeMoE" in v and "explicitly set supports_ep=True" in v for v in r14), r14
         assert not any("model/glm52/" in v for v in r14), r14
 
@@ -353,6 +365,34 @@ class TestModelBoundaryCheckerEndToEnd:
         files_block = text[text.index("files: >") : text.index("repos:")]
         assert ".dev_scripts/check_model_boundaries.py" in files_block
         assert ".dev_scripts/_model_boundary_" in files_block
+
+    def test_ci_workflows_wire_full_model_boundaries_and_diff_guard(self) -> None:
+        # 验证 GitLab lint 跑完整版 check_model_boundaries.py（无 --skip-subprocess）且 GIT_DEPTH=0，GitHub ubuntu-latest 跑 --skip-subprocess 且双方均接入 --check-new-model-diff
+        import yaml  # type: ignore[import-untyped]
+
+        gitlab_cfg = yaml.safe_load((REPO_ROOT / "ci/workflow/lint.yaml").read_text(encoding="utf-8"))
+        assert str(gitlab_cfg["lint"]["variables"]["GIT_DEPTH"]) == "0"
+        gitlab_script = "\n".join(gitlab_cfg["lint"]["script"])
+        assert "python .dev_scripts/check_model_boundaries.py\n" in gitlab_script + "\n"
+        assert "--skip-subprocess" not in gitlab_script
+        assert "--check-new-model-diff" in gitlab_script
+        assert "CI_MERGE_REQUEST_TARGET_BRANCH_NAME" in gitlab_script
+        assert "xtuner/_testing" in gitlab_script and ".dev_scripts/_model_boundary_*.py" in gitlab_script
+
+        gh_cfg = yaml.safe_load((REPO_ROOT / ".github/workflows/lint.yml").read_text(encoding="utf-8"))
+        steps = gh_cfg["jobs"]["lint"]["steps"]
+        runs = [step.get("run", "") for step in steps if "run" in step]
+        assert any(
+            "xtuner/_testing" in r
+            and "tests/ops_core" in r
+            and "tests/model" in r
+            and ".dev_scripts/check_model_boundaries.py" in r
+            and ".dev_scripts/_model_boundary_*.py" in r
+            for r in runs
+        ), runs
+        assert any(r.strip() == "python .dev_scripts/check_model_boundaries.py --skip-subprocess" for r in runs), runs
+        assert not any(r.strip() == "python .dev_scripts/check_model_boundaries.py" for r in runs), runs
+        assert any("--check-new-model-diff" in r and "github.base_ref" in r for r in runs), runs
 
     def test_check_new_model_diff_core_zone_rejected_and_family_allowed(self, tmp_path, monkeypatch, capsys) -> None:
         # 验证 --check-new-model-diff 用 base...HEAD 拦截只读核心区改动（含 boundary 脚本与 model/__init__.py）并放行 model/<family>

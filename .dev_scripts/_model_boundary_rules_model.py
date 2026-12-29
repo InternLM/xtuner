@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 from _model_boundary_constants import (
+    _D15_TESTING_SHIMS,
     _DELETED_LEGACY_SYMBOLS,
     _FORBIDDEN_CORE_HF_ATTRS,
     _FORBIDDEN_SC_FIELDS,
@@ -12,13 +13,17 @@ from _model_boundary_constants import (
     _HF_FORBIDDEN_IMPORT_ROOTS,
     _NEW_MODEL_DIFF_ALLOWED_CORE_FILES,
     _NEW_MODEL_DIFF_CORE_PREFIXES,
+    _R9_ALLOWED_SHARED_SYMBOLS,
+    _R9_PACKAGES,
     _R15_COMPAT_EXEMPT_FILES,
     _R15_TEST_DIRS,
     _README_BUDGETS,
     _SINGLE_MODEL_TOKENS,
 )
 from _model_boundary_index import (
+    _d15_testing_shim_reasons,
     _import_targets,
+    _in_module_tree,
     _is_legacy_shim_file_rel,
     _is_legacy_shim_target,
     _pure_reexport_shim_reasons,
@@ -40,14 +45,14 @@ def check_r5_base_purity(root: Path, repo: _RepoIndex | None = None) -> list[str
         for node in index.iter_nodes(core_path):
             if not isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
-            for target in _import_targets(node, pkg):
+            for imp_target in _import_targets(node, pkg):
                 if (
-                    target == "xtuner.v1.model_hf"
-                    or target.startswith("xtuner.v1.model_hf.")
-                    or target.split(".")[0] in _HF_FORBIDDEN_IMPORT_ROOTS
+                    imp_target == "xtuner.v1.model_hf"
+                    or imp_target.startswith("xtuner.v1.model_hf.")
+                    or imp_target.split(".")[0] in _HF_FORBIDDEN_IMPORT_ROOTS
                 ):
                     out.append(
-                        f"R5: {core_rel}:{node.lineno}: model_core/base.py must not import {target} (HF isolation)"
+                        f"R5: {core_rel}:{node.lineno}: model_core/base.py must not import {imp_target} (HF isolation)"
                     )
                     break
         for cls in index.tree(core_path).body:
@@ -247,16 +252,34 @@ def check_r9_no_model_branching_in_core_infra(root: Path, repo: _RepoIndex | Non
         "kimi",
         "minimax",
     )
-    compare_tokens = ("qwen", "glm", "deepseek", "gpt_oss", "interns1", "internvl")
+    compare_tokens = ("qwen", "glm", "deepseek", "gpt_oss", "intern_s1", "interns1", "internvl")
+    allowed_shared_lower = frozenset(sym.lower() for sym in _R9_ALLOWED_SHARED_SYMBOLS)
+    scan_dirs = [root / "xtuner" / "v1" / sub for sub in _R9_PACKAGES] + [root / "xtuner" / "_testing"]
     out: list[str] = []
-    for sub in ("ops_core", "module_core", "model_core", "model_hf"):
-        for path in index.py_files_under(root / "xtuner" / "v1" / sub):
+    for scan_dir in scan_dirs:
+        for path in index.py_files_under(scan_dir):
             rel = index.rel(path)
+            if rel in _D15_TESTING_SHIMS:
+                # D15 外部兼容垫片必须保持纯 re-export 结构且目标模块锁定在允许前缀内，否则立即报红并失去豁免。
+                shim_reasons = _d15_testing_shim_reasons(index.tree(path), _D15_TESTING_SHIMS[rel])
+                if not shim_reasons:
+                    continue
+                for lineno, desc in shim_reasons:
+                    out.append(f"R9: {rel}:{lineno}: D15 testing shim forbids {desc}")
             _, pkg, _ = index.module_info(path)
             for node in index.all_imports(path):
                 for target in _import_targets(node, pkg):
+                    if _in_module_tree(target, "xtuner.v1.model"):
+                        out.append(f"R9: {rel}:{node.lineno}: core infra imports concrete model family {target!r}")
+                        break
                     segs = target.lower().split(".")
-                    if any(seg.startswith(tok) for seg in segs for tok in import_tokens):
+                    bad_segs = [seg for seg in segs if any(seg.startswith(tok) for tok in import_tokens)]
+                    if bad_segs:
+                        # 仅对 xtuner.v1.module 命名空间内的共享算法符号（如 KimiDeltaAttention）精准放行。
+                        if _in_module_tree(target, "xtuner.v1.module") and all(
+                            seg in allowed_shared_lower for seg in bad_segs
+                        ):
+                            continue
                         out.append(f"R9: {rel}:{node.lineno}: core infra imports concrete model family {target!r}")
                         break
             for ast_node in index.iter_nodes(path):
@@ -283,7 +306,8 @@ def check_r9_no_model_branching_in_core_infra(root: Path, repo: _RepoIndex | Non
                             if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
                         ]
                 for val in consts:
-                    if any(tok in val.lower() for tok in compare_tokens):
+                    norm_val = val.lower().replace("-", "_")
+                    if any(tok in norm_val for tok in compare_tokens):
                         out.append(f"R9: {rel}:{lineno}: model-name string comparison {val!r} in core infra")
                         break
     return sorted(set(out))

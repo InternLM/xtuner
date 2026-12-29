@@ -17,6 +17,7 @@ _D11_MODEL_PACKAGES = ("model", "model_core", "model_hf")
 
 _OPTIONAL_OP_DEPS = frozenset(
     {
+        "adaptive_gemm",
         "flash_attn",
         "flash_attn_interface",
         "flash_mla",
@@ -94,7 +95,13 @@ _FORBIDDEN_SC_FIELDS = frozenset(
         "visual_pos_masks",
     }
 )
-_R9_PACKAGES = ("ops_core", "module_core", "model_core", "model_hf")
+_R9_PACKAGES = ("ops_core", "module_core", "module", "model_core", "model_hf")
+# 共享算法类名（非单模型私有符号），仅允许在 xtuner.v1.module 命名空间内导入。
+_R9_ALLOWED_SHARED_SYMBOLS = frozenset({"KimiDeltaAttention"})
+# D15 外部兼容纯 re-export 测试垫片白名单（路径 -> 允许的唯一目标模块前缀；必须通过结构+目标双校验）。
+_D15_TESTING_SHIMS: dict[str, str] = {
+    "xtuner/_testing/deepseek_v41_torch_moe.py": "tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe",
+}
 _CORE_EXTERNAL_ISOLATION_PACKAGES = ("ops_core", "module_core", "model_core")
 _HF_FORBIDDEN_IMPORT_ROOTS = frozenset({"transformers", "safetensors", "huggingface_hub"})
 _FORBIDDEN_CORE_HF_ATTRS = frozenset(
@@ -175,8 +182,78 @@ APPROVED_D_WAIVERS: dict[str, frozenset[str]] = {
 APPROVED_M2_BOUNDS: dict[str, tuple[float, float]] = {
     "deepseek_v3": (5e-4, 5e-4),
 }
-_MOE_MODEL_FAMILIES = frozenset({"deepseek_v3", "deepseek_v41", "glm52", "glm53", "gpt_oss", "qwen3", "qwen3_5"})
-_MIXED_DENSE_MOE_FAMILIES = frozenset({"qwen3"})
+# 人工审批的 M1 源盘 dtype 转换豁免键（65 个 FP32 视觉 norm 键 + 1 个 CSA2Compressor.wkv FP32 键 = 66 键）；
+# 必须与 xtuner/_testing/model_conformance.py 逐键一致。
+APPROVED_M1_EXEMPT_KEYS: dict[str, frozenset[str]] = {
+    "deepseek_v41": frozenset(
+        [f"vision.blocks.{i}.{norm}.weight" for i in range(32) for norm in ("norm1", "norm2")]
+        + ["vision.norm.weight", "layers.1.attn.compressor.wkv.weight"]
+    ),
+}
+# 默认算子一致性容差基线；必须与 xtuner/_testing/op_conformance.py 保持一致。
+DEFAULT_OP_TOLERANCE_BOUNDS: dict[str, float] = {
+    "hf_atol": 0.0,
+    "hf_rtol": 0.0,
+    "fp64_rel_l2_tol": 2e-2,
+    "oracle_atol": 1e-2,
+    "oracle_rtol": 1e-2,
+    "fp32_atol": 1e-5,
+}
+# 人工审批的非默认放宽算子容差上界（共 15 项）；必须与 xtuner/_testing/op_conformance.py 逐键一致。
+APPROVED_OP_TOLERANCE_BOUNDS: dict[str, dict[str, float]] = {
+    "triton_clamped_swiglu_fp32_cuda": {"fp32_atol": 1e-4},
+    "flash_v2_cuda": {"oracle_atol": 2e-2, "oracle_rtol": 2e-2},
+    "flash_v3_cuda": {"oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "gpt_oss_flash_sink_gpu": {"oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "fla_causal_conv1d_k7_gpu": {"fp64_rel_l2_tol": 3e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "dao_causal_conv1d_k4_gpu": {"fp64_rel_l2_tol": 3e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "cuda_grouped_gemm_permute": {"fp64_rel_l2_tol": 3e-2, "oracle_atol": 2e-2, "oracle_rtol": 2e-2},
+    "adaptive_gemm_fp8_group_gemm_cuda": {"fp64_rel_l2_tol": 6e-2, "oracle_atol": 5e-2, "oracle_rtol": 5e-2},
+    "torch_rms_norm_cpu": {"hf_atol": 1e-2, "hf_rtol": 1e-2},
+    "triton_rms_norm_cuda": {
+        "hf_atol": 1e-2,
+        "hf_rtol": 1e-2,
+        "oracle_atol": 2e-2,
+        "oracle_rtol": 2e-2,
+        "fp32_atol": 1e-4,
+    },
+    "flash_mla_sparse_mla_gpu": {"fp64_rel_l2_tol": 5e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "tilelang_sparse_mla_gpu": {"fp64_rel_l2_tol": 5e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "cudnn_dsa_sparse_mla_gpu": {"fp64_rel_l2_tol": 5e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "flash_mla_cudnn_sparse_mla_gpu": {"fp64_rel_l2_tol": 5e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "flash_mla_cudnn_sparse_mla_sink_gpu": {"fp64_rel_l2_tol": 5e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+}
+# 禁止写区 conformance spec 传入的逃生口参数（已从 Spec 契约删除，AST 棘轮双保险封禁）。
+FORBIDDEN_SPEC_ESCAPE_KWARGS = frozenset(
+    {
+        "m2_check_fn",
+        "m3_check_fn",
+        "dcp_check_fn",
+        "supports_hf_roundtrip",
+        "supports_dcp_roundtrip",
+    }
+)
+FORBIDDEN_OP_SPEC_ESCAPE_KWARGS = frozenset({"is_available_fn"})
+# D-W4-2 方案 A：仅豁免 9 个无 CI 硬件的 NPU*Op 与 2 个未启用 Stage 3 占位后端。
+OPS_R6_EXEMPT_BACKENDS = frozenset(
+    {
+        "NPUSwiGLUOp",
+        "NPUGELUOp",
+        "NPUGELUTanhOp",
+        "NPUPromptFlashAttnOp",
+        "NPUGroupGemmOp",
+        "NPUMoEPermuteOp",
+        "NPURMSNormOp",
+        "NPURoPEOp",
+        "NPUSepHeadRoPEOp",
+        "FlashAttnV4Op",
+        "DeepGemmFloat8GroupGemmOp",
+    }
+)
+_MOE_MODEL_FAMILIES = frozenset(
+    {"deepseek_v3", "deepseek_v41", "glm52", "glm53", "gpt_oss", "qwen3", "qwen3_5", "qwen3_vl"}
+)
+_MIXED_DENSE_MOE_FAMILIES = frozenset({"qwen3", "qwen3_vl"})
 _R15_COMPAT_EXEMPT_FILES = frozenset(
     {
         "tests/model_hf/test_model_init_and_handoff.py",

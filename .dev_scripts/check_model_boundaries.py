@@ -35,9 +35,18 @@ _RepoIndex = _index._RepoIndex
 
 # Public constants re-exported for tests and callers.
 APPROVED_D_WAIVERS = _constants.APPROVED_D_WAIVERS
+APPROVED_M1_EXEMPT_KEYS = _constants.APPROVED_M1_EXEMPT_KEYS
+APPROVED_M2_BOUNDS = _constants.APPROVED_M2_BOUNDS
+APPROVED_OP_TOLERANCE_BOUNDS = _constants.APPROVED_OP_TOLERANCE_BOUNDS
+DEFAULT_OP_TOLERANCE_BOUNDS = _constants.DEFAULT_OP_TOLERANCE_BOUNDS
+FORBIDDEN_SPEC_ESCAPE_KWARGS = _constants.FORBIDDEN_SPEC_ESCAPE_KWARGS
+FORBIDDEN_OP_SPEC_ESCAPE_KWARGS = _constants.FORBIDDEN_OP_SPEC_ESCAPE_KWARGS
+OPS_R6_EXEMPT_BACKENDS = _constants.OPS_R6_EXEMPT_BACKENDS
+_D15_TESTING_SHIMS = _constants._D15_TESTING_SHIMS
 _FROZEN_MODEL_EXPORTS = _constants._FROZEN_MODEL_EXPORTS
 _INIT_PACKAGES = _constants._INIT_PACKAGES
 _LEGACY_OPS_FILE_ALLOWLIST = _constants._LEGACY_OPS_FILE_ALLOWLIST
+_MIXED_DENSE_MOE_FAMILIES = _constants._MIXED_DENSE_MOE_FAMILIES
 _MOE_MODEL_FAMILIES = _constants._MOE_MODEL_FAMILIES
 
 # Rule functions re-exported with their historical names.
@@ -47,7 +56,6 @@ check_r3_cross_model_ops_imports = _ops.check_r3_cross_model_ops_imports
 check_r4_optional_dep_imports = _ops.check_r4_optional_dep_imports
 check_ops_r3_internal_try_import = _opscheck.check_ops_r3_internal_try_import
 check_ops_r5_no_global_registry = _opscheck.check_ops_r5_no_global_registry
-check_ops_r6_conformance_coverage_and_subprocess = _opscheck.check_ops_r6_conformance_coverage_and_subprocess
 check_r5_base_purity = _model.check_r5_base_purity
 check_r6_deleted_legacy_symbols = _model.check_r6_deleted_legacy_symbols
 check_r7_sequence_context_hygiene = _model.check_r7_sequence_context_hygiene
@@ -63,9 +71,24 @@ _is_legacy_l2_ops_shim_dir = _ops._is_legacy_l2_ops_shim_dir
 _l2_ops_packages = _ops._l2_ops_packages
 
 
+def check_ops_r6_conformance_coverage_and_subprocess(
+    root: Path, *, run_subprocess: bool = True, repo: Any = None
+) -> list[str]:
+    return _opscheck.check_ops_r6_conformance_coverage_and_subprocess(
+        root, run_subprocess=run_subprocess, repo=repo, exempt_backends=OPS_R6_EXEMPT_BACKENDS
+    )
+
+
 def check_r14_conformance_hygiene(root: Path, repo: Any = None) -> list[str]:
     # Read overrideable constants from this module at call time so monkeypatch stays effective.
-    return _pillars.check_r14_conformance_hygiene(root, repo, approved=APPROVED_D_WAIVERS)
+    return _pillars.check_r14_conformance_hygiene(
+        root,
+        repo,
+        approved=APPROVED_D_WAIVERS,
+        approved_m2_bounds=_pillars.APPROVED_M2_BOUNDS,
+        approved_m1_exempt_keys=APPROVED_M1_EXEMPT_KEYS,
+        approved_op_tolerance_bounds=APPROVED_OP_TOLERANCE_BOUNDS,
+    )
 
 
 # Declarative rule table: (rule label, checker, passes run_subprocess kwarg).
@@ -91,10 +114,10 @@ RULES: tuple[tuple[str, Any, bool], ...] = (
 )
 
 PASS_LABELS = (
-    "R1/OPS-R1  strict 7-rank unidirectional DAG (incl. function bodies, zero rope.py allowlist) + D11 loss/data_proto ban",
-    "R2/OPS-R4  zero single-model files/dirs in xtuner/v1/ops_core and xtuner/v1/ops (empty allowlist)",
+    "R1/OPS-R1  strict 7-rank unidirectional DAG + _testing ACL (incl. function bodies, zero rope.py allowlist) + D11",
+    "R2/OPS-R4  zero single-model files/dirs in ops_core/ops/module/_testing (excl. verified D15 shims)",
     "R3         zero cross-model private ops/ imports (flattened model/<family>/ops)",
-    "R4/OPS-R2  zero bare top-level optional-dep imports in public ops_core/ops/module_core/L2/reference.py files "
+    "R4/OPS-R2  zero bare top-level optional-dep imports in public ops_core/ops/module_core/float8/L2/reference.py "
     "(JIT leaves isolated)",
     "OPS-R3     zero internal try/except ImportError in xtuner/v1/ops_core and xtuner/v1/ops",
     "OPS-R5     zero global mutable op registries in xtuner/v1/ops_core and xtuner/v1/ops",
@@ -102,12 +125,12 @@ PASS_LABELS = (
     "R6         zero deleted legacy decoder / MoEFFN.execute / run_domino / PreMoEOutput symbols",
     "R7         SequenceContext hygiene + zero bare SequenceContext.__new__ in sp_batch_broadcast",
     "R8         zero class-level setattr(cls, ...) mutation in model_core/compile_resolver.py",
-    "R9         zero concrete model-family imports / model-name string comparisons in *_core and model_hf",
+    "R9         zero concrete model-family imports / model-name string comparisons in *_core, module, model_hf and _testing",
     "R10        README line & char budgets (all required READMEs <= 60 lines and <= 3600 chars)",
-    "R11        *_core zero transformers/safetensors imports + BaseModel/BaseComposeModel.__init__ zero HF fields",
+    "R11        *_core zero transformers/safetensors/model_hf imports (incl. TYPE_CHECKING) + BaseModel/Compose zero HF fields",
     "R12        7-package __init__.py + ops*/**/*.py zero module-level __getattr__ (incl. control flow); static registry/init contracts",
     "R13        flattened model/{dense,moe,compose} pure shims + no model-private dirs in module_core",
-    "R14        zero skip/xfail/SkipTest + registry family conformance files + MoE EP + APPROVED_D_WAIVERS gate",
+    "R14        zero skip/xfail/SkipTest (model + L1/L2 ops) + M1/M2/op-tolerance allowlists + zero spec escape kwargs",
     "R15        zero shim imports in xtuner/v1, _testing, core/model tests + frozen model/ shim allowlist",
 )
 
@@ -162,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         PASS_LABELS[3],
         PASS_LABELS[4],
         PASS_LABELS[5],
-        f"OPS-R6     OpConformanceSpec coverage (8 L1 + all L2) + ops_core/ops/L2 blocked-deps import safety{ops_r6_suffix}",
+        f"OPS-R6     OpConformanceSpec coverage (8 L1 + all L2 + concrete OpBackends) + ops_core/ops/float8/L2 blocked-deps import safety{ops_r6_suffix}",
         *PASS_LABELS[6:],
     ):
         print(f"  PASS {label}")

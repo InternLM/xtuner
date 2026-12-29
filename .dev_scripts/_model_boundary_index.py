@@ -4,6 +4,7 @@ import ast
 import importlib.util
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any, NamedTuple
 
 from _model_boundary_constants import _LEGACY_SHIM_MODEL_MODULES, _LEGACY_SHIM_PKG_PREFIXES
 
@@ -172,6 +173,23 @@ def _pure_reexport_shim_reasons(tree: ast.Module) -> list[tuple[int, str]]:
     return bad
 
 
+def _d15_testing_shim_reasons(tree: ast.Module, allowed_prefix: str) -> list[tuple[int, str]]:
+    """Return (lineno, reason) violations for a D15 testing shim (empty = pure re-export from allowed_prefix)."""
+    bad = _pure_reexport_shim_reasons(tree)
+    saw_valid_import = False
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if node.level == 0 and node.module and _in_module_tree(node.module, allowed_prefix):
+            saw_valid_import = True
+        else:
+            mod_desc = "." * node.level + (node.module or "")
+            bad.append((node.lineno, f"import from {mod_desc!r} outside allowed D15 target {allowed_prefix!r}"))
+    if not saw_valid_import:
+        bad.append((1, f"missing ImportFrom targeting allowed D15 module {allowed_prefix!r}"))
+    return bad
+
+
 def _is_legacy_shim_file_rel(rel: str) -> bool:
     """True for files located at the explicit external compatibility shim locations."""
     if any(rel.startswith(f"xtuner/v1/ops/{pkg}/") for pkg in ("comm", "tensor_parallel")):
@@ -235,6 +253,344 @@ def _iter_module_level_stmts(stmts: Iterable[ast.stmt], tc_names: set[str]) -> I
                 yield from _iter_module_level_stmts(case.body, tc_names)
         else:
             yield stmt
+
+
+def _module_defined_names(tree: ast.Module, tc_names: set[str]) -> set[str]:
+    """Return top-level names locally defined (def/class/assign) at module scope, excluding imports."""
+    names: set[str] = set()
+    for stmt in _iter_module_level_stmts(tree.body, tc_names):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            names.add(stmt.target.id)
+    return names
+
+
+def _is_pytest_raises_with(node: ast.AST) -> bool:
+    if not isinstance(node, ast.With):
+        return False
+    for item in node.items:
+        ctx = item.context_expr
+        if isinstance(ctx, ast.Call):
+            fn = ctx.func
+            name = fn.id if isinstance(fn, ast.Name) else fn.attr if isinstance(fn, ast.Attribute) else ""
+            if name == "raises":
+                return True
+    return False
+
+
+class _CollectedOpSpec(NamedTuple):
+    """Resolved OpConformanceSpec site with call-origin metadata for fail-closed R14 and OPS-R6 checks."""
+
+    lineno: int
+    keywords: dict[str, ast.expr]
+    star_kwargs_lines: tuple[int, ...]
+    is_uncalled_helper: bool
+    helper_params: frozenset[str]
+
+
+def _collect_op_conformance_specs(
+    tree: ast.Module,
+    *,
+    include_uncalled_helpers: bool = False,
+) -> list[_CollectedOpSpec]:
+    """Resolve OpConformanceSpec(...) calls (direct and via top-level helper factories), skipping pytest.raises."""
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+
+    def _inside_raises(node: ast.AST) -> bool:
+        cur: ast.AST | None = node
+        while cur in parents:
+            cur = parents[cur]
+            if _is_pytest_raises_with(cur):
+                return True
+        return False
+
+    top_funcs = {stmt.name: stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef)}
+    func_spec_calls: dict[str, list[ast.Call]] = {}
+    direct_specs: list[_CollectedOpSpec] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        is_spec = (isinstance(fn, ast.Name) and fn.id == "OpConformanceSpec") or (
+            isinstance(fn, ast.Attribute) and fn.attr == "OpConformanceSpec"
+        )
+        if not is_spec or _inside_raises(node):
+            continue
+        cur: ast.AST | None = node
+        enclosing_fn: ast.FunctionDef | None = None
+        while cur in parents:
+            cur = parents[cur]
+            if isinstance(cur, ast.FunctionDef) and cur.name in top_funcs and parents.get(cur) is tree:
+                enclosing_fn = cur
+                break
+        if enclosing_fn is not None:
+            func_spec_calls.setdefault(enclosing_fn.name, []).append(node)
+        else:
+            star_lines = tuple(int(getattr(kw, "lineno", node.lineno)) for kw in node.keywords if kw.arg is None)
+            direct_specs.append(
+                _CollectedOpSpec(
+                    lineno=node.lineno,
+                    keywords={kw.arg: kw.value for kw in node.keywords if kw.arg is not None},
+                    star_kwargs_lines=star_lines,
+                    is_uncalled_helper=False,
+                    helper_params=frozenset(),
+                )
+            )
+
+    resolved: list[_CollectedOpSpec] = list(direct_specs)
+    called_funcs: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or _inside_raises(node):
+            continue
+        if not (isinstance(node.func, ast.Name) and node.func.id in func_spec_calls):
+            continue
+        fn_name = node.func.id
+        called_funcs.add(fn_name)
+        fn_def = top_funcs[fn_name]
+        pos_params = [a.arg for a in fn_def.args.posonlyargs] + [a.arg for a in fn_def.args.args]
+        bindings: dict[str, ast.expr] = {}
+        if fn_def.args.defaults:
+            offset = len(pos_params) - len(fn_def.args.defaults)
+            for pname, dval in zip(pos_params[offset:], fn_def.args.defaults):
+                bindings[pname] = dval
+        for kw_param, kw_def in zip(fn_def.args.kwonlyargs, fn_def.args.kw_defaults):
+            if kw_def is not None:
+                bindings[kw_param.arg] = kw_def
+        for pname, arg_val in zip(pos_params, node.args):
+            bindings[pname] = arg_val
+        call_star_lines = [int(getattr(kw, "lineno", node.lineno)) for kw in node.keywords if kw.arg is None]
+        for kw in node.keywords:
+            if kw.arg is not None:
+                bindings[kw.arg] = kw.value
+        for spec_call in func_spec_calls[fn_name]:
+            kws: dict[str, ast.expr] = {}
+            spec_star_lines = [
+                int(getattr(kw, "lineno", spec_call.lineno)) for kw in spec_call.keywords if kw.arg is None
+            ]
+            for kw in spec_call.keywords:
+                if kw.arg is None:
+                    continue
+                val = kw.value
+                if isinstance(val, ast.Name) and val.id in bindings:
+                    val = bindings[val.id]
+                kws[kw.arg] = val
+            resolved.append(
+                _CollectedOpSpec(
+                    lineno=node.lineno,
+                    keywords=kws,
+                    star_kwargs_lines=tuple(call_star_lines + spec_star_lines),
+                    is_uncalled_helper=False,
+                    helper_params=frozenset(),
+                )
+            )
+
+    if include_uncalled_helpers:
+        for fn_name, spec_calls in func_spec_calls.items():
+            if fn_name not in called_funcs:
+                fn_def = top_funcs[fn_name]
+                param_names = (
+                    {a.arg for a in fn_def.args.posonlyargs}
+                    | {a.arg for a in fn_def.args.args}
+                    | {a.arg for a in fn_def.args.kwonlyargs}
+                )
+                if fn_def.args.vararg is not None:
+                    param_names.add(fn_def.args.vararg.arg)
+                if fn_def.args.kwarg is not None:
+                    param_names.add(fn_def.args.kwarg.arg)
+                helper_params = frozenset(param_names)
+                for spec_call in spec_calls:
+                    star_lines = tuple(
+                        int(getattr(kw, "lineno", spec_call.lineno)) for kw in spec_call.keywords if kw.arg is None
+                    )
+                    kws = {kw.arg: kw.value for kw in spec_call.keywords if kw.arg is not None}
+                    resolved.append(
+                        _CollectedOpSpec(
+                            lineno=spec_call.lineno,
+                            keywords=kws,
+                            star_kwargs_lines=star_lines,
+                            is_uncalled_helper=True,
+                            helper_params=helper_params,
+                        )
+                    )
+    return resolved
+
+
+def _op_conformance_test_files(root: Path) -> list[Path]:
+    """Return all L1 (tests/ops/test_op_conformance_*.py) and L2 (tests/model/*/test_op_conformance*.py) files."""
+    files: list[Path] = []
+    l1_dir = root / "tests" / "ops"
+    if l1_dir.is_dir():
+        files.extend(
+            p for p in l1_dir.glob("test_op_conformance_*.py") if p.is_file() and "__pycache__" not in p.parts
+        )
+    l2_dir = root / "tests" / "model"
+    if l2_dir.is_dir():
+        files.extend(
+            p for p in l2_dir.glob("*/test_op_conformance*.py") if p.is_file() and "__pycache__" not in p.parts
+        )
+    return sorted(set(files))
+
+
+def _module_expr_bindings(tree: ast.Module) -> dict[str, ast.expr]:
+    bindings: dict[str, ast.expr] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            bindings[stmt.targets[0].id] = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            bindings[stmt.target.id] = stmt.value
+    return bindings
+
+
+def _find_top_level_binding(tree: ast.Module, name: str) -> tuple[int, ast.expr] | None:
+    found: tuple[int, ast.expr] | None = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in stmt.targets):
+            found = (stmt.lineno, stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == name:
+            if stmt.value is not None:
+                found = (stmt.lineno, stmt.value)
+    return found
+
+
+def _eval_static_float(node: ast.expr, bindings: dict[str, ast.expr], _depth: int = 0) -> float | None:
+    if _depth > 8:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        inner = _eval_static_float(node.operand, bindings, _depth + 1)
+        if inner is None:
+            return None
+        return -inner if isinstance(node.op, ast.USub) else inner
+    if isinstance(node, ast.Name) and node.id in bindings:
+        return _eval_static_float(bindings[node.id], bindings, _depth + 1)
+    return None
+
+
+def _eval_static_str_expr(node: ast.expr, bindings: dict[str, ast.expr], _depth: int = 0) -> str | None:
+    if _depth > 8:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in bindings:
+        return _eval_static_str_expr(bindings[node.id], bindings, _depth + 1)
+    return None
+
+
+def _eval_static_str(node: ast.expr, env: dict[str, Any]) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in env:
+        val = env[node.id]
+        return val if isinstance(val, str) else None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+            elif isinstance(part, ast.FormattedValue) and part.conversion == -1 and part.format_spec is None:
+                if isinstance(part.value, ast.Name) and part.value.id in env:
+                    parts.append(str(env[part.value.id]))
+                else:
+                    return None
+            else:
+                return None
+        return "".join(parts)
+    return None
+
+
+def _eval_static_iterable(node: ast.expr, *, max_items: int = 2000) -> list[Any] | None:
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        vals: list[Any] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, (str, int)):
+                vals.append(elt.value)
+            else:
+                return None
+        return vals if len(vals) <= max_items else None
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "range"
+        and not node.keywords
+    ):
+        int_args: list[int] = []
+        for arg in node.args:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, int) and not isinstance(arg.value, bool):
+                int_args.append(arg.value)
+            else:
+                return None
+        if not (1 <= len(int_args) <= 3):
+            return None
+        rng = range(*int_args)
+        return list(rng) if len(rng) <= max_items else None
+    return None
+
+
+def _eval_static_str_collection(
+    node: ast.expr, bindings: dict[str, ast.expr], *, max_items: int = 2000, _depth: int = 0
+) -> frozenset[str] | None:
+    """Safely evaluate static string collections (literals, frozenset/list/tuple, +, |, and simple f-string comps)."""
+    if _depth > 8:
+        return None
+    if isinstance(node, ast.Name) and node.id in bindings:
+        return _eval_static_str_collection(bindings[node.id], bindings, max_items=max_items, _depth=_depth + 1)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        items: list[str] = []
+        for elt in node.elts:
+            s = _eval_static_str(elt, {})
+            if s is None:
+                return None
+            items.append(s)
+        return frozenset(items) if len(items) <= max_items else None
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"frozenset", "set", "list", "tuple"}
+        and not node.keywords
+    ):
+        if len(node.args) == 0:
+            return frozenset()
+        if len(node.args) == 1:
+            return _eval_static_str_collection(node.args[0], bindings, max_items=max_items, _depth=_depth + 1)
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.BitOr)):
+        left = _eval_static_str_collection(node.left, bindings, max_items=max_items, _depth=_depth + 1)
+        right = _eval_static_str_collection(node.right, bindings, max_items=max_items, _depth=_depth + 1)
+        if left is None or right is None or len(left) + len(right) > max_items:
+            return None
+        return left | right
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        envs: list[dict[str, Any]] = [{}]
+        for gen in node.generators:
+            if gen.is_async or gen.ifs or not isinstance(gen.target, ast.Name):
+                return None
+            seq = _eval_static_iterable(gen.iter, max_items=max_items)
+            if seq is None:
+                return None
+            next_envs: list[dict[str, Any]] = []
+            for env in envs:
+                for val in seq:
+                    next_envs.append({**env, gen.target.id: val})
+                    if len(next_envs) > max_items:
+                        return None
+            envs = next_envs
+        out_items: list[str] = []
+        for env in envs:
+            s = _eval_static_str(node.elt, env)
+            if s is None:
+                return None
+            out_items.append(s)
+        return frozenset(out_items)
+    return None
 
 
 class _PyFile:

@@ -17,12 +17,25 @@ from _model_boundary_constants import (
     _STRING_REF_RE,
     _UNWAIVABLE_GATES,
     APPROVED_D_WAIVERS,
+    APPROVED_M1_EXEMPT_KEYS,
     APPROVED_M2_BOUNDS,
+    APPROVED_OP_TOLERANCE_BOUNDS,
+    DEFAULT_OP_TOLERANCE_BOUNDS,
+    FORBIDDEN_OP_SPEC_ESCAPE_KWARGS,
+    FORBIDDEN_SPEC_ESCAPE_KWARGS,
 )
 from _model_boundary_index import (
+    _collect_op_conformance_specs,
+    _eval_static_float,
+    _eval_static_str_collection,
+    _eval_static_str_expr,
+    _find_top_level_binding,
     _import_targets,
+    _in_module_tree,
     _iter_eager_calls,
     _iter_module_level_stmts,
+    _module_expr_bindings,
+    _op_conformance_test_files,
     _RepoIndex,
 )
 
@@ -37,19 +50,23 @@ def check_r11_core_external_isolation(root: Path, repo: _RepoIndex | None = None
     for sub in _CORE_EXTERNAL_ISOLATION_PACKAGES:
         for path in index.py_files_under(root / "xtuner" / "v1" / sub):
             rel = index.rel(path)
-            # 模块顶层、函数体乃至 TYPE_CHECKING 分支均禁止引入 transformers / safetensors
+            _, pkg, _ = index.module_info(path)
+            # 模块顶层、函数体乃至 TYPE_CHECKING 分支均禁止引入 transformers / safetensors / huggingface_hub / model_hf
             for node in index.iter_nodes(path):
-                if isinstance(node, ast.Import):
-                    bad = next(
-                        (a.name for a in node.names if a.name.split(".")[0] in _HF_FORBIDDEN_IMPORT_ROOTS), None
-                    )
-                    if bad is not None:
-                        out.append(f"R11: {rel}:{node.lineno}: *_core must not import {bad} (external HF isolation)")
-                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                    if node.module.split(".")[0] in _HF_FORBIDDEN_IMPORT_ROOTS:
+                if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                    continue
+                for imp_target in _import_targets(node, pkg):
+                    if imp_target.split(".")[0] in _HF_FORBIDDEN_IMPORT_ROOTS:
                         out.append(
-                            f"R11: {rel}:{node.lineno}: *_core must not import {node.module} (external HF isolation)"
+                            f"R11: {rel}:{node.lineno}: *_core must not import {imp_target} (external HF isolation)"
                         )
+                        break
+                    if _in_module_tree(imp_target, "xtuner.v1.model_hf"):
+                        out.append(
+                            f"R11: {rel}:{node.lineno}: *_core must not import {imp_target} "
+                            "(incl. TYPE_CHECKING; model_hf isolation)"
+                        )
+                        break
     for rel, cls_name in (
         ("xtuner/v1/model_core/base.py", "BaseModel"),
         ("xtuner/v1/model_core/compose.py", "BaseComposeModel"),
@@ -705,6 +722,41 @@ def _extract_dict_literal(node: ast.expr) -> dict[str, Any] | None:
     return result
 
 
+def _extract_m1_exempt_dict(node: ast.expr, bindings: dict[str, ast.expr]) -> dict[str, frozenset[str]] | None:
+    if not isinstance(node, ast.Dict):
+        return None
+    result: dict[str, frozenset[str]] = {}
+    for k_node, v_node in zip(node.keys, node.values):
+        if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)):
+            return None
+        vals = _eval_static_str_collection(v_node, bindings)
+        if vals is None:
+            return None
+        result[k_node.value] = vals
+    return result
+
+
+def _extract_op_tolerance_dict(node: ast.expr) -> dict[str, dict[str, float]] | None:
+    if not isinstance(node, ast.Dict):
+        return None
+    result: dict[str, dict[str, float]] = {}
+    for k_node, v_node in zip(node.keys, node.values):
+        if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)) or not isinstance(
+            v_node, ast.Dict
+        ):
+            return None
+        inner: dict[str, float] = {}
+        for ik, iv in zip(v_node.keys, v_node.values):
+            if not (isinstance(ik, ast.Constant) and isinstance(ik.value, str)):
+                return None
+            fval = _eval_static_float(iv, {})
+            if fval is None:
+                return None
+            inner[ik.value] = fval
+        result[k_node.value] = inner
+    return result
+
+
 def _check_r14_m2_bounds_sync(
     root: Path, rel: str, approved_m2_bounds: dict[str, tuple[float, float]], index: _RepoIndex
 ) -> list[str]:
@@ -712,23 +764,11 @@ def _check_r14_m2_bounds_sync(
     path = root / rel
     if not path.is_file():
         return []
-    tree = index.tree(path)
-    found: tuple[int, dict[str, Any] | None] | None = None
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "APPROVED_M2_BOUNDS" for t in stmt.targets
-        ):
-            found = (stmt.lineno, _extract_dict_literal(stmt.value))
-        elif (
-            isinstance(stmt, ast.AnnAssign)
-            and isinstance(stmt.target, ast.Name)
-            and stmt.target.id == "APPROVED_M2_BOUNDS"
-            and stmt.value is not None
-        ):
-            found = (stmt.lineno, _extract_dict_literal(stmt.value))
-    if found is None or found[1] is None:
+    found = _find_top_level_binding(index.tree(path), "APPROVED_M2_BOUNDS")
+    declared = _extract_dict_literal(found[1]) if found is not None else None
+    if found is None or declared is None:
         return [f"R14: {rel}:1: missing APPROVED_M2_BOUNDS literal for R14 bounds sync"]
-    lineno, declared = found
+    lineno = found[0]
     expected = {k: tuple(v) if isinstance(v, (tuple, list)) else v for k, v in approved_m2_bounds.items()}
     if declared != expected:
         return [
@@ -738,16 +778,160 @@ def _check_r14_m2_bounds_sync(
     return []
 
 
+def _check_r14_m1_exempt_sync(
+    root: Path, rel: str, approved_m1_exempt: dict[str, frozenset[str]], index: _RepoIndex
+) -> list[str]:
+    """R14：xtuner/_testing/model_conformance.py 的 APPROVED_M1_EXEMPT_KEYS 必须与常量表逐键一致。"""
+    path = root / rel
+    if not path.is_file():
+        return []
+    tree = index.tree(path)
+    found = _find_top_level_binding(tree, "APPROVED_M1_EXEMPT_KEYS")
+    declared = _extract_m1_exempt_dict(found[1], _module_expr_bindings(tree)) if found is not None else None
+    if found is None or declared is None:
+        return [f"R14: {rel}:1: missing APPROVED_M1_EXEMPT_KEYS static mapping for R14 sync"]
+    lineno = found[0]
+    if declared != approved_m1_exempt:
+        return [
+            f"R14: {rel}:{lineno}: APPROVED_M1_EXEMPT_KEYS must match "
+            ".dev_scripts/_model_boundary_constants.APPROVED_M1_EXEMPT_KEYS"
+        ]
+    return []
+
+
+def _check_r14_op_tolerance_bounds_sync(
+    root: Path, rel: str, approved_op_tolerances: dict[str, dict[str, float]], index: _RepoIndex
+) -> list[str]:
+    """R14：xtuner/_testing/op_conformance.py 的 APPROVED_OP_TOLERANCE_BOUNDS 必须与常量表逐键一致。"""
+    path = root / rel
+    if not path.is_file():
+        return []
+    found = _find_top_level_binding(index.tree(path), "APPROVED_OP_TOLERANCE_BOUNDS")
+    declared = _extract_op_tolerance_dict(found[1]) if found is not None else None
+    if found is None or declared is None:
+        return [f"R14: {rel}:1: missing APPROVED_OP_TOLERANCE_BOUNDS literal for R14 sync"]
+    lineno = found[0]
+    if declared != approved_op_tolerances:
+        return [
+            f"R14: {rel}:{lineno}: APPROVED_OP_TOLERANCE_BOUNDS must match "
+            ".dev_scripts/_model_boundary_constants.APPROVED_OP_TOLERANCE_BOUNDS"
+        ]
+    return []
+
+
+def _check_r14_model_spec_hygiene(
+    tree: ast.Module,
+    rel: str,
+    family: str,
+    approved_m1_exempt: dict[str, frozenset[str]],
+    nodes: Any,
+) -> list[str]:
+    """R14：拦截写区 ModelConformanceSpec 逃生口参数，并强校验 m1_source_conversion_exempt_keys 白名单。"""
+    out: list[str] = []
+    bindings = _module_expr_bindings(tree)
+    approved_keys = approved_m1_exempt.get(family, frozenset())
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if fname != "ModelConformanceSpec":
+            continue
+        for kw in node.keywords:
+            if kw.arg is None:
+                kw_line = getattr(kw, "lineno", node.lineno)
+                out.append(
+                    f"R14: {rel}:{kw_line}: **kwargs unpacking is forbidden on ModelConformanceSpec "
+                    "(use explicit literal keyword arguments)"
+                )
+            elif kw.arg in FORBIDDEN_SPEC_ESCAPE_KWARGS:
+                out.append(f"R14: {rel}:{kw.lineno}: forbidden escape kwarg {kw.arg!r} on ModelConformanceSpec")
+            elif kw.arg == "m1_source_conversion_exempt_keys":
+                keys = _eval_static_str_collection(kw.value, bindings)
+                if keys is None:
+                    out.append(
+                        f"R14: {rel}:{kw.lineno}: m1_source_conversion_exempt_keys must be a static string collection"
+                    )
+                else:
+                    unapproved = sorted(keys - approved_keys)
+                    if unapproved:
+                        out.append(
+                            f"R14: {rel}:{kw.lineno}: unapproved m1_source_conversion_exempt_keys {unapproved[:3]} "
+                            f"for family {family!r} (not registered in APPROVED_M1_EXEMPT_KEYS)"
+                        )
+    return out
+
+
+def _check_r14_op_spec_hygiene(
+    tree: ast.Module,
+    rel: str,
+    approved_op_tolerances: dict[str, dict[str, float]],
+) -> list[str]:
+    """R14：拦截 OpConformanceSpec 逃生口与 **kwargs 解包，并 fail-closed 审计超默认容差白名单。"""
+    out: list[str] = []
+    bindings = _module_expr_bindings(tree)
+    for spec in _collect_op_conformance_specs(tree, include_uncalled_helpers=True):
+        for star_line in spec.star_kwargs_lines:
+            out.append(
+                f"R14: {rel}:{star_line}: **kwargs unpacking is forbidden on OpConformanceSpec "
+                "(use explicit literal keyword arguments)"
+            )
+        for kw_name, kw_val in spec.keywords.items():
+            if kw_name in FORBIDDEN_OP_SPEC_ESCAPE_KWARGS:
+                kw_line = getattr(kw_val, "lineno", spec.lineno)
+                out.append(f"R14: {rel}:{kw_line}: forbidden escape kwarg {kw_name!r} on OpConformanceSpec")
+        name_expr = spec.keywords.get("name")
+        spec_name = _eval_static_str_expr(name_expr, bindings) if name_expr is not None else None
+        approved = approved_op_tolerances.get(spec_name, {}) if spec_name is not None else {}
+        for field_name, default_bound in DEFAULT_OP_TOLERANCE_BOUNDS.items():
+            val_expr = spec.keywords.get(field_name)
+            if val_expr is None:
+                continue
+            val = _eval_static_float(val_expr, bindings)
+            val_line = getattr(val_expr, "lineno", spec.lineno)
+            if val is None:
+                # 仅未调用顶层辅助函数体内直接引用自身形参时放行；所有真实实例化点一律 fail-closed。
+                if spec.is_uncalled_helper and isinstance(val_expr, ast.Name) and val_expr.id in spec.helper_params:
+                    continue
+                out.append(
+                    f"R14: {rel}:{val_line}: OpConformanceSpec tolerance {field_name!r} must be a static numeric literal"
+                )
+                continue
+            if val < 0.0:
+                out.append(f"R14: {rel}:{val_line}: OpConformanceSpec {field_name}={val} must be >= 0")
+                continue
+            if val > default_bound:
+                if spec_name is None:
+                    out.append(
+                        f"R14: {rel}:{val_line}: OpConformanceSpec with relaxed {field_name}={val} (> {default_bound}) "
+                        "must use a static string literal name registered in APPROVED_OP_TOLERANCE_BOUNDS"
+                    )
+                    continue
+                max_allowed = max(default_bound, float(approved.get(field_name, default_bound)))
+                if val > max_allowed:
+                    out.append(
+                        f"R14: {rel}:{val_line}: OpConformanceSpec({spec_name!r}) {field_name}={val} exceeds allowed "
+                        f"bound {max_allowed} (register in APPROVED_OP_TOLERANCE_BOUNDS)"
+                    )
+    return out
+
+
 def check_r14_conformance_hygiene(
     root: Path,
     repo: Any = None,
     *,
     approved: Any = None,
     approved_m2_bounds: dict[str, tuple[float, float]] | None = None,
+    approved_m1_exempt_keys: dict[str, frozenset[str]] | None = None,
+    approved_op_tolerance_bounds: dict[str, dict[str, float]] | None = None,
 ) -> list[str]:
     index = repo or _RepoIndex(root)
     approved_waivers = APPROVED_D_WAIVERS if approved is None else approved
     m2_bounds = APPROVED_M2_BOUNDS if approved_m2_bounds is None else approved_m2_bounds
+    m1_exempt = APPROVED_M1_EXEMPT_KEYS if approved_m1_exempt_keys is None else approved_m1_exempt_keys
+    op_tolerances = (
+        APPROVED_OP_TOLERANCE_BOUNDS if approved_op_tolerance_bounds is None else approved_op_tolerance_bounds
+    )
     out: list[str] = []
     for rel in _R14_CORE_FILES:
         path = root / rel
@@ -776,6 +960,12 @@ def check_r14_conformance_hygiene(
         )
         out.extend(_check_r14_moe_supports_ep(family, rel, nodes=nodes))
         out.extend(_check_r14_model_conformance_suite_inheritance(tree, rel))
+        out.extend(_check_r14_model_spec_hygiene(tree, rel, family, m1_exempt, nodes))
+    for path in _op_conformance_test_files(root):
+        rel = index.rel(path)
+        tree = index.tree(path)
+        out.extend(_check_r14_skip_bans(tree, rel, index.nodes(path)))
+        out.extend(_check_r14_op_spec_hygiene(tree, rel, op_tolerances))
     for family in sorted(_registered_model_families(root, index)):
         expected = root / "tests" / "model" / family / "test_conformance.py"
         if not expected.is_file():
@@ -783,4 +973,6 @@ def check_r14_conformance_hygiene(
                 f"R14: tests/model/{family}/test_conformance.py:1: missing Tier 2 conformance file ({family!r})"
             )
     out.extend(_check_r14_m2_bounds_sync(root, "xtuner/_testing/model_conformance.py", m2_bounds, index))
+    out.extend(_check_r14_m1_exempt_sync(root, "xtuner/_testing/model_conformance.py", m1_exempt, index))
+    out.extend(_check_r14_op_tolerance_bounds_sync(root, "xtuner/_testing/op_conformance.py", op_tolerances, index))
     return sorted(set(out))

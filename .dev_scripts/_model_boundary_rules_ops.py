@@ -1,6 +1,7 @@
 """Boundary rules R1-R4 and shared ops/module-scope graph helpers (single-pass indexed)."""
 
 import ast
+import importlib.util
 import re
 from collections import deque
 from pathlib import Path
@@ -8,14 +9,18 @@ from pathlib import Path
 from _model_boundary_constants import (
     _D11_MODEL_PACKAGES,
     _D11_SOURCE_PACKAGES,
+    _D15_TESTING_SHIMS,
     _LEGACY_OPS_FILE_ALLOWLIST,
     _OPTIONAL_OP_DEPS,
     _PACKAGE_RANKS,
     _SINGLE_MODEL_TOKENS,
 )
 from _model_boundary_index import (
+    _d15_testing_shim_reasons,
     _import_targets,
+    _in_module_tree,
     _is_legacy_shim_file_rel,
+    _module_defined_names,
     _pure_reexport_shim_reasons,
     _RepoIndex,
 )
@@ -105,10 +110,13 @@ def _internal_module_scope_graph(
     all_py = index.py_files_under(root / "xtuner")
     mod_to_path: dict[str, Path] = {}
     infos: dict[Path, tuple[str, str]] = {}
+    pkg_defined: dict[Path, set[str]] = {}
     for p in all_py:
-        mod, pkg, _ = index.module_info(p)
+        mod, pkg, is_init = index.module_info(p)
         mod_to_path[mod] = p
         infos[p] = (mod, pkg)
+        if is_init:
+            pkg_defined[p] = _module_defined_names(index.tree(p), index.tc_names(p))
     deps: dict[Path, set[Path]] = {}
     for p in all_py:
         _, pkg = infos[p]
@@ -117,7 +125,23 @@ def _internal_module_scope_graph(
             if isinstance(node, ast.Import):
                 names.update(a.name for a in node.names)
             else:
-                names.update(_import_targets(node, pkg, "xtuner"))
+                try:
+                    base = (
+                        importlib.util.resolve_name("." * node.level + (node.module or ""), pkg)
+                        if node.level
+                        else (node.module or "")
+                    )
+                except ValueError:
+                    base = node.module or ""
+                if base:
+                    names.add(base)
+                base_path = mod_to_path.get(base)
+                defined_on_pkg = pkg_defined.get(base_path, set()) if base_path is not None else set()
+                for alias in node.names:
+                    # 遵循 CPython _handle_fromlist：包 __init__.py 本地已定义同名函数/类时，from pkg import fn 不会导入同名子模块。
+                    if alias.name in defined_on_pkg:
+                        continue
+                    names.add(f"{base}.{alias.name}" if base else alias.name)
         resolved: set[Path] = set()
         for name in names:
             parts = name.split(".")
@@ -205,17 +229,36 @@ def check_r1_reverse_imports(root: Path, repo: _RepoIndex | None = None) -> list
                     f"R1: {rel}:{node.lineno}: {scope} upward import {src_pkg} (rank {src_rank}) -> "
                     f"{dst_pkg} (rank {_PACKAGE_RANKS[dst_pkg]}): {upward_hit}"
                 )
+    # 扩围至只读测试基础设施 xtuner/_testing/：除通过纯 re-export 与目标模块双校验的 D15 垫片外，严禁导入 xtuner.v1.model.<family>。
+    for path in index.py_files_under(root / "xtuner" / "_testing"):
+        rel = index.rel(path)
+        if rel in _D15_TESTING_SHIMS and not _d15_testing_shim_reasons(index.tree(path), _D15_TESTING_SHIMS[rel]):
+            continue
+        _, pkg, _ = index.module_info(path)
+        mod_import_ids = index.module_import_ids(path)
+        for node in index.all_imports(path):
+            targets = _import_targets(node, pkg)
+            model_hit = next((t for t in targets if _in_module_tree(t, "xtuner.v1.model")), None)
+            if model_hit is not None:
+                scope = "module-scope" if id(node) in mod_import_ids else "function-body"
+                out.append(
+                    f"R1: {rel}:{node.lineno}: {scope} _testing -> {model_hit} forbidden "
+                    "(test ACL forbids importing xtuner.v1.model)"
+                )
     return sorted(out)
 
 
 def check_r2_single_model_ops_files(root: Path, repo: _RepoIndex | None = None) -> list[str]:
     index = repo or _RepoIndex(root)
     out: list[str] = []
-    for sub in ("xtuner/v1/ops_core", "xtuner/v1/ops"):
-        ops_dir = root / sub
-        for path in index.py_files_under(ops_dir):
-            rel_path = path.relative_to(ops_dir)
-            if rel_path.as_posix() in _LEGACY_OPS_FILE_ALLOWLIST:
+    for sub in ("xtuner/v1/ops_core", "xtuner/v1/ops", "xtuner/v1/module", "xtuner/_testing"):
+        scan_dir = root / sub
+        for path in index.py_files_under(scan_dir):
+            rel = index.rel(path)
+            if rel in _D15_TESTING_SHIMS and not _d15_testing_shim_reasons(index.tree(path), _D15_TESTING_SHIMS[rel]):
+                continue
+            rel_path = path.relative_to(scan_dir)
+            if sub in ("xtuner/v1/ops_core", "xtuner/v1/ops") and rel_path.as_posix() in _LEGACY_OPS_FILE_ALLOWLIST:
                 continue
             hit = next(
                 (
@@ -227,7 +270,7 @@ def check_r2_single_model_ops_files(root: Path, repo: _RepoIndex | None = None) 
                 None,
             )
             if hit is not None:
-                out.append(f"R2: {index.rel(path)}:1: single-model token {hit!r} in shared {sub} path")
+                out.append(f"R2: {rel}:1: single-model token {hit!r} in shared {sub} path")
     return sorted(out)
 
 
@@ -267,7 +310,8 @@ def check_r4_optional_dep_imports(root: Path, repo: _RepoIndex | None = None) ->
         if root.is_dir()
         else []
     )
-    files = sorted(set(_ops_py_files(root, index)) | set(ref_files))
+    float8_files = set(index.py_files_under(root / "xtuner" / "v1" / "float8"))
+    files = sorted(set(_ops_py_files(root, index)) | set(ref_files) | float8_files)
     file_set = set(files)
     module_core_files = set(index.py_files_under(root / "xtuner" / "v1" / "module_core"))
     all_scan = sorted(file_set | module_core_files | set(index.py_files_under(root / "xtuner")))
@@ -316,8 +360,11 @@ def check_r4_optional_dep_imports(root: Path, repo: _RepoIndex | None = None) ->
                 )
             continue
         if not _is_private_jit_leaf(path, root):
+            zone = "float8" if path in float8_files else "ops"
             for lineno, target in hits:
-                out.append(f"R4: {rel}:{lineno}: bare top-level optional dep import {target!r} in public ops module")
+                out.append(
+                    f"R4: {rel}:{lineno}: bare top-level optional dep import {target!r} in public {zone} module"
+                )
             continue
         seen: set[Path] = set()
         queue = deque([path])

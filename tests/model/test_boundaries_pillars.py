@@ -1,9 +1,16 @@
-"""``check_model_boundaries.py`` 支柱规则 R11/R12/R14 与 M2 备案护栏正反例单元测试。
+"""``check_model_boundaries.py`` 支柱规则 R11/R12/R14 与 M1/M2/算子容差备案护栏正反例单元测试。
 - TestModelBoundaryCheckerPillarRules
-  - test_r11_core_no_transformers_safetensors_imports, test_r11_base_and_compose_init_zero_hf_fields, test_r12_no_dunder_getattr_in_package_inits, test_r12_ops_file_dunder_getattr_forbidden
-  - test_r12_registry_forbids_string_reflection, test_r12_model_init_eager_config_and_frozen_all, test_r12_model_init_pep562_ast_alignment, test_r14_no_skip_or_skiptest_in_core_conformance
-  - test_r14_waivers_rationale_and_unwaivable_gates, test_r14_function_body_skip_imports, test_r14_waivers_literal_forms_strict, test_r14_xfail_missing_family_and_unregistered_waiver
-  - test_r14_unlisted_moe_family_supports_ep_false, test_r14_ban_synthetic_suite_alias, test_r14_conformance_file_must_inherit_model_conformance_suite, test_r14_m2_waiver_requires_approved_bounds_and_sync
+  - test_r11_core_no_transformers_safetensors_imports, test_r11_core_forbids_model_hf_incl_type_checking
+  - test_r11_base_and_compose_init_zero_hf_fields, test_r12_no_dunder_getattr_in_package_inits
+  - test_r12_ops_file_dunder_getattr_forbidden, test_r12_registry_forbids_string_reflection
+  - test_r12_model_init_eager_config_and_frozen_all, test_r12_model_init_pep562_ast_alignment
+  - test_r14_no_skip_or_skiptest_in_core_conformance, test_r14_waivers_rationale_and_unwaivable_gates
+  - test_r14_function_body_skip_imports, test_r14_waivers_literal_forms_strict
+  - test_r14_xfail_missing_family_and_unregistered_waiver, test_r14_unlisted_moe_family_supports_ep_false
+  - test_r14_ban_synthetic_suite_alias, test_r14_conformance_file_must_inherit_model_conformance_suite
+  - test_r14_m2_waiver_requires_approved_bounds_and_sync, test_r14_m1_exempt_keys_allowlist_and_sync
+  - test_r14_forbidden_spec_escape_kwargs, test_r14_op_conformance_skip_bans_and_tolerance_allowlist
+  - test_r14_fail_closed_op_tolerance_and_star_kwargs_banned
 """
 
 from __future__ import annotations
@@ -14,7 +21,16 @@ from model.test_boundaries_core_and_ops import _CONFORMANCE_SUITE_STUB, _load_ch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-_APPROVED_M2_STUB = "APPROVED_M2_BOUNDS = {'deepseek_v3': (0.0005, 0.0005)}\n"
+_APPROVED_M1_LINE = (
+    "APPROVED_M1_EXEMPT_KEYS = {'deepseek_v41': frozenset("
+    "[f'vision.blocks.{i}.{norm}.weight' for i in range(32) for norm in ('norm1', 'norm2')] "
+    "+ ['vision.norm.weight', 'layers.1.attn.compressor.wkv.weight'])}\n"
+)
+_APPROVED_M2_STUB = "APPROVED_M2_BOUNDS = {'deepseek_v3': (0.0005, 0.0005)}\n" + _APPROVED_M1_LINE
+
+
+def _approved_op_tol_stub(mod) -> str:
+    return f"APPROVED_OP_TOLERANCE_BOUNDS = {mod.APPROVED_OP_TOLERANCE_BOUNDS!r}\n"
 
 
 class TestModelBoundaryCheckerPillarRules:
@@ -46,6 +62,41 @@ class TestModelBoundaryCheckerPillarRules:
         assert len(r11) == 5 and all(v.startswith("R11:") for v in r11), r11
         all_v = mod.run_all_checks(root, run_subprocess=False)
         assert len([v for v in all_v if v.startswith("R11:")]) == 5
+
+    def test_r11_core_forbids_model_hf_incl_type_checking(self) -> None:
+        # 验证 R11 在 ops_core/module_core/model_core 任何位置（含 TYPE_CHECKING、绝对与相对导入）封禁 xtuner.v1.model_hf
+        # 示例:
+        #   model_core/base.py: `if TYPE_CHECKING: from xtuner.v1.model_hf.checkpoint_io import CheckpointIO` -> R11 拦截
+        #   module_core/a.py: `if TYPE_CHECKING: from ..model_hf import CheckpointIO` -> R11 拦截
+        #   model/qwen3/ok.py: `from xtuner.v1.model_hf import CheckpointIO` -> R11 放行
+        mod = _load_checker()
+        root = Path(self._tmp.name)
+        _write(
+            root,
+            "xtuner/v1/model_core/base.py",
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from xtuner.v1.model_hf.checkpoint_io import CheckpointIO\n",
+        )
+        _write(
+            root,
+            "xtuner/v1/module_core/a.py",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from ..model_hf import CheckpointIO\n",
+        )
+        _write(
+            root,
+            "xtuner/v1/ops_core/b.py",
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    import xtuner.v1.model_hf\n"
+            "    from xtuner.v1 import model_hf\n",
+        )
+        _write(root, "xtuner/v1/model/qwen3/ok.py", "from xtuner.v1.model_hf import CheckpointIO\n")
+        _write(root, "xtuner/v1/model_hf/ok.py", "from xtuner.v1.model_core.base import BaseModel\n")
+
+        r11 = mod.check_r11_core_external_isolation(root)
+        assert len(r11) == 4 and all(v.startswith("R11:") and "model_hf" in v for v in r11), r11
+        assert not any("model/qwen3/ok.py" in v or "model_hf/ok.py" in v for v in r11)
 
     def test_r11_base_and_compose_init_zero_hf_fields(self) -> None:
         # 验证 R11 拦截 BaseModel.__init__ 与 BaseComposeModel.__init__ 的全部禁配 HF 字段（含 _async_hf_* 与 setattr）
@@ -324,12 +375,12 @@ class TestModelBoundaryCheckerPillarRules:
         _write(
             root,
             "xtuner/_testing/model_conformance.py",
-            "import pytest\ndef t():\n    pytest.skip('x')\nAPPROVED_M2_BOUNDS = {'deepseek_v3': (0.0005, 0.0005)}\n",
+            "import pytest\ndef t():\n    pytest.skip('x')\n" + _APPROVED_M2_STUB,
         )
         _write(
             root,
             "xtuner/_testing/op_conformance.py",
-            "import pytest\n@pytest.mark.skip\ndef t():\n    pass\n",
+            "import pytest\n@pytest.mark.skip\ndef t():\n    pass\n" + _approved_op_tol_stub(mod),
         )
         _write(
             root,
@@ -364,7 +415,14 @@ class TestModelBoundaryCheckerPillarRules:
             "tests/model/qwen3/test_conformance.py",
             "tests/model/glm53/test_conformance.py",
         ):
-            _write(root, rel, _CONFORMANCE_SUITE_STUB if rel.endswith("test_conformance.py") else _APPROVED_M2_STUB)
+            content = (
+                _CONFORMANCE_SUITE_STUB
+                if rel.endswith("test_conformance.py")
+                else _approved_op_tol_stub(mod)
+                if rel.endswith("op_conformance.py")
+                else _APPROVED_M2_STUB
+            )
+            _write(root, rel, content)
         assert mod.check_r14_conformance_hygiene(root) == []
 
     def test_r14_waivers_rationale_and_unwaivable_gates(self, monkeypatch) -> None:
@@ -416,7 +474,7 @@ class TestModelBoundaryCheckerPillarRules:
         _write(
             root,
             "xtuner/_testing/model_conformance.py",
-            "def test_x():\n    from pytest import skip\n    skip('no weights')\nAPPROVED_M2_BOUNDS = {'deepseek_v3': (0.0005, 0.0005)}\n",
+            "def test_x():\n    from pytest import skip\n    skip('no weights')\n" + _APPROVED_M2_STUB,
         )
         _write(
             root,
@@ -426,7 +484,7 @@ class TestModelBoundaryCheckerPillarRules:
         _write(
             root,
             "xtuner/_testing/op_conformance.py",
-            "def f():\n    from unittest import SkipTest as ST\n    raise ST('skip')\n",
+            "def f():\n    from unittest import SkipTest as ST\n    raise ST('skip')\n" + _approved_op_tol_stub(mod),
         )
         _write(
             root,
@@ -442,7 +500,14 @@ class TestModelBoundaryCheckerPillarRules:
             "xtuner/_testing/op_conformance.py",
             "tests/model/_mounted_conformance.py",
         ):
-            _write(root, rel, _CONFORMANCE_SUITE_STUB if rel.endswith("test_conformance.py") else _APPROVED_M2_STUB)
+            content = (
+                _CONFORMANCE_SUITE_STUB
+                if rel.endswith("test_conformance.py")
+                else _approved_op_tol_stub(mod)
+                if rel.endswith("op_conformance.py")
+                else _APPROVED_M2_STUB
+            )
+            _write(root, rel, content)
         assert mod.check_r14_conformance_hygiene(root) == []
 
     def test_r14_waivers_literal_forms_strict(self, monkeypatch) -> None:
@@ -607,7 +672,7 @@ class TestModelBoundaryCheckerPillarRules:
         _write(
             root,
             "xtuner/_testing/model_conformance.py",
-            f"APPROVED_M2_BOUNDS = {approved_bounds!r}\n",
+            f"APPROVED_M2_BOUNDS = {approved_bounds!r}\n" + _APPROVED_M1_LINE,
         )
         _write(
             root,
@@ -630,7 +695,7 @@ class TestModelBoundaryCheckerPillarRules:
         _write(
             root,
             "xtuner/_testing/model_conformance.py",
-            "APPROVED_M2_BOUNDS = {'deepseek_v3': (0.1, 0.1)}\n",
+            "APPROVED_M2_BOUNDS = {'deepseek_v3': (0.1, 0.1)}\n" + _APPROVED_M1_LINE,
         )
         _write(
             root,
@@ -643,6 +708,205 @@ class TestModelBoundaryCheckerPillarRules:
         _write(
             root,
             "xtuner/_testing/model_conformance.py",
-            f"APPROVED_M2_BOUNDS = {approved_bounds!r}\n",
+            f"APPROVED_M2_BOUNDS = {approved_bounds!r}\n" + _APPROVED_M1_LINE,
+        )
+        assert mod.check_r14_conformance_hygiene(root) == []
+
+    def test_r14_m1_exempt_keys_allowlist_and_sync(self) -> None:
+        # 验证 R14 严格审计 m1_source_conversion_exempt_keys 对齐 APPROVED_M1_EXEMPT_KEYS 及 model_conformance.py 同步
+        # 示例:
+        #   deepseek_v41 传入已审批 66 键推导式 -> 放行；增第 67 键或 qwen3 偷用键或传动态调用 -> R14 拦截
+        #   model_conformance.py 中 APPROVED_M1_EXEMPT_KEYS 漂移 -> R14 拦截
+        mod = _load_checker()
+        root = Path(self._tmp.name)
+        _write(root, "xtuner/_testing/model_conformance.py", _APPROVED_M2_STUB)
+        _write(
+            root,
+            "tests/model/deepseek_v41/test_conformance.py",
+            _CONFORMANCE_SUITE_STUB + "S = ModelConformanceSpec(\n"
+            "    name='DeepSeekV41Mounted',\n"
+            "    supports_ep=True,\n"
+            "    m1_source_conversion_exempt_keys=frozenset(\n"
+            "        [f'vision.blocks.{i}.{norm}.weight' for i in range(32) for norm in ('norm1', 'norm2')]\n"
+            "        + ['vision.norm.weight', 'layers.1.attn.compressor.wkv.weight']\n"
+            "    ),\n"
+            ")\n",
+        )
+        assert mod.check_r14_conformance_hygiene(root) == []
+
+        _write(
+            root,
+            "tests/model/qwen3/test_conformance.py",
+            _CONFORMANCE_SUITE_STUB
+            + "S = ModelConformanceSpec(name='Qwen3Mounted', m1_source_conversion_exempt_keys=frozenset(['vision.norm.weight']))\n",
+        )
+        _write(
+            root,
+            "tests/model/glm52/test_conformance.py",
+            _CONFORMANCE_SUITE_STUB
+            + "S = ModelConformanceSpec(name='Glm52Mounted', supports_ep=True, m1_source_conversion_exempt_keys=get_keys())\n",
+        )
+        _write(
+            root,
+            "xtuner/_testing/model_conformance.py",
+            "APPROVED_M2_BOUNDS = {'deepseek_v3': (0.0005, 0.0005)}\n"
+            "APPROVED_M1_EXEMPT_KEYS = {'deepseek_v41': frozenset(['vision.norm.weight'])}\n",
+        )
+        r14 = mod.check_r14_conformance_hygiene(root)
+        assert any("qwen3" in v and "unapproved m1_source_conversion_exempt_keys" in v for v in r14), r14
+        assert any("glm52" in v and "must be a static string collection" in v for v in r14), r14
+        assert any("APPROVED_M1_EXEMPT_KEYS must match" in v for v in r14), r14
+
+    def test_r14_forbidden_spec_escape_kwargs(self) -> None:
+        # 验证 R14 拦截 ModelConformanceSpec 5 个逃生口参数与 OpConformanceSpec 的 is_available_fn 逃生口
+        # 示例:
+        #   ModelConformanceSpec(..., m2_check_fn=fn, supports_hf_roundtrip=False) -> R14 逐项拦截
+        #   OpConformanceSpec(..., is_available_fn=fn) -> R14 拦截
+        mod = _load_checker()
+        root = Path(self._tmp.name)
+        _write(
+            root,
+            "tests/model/qwen2/test_conformance.py",
+            _CONFORMANCE_SUITE_STUB + "S = ModelConformanceSpec(\n"
+            "    name='Bypass',\n"
+            "    m2_check_fn=lambda s: None,\n"
+            "    m3_check_fn=lambda s: None,\n"
+            "    dcp_check_fn=lambda s: None,\n"
+            "    supports_hf_roundtrip=False,\n"
+            "    supports_dcp_roundtrip=False,\n"
+            ")\n",
+        )
+        _write(
+            root,
+            "tests/ops/test_op_conformance_attn.py",
+            "S = OpConformanceSpec(name='attn_cpu', op=OP, is_available_fn=lambda d: True)\n",
+        )
+        r14 = mod.check_r14_conformance_hygiene(root)
+        for kw in mod.FORBIDDEN_SPEC_ESCAPE_KWARGS:
+            assert any(f"forbidden escape kwarg {kw!r}" in v for v in r14), (kw, r14)
+        assert any("forbidden escape kwarg 'is_available_fn'" in v for v in r14), r14
+
+        _write(
+            root,
+            "tests/model/qwen2/test_conformance.py",
+            _CONFORMANCE_SUITE_STUB + "S = ModelConformanceSpec(name='Ok')\n",
+        )
+        _write(root, "tests/ops/test_op_conformance_attn.py", "S = OpConformanceSpec(name='attn_cpu', op=OP)\n")
+        assert mod.check_r14_conformance_hygiene(root) == []
+
+    def test_r14_op_conformance_skip_bans_and_tolerance_allowlist(self) -> None:
+        # 验证 R14 封禁 L1/L2 test_op_conformance*.py 的 skip/skipif/xfail/SkipTest，并审计超默认容差与白名单同步
+        # 示例:
+        #   tests/ops/test_op_conformance_attn.py 的 @pytest.mark.skipif 与未登记 oracle_atol=0.05 -> R14 拦截
+        #   tests/model/glm53/test_op_conformance.py 的 pytest.skip -> R14 拦截
+        #   已登记 flash_v2_cuda(oracle_atol=2e-2) 与 with pytest.raises(...) 内反例构造 -> R14 放行
+        mod = _load_checker()
+        root = Path(self._tmp.name)
+        _write(root, "xtuner/_testing/op_conformance.py", _approved_op_tol_stub(mod))
+        _write(
+            root,
+            "tests/ops/test_op_conformance_attn.py",
+            "import pytest\n"
+            "@pytest.mark.skipif(True, reason='no gpu')\n"
+            "class TestBad:\n"
+            "    SPEC = OpConformanceSpec(name='unregistered_attn', op=OP, oracle_atol=0.05)\n"
+            "def _factory(op, name):\n"
+            "    return OpConformanceSpec(name=name, op=op, fp64_rel_l2_tol=0.09)\n"
+            "BAD2 = _factory(OP, 'rogue_factory_op')\n",
+        )
+        _write(
+            root,
+            "tests/model/glm53/test_op_conformance.py",
+            "import pytest\ndef test_x():\n    pytest.skip('skip l2')\n",
+        )
+
+        r14 = mod.check_r14_conformance_hygiene(root)
+        assert any("test_op_conformance_attn.py" in v and "pytest.mark.skipif" in v for v in r14), r14
+        assert any(
+            "test_op_conformance_attn.py" in v and "unregistered_attn" in v and "oracle_atol=0.05" in v for v in r14
+        ), r14
+        assert any(
+            "test_op_conformance_attn.py" in v and "rogue_factory_op" in v and "fp64_rel_l2_tol=0.09" in v for v in r14
+        ), r14
+        assert any("model/glm53/test_op_conformance.py" in v and "pytest.skip" in v for v in r14), r14
+
+        # 修正为合法容差 + pytest.raises 负向单测，仅漂移 op_conformance.py 白名单时仍报 sync 错
+        _write(
+            root,
+            "tests/ops/test_op_conformance_attn.py",
+            "import pytest\n"
+            "OK = OpConformanceSpec(name='flash_v2_cuda', op=OP, oracle_atol=2e-2, oracle_rtol=2e-2)\n"
+            "def test_neg():\n"
+            "    with pytest.raises(ValueError):\n"
+            "        OpConformanceSpec(name='unregistered_op', op=OP, oracle_atol=0.05)\n",
+        )
+        _write(
+            root,
+            "tests/model/glm53/test_op_conformance.py",
+            "OK = OpConformanceSpec(name='torch_kpool_cpu', op=OP, fp64_rel_l2_tol=1e-4)\n",
+        )
+        assert mod.check_r14_conformance_hygiene(root) == []
+
+        _write(
+            root,
+            "xtuner/_testing/op_conformance.py",
+            "APPROVED_OP_TOLERANCE_BOUNDS = {'flash_v2_cuda': {'oracle_atol': 0.9}}\n",
+        )
+        r14_drift = mod.check_r14_conformance_hygiene(root)
+        assert len(r14_drift) == 1 and "APPROVED_OP_TOLERANCE_BOUNDS must match" in r14_drift[0], r14_drift
+
+    def test_r14_fail_closed_op_tolerance_and_star_kwargs_banned(self) -> None:
+        # 验证 R14 对算子容差严格 fail-closed（拦变量名+动态容差、工厂传入非字面量、@staticmethod 工厂）并封禁 **kwargs 解包
+        # 示例:
+        #   NAME='rogue_op'; TOL=0.5*2; OpConformanceSpec(name=NAME, oracle_atol=TOL) -> R14 拦截
+        #   class Base: @staticmethod def make(name, tol): return OpConformanceSpec(...) -> R14 拦截
+        #   ModelConformanceSpec(**{...}) 与 OpConformanceSpec(**{...}) -> R14 拦截
+        mod = _load_checker()
+        root = Path(self._tmp.name)
+        _write(
+            root,
+            "tests/ops/test_op_conformance_bypass.py",
+            "NAME = 'rogue_op'\n"
+            "TOL_DYN = 0.5 * 2\n"
+            "TOL_BAD = 0.5\n"
+            "S_DYN = OpConformanceSpec(name=NAME, op=OP, oracle_atol=TOL_DYN, fp64_math_gold_fn=gold)\n"
+            "S_CONST = OpConformanceSpec(name=NAME, op=OP, oracle_atol=TOL_BAD, fp64_math_gold_fn=gold)\n"
+            "def _make(name, tol):\n"
+            "    return OpConformanceSpec(name=name, op=OP, oracle_atol=tol, fp64_math_gold_fn=gold)\n"
+            "N_ARG = 'rogue_factory'\n"
+            "T_ARG = float('inf')\n"
+            "S_FAC = _make(N_ARG, T_ARG)\n"
+            "class Base:\n"
+            "    @staticmethod\n"
+            "    def make(name, tol):\n"
+            "        return OpConformanceSpec(name=name, op=OP, oracle_atol=tol, fp64_math_gold_fn=gold)\n"
+            "S_STATIC = Base.make('rogue_static', 0.5)\n"
+            "S_STAR = OpConformanceSpec(name='star_op', op=OP, **{'is_available_fn': fn, 'oracle_atol': 99.0})\n",
+        )
+        _write(
+            root,
+            "tests/model/qwen2/test_conformance.py",
+            _CONFORMANCE_SUITE_STUB + "S = ModelConformanceSpec(name='Q', **{'supports_hf_roundtrip': False})\n",
+        )
+        r14 = mod.check_r14_conformance_hygiene(root)
+        assert sum("must be a static numeric literal" in v for v in r14) == 3, r14
+        assert any("OpConformanceSpec('rogue_op') oracle_atol=0.5 exceeds allowed bound" in v for v in r14), r14
+        assert any("**kwargs unpacking is forbidden on OpConformanceSpec" in v for v in r14), r14
+        assert any("**kwargs unpacking is forbidden on ModelConformanceSpec" in v for v in r14), r14
+
+        # 正向对照：未调用顶层辅助函数形参占位 + 模块级静态字符串/数值常量绑定已审批容差 -> 放行
+        _write(
+            root,
+            "tests/ops/test_op_conformance_bypass.py",
+            "APPROVED_NAME = 'flash_v2_cuda'\n"
+            "APPROVED_TOL = 2e-2\n"
+            "S_OK = OpConformanceSpec(name=APPROVED_NAME, op=OP, oracle_atol=APPROVED_TOL, fp64_math_gold_fn=gold)\n"
+            "def _unused_helper(op, name, tol):\n"
+            "    return OpConformanceSpec(name=name, op=op, oracle_atol=tol, fp64_math_gold_fn=gold)\n",
+        )
+        _write(
+            root,
+            "tests/model/qwen2/test_conformance.py",
+            _CONFORMANCE_SUITE_STUB + "S = ModelConformanceSpec(name='Q')\n",
         )
         assert mod.check_r14_conformance_hygiene(root) == []

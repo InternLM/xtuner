@@ -1,18 +1,20 @@
 """``check_model_boundaries.py`` 核心与 ops 规则（R1-R10 / OPS-R3-R6 / F12）正反例单元测试。
 - TestModelBoundaryCheckerCoreRules
   - test_r1_strict_7_rank_dag_edges_and_d11, test_r1_zero_rope_allowlist_and_verified_shim_exemption
-  - test_r1_except_match_try_star_ast_traversal, test_r2_single_model_tokens_ops_and_ops_core
-  - test_r3_flattened_and_legacy_cross_family_ops, test_r4_public_vs_private_jit_leaves_and_ops_core
-  - test_r4_module_core_top_level_deep_ep, test_r4_canonical_ops_reexport_impl_closure
-  - test_r4_private_leaf_outside_ops_pulled_into_public_closure, test_r5_base_purity_and_legacy_shim
+  - test_r1_except_match_try_star_ast_traversal, test_r1_r2_testing_and_module_expansion_with_d15_shim
+  - test_r2_single_model_tokens_ops_and_ops_core, test_r3_flattened_and_legacy_cross_family_ops
+  - test_r4_public_vs_private_jit_leaves_and_ops_core, test_r4_module_core_top_level_deep_ep
+  - test_r4_canonical_ops_reexport_impl_closure, test_r4_private_leaf_outside_ops_pulled_into_public_closure
+  - test_r4_float8_adaptive_gemm_and_triton_lazy_wrapper, test_r5_base_purity_and_legacy_shim
   - test_r6_deleted_legacy_symbols_ast_scan, test_r7_sequence_context_hygiene
   - test_r8_compile_resolver_class_setattr_model_core, test_r9_core_infra_no_model_branching_all_packages
-  - test_r10_readme_line_budgets_all_packages, test_r10_readme_char_budget_rejects_single_line_wall
-  - test_r9_startswith_tuple_and_intern_variants, test_f12_model_core_and_module_core_import_purity
+  - test_r9_module_and_testing_leak_kimi_and_d15_shim, test_r10_readme_line_budgets_all_packages
+  - test_r10_readme_char_budget_rejects_single_line_wall, test_r9_startswith_tuple_and_intern_variants
+  - test_f12_model_core_and_module_core_import_purity
 - TestModelBoundaryCheckerOpsRules
   - test_ops_r3_internal_try_import_in_ops_and_ops_core, test_ops_r5_no_global_registry_in_ops_and_ops_core
-  - test_ops_r6_anchored_spec_ast_coverage, test_legacy_l2_ops_shim_dir_strict_bypass_cases
-  - test_ops_r6_ops_core_blocked_deps_subprocess_real
+  - test_ops_r6_anchored_spec_ast_coverage, test_ops_r6_backend_class_coverage_and_l2_model_op_tests
+  - test_legacy_l2_ops_shim_dir_strict_bypass_cases, test_ops_r6_ops_core_blocked_deps_subprocess_real
 """
 
 from __future__ import annotations
@@ -150,6 +152,52 @@ class TestModelBoundaryCheckerCoreRules:
         r1 = mod.check_r1_reverse_imports(root)
         assert len(r1) == 5, r1
 
+    def test_r1_r2_testing_and_module_expansion_with_d15_shim(self) -> None:
+        # 验证 R1/R2 扩围至 xtuner/_testing 与 xtuner/v1/module，合规 D15 纯垫片放行、篡改垫片立刻失豁免
+        # 示例:
+        #   xtuner/_testing/bad.py 导入 xtuner.v1.model.qwen3 -> R1 拦截
+        #   xtuner/v1/module/rope/qwen3_vl_rope.py 与 xtuner/_testing/glm52_hf.py -> R2 拦截
+        #   xtuner/_testing/deepseek_v41_torch_moe.py 纯 re-export -> 放行；夹带 def -> R2 拦截
+        mod = _load_checker()
+        root = Path(self._tmp.name)
+        _write(root, "xtuner/_testing/bad_import.py", "from xtuner.v1.model.qwen3 import Qwen3DenseConfig\n")
+        _write(root, "xtuner/_testing/glm52_hf.py", "VALUE = 1\n")
+        _write(root, "xtuner/v1/module/rope/qwen3_vl_rope.py", "VALUE = 1\n")
+        _write(
+            root,
+            "xtuner/_testing/deepseek_v41_torch_moe.py",
+            "from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path\n"
+            "__all__ = ['torch_moe_path']\n",
+        )
+        _write(root, "xtuner/v1/module/attention/kda.py", "class KimiDeltaAttention:\n    pass\n")
+
+        r1 = mod.check_r1_reverse_imports(root)
+        assert len(r1) == 1 and "xtuner/_testing/bad_import.py:1:" in r1[0], r1
+        r2 = mod.check_r2_single_model_ops_files(root)
+        assert len(r2) == 2, r2
+        assert any("xtuner/_testing/glm52_hf.py" in v for v in r2)
+        assert any("xtuner/v1/module/rope/qwen3_vl_rope.py" in v for v in r2)
+        assert not any("deepseek_v41_torch_moe.py" in v or "kda.py" in v for v in r2)
+
+        # 篡改 D15 垫片夹带实现函数后立即失去 R2 豁免
+        _write(
+            root,
+            "xtuner/_testing/deepseek_v41_torch_moe.py",
+            "from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path\n"
+            "def sneaky():\n    return 1\n",
+        )
+        r2_corrupt = mod.check_r2_single_model_ops_files(root)
+        assert any("deepseek_v41_torch_moe.py" in v for v in r2_corrupt), r2_corrupt
+
+        # 偷换 D15 垫片导入目标至具体模型（即使保持纯 re-export 语法）同样失去 R1/R2 豁免
+        _write(
+            root,
+            "xtuner/_testing/deepseek_v41_torch_moe.py",
+            "from xtuner.v1.model.qwen3 import Qwen3DenseConfig\n__all__ = ['Qwen3DenseConfig']\n",
+        )
+        assert any("deepseek_v41_torch_moe.py" in v for v in mod.check_r1_reverse_imports(root))
+        assert any("deepseek_v41_torch_moe.py" in v for v in mod.check_r2_single_model_ops_files(root))
+
     def test_r2_single_model_tokens_ops_and_ops_core(self) -> None:
         # 验证 R2/OPS-R4 空白名单同时拦截 ops/ 与 ops_core/ 下的单模型文件/目录名，放行通用命名
         mod = _load_checker()
@@ -270,6 +318,52 @@ class TestModelBoundaryCheckerCoreRules:
             "def get():\n    from ._reference_triton import k\n    return k\n",
         )
         assert mod.check_r4_optional_dep_imports(root) == []
+
+    def test_r4_float8_adaptive_gemm_and_triton_lazy_wrapper(self) -> None:
+        # 验证 R4 扩围至 xtuner/v1/float8/：裸导 adaptive_gemm 或顶层拉入 triton 叶子被拦截，懒函数包装放行
+        # 示例:
+        #   float8/float8_gmm_tile_wise.py 顶层 `from adaptive_gemm import ...` -> R4 拦截
+        #   float8/triton_kernels/__init__.py 顶层懒包装 `def per_tile_quant()` -> R4 放行
+        #   float8/triton_kernels/__init__.py 顶层改为 `from .per_tile_quant import ...` -> R4 拦截
+        mod = _load_checker()
+        root = Path(self._tmp.name)
+        _write(
+            root,
+            "xtuner/v1/float8/triton_kernels/per_tile_quant.py",
+            "import triton\ndef per_tile_quant():\n    pass\n",
+        )
+        _write(
+            root,
+            "xtuner/v1/float8/triton_kernels/__init__.py",
+            "def per_tile_quant():\n    from .per_tile_quant import per_tile_quant as fn\n    return fn()\n",
+        )
+        _write(
+            root,
+            "xtuner/v1/float8/float8_linear_tile_wise.py",
+            "from xtuner.v1.float8.triton_kernels import per_tile_quant\n",
+        )
+        _write(root, "xtuner/v1/float8/float8_gmm_tile_wise.py", "from adaptive_gemm import grouped_gemm\n")
+
+        r4 = mod.check_r4_optional_dep_imports(root)
+        assert len(r4) == 2 and all("float8_gmm_tile_wise.py:1:" in v and "adaptive_gemm" in v for v in r4), r4
+        assert not any("per_tile_quant.py" in v for v in r4), r4
+
+        # 改为在函数体内懒导入 adaptive_gemm 后，float8 整体干净放行
+        _write(
+            root,
+            "xtuner/v1/float8/float8_gmm_tile_wise.py",
+            "def run():\n    from adaptive_gemm import grouped_gemm\n    return grouped_gemm\n",
+        )
+        assert mod.check_r4_optional_dep_imports(root) == []
+
+        # 若 triton_kernels/__init__.py 退化为顶层导入子模块，则立即被 R4 闭包拦截
+        _write(
+            root,
+            "xtuner/v1/float8/triton_kernels/__init__.py",
+            "from .per_tile_quant import per_tile_quant\n",
+        )
+        r4_eager = mod.check_r4_optional_dep_imports(root)
+        assert any("triton_kernels/per_tile_quant.py:1:" in v for v in r4_eager), r4_eager
 
     def test_r5_base_purity_and_legacy_shim(self) -> None:
         # 验证 R5 无行数上限（600 行纯净 base.py 放行），拦截 model_hf/transformers 导入与 BaseModel 任意方法 HF 字段写入，且模型基垫片仅允许纯 re-export
@@ -430,6 +524,61 @@ class TestModelBoundaryCheckerCoreRules:
             p.write_text("VALUE = 1\n", encoding="utf-8")
         assert mod.check_r9_no_model_branching_in_core_infra(root) == []
 
+    def test_r9_module_and_testing_leak_kimi_and_d15_shim(self) -> None:
+        # 验证 R9 扩围至 xtuner/v1/module 与 xtuner/_testing，精准放行 KimiDeltaAttention 与 5 行 D15 纯垫片
+        # 示例:
+        #   module/rope/rope.py `rope_type == 'qwen3_vl'` 与 _testing/patch_hf.py 导入 qwen3_vl -> R9 拦截
+        #   module/__init__.py 导入 KimiDeltaAttention 与合法 D15 5 行纯 re-export -> R9 放行
+        #   篡改 D15 垫片新增函数定义 -> R9 拦截 D15 非垫片语句
+        mod = _load_checker()
+        root = Path(self._tmp.name)
+        _write(root, "xtuner/v1/module/__init__.py", "from .attention.kda import KimiDeltaAttention\n")
+        _write(root, "xtuner/v1/module/attention/__init__.py", "from .kda import KimiDeltaAttention\n")
+        _write(root, "xtuner/v1/module/rope/rope.py", "def build(t):\n    return t == 'qwen3_vl'\n")
+        _write(root, "xtuner/v1/module/bad_model.py", "from xtuner.v1.model.brandnew import BrandNewConfig\n")
+        _write(root, "xtuner/v1/module/bad_kimi.py", "from xtuner.v1.model.kimi import KimiConfig\n")
+        _write(
+            root,
+            "xtuner/_testing/patch_hf.py",
+            "from transformers.models.qwen3_vl import Qwen3VLVisionModel\n"
+            "def f(kind):\n    return kind == 'deepseek_v41'\n",
+        )
+        _write(
+            root,
+            "xtuner/_testing/deepseek_v41_torch_moe.py",
+            "from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path\n"
+            "__all__ = ['torch_moe_path']\n",
+        )
+
+        r9 = mod.check_r9_no_model_branching_in_core_infra(root)
+        assert len(r9) == 5, r9
+        assert any("module/rope/rope.py" in v and "qwen3_vl" in v for v in r9)
+        assert any("module/bad_model.py" in v for v in r9)
+        assert any("module/bad_kimi.py" in v for v in r9)
+        assert sum("_testing/patch_hf.py" in v for v in r9) == 2
+        assert not any("module/__init__.py" in v or "module/attention/__init__.py" in v for v in r9)
+        assert not any("deepseek_v41_torch_moe.py" in v for v in r9)
+
+        # 篡改 D15 垫片新增自定义函数时，R9 必须同时拦截非垫片语句并取消豁免
+        _write(
+            root,
+            "xtuner/_testing/deepseek_v41_torch_moe.py",
+            "from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path\n"
+            "def extra():\n    return 1\n",
+        )
+        r9_corrupt = mod.check_r9_no_model_branching_in_core_infra(root)
+        assert any("D15 testing shim forbids definition of extra" in v for v in r9_corrupt), r9_corrupt
+
+        # 偷换 D15 垫片导入目标至具体模型（即使语法仍是纯 re-export）必须被目标前缀锁拦截
+        _write(
+            root,
+            "xtuner/_testing/deepseek_v41_torch_moe.py",
+            "from xtuner.v1.model.qwen3 import Qwen3DenseConfig\n__all__ = ['Qwen3DenseConfig']\n",
+        )
+        r9_swap = mod.check_r9_no_model_branching_in_core_infra(root)
+        assert any("outside allowed D15 target" in v for v in r9_swap), r9_swap
+        assert any("xtuner.v1.model.qwen3" in v for v in r9_swap), r9_swap
+
     def test_r10_readme_line_budgets_all_packages(self) -> None:
         # 验证全部必读 README 的行数预算精确生效，缺失 README 不报错
         mod = _load_checker()
@@ -465,20 +614,26 @@ class TestModelBoundaryCheckerCoreRules:
         assert len(violations) == 1 and "3601 chars" in violations[0] and "(budget <= 3600)" in violations[0]
 
     def test_r9_startswith_tuple_and_intern_variants(self) -> None:
-        # 验证 R9 拦截 startswith/endswith 元组参数及 interns1/internvl 比较，不误伤 internal 单词
+        # 验证 R9 拦截 startswith/endswith 元组参数、连字符/下划线归一化（gpt-oss / intern_s1 / intern-s1）与 interns1/internvl 比较，不误伤 internal 单词
         mod = _load_checker()
         root = Path(self._tmp.name)
         _write(
-            root, "xtuner/v1/model_hf/checkpoint_io.py", "def f(name):\n    return name.startswith(('qwen', 'glm'))\n"
+            root,
+            "xtuner/v1/model_hf/checkpoint_io.py",
+            "def f(name):\n    return name.startswith(('qwen', 'glm')) or name == 'gpt-oss'\n",
         )
-        _write(root, "xtuner/v1/model_core/moe.py", "def f(name):\n    return name.endswith(('internvl', 'x'))\n")
+        _write(
+            root,
+            "xtuner/v1/model_core/moe.py",
+            "def f(name):\n    return name.endswith(('internvl', 'x')) or name == 'intern_s1'\n",
+        )
         _write(
             root,
             "xtuner/v1/module_core/decoder_layer/moe_ffn.py",
-            "def f(t):\n    match t:\n        case 'interns1': return 1\n    return t == 'internal'\n",
+            "def f(t):\n    match t:\n        case 'interns1': return 1\n        case 'intern-s1': return 2\n    return t == 'internal'\n",
         )
         violations = mod.check_r9_no_model_branching_in_core_infra(root)
-        assert len(violations) == 3 and all(v.startswith("R9:") for v in violations), violations
+        assert len(violations) == 6 and all(v.startswith("R9:") for v in violations), violations
         assert not any("'internal'" in v for v in violations)
 
         for p in root.rglob("*.py"):
@@ -595,6 +750,101 @@ class TestModelBoundaryCheckerOpsRules:
             "from xtuner.v1.model.legacyfake.ops import OP as LG_OP\n"
             "S4 = OpConformanceSpec(name='d', op=SM_OP, make_inputs=None, call_op=None, hf_submodule_gold_fn=object())\n"
             "S5 = OpConformanceSpec(name='e', op=LG_OP, make_inputs=None, call_op=None, hf_submodule_gold_fn=object())\n",
+        )
+        assert mod.check_ops_r6_conformance_coverage_and_subprocess(root, run_subprocess=False) == []
+
+    def test_ops_r6_backend_class_coverage_and_l2_model_op_tests(self) -> None:
+        # 验证 OPS-R6 细化至具体 OpBackend 类级并同时扫描 tests/ops 与 tests/model/*/test_op_conformance*.py
+        # 示例:
+        #   定义具体类 CustomAttnOp(AttnOp) 与 CustomModelOp(OpBackend) 无锚定 Spec -> OPS-R6 均拦截
+        #   抽象基类 AttnOp(OpBackend, ABC)、私有 _HelperOp、白名单 FlashAttnV4Op -> 无需 Spec 放行
+        #   在 L1 tests/ops 与 L2 tests/model/myfam/test_op_conformance.py 补齐锚定 Spec -> OPS-R6 全绿
+        mod = _load_checker()
+        root = Path(self._tmp.name)
+        _write(
+            root,
+            "xtuner/v1/ops/attn/protocol.py",
+            "from abc import ABC, abstractmethod\n"
+            "class AttnOp(OpBackend, ABC):\n"
+            "    @abstractmethod\n"
+            "    def __call__(self): ...\n",
+        )
+        _write(
+            root,
+            "xtuner/v1/ops/attn/custom.py",
+            "from .protocol import AttnOp\n"
+            "class _HelperOp(AttnOp):\n    pass\n"
+            "class CustomAttnOp(AttnOp):\n    pass\n"
+            "class FlashAttnV4Op(AttnOp):\n    pass\n"
+            "CUSTOM_ATTN = CustomAttnOp()\n",
+        )
+        _write(root, "xtuner/v1/ops/attn/__init__.py", "from .custom import CUSTOM_ATTN\n")
+        _write(
+            root,
+            "xtuner/v1/model/myfam/ops/custom.py",
+            "class CustomModelOp(OpBackend):\n    pass\nCUSTOM_MODEL_OP = CustomModelOp()\n",
+        )
+        _write(root, "xtuner/v1/model/myfam/ops/__init__.py", "from .custom import CUSTOM_MODEL_OP\n")
+        # 仅给无外部锚点的 Spec 不能满足后端级覆盖
+        _write(
+            root,
+            "tests/ops/test_op_conformance_attn.py",
+            "from xtuner.v1.ops.attn import CUSTOM_ATTN\n"
+            "S = OpConformanceSpec(name='bad', op=CUSTOM_ATTN, hf_submodule_gold_fn=None)\n",
+        )
+
+        v = mod.check_ops_r6_conformance_coverage_and_subprocess(root, run_subprocess=False)
+        assert any("concrete OpBackend 'CustomAttnOp'" in item for item in v), v
+        assert any("concrete OpBackend 'CustomModelOp'" in item for item in v), v
+        assert not any("'AttnOp'" in item or "_HelperOp" in item or "FlashAttnV4Op" in item for item in v), v
+
+        # 在 L1 与 L2 (tests/model/<family>/test_op_conformance.py + 工厂函数) 补齐锚定 Spec 后全绿
+        _write(
+            root,
+            "tests/ops/test_op_conformance_attn.py",
+            "from xtuner.v1.ops.attn import CUSTOM_ATTN\n"
+            "S = OpConformanceSpec(name='ok_attn', op=CUSTOM_ATTN, hf_submodule_gold_fn=object())\n",
+        )
+        _write(
+            root,
+            "tests/model/myfam/test_op_conformance.py",
+            "from xtuner.v1.model.myfam.ops import CUSTOM_MODEL_OP\n"
+            "def _make_spec(op, name):\n"
+            "    return OpConformanceSpec(name=name, op=op, fp64_math_gold_fn=object())\n"
+            "class TestCustom:\n"
+            "    SPEC = _make_spec(CUSTOM_MODEL_OP, 'custom_model_op_cpu')\n",
+        )
+        assert mod.check_ops_r6_conformance_coverage_and_subprocess(root, run_subprocess=False) == []
+
+        # 不同算子族声明同名公开单例 SHARED_OP 时必须按模块精确归属，覆盖其一不能误放行另一族
+        _write(
+            root,
+            "xtuner/v1/ops/attn/custom.py",
+            "from .protocol import AttnOp\nclass CustomAttnOp(AttnOp):\n    pass\nSHARED_OP = CustomAttnOp()\n",
+        )
+        _write(root, "xtuner/v1/ops/attn/__init__.py", "from .custom import SHARED_OP\n")
+        _write(
+            root,
+            "xtuner/v1/model/myfam/ops/custom.py",
+            "class CustomModelOp(OpBackend):\n    pass\nSHARED_OP = CustomModelOp()\n",
+        )
+        _write(root, "xtuner/v1/model/myfam/ops/__init__.py", "from .custom import SHARED_OP\n")
+        _write(
+            root,
+            "tests/ops/test_op_conformance_attn.py",
+            "from xtuner.v1.ops.attn import SHARED_OP\n"
+            "S = OpConformanceSpec(name='ok_attn', op=SHARED_OP, hf_submodule_gold_fn=object())\n",
+        )
+        (root / "tests/model/myfam/test_op_conformance.py").unlink()
+        v_collide = mod.check_ops_r6_conformance_coverage_and_subprocess(root, run_subprocess=False)
+        assert any("concrete OpBackend 'CustomModelOp'" in item for item in v_collide), v_collide
+        assert not any("concrete OpBackend 'CustomAttnOp'" in item for item in v_collide), v_collide
+
+        _write(
+            root,
+            "tests/model/myfam/test_op_conformance.py",
+            "from xtuner.v1.model.myfam.ops import SHARED_OP\n"
+            "S = OpConformanceSpec(name='ok_l2', op=SHARED_OP, fp64_math_gold_fn=object())\n",
         )
         assert mod.check_ops_r6_conformance_coverage_and_subprocess(root, run_subprocess=False) == []
 
