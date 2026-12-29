@@ -732,7 +732,9 @@ def _check_two_hop(mesh: DeviceMesh):
         upstream = torch.arange(values.numel()).reshape_as(values).bfloat16() + rank
         if rows.numel():
             upstream[0] = 4096
-        values.backward(upstream)
+        with patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as exchange:
+            values.backward(upstream)
+        assert [call.args[1].dtype for call in exchange.call_args_list] == [torch.bfloat16, torch.bfloat16]
         expected = torch.zeros_like(whole).index_add_(0, rows, upstream.to(whole.dtype))
         dist.all_reduce(expected)
         assert torch.equal(table.weight.grad.full_tensor(), expected / mesh.size())
