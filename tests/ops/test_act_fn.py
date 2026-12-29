@@ -20,6 +20,7 @@ TestClampedSwigluFP32Chunked
     test_chunked_path_respects_clamps_and_router_weights             分块路径的截断边界和无权重分支同样一致
     test_chunked_separate_gate_up_matches_the_whole_tensor           分开投影的分块前向与梯度一致
     test_chunked_path_stays_fullgraph_compile_compatible             fullgraph 编译下仍走整张量分支且结果一致
+    test_chunk_rows_env_override_and_disable                         环境变量覆盖分块行数、0/none 关闭、非法值报错
 """
 
 import pytest
@@ -232,3 +233,21 @@ class TestClampedSwigluFP32Chunked:
         compiled = torch.compile(native_clamped_swiglu_fp32, fullgraph=True)
         actual = compiled(fused_x, limit=LIMIT)
         torch.testing.assert_close(actual, eager, rtol=0, atol=0)
+
+    def test_chunk_rows_env_override_and_disable(self, monkeypatch):
+        # XTUNER_FP32_SWIGLU_CHUNK_ROWS 覆盖分块行数；0/none 关闭分块；非法值报错；前后结果逐位一致
+        torch.manual_seed(29)
+        fused_x = (torch.randn(11, 2 * 4) * 4).to(torch.bfloat16)
+        router_weights = torch.linspace(0.5, 1.5, 11, dtype=torch.float32)
+        ref = _weighted_reference(fused_x, router_weights)
+        monkeypatch.setenv("XTUNER_FP32_SWIGLU_CHUNK_ROWS", "4")
+        out = native_clamped_swiglu_fp32(fused_x, limit=LIMIT, router_weights=router_weights)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+        for raw in ("0", "none"):
+            monkeypatch.setenv("XTUNER_FP32_SWIGLU_CHUNK_ROWS", raw)
+            out = native_clamped_swiglu_fp32(fused_x, limit=LIMIT, router_weights=router_weights)
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+        for raw in ("-3", "abc"):
+            monkeypatch.setenv("XTUNER_FP32_SWIGLU_CHUNK_ROWS", raw)
+            with pytest.raises(ValueError, match="XTUNER_FP32_SWIGLU_CHUNK_ROWS"):
+                native_clamped_swiglu_fp32(fused_x, limit=LIMIT, router_weights=router_weights)

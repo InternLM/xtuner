@@ -4,6 +4,8 @@ from typing import Callable
 import torch
 from torch.nn import functional as F
 
+from .chunking import resolve_chunk_size
+
 
 def native_swiglu(fused_x: torch.Tensor, split_dim=-1) -> torch.Tensor:
     x1, x2 = torch.chunk(fused_x, 2, dim=split_dim)
@@ -45,6 +47,8 @@ def native_clamped_swiglu(fused_x: torch.Tensor, split_dim=-1, limit=10.0) -> to
 # arithmetic identical to the whole-tensor expression and leaves only the chunk-sized temporaries
 # alive (the backward pass recomputes one chunk from the saved low-precision inputs).
 CLAMPED_SWIGLU_FP32_CHUNK_ROWS = 8192
+# Environment override for CLAMPED_SWIGLU_FP32_CHUNK_ROWS; 0/none disables chunking.
+CLAMPED_SWIGLU_FP32_CHUNK_ROWS_ENV = "XTUNER_FP32_SWIGLU_CHUNK_ROWS"
 
 
 def _clamped_swiglu_fp32_core(
@@ -82,18 +86,20 @@ class _ClampedSwiGLUFP32Chunked(torch.autograd.Function):
         fused_x: torch.Tensor,
         limit: float,
         router_weights: torch.Tensor | None,
+        chunk_rows: int,
     ) -> torch.Tensor:
         rows = fused_x.shape[0]
         outputs = [
             _clamped_swiglu_fp32_core(
-                fused_x[start : start + CLAMPED_SWIGLU_FP32_CHUNK_ROWS],
+                fused_x[start : start + chunk_rows],
                 -1,
                 limit,
-                router_weights[start : start + CLAMPED_SWIGLU_FP32_CHUNK_ROWS] if router_weights is not None else None,
+                router_weights[start : start + chunk_rows] if router_weights is not None else None,
             )
-            for start in range(0, rows, CLAMPED_SWIGLU_FP32_CHUNK_ROWS)
+            for start in range(0, rows, chunk_rows)
         ]
         ctx.limit = limit
+        ctx.chunk_rows = chunk_rows
         ctx.has_router_weights = router_weights is not None
         if router_weights is not None:
             ctx.save_for_backward(fused_x, router_weights)
@@ -102,7 +108,7 @@ class _ClampedSwiGLUFP32Chunked(torch.autograd.Function):
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, torch.Tensor | None]:
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, torch.Tensor | None, None]:
         router_weights: torch.Tensor | None
         if ctx.has_router_weights:
             fused_x, router_weights = ctx.saved_tensors
@@ -113,8 +119,8 @@ class _ClampedSwiGLUFP32Chunked(torch.autograd.Function):
         grad_x_chunks: list[torch.Tensor] = []
         grad_w_chunks: list[torch.Tensor] = []
         with torch.enable_grad():
-            for start in range(0, rows, CLAMPED_SWIGLU_FP32_CHUNK_ROWS):
-                end = min(start + CLAMPED_SWIGLU_FP32_CHUNK_ROWS, rows)
+            for start in range(0, rows, ctx.chunk_rows):
+                end = min(start + ctx.chunk_rows, rows)
                 x_chunk = fused_x[start:end].detach().requires_grad_(True)
                 if router_weights is not None:
                     w_chunk = router_weights[start:end].detach().requires_grad_(True)
@@ -127,7 +133,7 @@ class _ClampedSwiGLUFP32Chunked(torch.autograd.Function):
                 grad_x_chunks.append(grad_x)
         grad_x = torch.cat(grad_x_chunks, dim=0)
         grad_weights = torch.cat(grad_w_chunks, dim=0) if router_weights is not None else None
-        return grad_x, None, grad_weights
+        return grad_x, None, grad_weights, None
 
 
 class _SeparateClampedSwiGLUFP32Chunked(torch.autograd.Function):
@@ -140,38 +146,40 @@ class _SeparateClampedSwiGLUFP32Chunked(torch.autograd.Function):
         up: torch.Tensor,
         limit: float,
         act_fn: Callable[[torch.Tensor], torch.Tensor],
+        chunk_rows: int,
     ) -> torch.Tensor:
         rows = gate.shape[0]
         outputs = [
             _separate_clamped_swiglu_fp32_core(
-                gate[start : start + CLAMPED_SWIGLU_FP32_CHUNK_ROWS],
-                up[start : start + CLAMPED_SWIGLU_FP32_CHUNK_ROWS],
+                gate[start : start + chunk_rows],
+                up[start : start + chunk_rows],
                 limit,
                 act_fn,
             )
-            for start in range(0, rows, CLAMPED_SWIGLU_FP32_CHUNK_ROWS)
+            for start in range(0, rows, chunk_rows)
         ]
         ctx.limit = limit
         ctx.act_fn = act_fn
+        ctx.chunk_rows = chunk_rows
         ctx.save_for_backward(gate, up)
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None, None]:
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None, None, None]:
         gate, up = ctx.saved_tensors
         rows = gate.shape[0]
         grad_gate_chunks: list[torch.Tensor] = []
         grad_up_chunks: list[torch.Tensor] = []
         with torch.enable_grad():
-            for start in range(0, rows, CLAMPED_SWIGLU_FP32_CHUNK_ROWS):
-                end = min(start + CLAMPED_SWIGLU_FP32_CHUNK_ROWS, rows)
+            for start in range(0, rows, ctx.chunk_rows):
+                end = min(start + ctx.chunk_rows, rows)
                 gate_chunk = gate[start:end].detach().requires_grad_(True)
                 up_chunk = up[start:end].detach().requires_grad_(True)
                 out_chunk = _separate_clamped_swiglu_fp32_core(gate_chunk, up_chunk, ctx.limit, ctx.act_fn)
                 grad_gate, grad_up = torch.autograd.grad(out_chunk, (gate_chunk, up_chunk), grad_output[start:end])
                 grad_gate_chunks.append(grad_gate)
                 grad_up_chunks.append(grad_up)
-        return torch.cat(grad_gate_chunks, dim=0), torch.cat(grad_up_chunks, dim=0), None, None
+        return torch.cat(grad_gate_chunks, dim=0), torch.cat(grad_up_chunks, dim=0), None, None, None
 
 
 def native_clamped_swiglu_fp32(
@@ -186,7 +194,8 @@ def native_clamped_swiglu_fp32(
     Same formula as :func:`native_clamped_swiglu`. That one clamps, activates and multiplies in the
     activation's dtype, so in bfloat16 ``silu`` and the product each round to eight mantissa bits;
     the reference upcasts ``gate`` and ``up`` first and rounds only the result. Large two-dimensional
-    inputs are processed in :data:`CLAMPED_SWIGLU_FP32_CHUNK_ROWS`-row chunks with the same float32
+    inputs are processed in :data:`CLAMPED_SWIGLU_FP32_CHUNK_ROWS`-row chunks (override with
+    ``XTUNER_FP32_SWIGLU_CHUNK_ROWS``; ``0``/``none`` disables chunking) with the same float32
     arithmetic, which bounds the float32 temporaries; torch.compiled callers keep the whole-tensor
     expression so the graph stays fullgraph-compatible.
 
@@ -205,10 +214,11 @@ def native_clamped_swiglu_fp32(
         not torch.compiler.is_compiling()
         and fused_x.ndim == 2
         and split_dim in (-1, 1)
-        and fused_x.shape[0] > CLAMPED_SWIGLU_FP32_CHUNK_ROWS
         and (router_weights is None or router_weights.shape == (fused_x.shape[0],))
     ):
-        return _ClampedSwiGLUFP32Chunked.apply(fused_x, limit, router_weights)
+        chunk_rows = resolve_chunk_size(CLAMPED_SWIGLU_FP32_CHUNK_ROWS_ENV, CLAMPED_SWIGLU_FP32_CHUNK_ROWS)
+        if chunk_rows is not None and fused_x.shape[0] > chunk_rows:
+            return _ClampedSwiGLUFP32Chunked.apply(fused_x, limit, router_weights, chunk_rows)
     return _clamped_swiglu_fp32_core(fused_x, split_dim, limit, router_weights)
 
 
@@ -245,13 +255,10 @@ def get_gated_act_fn(
         limit = swiglu_limit
 
         def _clamped_swiglu_fp32(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-            if (
-                not torch.compiler.is_compiling()
-                and gate.ndim == 2
-                and up.shape == gate.shape
-                and gate.shape[0] > CLAMPED_SWIGLU_FP32_CHUNK_ROWS
-            ):
-                return _SeparateClampedSwiGLUFP32Chunked.apply(gate, up, limit, act_fn)
+            if not torch.compiler.is_compiling() and gate.ndim == 2 and up.shape == gate.shape:
+                chunk_rows = resolve_chunk_size(CLAMPED_SWIGLU_FP32_CHUNK_ROWS_ENV, CLAMPED_SWIGLU_FP32_CHUNK_ROWS)
+                if chunk_rows is not None and gate.shape[0] > chunk_rows:
+                    return _SeparateClampedSwiGLUFP32Chunked.apply(gate, up, limit, act_fn, chunk_rows)
             return _separate_clamped_swiglu_fp32_core(gate, up, limit, act_fn)
 
         return _clamped_swiglu_fp32

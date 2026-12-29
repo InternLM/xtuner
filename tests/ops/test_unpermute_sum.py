@@ -14,10 +14,12 @@ TestTokenUnpermuteSumFp32FromMap:
   - test_nan_inf_dropped_slots_do_not_leak_forward_or_backward: -1 槽位不向有效输出或第 0 行泄漏 NaN/Inf
   - test_backward_gradients_to_valid_rows_only: 梯度仅回传到有效行，-1 与未引用行梯度为 0
   - test_chunked_from_map_matches_the_whole_tensor: 超过分块行数时 -1 掩码、前向与梯度同整张量一致
+  - test_chunk_tokens_env_override_and_disable: 环境变量覆盖分块 token 数、0/none 关闭、非法值报错
   - test_torch_fallback_matches_reference: is_cuda_permute=False 走 argsort 反演并与参考一致
   - test_compile_fullgraph: fullgraph=True 编译各分支无 graph break
 """
 
+import pytest
 import torch
 
 from xtuner.v1.ops.moe.cuda.permute_unpermute import (
@@ -263,3 +265,33 @@ class TestTokenUnpermuteSumFp32FromMap:
         (grad_chunk,) = torch.autograd.grad(out, chunk_in, grad)
         (grad_ref,) = torch.autograd.grad(ref, ref_in, grad)
         torch.testing.assert_close(grad_chunk, grad_ref, rtol=0, atol=0)
+
+    def test_chunk_tokens_env_override_and_disable(self, monkeypatch):
+        # XTUNER_FP32_SUM_CHUNK_TOKENS 覆盖分块 token 数；0/none 关闭分块；非法值报错；结果一致
+        torch.manual_seed(29)
+        num_tokens, topk, hidden = 11, 2, 4
+        input_act = (torch.randint(-8, 9, (num_tokens * topk, hidden)).float() / 4).to(torch.bfloat16)
+        row_ids_map = torch.arange(num_tokens * topk, dtype=torch.int32)
+        row_of_slot = torch.arange(num_tokens * topk, dtype=torch.int32)
+        ref_map = token_unpermute_sum_fp32_from_map(input_act, row_ids_map, num_tokens, topk, is_cuda_permute=True)
+        ref_sum = token_unpermute_sum_fp32(input_act, row_of_slot, topk)
+        monkeypatch.setenv("XTUNER_FP32_SUM_CHUNK_TOKENS", "4")
+        torch.testing.assert_close(
+            token_unpermute_sum_fp32_from_map(input_act, row_ids_map, num_tokens, topk, is_cuda_permute=True),
+            ref_map,
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(token_unpermute_sum_fp32(input_act, row_of_slot, topk), ref_sum, rtol=0, atol=0)
+        for raw in ("0", "none"):
+            monkeypatch.setenv("XTUNER_FP32_SUM_CHUNK_TOKENS", raw)
+            torch.testing.assert_close(
+                token_unpermute_sum_fp32_from_map(input_act, row_ids_map, num_tokens, topk, is_cuda_permute=True),
+                ref_map,
+                rtol=0,
+                atol=0,
+            )
+        for raw in ("-3", "abc"):
+            monkeypatch.setenv("XTUNER_FP32_SUM_CHUNK_TOKENS", raw)
+            with pytest.raises(ValueError, match="XTUNER_FP32_SUM_CHUNK_TOKENS"):
+                token_unpermute_sum_fp32_from_map(input_act, row_ids_map, num_tokens, topk, is_cuda_permute=True)

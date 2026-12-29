@@ -6,6 +6,8 @@ Support torch compile."""
 import torch
 from torch import Tensor
 
+from xtuner.v1.ops.chunking import resolve_chunk_size
+
 
 try:
     from grouped_gemm import backend
@@ -268,6 +270,8 @@ def routing_weights_by_row(topk_ids: Tensor, topk_weights: Tensor) -> tuple[Tens
 # small enough to stay in cache; working on all tokens at once materializes `[tokens, topk, hidden]`
 # float32 (DeepEP combine: ~215k tokens, ~24 GiB) or a per-chunk copy of it.
 UNPERMUTE_SUM_FP32_CHUNK_TOKENS = 8192
+# Environment override for UNPERMUTE_SUM_FP32_CHUNK_TOKENS; 0/none disables chunking.
+UNPERMUTE_SUM_FP32_CHUNK_TOKENS_ENV = "XTUNER_FP32_SUM_CHUNK_TOKENS"
 
 
 def _token_unpermute_sum_fp32_rows(input_act: Tensor, rows: Tensor, topk: int, *, expert_order: bool) -> Tensor:
@@ -297,18 +301,22 @@ def token_unpermute_sum_fp32(
     ``input_act``, as a reference implementation does; ``cuda_token_unpermute`` adds in the input's
     dtype, which in bfloat16 rounds after every expert. With ``expert_order`` accumulate in
     increasing global expert ID, matching a reference scatter from expert-major rows. Large inputs
-    are summed in :data:`UNPERMUTE_SUM_FP32_CHUNK_TOKENS`-token chunks; every token's arithmetic is
+    are summed in :data:`UNPERMUTE_SUM_FP32_CHUNK_TOKENS`-token chunks (override with
+    ``XTUNER_FP32_SUM_CHUNK_TOKENS``; ``0``/``none`` disables chunking); every token's arithmetic is
     unchanged.
     """
     assert row_of_slot.dim() == 1 and row_of_slot.numel() == input_act.size(0) and row_of_slot.numel() % topk == 0
     rows = row_of_slot.long().view(-1, topk)
-    if torch.compiler.is_compiling() or rows.shape[0] <= UNPERMUTE_SUM_FP32_CHUNK_TOKENS:
+    chunk_tokens = (
+        None
+        if torch.compiler.is_compiling()
+        else resolve_chunk_size(UNPERMUTE_SUM_FP32_CHUNK_TOKENS_ENV, UNPERMUTE_SUM_FP32_CHUNK_TOKENS)
+    )
+    if chunk_tokens is None or rows.shape[0] <= chunk_tokens:
         return _token_unpermute_sum_fp32_rows(input_act, rows, topk, expert_order=expert_order)
     outputs = [
-        _token_unpermute_sum_fp32_rows(
-            input_act, rows[start : start + UNPERMUTE_SUM_FP32_CHUNK_TOKENS], topk, expert_order=expert_order
-        )
-        for start in range(0, rows.shape[0], UNPERMUTE_SUM_FP32_CHUNK_TOKENS)
+        _token_unpermute_sum_fp32_rows(input_act, rows[start : start + chunk_tokens], topk, expert_order=expert_order)
+        for start in range(0, rows.shape[0], chunk_tokens)
     ]
     return torch.cat(outputs, dim=0)
 
@@ -342,8 +350,9 @@ def token_unpermute_sum_fp32_from_map(
     ``permute``'s ``row_ids_map``.
 
     Handles ``-1`` dropped/remote slots and empty local outputs without data-dependent control flow.
-    The k-major map's tokens are reduced in :data:`UNPERMUTE_SUM_FP32_CHUNK_TOKENS`-token chunks so
-    the float32 temporaries stay bounded; each token's arithmetic is unchanged.
+    The k-major map's tokens are reduced in :data:`UNPERMUTE_SUM_FP32_CHUNK_TOKENS`-token chunks
+    (override with ``XTUNER_FP32_SUM_CHUNK_TOKENS``; ``0``/``none`` disables chunking) so the float32
+    temporaries stay bounded; each token's arithmetic is unchanged.
     """
     if num_tokens == 0:
         return input_act[:0]
@@ -353,13 +362,16 @@ def token_unpermute_sum_fp32_from_map(
     if is_cuda_permute:
         # grouped_gemm 的 row_ids_map 按 k-major (k * num_tokens + n) 存置换行号，-1 表示丢弃槽位
         rows = row_ids_map.reshape(topk, num_tokens).t().long()
-        if torch.compiler.is_compiling() or num_tokens <= UNPERMUTE_SUM_FP32_CHUNK_TOKENS:
+        chunk_tokens = (
+            None
+            if torch.compiler.is_compiling()
+            else resolve_chunk_size(UNPERMUTE_SUM_FP32_CHUNK_TOKENS_ENV, UNPERMUTE_SUM_FP32_CHUNK_TOKENS)
+        )
+        if chunk_tokens is None or num_tokens <= chunk_tokens:
             return _token_unpermute_sum_fp32_from_map_rows(input_act, rows, topk)
         outputs = [
-            _token_unpermute_sum_fp32_from_map_rows(
-                input_act, rows[start : start + UNPERMUTE_SUM_FP32_CHUNK_TOKENS], topk
-            )
-            for start in range(0, num_tokens, UNPERMUTE_SUM_FP32_CHUNK_TOKENS)
+            _token_unpermute_sum_fp32_from_map_rows(input_act, rows[start : start + chunk_tokens], topk)
+            for start in range(0, num_tokens, chunk_tokens)
         ]
         return torch.cat(outputs, dim=0)
     row_of_slot = row_ids_map.argsort()
