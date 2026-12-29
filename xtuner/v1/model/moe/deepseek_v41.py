@@ -180,7 +180,8 @@ def _align_export_config(raw: dict, weight_map: Mapping[str, str]) -> None:
 
 
 class _DeepseekV41StaticMeta:
-    """Plain ``__slots__`` per-forward metadata: never ``@dataclass`` nor a PyTree node.
+    """Plain ``__slots__`` per-forward metadata: never ``@dataclass`` nor a
+    PyTree node.
 
     Holds row layout, shard maps and constant-across-layers masks/hash rows; none of it is passed
     directly into checkpointed layers except through ``build_layer_ctx`` reconstruction.
@@ -217,7 +218,8 @@ class _DeepseekV41StaticMeta:
 
 
 class _DeepseekV41Carry(NamedTuple):
-    """Tensor-only cross-layer dynamic payload tracked by reentrant activation checkpointing."""
+    """Tensor-only cross-layer dynamic payload tracked by reentrant activation
+    checkpointing."""
 
     pre_mix: torch.Tensor | None = None
     compressed_kv: torch.Tensor | None = None
@@ -228,7 +230,8 @@ class _DeepseekV41Carry(NamedTuple):
 
 
 class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry]):
-    """Drive CSA² row layout, Engram hashing, ``pre_mix`` handoff and ``CSA2State`` on ``MoE``'s stack loops.
+    """Drive CSA² row layout, Engram hashing, ``pre_mix`` handoff and
+    ``CSA2State`` on ``MoE``'s stack loops.
 
     ``carry`` is a tensor-only ``NamedTuple`` so reentrant activation checkpointing keeps autograd
     edges for ``pre_mix`` and the shared CSA² KV/index tensors across layers. ``build_layer_ctx``
@@ -564,13 +567,15 @@ class DeepseekV41(MoE):
         return math.lcm(*ratios)
 
     def _image_mask(self, mm_token_type_ids: torch.Tensor | None) -> torch.Tensor | None:
-        """Bool mask of non-text (image-span) tokens when the router carries an image bias."""
+        """Bool mask of non-text (image-span) tokens when the router carries an
+        image bias."""
         if mm_token_type_ids is None or not self._router_vision_bias:
             return None
         return mm_token_type_ids > ModalityId.TEXT
 
     def _row_state(self, seq_ctx: SequenceContext, row: AlignedRow | None) -> CSA2State:
-        """Build the per-forward CSA² state of the row the stack runs on, including Engram hash rows."""
+        """Build the per-forward CSA² state of the row the stack runs on,
+        including Engram hash rows."""
         if row is None:
             state, input_ids = initial_state(seq_ctx), seq_ctx.input_ids
         else:
@@ -587,7 +592,8 @@ class DeepseekV41(MoE):
         return replace(state, engram_hash_ids=hash_ids, image_mask=image_mask, position_ids=position_ids)
 
     def _shard_row_state(self, seq_ctx: SequenceContext, shard: ShardAlignedRow) -> CSA2State:
-        """Build the CSA² state of a rank's stretch of the aligned row from its split context."""
+        """Build the CSA² state of a rank's stretch of the aligned row from its
+        split context."""
         maps = shard.maps
         raw_input_ids = seq_ctx._raw_input_ids
         caller_length = seq_ctx._shard_size * shard.sp_mesh.size()
@@ -678,7 +684,10 @@ class DeepseekV41(MoE):
         confidence_head_stop_gradient: bool | None = None,
         keep_router: bool = False,
     ) -> DeepseekV41DSparkBackboneOutput:
-        """Run the cache-free DSpark stages ``mtp.0`` .. ``mtp.{N-1}``."""
+        """Run the cache-free DSpark stages ``mtp.0`` ..
+
+        ``mtp.{N-1}``.
+        """
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         dspark = self.config.dspark
@@ -713,7 +722,8 @@ class DeepseekV41(MoE):
         block_keep_mask: torch.Tensor | None = None,
         global_row_index: int | None = None,
     ) -> DeepseekV41DSparkForwardOutput:
-        """Standalone DSpark forward aligned with AutoModel's ``DeepseekV41DSparkModel.forward``."""
+        """Standalone DSpark forward aligned with AutoModel's
+        ``DeepseekV41DSparkModel.forward``."""
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         dspark = self.config.dspark
@@ -1054,7 +1064,8 @@ class DeepseekV41(MoE):
         return tables
 
     def _shard_engram_tables(self, device: str = DEVICE) -> None:
-        """Split every Engram table by rows over the ranks, once, outside FSDP."""
+        """Split every Engram table by rows over the ranks, once, outside
+        FSDP."""
         if self.engram_tables_split:
             return
         config = self.config.engram
@@ -1095,7 +1106,7 @@ class DeepseekV41(MoE):
 
     @override
     def _should_recompute(self, layer_idx: int | None, mtp_idx: int | None) -> bool:
-        if self.config.dspark is None:
+        if self.config.dspark is None or not self._dspark_training_enabled:
             return super()._should_recompute(layer_idx, mtp_idx)
         num_layers = self.config.num_hidden_layers
         mtp_layers = self.config.dspark.num_layers
@@ -1128,10 +1139,93 @@ class DeepseekV41(MoE):
         if module is None and self.mtp is not None:
             self._shard_dspark_stages(mesh, offload_policy)
         super()._fully_shard(mesh, reshard_after_forward, offload_policy, module)
+        if module is None and dist.is_initialized():
+            self._warm_up_replicated_grad_groups()
+
+    def _warm_up_replicated_grad_groups(self) -> None:
+        """Create the NCCL communicators used by the replicated-grad reduction
+        at low water.
+
+        The first all-reduce of a process group lazily allocates the Ring/NVLS NCCL buffers inside the driver; if that
+        happens for the first time inside the post-backward gradient reduction while the device is at the reserved-
+        memory cliff, the allocation fails with an OOM. Running a one-element reduction per group right after sharding
+        (while the device is nearly empty) locks those buffers in early.
+        """
+        groups: list[tuple[dist.ProcessGroup, str]] = []
+        world_mesh = self.world_mesh
+        if world_mesh is not None:
+            flat_world = world_mesh._flatten() if world_mesh.ndim > 1 else world_mesh
+            groups.append((flat_world.get_group(), flat_world.device_type))
+        if self.ep_mesh is not None:
+            groups.append((self.ep_mesh.get_group(), self.ep_mesh.device_type))
+        seen: set[int] = set()
+        for group, device_type in groups:
+            if id(group) in seen or dist.get_world_size(group) <= 1:
+                continue
+            seen.add(id(group))
+            warmup = torch.zeros(1, dtype=torch.float32, device=device_type)
+            dist.all_reduce(warmup, dist.ReduceOp.SUM, group=group)
+
+    @override
+    def _weight_sync_params(self) -> list[tuple[torch.Tensor, LoadSpec]]:
+        """Drop the frozen row-sharded Engram tables from the online weight
+        sync.
+
+        Inference ranks read the read-only tables from disk; gathering a 183 GiB table over the
+        ranks for a sync would only OOM. A trainable row-sharded table still fails fast because the
+        rollout has no way to receive its rows.
+
+        ``_load_spec_params`` iterates ``state_dict()`` whose tensors are always detached copies
+        (``requires_grad=False``), so trainability is read from the live ``named_parameters()``.
+        """
+        trainable = {self._clean_param_name(name) for name, param in self.named_parameters() if param.requires_grad}
+        params = []
+        for param, spec in self._load_spec_params():
+            name = self._clean_param_name(spec.name)
+            if name.endswith(".engram.embed.weight"):
+                if name not in trainable:
+                    continue
+                if self.engram_tables_split:
+                    raise NotImplementedError(
+                        "Online weight sync of a trainable row-sharded Engram table is not supported"
+                    )
+            params.append((param, spec))
+        return params
+
+    @contextlib.contextmanager
+    def _stash_frozen_engram_tables(self):
+        """Temporarily detach frozen row-sharded Engram tables from the module
+        tree.
+
+        The tables are ``Shard(0)`` DTensors on the Engram mesh; moving them to the host would break
+        that layout invariant and stream hundreds of GiB of PCIe traffic for never-changing weights.
+        """
+        stashed: list[tuple[EngramTable, nn.Parameter]] = []
+        if self.engram_tables_split:
+            tables = self._engram_tables()
+            if tables and all(not table.weight.requires_grad for table in tables):
+                for table in tables:
+                    weight = table._parameters.get("weight")
+                    if weight is not None:
+                        stashed.append((table, weight))
+                        del table._parameters["weight"]
+        try:
+            yield
+        finally:
+            for table, weight in stashed:
+                table._parameters["weight"] = weight
+
+    @override
+    def to_device(self, device: torch.device | str):
+        """Keep the frozen row-sharded Engram tables on their CUDA mesh across
+        offload."""
+        with self._stash_frozen_engram_tables():
+            super().to_device(device)
 
     @override
     def _fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
-        """Leave the row-split Engram tables out of FSDP sharding and dtype casts."""
+        """Leave the row-split Engram tables out of FSDP sharding and dtype
+        casts."""
         split = {id(table.weight) for table in self._engram_tables() if table.is_sharded}
         return {parameter for parameter in module.parameters() if id(parameter) in split}
 
@@ -1172,7 +1266,8 @@ class DeepseekV41(MoE):
         super()._write_hf_index(hf_dir, weight_map)
 
     def _block_hf_keys(self, prefix: str, tail: str, n_routed_experts: int, *, allow_engram: bool) -> list[str]:
-        """Map one composed block's parameter tail (``mlp.*`` / ``attn_hc.*`` / ``self_attn.*``) to HF names."""
+        """Map one composed block's parameter tail (``mlp.*`` / ``attn_hc.*`` /
+        ``self_attn.*``) to HF names."""
         hc_match = re.fullmatch(r"(attn_hc|ffn_hc)\.(fn|base|scale)", tail)
         if hc_match is not None:
             site = "attn" if hc_match.group(1) == "attn_hc" else "ffn"
@@ -1240,7 +1335,8 @@ class DeepseekV41(MoE):
         return self._block_hf_keys(f"layers.{layer_idx}.", tail, self.config.n_routed_experts, allow_engram=True)
 
     def _is_unbuilt_checkpoint_key(self, key: str) -> bool:
-        """Checkpoint keys this build legitimately omits (vision side, unbuilt draft stages, unbuilt image bias)."""
+        """Checkpoint keys this build legitimately omits (vision side, unbuilt
+        draft stages, unbuilt image bias)."""
         if _UNBUILT_CHECKPOINT_KEY.match(key):
             return True
         if key.startswith("mtp."):
@@ -1263,7 +1359,8 @@ class DeepseekV41(MoE):
         *,
         load_device: torch.device | str | None = None,
     ) -> tuple[set[str], set[str], set[str]]:
-        """Read a released checkpoint, then rebuild the buffers of the Engram hash."""
+        """Read a released checkpoint, then rebuild the buffers of the Engram
+        hash."""
         loaded = super().from_hf(hf_path, strict=strict, load_device=load_device)
         if self.engram_hash is not None:
             self.engram_hash.init_weights()
@@ -1271,7 +1368,8 @@ class DeepseekV41(MoE):
 
     @override
     def _prepare_head_load(self, checkpoint_loader: HFCheckpointLoader) -> HeadLoadPlan:
-        """Let strict loading accept quantized scales and checkpoint tensors the text model omits."""
+        """Let strict loading accept quantized scales and checkpoint tensors
+        the text model omits."""
         head_load = super()._prepare_head_load(checkpoint_loader)
         expected = {key for spec in self.load_spec_mapping.values() for key in spec.global_hf_keys}
         scales = {
@@ -1308,7 +1406,8 @@ class DeepseekV41(MoE):
         checkpoint_loader: HFCheckpointLoader,
         rows: tuple[int, int] | None = None,
     ) -> torch.Tensor | None:
-        """Read one released tensor, decoding the release's ``.scale`` companion when quantized."""
+        """Read one released tensor, decoding the release's ``.scale``
+        companion when quantized."""
         if rows is None:
             tensor = super()._read_hf_tensor(hf_key, checkpoint_loader)
         else:
@@ -1400,7 +1499,8 @@ class DeepseekV41Config(MoEConfig):
 
     @property
     def layers_type(self) -> list[str]:  # type: ignore[override]
-        """Every backbone layer is an attention layer; the window is part of the attention."""
+        """Every backbone layer is an attention layer; the window is part of
+        the attention."""
         return ["full_attention"] * self.num_hidden_layers
 
     def build(self) -> DeepseekV41:
@@ -1463,7 +1563,8 @@ class DeepseekV41Config(MoEConfig):
 
     @classmethod
     def from_hf(cls, hf_path: str | Path, *, enable_mtp: bool = False) -> Self:
-        """Read the released ``config.json`` directly (its ``model_type`` is unknown to pinned transformers).
+        """Read the released ``config.json`` directly (its ``model_type`` is
+        unknown to pinned transformers).
 
         Args:
             hf_path (str | Path): Model directory.
@@ -1555,7 +1656,8 @@ class DeepseekV41Config(MoEConfig):
 
     @property
     def hf_config(self):
-        """The source configuration is copied and aligned with the exported weights on save."""
+        """The source configuration is copied and aligned with the exported
+        weights on save."""
         return None
 
 

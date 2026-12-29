@@ -70,7 +70,8 @@ class DeepseekV41LayerCtx(NamedTuple):
 
 
 class DeepseekV41LayerExtra(NamedTuple):
-    """PyTree-native cross-layer dynamic outputs stored in ``LayerForwardOutput.layer_extra``."""
+    """PyTree-native cross-layer dynamic outputs stored in
+    ``LayerForwardOutput.layer_extra``."""
 
     pre_mix: torch.Tensor  # FP32 [batch, sequence, hc_mult]: the next site collapses with it
     csa2_state: CSA2State  # main KV, index keys and selection the following layers consume
@@ -269,7 +270,8 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     @property
     def gate(self) -> nn.Module:
-        """Router gate mounted inside ``self.mlp`` (alias for ``MoE`` helpers and callers)."""
+        """Router gate mounted inside ``self.mlp`` (alias for ``MoE`` helpers
+        and callers)."""
         return self.mlp.gate
 
     @property
@@ -342,7 +344,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         pos_emb: tuple[torch.Tensor, torch.Tensor],
         layer_ctx: DeepseekV41LayerCtx | None = None,
     ) -> PreMLPStep[_V41LayerState]:
-        """Engram → attention site → FFN HC ``pre`` + norm，返回 ``PreMLPStep`` 交由 ``self.mlp`` 路由与分发。"""
+        """Engram → attention site → FFN HC ``pre`` + norm，返回 ``PreMLPStep`` 交由
+        ``self.mlp`` 路由与分发。"""
         l_ctx = layer_ctx if layer_ctx is not None else DeepseekV41LayerCtx()
         csa2_in = l_ctx.csa2_state
         streams = streams_in
@@ -383,6 +386,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             ),
         )
         attn_out = attn_outputs["projected_output"]
+        attn_csa2_state = cast(CSA2State, attn_outputs["csa2_state"])
+        del attn_outputs
         streams_mid = (
             reference.hc_post(attn_out, attn_state.streams, attn_state.post, attn_state.comb)
             if self.reference_numerics
@@ -395,12 +400,11 @@ class DeepseekV41DecoderLayer(nn.Module):
         moe_input = self.post_attention_layernorm(ffn_in)
         return PreMLPStep(
             ffn_input=moe_input,
-            state=_V41LayerState(
-                ffn_state, cast(CSA2State, attn_outputs["csa2_state"]), dspark_feature, l_ctx.router_layout
-            ),
+            state=_V41LayerState(ffn_state, attn_csa2_state, dspark_feature, l_ctx.router_layout),
             router_kwargs={
                 "image_mask": None if csa2_in is None else csa2_in.image_mask,
                 "projection_block_size": projection_rows,
+                "router_layout": l_ctx.router_layout,
             },
         )
 

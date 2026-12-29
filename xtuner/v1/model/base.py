@@ -700,10 +700,26 @@ def reduce_replicated_grads(
         grad.div_(replica_size)
         grads_by_group.setdefault(group, []).append(grad)
 
+    # Bucket coalesced all-reduces at 512 MiB: a single ~9.7 GiB coalescing manager holds
+    # every replicated gradient at once and collides with the post-backward activation peak.
+    max_bucket_bytes = 512 * 1024**2
     for group, grads in grads_by_group.items():
-        with dist._coalescing_manager(group=group):
-            for grad in grads:
-                dist.all_reduce(grad, dist.ReduceOp.SUM, group=group)
+        bucket: list[torch.Tensor] = []
+        bucket_bytes = 0
+        for grad in grads:
+            grad_bytes = grad.numel() * grad.element_size()
+            if bucket and bucket_bytes + grad_bytes > max_bucket_bytes:
+                with dist._coalescing_manager(group=group):
+                    for bucketed in bucket:
+                        dist.all_reduce(bucketed, dist.ReduceOp.SUM, group=group)
+                bucket = []
+                bucket_bytes = 0
+            bucket.append(grad)
+            bucket_bytes += grad_bytes
+        if bucket:
+            with dist._coalescing_manager(group=group):
+                for bucketed in bucket:
+                    dist.all_reduce(bucketed, dist.ReduceOp.SUM, group=group)
     for original, work in restore:
         original.copy_(work)
 
@@ -1134,7 +1150,8 @@ class BaseModel(nn.Module):
         )
 
     def _fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
-        """Parameters inside ``module`` that ``fully_shard`` leaves to the model.
+        """Parameters inside ``module`` that ``fully_shard`` leaves to the
+        model.
 
         The FP32 parameters pinned by the precision policy are excluded by the caller. This hook
         is for a model that shards a parameter on a mesh of its own and reads the local shard
@@ -1827,6 +1844,14 @@ class BaseModel(nn.Module):
                 raise ValueError(f"Internal Error. Parameter {name} not found in load_spec_mapping.")
             ret.append((param, load_spec))
         return ret
+
+    def _weight_sync_params(self) -> list[tuple[torch.Tensor, LoadSpec]]:
+        """Parameters streamed to the rollout on an online weight sync.
+
+        Subclasses may drop parameters whose rollout-side copy is immutable (for example the read-only Engram tables
+        that inference ranks load from disk).
+        """
+        return self._load_spec_params()
 
     def _build_hf_param_bucket(
         self,

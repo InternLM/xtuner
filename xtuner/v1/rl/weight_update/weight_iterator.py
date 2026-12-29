@@ -20,6 +20,14 @@ DEVICE = get_device()
 DEVICE_MODULE = get_torch_device_module()
 
 
+def _empty_device_cache() -> None:
+    """Drop cached device blocks when the active device backend exposes
+    ``empty_cache``."""
+    empty_cache = getattr(DEVICE_MODULE, "empty_cache", None)
+    if empty_cache is not None:
+        empty_cache()
+
+
 class WeightIterator:
     def __init__(
         self,
@@ -69,7 +77,7 @@ class WeightIterator:
         dtype = torch.bfloat16
         bucket_size = int(self.config.update_weight_bucket_size_in_gb * 1024**3)
         train_enable_ep = model.fsdp_config is not None and model.fsdp_config.ep_size > 1
-        params = model._load_spec_params()
+        params = model._weight_sync_params()
         ep_mesh = getattr(model, "ep_mesh", None)
         ep_group = ep_mesh.get_group() if ep_mesh is not None and ep_mesh.size() > 1 else None
 
@@ -124,14 +132,14 @@ class WeightIterator:
         if self.rollout_info.backend in ("pytorch", "vllm") and final_update:
             yield WeightUpdateBatch({}, train_enable_ep=train_enable_ep, finished=True)
 
-        DEVICE_MODULE.empty_cache()
+        _empty_device_cache()
 
     @torch.no_grad()
     def iter_layer_batches(self):
         """Update the model weights."""
 
         model = self._engine.model
-        DEVICE_MODULE.empty_cache()
+        _empty_device_cache()
 
         if isinstance(model.config, BaseComposeConfig):
             # TODO: support float8 for vision compose model.
@@ -163,6 +171,12 @@ class WeightIterator:
                 is_qwen3vl = True
         else:
             language_model = model
+
+        if getattr(getattr(language_model, "config", None), "model_type", None) == "deepseek_v41":
+            raise NotImplementedError(
+                "DeepSeek-V4.1 does not support layer-wise weight sync (`iter_layer_batches`): the "
+                "row-sharded Engram tables and the shared CSA² layout are only exported by the HF path"
+            )
 
         if is_qwen3vl:
             vision_hf_prefix = "model.visual."
@@ -230,4 +244,4 @@ class WeightIterator:
         if self.rollout_info.backend in ("pytorch", "vllm"):
             yield WeightUpdateBatch({}, finished=True)
 
-        DEVICE_MODULE.empty_cache()
+        _empty_device_cache()

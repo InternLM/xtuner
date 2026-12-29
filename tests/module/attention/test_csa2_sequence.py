@@ -49,12 +49,20 @@ def test_compression_aligned_row_without_ids_uses_the_sequence_axis_of_embeds(sh
     assert layout.context.position_ids.tolist() == expected.context.position_ids.tolist()
 
 
-def test_a_misaligned_row_of_a_rollout_is_refused_rather_than_rerouted():
-    # The second document starts at token 5, off a boundary of 2: the row would be re-laid-out.
+def test_a_misaligned_row_of_a_rollout_maps_its_routed_experts():
+    # The second document starts at token 5, off a boundary of 2: the row is re-laid-out and the
+    # routed experts follow the aligned row (inserted slots spread over all experts).
     ctx = row([5, 8])
     ctx.rollout_routed_experts = torch.zeros(1)
-    with pytest.raises(NotImplementedError, match="routed experts"):
-        compression_aligned_row(ctx, alignment=2)
+    layout = compression_aligned_row(ctx, alignment=2)
+    assert layout is not None
+    routed = torch.arange(13 * 2, dtype=torch.long).view(13, 2)
+    mapped = layout.map_routed_experts(routed, n_routed_experts=384)
+    assert mapped.shape == (14, 2)
+    assert torch.equal(mapped[:5], routed[:5])
+    # token 5 is the inserted slot at aligned index 5
+    assert mapped[5].tolist() == [(5 * 2 + 0) % 384, (5 * 2 + 1) % 384]
+    assert torch.equal(mapped[6:14], routed[5:13])
     # A row already on boundaries keeps its context, rollout experts and all.
     ctx = row([4, 8])
     ctx.rollout_routed_experts = torch.zeros(1)
