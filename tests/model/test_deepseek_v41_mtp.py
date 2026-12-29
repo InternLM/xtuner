@@ -879,13 +879,16 @@ class TestDSparkTraining:
             assert outputs.loss is not None and outputs.mtp_loss is not None
             assert "dspark_accept_rate" in outputs.extra_info and "dspark_tau" in outputs.extra_info
 
-            outputs.mtp_loss.backward(retain_graph=True)
+            outputs.mtp_loss.backward()
             assert all(p.grad is None for p in joint_model.layers.parameters())
             assert joint_model.mtp[0].main_proj.weight.grad is not None
             assert joint_model.mtp[2].markov_head.head.weight.grad is not None
             assert joint_model.mtp[2].confidence_head.proj.weight.grad is not None
 
             joint_model.zero_grad()
+            # 编译后的反向可能复用已释放的缓冲区，联合损失用同一批数据重新前向。
+            with torch_moe_path():
+                outputs = joint_model(seq_ctx, joint_model.build_loss_ctx_batch(batch)[0])
             (outputs.loss + outputs.mtp_loss).backward()
             assert joint_model.layers["0"].experts.fused_w1w3.weight.grad is not None
             assert joint_model.mtp[0].experts.fused_w1w3.weight.grad is not None
