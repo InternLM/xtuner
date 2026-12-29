@@ -15,7 +15,7 @@
 - TestSiLUActConformance / TestGELUActConformance / TestGELUTanhActConformance
   - CPU 上对 SiLUOp / GELUOp / GELUTanhOp 跑 O1a HF ACT2CLS 逐位锚点 + Gate 1~7
 - TestTritonClampedFP32ActConformance
-  - GPU 上对 TritonClampedSwiGLUFP32Op 跑 O1b/O2、Gate 1~6（含 fullgraph 编译与 oracle 切换）及 CPU 不可用边界
+  - GPU 上对 TritonClampedSwiGLUFP32Op 跑 O1b/O2、Gate 1~6（含 fullgraph 编译与 oracle 切换）、预热校验及 call_split / router_weights=None 一致性
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ import torch
 import torch.nn.functional as F
 
 from transformers.activations import ACT2CLS
-from xtuner._testing.op_conformance import OpConformanceSpec, OpConformanceSuite
+from xtuner._testing.op_conformance import OpConformanceSpec, OpConformanceSuite, verify_oracle_fwd_bwd_parity
 from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
 from xtuner.v1.ops.act_fn import (
     CLAMPED_SWIGLU_ACT,
@@ -389,13 +389,94 @@ class TestTritonClampedFP32ActConformance(OpConformanceSuite):
     )
 
     def test_production_resolver_prewarms_triton_backend(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # 验证生产模式下 clamped_swiglu_fp32 解析器预热并返回 TritonClampedSwiGLUFP32Op
+        # 验证生产模式下 clamped_swiglu_fp32 解析器一并预热 routed/fused/unfused 三个 Triton custom_op 缓存
         if self._checked_device(self.SPEC) is None:
             return
         import xtuner.v1.ops.act_fn.triton_clamped_swiglu as triton_mod
 
         monkeypatch.setenv("XTUNER_HF_IMPL", "false")
         monkeypatch.setattr(triton_mod, "_routed_clamped_swiglu_impl", None)
+        monkeypatch.setattr(triton_mod, "_fused_clamped_swiglu_impl", None)
+        monkeypatch.setattr(triton_mod, "_unfused_clamped_swiglu_impl", None)
         op = resolve_act_op("clamped_swiglu_fp32", device="cuda", limit=4.0)
         assert isinstance(op, TritonClampedSwiGLUFP32Op) and op.limit == 4.0
         assert callable(triton_mod._routed_clamped_swiglu_impl)
+        assert callable(triton_mod._fused_clamped_swiglu_impl)
+        assert callable(triton_mod._unfused_clamped_swiglu_impl)
+
+    def test_call_split_and_unweighted_fused_conformance(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 验证 TritonClampedSwiGLUFP32Op.call_split 与 router_weights=None 融合路径与 PyTorch Oracle 前反向对齐，
+        # 覆盖尾块、0 行、非连续转置、NaN 传播、XTUNER_HF_IMPL 实时切换及 fullgraph=True 动态编译。
+        if self._checked_device(self.SPEC) is None:
+            return
+        monkeypatch.setenv("XTUNER_HF_IMPL", "false")
+        op = resolve_act_op("clamped_swiglu_fp32", device="cuda", limit=10.0)
+        assert isinstance(op, TritonClampedSwiGLUFP32Op)
+        oracle = op.oracle_op()
+
+        # 1) call_split (unfused gate, up) 与 router_weights=None 融合路径前反向对齐 Oracle
+        for dtype, atol, rtol in ((torch.bfloat16, 1e-2, 1e-2), (torch.float32, 1e-4, 1e-4)):
+            torch.manual_seed(77)
+            fused = (torch.randn(7, 1026, device="cuda", dtype=dtype) * 4.0).requires_grad_(True)
+            verify_oracle_fwd_bwd_parity(
+                lambda x: op(x, router_weights=None),
+                lambda x: oracle(x, router_weights=None),
+                (fused,),
+                atol=atol,
+                rtol=rtol,
+            )
+            gate = (torch.randn(7, 513, device="cuda", dtype=dtype) * 4.0).requires_grad_(True)
+            up = (torch.randn(7, 513, device="cuda", dtype=dtype) * 4.0).requires_grad_(True)
+            verify_oracle_fwd_bwd_parity(
+                lambda g, u: op.call_split(g, u),
+                lambda g, u: oracle.call_split(g, u),
+                (gate, up),
+                atol=atol,
+                rtol=rtol,
+            )
+
+        # 2) 0 行、3D 非连续转置输入与 fullgraph=True 动态编译
+        compiled_fused = torch.compile(lambda x: op(x, router_weights=None), fullgraph=True, dynamic=True)
+        compiled_split = torch.compile(lambda g, u: op.call_split(g, u), fullgraph=True, dynamic=True)
+        x0 = torch.empty((0, 34), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        y0 = compiled_fused(x0)
+        assert y0.shape == (0, 17) and y0.grad_fn is not None
+        y0.sum().backward()
+        assert x0.grad is not None and x0.grad.shape == (0, 34)
+
+        g0 = torch.empty((0, 17), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        u0 = torch.empty((0, 17), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        ys0 = compiled_split(g0, u0)
+        assert ys0.shape == (0, 17) and ys0.grad_fn is not None
+        ys0.sum().backward()
+        assert g0.grad is not None and u0.grad is not None
+
+        tx = torch.randn(2, 5, 1026, device="cuda", dtype=torch.bfloat16).transpose(0, 1).detach().requires_grad_(True)
+        out_cf = compiled_fused(tx)
+        out_ef = op(tx, router_weights=None)
+        torch.testing.assert_close(out_cf, out_ef, atol=0, rtol=0)
+        out_cf.sum().backward()
+
+        tg = tx.detach()[..., :513].requires_grad_(True)
+        tu = tx.detach()[..., 513:].requires_grad_(True)
+        out_cs = compiled_split(tg, tu)
+        out_es = op.call_split(tg, tu)
+        torch.testing.assert_close(out_cs, out_es, atol=0, rtol=0)
+        out_cs.sum().backward()
+
+        # 3) NaN 传播不得被 clamp 静默吞掉
+        nan_g = torch.tensor([[float("nan"), 2.0]], device="cuda", dtype=torch.float32, requires_grad=True)
+        nan_u = torch.tensor([[1.0, float("nan")]], device="cuda", dtype=torch.float32, requires_grad=True)
+        nan_out = op.call_split(nan_g, nan_u)
+        assert torch.isnan(nan_out).all()
+        nan_out.sum().backward()
+        assert nan_g.grad is not None and nan_g.grad[0, 0].item() == 0.0
+        assert nan_u.grad is not None and nan_u.grad[0, 1].item() == 0.0
+
+        # 4) XTUNER_HF_IMPL=true 实时切回纯 PyTorch oracle 逐位一致
+        with patch.dict("os.environ", {"XTUNER_HF_IMPL": "true"}):
+            g_live = torch.randn(4, 32, device="cuda", dtype=torch.bfloat16)
+            u_live = torch.randn(4, 32, device="cuda", dtype=torch.bfloat16)
+            assert torch.equal(op.call_split(g_live, u_live), oracle.call_split(g_live, u_live))
+            fused_live = torch.cat([g_live, u_live], dim=-1)
+            assert torch.equal(op(fused_live, router_weights=None), oracle(fused_live, router_weights=None))

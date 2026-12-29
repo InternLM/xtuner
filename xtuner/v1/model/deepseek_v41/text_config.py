@@ -156,10 +156,6 @@ class DeepseekV41Config(MoEConfig):
         clip_limit = self.moe_act_fn_cfg.clip_limit
         if clip_limit is not None and clip_limit != self.swiglu_limit:
             raise ValueError("moe_act_fn_cfg.clip_limit must equal swiglu_limit: every SwiGLU clamps alike")
-        if self.compile_cfg:
-            raise NotImplementedError(
-                "torch.compile is not validated for DeepSeek-V4.1; leave compile_cfg=None (eager) or False."
-            )
         if self.float8_cfg is not None and self.float8_cfg.enable_float8:
             raise NotImplementedError("FP8 training is not validated for DeepSeek-V4.1; set float8_cfg=None.")
         if self.mtp_config is not None:

@@ -3,8 +3,13 @@ from __future__ import annotations
 import torch
 
 from .cuda.permute_unpermute import (
+    _TRITON_DEP as _UNPERMUTE_TRITON_DEP,
+)
+from .cuda.permute_unpermute import (
     PermuteMoE_topK,
     cuda_token_unpermute,
+    resolve_triton_unpermute_sum,
+    try_triton_unpermute_sum_fp32,
 )
 from .protocol import GROUPED_GEMM_BACKEND_DEP, NPU_EXT, MoEPermuteHandle, MoEPermuteOp
 
@@ -86,6 +91,8 @@ class CudaGroupedGemmPermuteOp(MoEPermuteOp):
         if device != "cuda":
             raise RuntimeError(f"CudaGroupedGemmPermuteOp requires cuda, got {device}")
         _GROUPED_GEMM_BACKEND.require()
+        if _UNPERMUTE_TRITON_DEP.is_available():
+            resolve_triton_unpermute_sum()
 
     def oracle_op(self) -> TorchMoEPermuteOp:
         return TORCH_MOE_PERMUTE
@@ -174,6 +181,10 @@ class CudaGroupedGemmPermuteOp(MoEPermuteOp):
             if topk == 1 and not sum_fp32 and row_id_map.numel() == num_tokens == expert_out.size(0):
                 # topk=1 且无丢弃槽时直接走 UnpermuteMoE_topK，避免 FP32 upcast 与 where 临时张量
                 return cuda_token_unpermute(expert_out, row_id_map, None)
+            if not expert_order:
+                triton_out = try_triton_unpermute_sum_fp32(expert_out, row_id_map, num_tokens, topk, k_major=True)
+                if triton_out is not None:
+                    return triton_out
             rows = row_id_map.reshape(topk, num_tokens).t()
             return _sum_rows_fp32(expert_out, rows, None, expert_order)
         if not sum_fp32 and not expert_order:

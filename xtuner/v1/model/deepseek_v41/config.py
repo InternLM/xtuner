@@ -194,6 +194,13 @@ class DeepseekV41BaseConfig(BaseComposeConfig):
     text_config: DeepseekV41Config = _with_vision_router(DeepseekV41Config())
     image_token_id: int = 129264
 
+    @model_validator(mode="after")
+    def _propagate_disable_compile_cfg(self) -> Self:
+        # 顶层 VL 显式关闭编译且语言塔未单独覆写时，向副本透传 compile_cfg=False，避免构建语言塔时先启用默认编译。
+        if self.compile_cfg is False and self.text_config.compile_cfg is None:
+            self.text_config = self.text_config.model_copy(update={"compile_cfg": False})
+        return self
+
     def build(self):
         from .modeling import DeepseekV41ForConditionalGeneration
 

@@ -3,15 +3,77 @@
 https://github.com/fanshiqing/grouped_gemm/blob/v1.1.4/grouped_gemm/ops.py
 Support torch compile."""
 
+from collections.abc import Callable
+
 import torch
 from torch import Tensor
 
+from xtuner.v1.ops_core.base import OptionalDep, use_hf_oracle
 from xtuner.v1.ops_core.moe_permute import (  # noqa: F401  # 兼容旧导入路径，Slice 2A 起调用方改从 ops_core.moe_permute 导入
     permuted_rows_of,
     routing_weights_by_row,
 )
 
 from ..protocol import GROUPED_GEMM_BACKEND_DEP
+
+
+_TRITON_DEP = OptionalDep("triton", install_hint="pip install triton")
+_UNPERMUTE_TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_unpermute_sum_triton_impl: Callable[[Tensor, Tensor, int, int], Tensor] | None = None
+_unpermute_from_map_triton_impl: Callable[[Tensor, Tensor, int, int], Tensor] | None = None
+
+
+def resolve_triton_unpermute_sum() -> tuple[
+    Callable[[Tensor, Tensor, int, int], Tensor],
+    Callable[[Tensor, Tensor, int, int], Tensor],
+]:
+    """Pre-warm and cache the Triton FP32 unpermute-sum custom ops outside ``torch.compile``."""
+    global _unpermute_sum_triton_impl, _unpermute_from_map_triton_impl
+    _TRITON_DEP.require()
+    if _unpermute_sum_triton_impl is not None and _unpermute_from_map_triton_impl is not None:
+        return _unpermute_sum_triton_impl, _unpermute_from_map_triton_impl
+    if torch.compiler.is_compiling():
+        raise RuntimeError(
+            "Triton FP32 unpermute-sum was accessed cold inside torch.compile(fullgraph=True). "
+            "Call `resolve_triton_unpermute_sum()` or `CudaGroupedGemmPermuteOp.require_available('cuda')` "
+            "outside compiled forward."
+        )
+    from . import _unpermute_triton
+
+    _unpermute_sum_triton_impl = _unpermute_triton._unpermute_sum_cuda
+    _unpermute_from_map_triton_impl = _unpermute_triton._unpermute_from_map_cuda
+    return _unpermute_sum_triton_impl, _unpermute_from_map_triton_impl
+
+
+def try_triton_unpermute_sum_fp32(
+    input_act: Tensor,
+    row_ids: Tensor,
+    num_tokens: int,
+    topk: int,
+    *,
+    k_major: bool = True,
+) -> Tensor | None:
+    """Run the single-pass Triton FP32 unpermute-sum kernel when eligible, else return ``None``."""
+    if (
+        use_hf_oracle()
+        or not input_act.is_cuda
+        or not row_ids.is_cuda
+        or input_act.ndim < 2
+        or input_act.dtype not in _UNPERMUTE_TRITON_DTYPES
+        or input_act.numel() == 0
+        or num_tokens == 0
+        or not _TRITON_DEP.is_available()
+    ):
+        return None
+    if k_major:
+        impl = _unpermute_from_map_triton_impl
+        if impl is None:
+            _, impl = resolve_triton_unpermute_sum()
+        return impl(input_act, row_ids, num_tokens, topk)
+    impl_flat = _unpermute_sum_triton_impl
+    if impl_flat is None:
+        impl_flat, _ = resolve_triton_unpermute_sum()
+    return impl_flat(input_act, row_ids, num_tokens, topk)
 
 
 class PermuteMoE_topK(torch.autograd.Function):
@@ -165,6 +227,15 @@ def token_unpermute_sum_fp32(
     increasing global expert ID, matching a reference scatter from expert-major rows.
     """
     assert row_of_slot.dim() == 1 and row_of_slot.numel() == input_act.size(0) and row_of_slot.numel() % topk == 0
+    if input_act.size(0) == 0:
+        # An EP rank may receive zero expert rows; keep the empty shape and the autograd edge.
+        return input_act[:0].reshape(0, *input_act.shape[1:])
+    if not expert_order:
+        triton_out = try_triton_unpermute_sum_fp32(
+            input_act, row_of_slot, input_act.size(0) // topk, topk, k_major=False
+        )
+        if triton_out is not None:
+            return triton_out
     rows = row_of_slot.long().view(-1, topk)
     if expert_order:
         # Permute orders the rows by global expert ID. After the return all-to-all they are in
@@ -199,6 +270,9 @@ def token_unpermute_sum_fp32_from_map(
         return input_act.new_zeros((num_tokens, *input_act.shape[1:])) + (input_act.sum() * 0).to(input_act.dtype)
     if is_cuda_permute:
         # grouped_gemm 的 row_ids_map 按 k-major (k * num_tokens + n) 存置换行号，-1 表示丢弃槽位
+        triton_out = try_triton_unpermute_sum_fp32(input_act, row_ids_map, num_tokens, topk, k_major=True)
+        if triton_out is not None:
+            return triton_out
         rows = row_ids_map.reshape(topk, num_tokens).t().long()
         valid = rows >= 0
         safe_rows = rows.clamp(min=0)

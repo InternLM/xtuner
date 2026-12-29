@@ -874,7 +874,7 @@ class TestMoEFFNSeams:
         def _record_md(t: torch.Tensor, dim: int, **kwargs: Any) -> None:
             md_calls.append((tuple(t.shape), dim))
 
-        monkeypatch.setattr(torch._dynamo, "mark_dynamic", _record_md)
+        monkeypatch.setattr(torch._dynamo, "maybe_mark_dynamic", _record_md)
         seq_ctx6 = SequenceContext.from_input_ids((cast(torch.LongTensor, torch.arange(6).view(1, 6)),), device="cpu")
         matrix_cases = [
             (None, None, False),

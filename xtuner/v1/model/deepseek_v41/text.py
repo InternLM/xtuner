@@ -30,6 +30,7 @@ from typing_extensions import override
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import ModalityId, SequenceContext
 from xtuner.v1.model_core import (
+    CompileResolver,
     DecoderLayerDict,
     StackHooks,
     TorchCompileOption,
@@ -39,10 +40,13 @@ from xtuner.v1.model_core.moe import MoE, MoELossContextDict, MoEModelOutputs
 from xtuner.v1.model_hf import CheckpointIO, bind_hf_checkpoint_io
 from xtuner.v1.module.residual import hc_collapse
 from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead
-from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput
+from xtuner.v1.module_core.decoder_layer.moe_components import MoEMLP
+from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput, MoEFFN
+from xtuner.v1.module_core.grouped_linear.moe_block import MoEBlock
 from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.dist_utils import get_device_mesh
 
+from .csa2.compressor import CSA2Compressor
 from .csa2.sequence import (
     AlignedRow,
     CSA2Carry,
@@ -70,7 +74,7 @@ from .dspark import (
     DeepseekV41MTPConfig,
     DeepseekV41MTPStage,
 )
-from .engram import DeepseekV41Engram, EngramNgramHash, EngramTable, load_token_map
+from .engram import DeepseekV41Engram, EngramNgramHash, EngramTable, _engram_gate, load_token_map
 from .engram_io import DeepseekV41CheckpointExtension, build_hf_weight_adapter
 from .text_config import FLASH_ATTENTION, FLASH_ENGRAM, DeepseekV41Config
 
@@ -177,6 +181,10 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
                 streams = row.gather(streams)
             plan = row
         static_meta = _DeepseekV41StaticMeta(state, plan)
+        # Packed row count varies per forward; mark the sequence axis weakly dynamic so a
+        # single-document / multi-document switch reuses one compiled graph.
+        if not torch.compiler.is_compiling():
+            torch._dynamo.maybe_mark_dynamic(streams, 1)
         return streams, static_meta, _DeepseekV41Carry(dspark_targets=tuple(slots))
 
     def build_layer_ctx(
@@ -237,6 +245,22 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
         return torch.cat([f for f in carry.dspark_targets if f is not None], dim=-1)
 
 
+# Safe layered compile regions: numerically sensitive or collective regions (Sinkhorn/hc_pre,
+# router, CSA2 indexer, row-sharded Engram lookup) are guarded with ``@torch.compiler.disable``
+# while these six inner primitives compile with ``fullgraph=True`` without graph breaks or
+# routing drift.
+DEEPSEEK_V41_COMPILE_CFG: dict[str, TorchCompileOption] = CompileResolver.normalize_compile_cfg(
+    {
+        MoEBlock.forward: TorchCompileOption(fullgraph=True),
+        MoEMLP.forward: TorchCompileOption(fullgraph=True),
+        MoEFFN._combine_epilogue: TorchCompileOption(fullgraph=True),
+        hc_collapse: TorchCompileOption(fullgraph=True, dynamic=True),
+        _engram_gate: TorchCompileOption(fullgraph=True, dynamic=True),
+        CSA2Compressor.pool: TorchCompileOption(fullgraph=True, dynamic=True),
+    }
+)
+
+
 class DeepseekV41(MoE):
     """DeepSeek-V4.1-Flash text backbone on 8A ``StackHooks``."""
 
@@ -271,8 +295,7 @@ class DeepseekV41(MoE):
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
-        # The reference path runs eagerly; compiled regions are validated one by one later.
-        return {}
+        return DEEPSEEK_V41_COMPILE_CFG.copy()
 
     @override
     def get_draft_head(self) -> DraftHead | None:
@@ -604,6 +627,7 @@ class DeepseekV41(MoE):
 
 
 __all__ = [
+    "DEEPSEEK_V41_COMPILE_CFG",
     "DeepseekV41",
     "DeepseekV41Config",
     "DeepseekV41MTPConfig",

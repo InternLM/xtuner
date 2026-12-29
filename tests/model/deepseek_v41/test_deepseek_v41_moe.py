@@ -18,6 +18,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -286,13 +287,16 @@ def test_build_rejects_broken_configurations(_stream):
     # activation that cannot take it, as build() constructs the layers.
     with pytest.raises(ValueError, match="clamped_swiglu_fp32"):
         tiny_config(moe_act_fn_cfg=MoEActFnConfig(act_type="swiglu")).build()
-    # What is not validated for this model is refused at configuration time rather than run
-    # another way.
-    with pytest.raises(NotImplementedError, match="torch.compile"):
-        tiny_config(compile_cfg=True).build()
-    with pytest.raises(NotImplementedError, match="torch.compile"):
-        tiny_config(compile_cfg={"model": {}}).build()
-    assert tiny_config(compile_cfg=False).build() is not None
+    # The layered compile whitelist is the default compile config; eager still builds.
+    compiled_model = tiny_config(compile_cfg=False).build()
+    assert set(compiled_model.default_compile_cfg) == {
+        "xtuner.v1.module_core.grouped_linear.moe_block.MoEBlock.forward",
+        "xtuner.v1.module_core.decoder_layer.moe_components.MoEMLP.forward",
+        "xtuner.v1.module_core.decoder_layer.moe_ffn.MoEFFN._combine_epilogue",
+        "xtuner.v1.module.residual.hyper_connection.hc_collapse",
+        "xtuner.v1.model.deepseek_v41.engram._engram_gate",
+        "xtuner.v1.model.deepseek_v41.csa2.compressor.CSA2Compressor.pool",
+    }
     with pytest.raises(NotImplementedError, match="FP8"):
         tiny_config(float8_cfg=Float8Config(scaling_granularity_gemm=ScalingGranularity.TILEWISE)).build()
     with pytest.raises(NotImplementedError, match="MTP"):
@@ -1230,3 +1234,191 @@ def test_save_and_reload_round_trip_within_the_saved_dtype(tmp_path):
             assert torch.equal(tensor.to(torch.bfloat16), other), name
             rounded += 1
     assert rounded + exact == len(model.state_dict()) and exact > 0
+
+
+def test_deepseek_v41_default_compile_cfg_and_dynamic_marks(monkeypatch):
+    # 验证 DeepSeek-V4.1 的 6 区域编译白名单（含 MoEMLP.forward 纠偏）、SinglePassHC 同步目标、
+    # VL compile_cfg=False/True/None 覆盖传播以及弱动态维标记（maybe_mark_dynamic）。
+    from xtuner.v1.model.deepseek_v41.config import (
+        DeepseekV41AlignerConfig,
+        DeepseekV41BaseConfig,
+        DeepseekV41VisionConfig,
+    )
+    from xtuner.v1.model.deepseek_v41.engram import _engram_gate
+    from xtuner.v1.model.deepseek_v41.text import DEEPSEEK_V41_COMPILE_CFG, DeepseekV41
+    from xtuner.v1.module.residual.hyper_connection import SinglePassHC, hc_collapse
+
+    captured = {}
+
+    def _capture(self, compile_cfg):
+        captured.update(compile_cfg)
+
+    monkeypatch.setattr(DeepseekV41, "_maybe_enable_compile", _capture)
+    with patch("torch.cuda.Stream"):
+        model = tiny_config(compile_cfg=True).build()
+    expected = {
+        "xtuner.v1.module_core.grouped_linear.moe_block.MoEBlock.forward",
+        "xtuner.v1.module_core.decoder_layer.moe_components.MoEMLP.forward",
+        "xtuner.v1.module_core.decoder_layer.moe_ffn.MoEFFN._combine_epilogue",
+        "xtuner.v1.module.residual.hyper_connection.hc_collapse",
+        "xtuner.v1.model.deepseek_v41.engram._engram_gate",
+        "xtuner.v1.model.deepseek_v41.csa2.compressor.CSA2Compressor.pool",
+    }
+    assert set(DEEPSEEK_V41_COMPILE_CFG) == expected
+    assert set(model.default_compile_cfg) == expected
+    assert set(captured) == expected
+    assert all(option.get("fullgraph") is True for option in DEEPSEEK_V41_COMPILE_CFG.values())
+    for dynamic_key in (
+        "xtuner.v1.module.residual.hyper_connection.hc_collapse",
+        "xtuner.v1.model.deepseek_v41.engram._engram_gate",
+        "xtuner.v1.model.deepseek_v41.csa2.compressor.CSA2Compressor.pool",
+    ):
+        assert DEEPSEEK_V41_COMPILE_CFG[dynamic_key].get("dynamic") is True
+
+    # SinglePassHC 默认编译目标已将 _single_pass_hc_pre 替换为 hc_collapse
+    hc_targets = SinglePassHC(16).default_compile_targets()
+    assert hc_collapse in hc_targets and hc_targets[hc_collapse] == {"fullgraph": True, "dynamic": True}
+
+    # VL 组合配置：text_config.compile_cfg=False、顶层 compile_cfg=False（透传至 text_config=None 副本）与 compile_cfg=True/None
+    vision_off = DeepseekV41VisionConfig(
+        num_hidden_layers=1,
+        hidden_size=16,
+        num_attention_heads=2,
+        intermediate_size=32,
+        patch_size=7,
+        attn_impl="eager_attention",
+        fully_shard=False,
+        compile_cfg=False,
+    )
+    proj_cfg = DeepseekV41AlignerConfig(vision_hidden_size=16, out_hidden_size=16, fully_shard=False)
+    vl_cfg_off = DeepseekV41BaseConfig(
+        text_config=tiny_config(compile_cfg=False),
+        vision_config=vision_off,
+        projector_config=proj_cfg,
+    )
+    with patch("torch.cuda.Stream"):
+        vl_model_off = vl_cfg_off.build()
+    assert vl_model_off.default_compile_cfg == {}
+    assert vl_model_off.compile_cfg == {}
+
+    # 顶层 VL 显式 compile_cfg=False 时透传到 text_config 副本（不修改调用方原始 text_config），彻底关闭语言塔编译
+    orig_text_none = tiny_config(compile_cfg=None)
+    vl_cfg_top_off = DeepseekV41BaseConfig(
+        compile_cfg=False,
+        text_config=orig_text_none,
+        vision_config=vision_off,
+        projector_config=proj_cfg,
+    )
+    assert orig_text_none.compile_cfg is None
+    assert vl_cfg_top_off.text_config.compile_cfg is False
+    captured.clear()
+    with patch("torch.cuda.Stream"):
+        vl_model_top_off = vl_cfg_top_off.build()
+    assert captured == {}
+    assert vl_model_top_off.language_model.compile_cfg == {}
+    assert vl_model_top_off.compile_cfg == {}
+
+    try:
+        vl_cfg_on = DeepseekV41BaseConfig(
+            text_config=tiny_config(compile_cfg=True),
+            vision_config=vision_off,
+            projector_config=proj_cfg,
+        )
+        with patch("torch.cuda.Stream"):
+            vl_model_on = vl_cfg_on.build()
+        assert set(vl_model_on.compile_cfg) == expected
+
+        vl_cfg_default = DeepseekV41BaseConfig(
+            compile_cfg=None,
+            text_config=tiny_config(compile_cfg=None),
+            vision_config=vision_off,
+            projector_config=proj_cfg,
+        )
+        with patch("torch.cuda.Stream"):
+            vl_model_default = vl_cfg_default.build()
+        assert set(vl_model_default.compile_cfg) == expected
+    finally:
+        # 还原全局 @maybe_compile 包装，避免跨用例污染
+        hc_collapse.disable_compile()
+        _engram_gate.disable_compile()
+
+    # 弱动态标记 _mark_dynamic 与 before_stack 均走 maybe_mark_dynamic，避免单文档特化触发 ConstraintViolationError
+    md_calls: list[tuple[tuple[int, ...], int]] = []
+    orig_maybe_md = torch._dynamo.maybe_mark_dynamic
+
+    def _record_maybe_md(tensor: torch.Tensor, dim: int, **kwargs):
+        md_calls.append((tuple(tensor.shape), dim))
+        return orig_maybe_md(tensor, dim, **kwargs)
+
+    monkeypatch.setattr(torch._dynamo, "maybe_mark_dynamic", _record_maybe_md)
+    ctx = SimpleNamespace(
+        cu_seq_lens_q=torch.tensor([0, 4, 8], dtype=torch.int32),
+        cu_seq_lens_k=torch.tensor([0, 8], dtype=torch.int32),
+        cu_seq_lens_q_cpu=None,
+    )
+    model._mark_dynamic(ctx, dim=0)
+    assert torch.equal(ctx.cu_seq_lens_q, torch.tensor([0, 4, 8], dtype=torch.int32))
+    assert md_calls == [((3,), 0), ((2,), 0)]
+
+    md_calls.clear()
+    seq_ctx_obj, _ = seq_ctx(sequence=8)
+    hidden = torch.randn(1, 8, 16)
+    streams, _, _ = model.stack_hooks.before_stack(hidden, seq_ctx_obj)
+    assert (tuple(streams.shape), 1) in md_calls
+
+
+def test_glm53_default_compile_cfg_builds_cleanly():
+    # GLM-5.3 注册共享 mhc.hc_pre 为 fullgraph=True；SinglePassHC 改动不得影响共享 mhc.hc_pre 的 @maybe_compile 包装。
+    from xtuner.v1.model.glm53.nope_dsa_mla import NoPEDSAMLAConfig
+    from xtuner.v1.model.glm53.text import Glm53TextMoEConfig
+    from xtuner.v1.model_core.compile_resolver import clear_compiled_method_cache
+    from xtuner.v1.module.residual.mhc import MHCConfig, _hc_post_eager, hc_pre
+
+    config = Glm53TextMoEConfig(
+        compile_cfg=True,
+        vocab_size=64,
+        max_position_embeddings=128,
+        pad_token_id=0,
+        eos_token_id=1,
+        hf_eos_token_id=[1],
+        num_hidden_layers=4,
+        first_k_dense_replace=1,
+        hidden_size=64,
+        intermediate_size=64,
+        moe_intermediate_size=64,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        attention=NoPEDSAMLAConfig(
+            num_attention_heads=4,
+            head_dim=16,
+            kv_lora_rank=24,
+            q_lora_rank=16,
+            qk_rope_head_dim=0,
+            qk_nope_head_dim=8,
+            v_head_dim=8,
+            index_topk=4,
+            index_head_dim=8,
+            index_n_heads=2,
+            index_kpool=2,
+            sparse_mla_backend="torch",
+            indexer_backend="torch",
+        ),
+        router=NoAuxRouterConfig(
+            n_group=1, topk_group=1, scoring_func="sigmoid", norm_topk_prob=True, router_scaling_factor=1.0
+        ),
+        mtp_config=None,
+        balancing_loss_cfg=None,
+        z_loss_cfg=None,
+        mhc=MHCConfig(hc_mult=4, hc_eps=1e-6, hc_sinkhorn_iters=4),
+        glm53_layer_types=["deepseek_sparse_attention"] * 4,
+    )
+    try:
+        with patch("torch.compile", lambda fn, **kwargs: fn), patch("torch.cuda.Stream"):
+            model = config.build()
+        assert type(model).__name__ == "Glm53TextMoE" and len(model.layers) == 4
+    finally:
+        # 还原 patched torch.compile 写入的方法缓存与全局 @maybe_compile 状态，避免影响后续测试
+        clear_compiled_method_cache()
+        hc_pre.disable_compile()
+        _hc_post_eager.disable_compile()

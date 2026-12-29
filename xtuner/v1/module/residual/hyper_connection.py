@@ -211,7 +211,7 @@ class SinglePassHC(ResidualConnector):
 
     def default_compile_targets(self) -> dict[Any, Any]:
         return {
-            _single_pass_hc_pre: {"fullgraph": True},
+            hc_collapse: {"fullgraph": True, "dynamic": True},
             _hc_post_eager: {"fullgraph": True},
         }
 
@@ -278,6 +278,7 @@ def hc_coefficients(
     return HCMix(pre, post, comb)
 
 
+@maybe_compile
 def hc_collapse(streams: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
     """Collapse ``[..., hc_mult, hidden]`` streams with FP32 weights ``pre`` into one stream."""
     return (pre.unsqueeze(-1) * streams.float()).sum(2).to(streams.dtype)
@@ -300,7 +301,7 @@ class _SinglePassHCState(NamedTuple):
     next_pre: torch.Tensor
 
 
-@maybe_compile
+@torch.compiler.disable
 def _single_pass_hc_pre(
     streams: torch.Tensor,
     fn: torch.Tensor,

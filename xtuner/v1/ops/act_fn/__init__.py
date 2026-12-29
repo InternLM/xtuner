@@ -5,6 +5,7 @@ from typing import Callable, assert_never
 
 import torch
 import torch.nn.functional as F
+from torch.compiler import is_compiling as _is_compiling
 
 from xtuner.v1.ops_core.base import ActFnName, resolve_device_type, use_hf_oracle
 
@@ -68,7 +69,15 @@ def native_clamped_swiglu_fp32(
     router_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Clamped SwiGLU computed in float32 and rounded once (DeepSeek-V4 reference)."""
+    if fused_x.is_cuda and not use_hf_oracle() and TRITON_CLAMPED_SWIGLU_FP32_ACT.is_available("cuda"):
+        return TritonClampedSwiGLUFP32Op(limit=limit)(fused_x, split_dim=split_dim, router_weights=router_weights)
     return ClampedSwiGLUFP32Op(limit=limit)(fused_x, split_dim=split_dim, router_weights=router_weights)
+
+
+def _clamped_swiglu_fp32_split(gate: torch.Tensor, up: torch.Tensor, *, limit: float) -> torch.Tensor:
+    if gate.is_cuda and up.is_cuda and not use_hf_oracle() and TRITON_CLAMPED_SWIGLU_FP32_ACT.is_available("cuda"):
+        return TritonClampedSwiGLUFP32Op(limit=limit).call_split(gate, up)
+    return ClampedSwiGLUFP32Op(limit=limit).call_split(gate, up)
 
 
 def native_gelu(x: torch.Tensor, approximate: str | None = None) -> torch.Tensor:
@@ -124,6 +133,10 @@ def get_gated_act_fn(
             raise ValueError("act_in_fp32 needs a swiglu_limit: without one there is nothing to compute in float32")
         return lambda gate, up: act_fn(gate) * up
     if act_in_fp32:
+        if hidden_act == "silu":
+            if not _is_compiling() and TRITON_CLAMPED_SWIGLU_FP32_ACT.is_available("cuda"):
+                resolve_routed_clamped_swiglu()
+            return partial(_clamped_swiglu_fp32_split, limit=swiglu_limit)
         return lambda gate, up: (
             act_fn(gate.float().clamp(max=swiglu_limit)) * up.float().clamp(min=-swiglu_limit, max=swiglu_limit)
         ).to(gate.dtype)

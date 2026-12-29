@@ -15,6 +15,7 @@ from torch.distributed.tensor import DTensor, Shard
 from torch.nn import functional as F
 
 from xtuner.v1.module_core.linear import build_linear
+from xtuner.v1.utils.compile import maybe_compile
 from xtuner.v1.utils.dtensor import is_sharded_placement, materialize_full
 from xtuner.v1.utils.init_weight import init_params
 
@@ -324,6 +325,7 @@ class _OwnerShardedEmbedding(torch.autograd.Function):
     """
 
     @staticmethod
+    @torch.compiler.disable
     def forward(
         ctx,
         weight: torch.Tensor,
@@ -531,6 +533,7 @@ class EngramTable(nn.Module):
         return F.embedding(rows, materialize_full(weight, name="engram.embed")).to(dtype=dtype)
 
 
+@maybe_compile
 def _engram_gate(
     hidden_states: torch.Tensor,
     key: torch.Tensor,

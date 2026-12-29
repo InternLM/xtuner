@@ -366,10 +366,10 @@ class BaseModel(nn.Module, Generic[ConfigT]):
     def _mark_dynamic(self, seq_ctx: SequenceContext, dim: int = 0):
         if torch.compiler.is_compiling():
             return
-        torch._dynamo.mark_dynamic(seq_ctx.cu_seq_lens_q, dim)
-        torch._dynamo.mark_dynamic(seq_ctx.cu_seq_lens_k, dim)
+        torch._dynamo.maybe_mark_dynamic(seq_ctx.cu_seq_lens_q, dim)
+        torch._dynamo.maybe_mark_dynamic(seq_ctx.cu_seq_lens_k, dim)
         if seq_ctx.cu_seq_lens_q_cpu is not None and seq_ctx.cu_seq_lens_q_cpu is not seq_ctx.cu_seq_lens_q:
-            torch._dynamo.mark_dynamic(seq_ctx.cu_seq_lens_q_cpu, dim)
+            torch._dynamo.maybe_mark_dynamic(seq_ctx.cu_seq_lens_q_cpu, dim)
 
     def _collect_full_state_dict(self, module: nn.Module) -> dict[str, torch.Tensor]:
         return self._require_checkpoint_io().collect_full_state_dict(module)
