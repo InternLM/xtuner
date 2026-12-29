@@ -332,15 +332,15 @@ class TestBalancedLPTPacker(unittest.TestCase):
         steps: int,
         lengths: list[int],
         *,
-        group_ids: list[int] | None = None,
-        aux_loads: list[int] | None = None,
+        teacher_indices: list[int] | None = None,
+        mm_patch_counts: list[int] | None = None,
         deterministic: bool = True,
         check_non_empty_steps: bool = True,
     ) -> tuple[list[list[list[list[int]]]], list[list[list[list[int]]]], int, int]:
         packer = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt")
         with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", deterministic):
             base_plan, base_pad = packer.pack(lengths)
-            plan, pad = packer.pack(lengths, group_ids=group_ids, aux_loads=aux_loads)
+            plan, pad = packer.pack(lengths, teacher_indices=teacher_indices, mm_patch_counts=mm_patch_counts)
         _assert_plan_invariants(
             self, plan, lengths, cap, steps, padding=pad, check_non_empty_steps=check_non_empty_steps
         )
@@ -353,25 +353,29 @@ class TestBalancedLPTPacker(unittest.TestCase):
             (10, 2, 1, [8, 7, 6, 4], [1, 0, 1, 0]),
             (32, 4, 2, [30, 29, 28, 27, 26, 25, 24, 23, 18, 17, 16, 15], [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 2, 2]),
         ]
-        for cap, dp, steps, lengths, group_ids in cases:
+        for cap, dp, steps, lengths, teacher_indices in cases:
             with self.subTest(cap=cap, dp=dp):
-                new_plan, old_plan, _, _ = self._assert_balanced(cap, dp, steps, lengths, group_ids=group_ids)
-                old_rounds, old_dummies = _teacher_repack_stats(old_plan, lengths, group_ids, cap)
-                new_rounds, new_dummies = _teacher_repack_stats(new_plan, lengths, group_ids, cap)
+                new_plan, old_plan, _, _ = self._assert_balanced(
+                    cap, dp, steps, lengths, teacher_indices=teacher_indices
+                )
+                old_rounds, old_dummies = _teacher_repack_stats(old_plan, lengths, teacher_indices, cap)
+                new_rounds, new_dummies = _teacher_repack_stats(new_plan, lengths, teacher_indices, cap)
                 self.assertGreaterEqual(old_dummies, 4)
                 self.assertEqual(new_dummies, 0)
                 self.assertLess(new_rounds, old_rounds)
 
         # 等负载 Teacher Tie 混合回归：确定性下按 rank 错位混排，非确定性下不再锁死 AA/BB。
         tie_lengths, tie_gids = [10] * 4, [0, 1, 0, 1]
-        det_plan, _, _, _ = self._assert_balanced(10, 2, 2, tie_lengths, group_ids=tie_gids)
+        det_plan, _, _, _ = self._assert_balanced(10, 2, 2, tie_lengths, teacher_indices=tie_gids)
         for step in range(2):
             self.assertEqual({tie_gids[i] for rank in det_plan for pk in rank[step] for i in pk}, {0, 1})
 
         with _fixed_random_seed(0):
             mixed_seen = False
             for _ in range(10):
-                plan, _, _, _ = self._assert_balanced(10, 2, 2, tie_lengths, group_ids=tie_gids, deterministic=False)
+                plan, _, _, _ = self._assert_balanced(
+                    10, 2, 2, tie_lengths, teacher_indices=tie_gids, deterministic=False
+                )
                 if all({tie_gids[i] for rank in plan for pk in rank[s] for i in pk} == {0, 1} for s in range(2)):
                     mixed_seen = True
             self.assertTrue(mixed_seen)
@@ -386,7 +390,7 @@ class TestBalancedLPTPacker(unittest.TestCase):
         for cap, dp, steps, lengths, gids, aux, exact_baseline in fallback_cases:
             with self.subTest(cap=cap, has_aux=aux is not None, exact_baseline=exact_baseline):
                 new_plan, base_plan, _, _ = self._assert_balanced(
-                    cap, dp, steps, lengths, group_ids=gids, aux_loads=aux
+                    cap, dp, steps, lengths, teacher_indices=gids, mm_patch_counts=aux
                 )
                 if exact_baseline:
                     self.assertEqual(new_plan, base_plan)
@@ -396,7 +400,7 @@ class TestBalancedLPTPacker(unittest.TestCase):
         deg_gids = [1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0]
         deg_aux = [1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0]
         deg_plan, deg_base, deg_pad, deg_base_pad = self._assert_balanced(
-            16, 4, 1, deg_lengths, group_ids=deg_gids, aux_loads=deg_aux
+            16, 4, 1, deg_lengths, teacher_indices=deg_gids, mm_patch_counts=deg_aux
         )
         self.assertEqual(deg_pad, deg_base_pad)
         self.assertLess(
@@ -406,7 +410,7 @@ class TestBalancedLPTPacker(unittest.TestCase):
 
         # 纯多模态路径：零包数膨胀且蛇形配对使各 DP 副负载极差 <= 50
         mm_lengths, aux = [10] * 8, [400, 350, 300, 250, 100, 50, 0, 0]
-        mm_plan, _, mm_pad, base_mm_pad = self._assert_balanced(10, 4, 2, mm_lengths, aux_loads=aux)
+        mm_plan, _, mm_pad, base_mm_pad = self._assert_balanced(10, 4, 2, mm_lengths, mm_patch_counts=aux)
         self.assertEqual(mm_pad, base_mm_pad)
         dp_aux = [sum(aux[i] for s in r for p in s for i in p) for r in mm_plan]
         self.assertLessEqual(max(dp_aux) - min(dp_aux), 50)
@@ -457,8 +461,8 @@ class TestBalancedLPTPacker(unittest.TestCase):
                     dp,
                     steps,
                     lengths,
-                    group_ids=gids,
-                    aux_loads=aux,
+                    teacher_indices=gids,
+                    mm_patch_counts=aux,
                     deterministic=deterministic,
                     check_non_empty_steps=balanced,
                 )
@@ -476,7 +480,7 @@ class TestBalancedLPTPacker(unittest.TestCase):
             (10, 2, 2, [10] * 6, [100, 100, 50, 50, 0, 0], False),
         ]
         for cap, dp, steps, lengths, aux, expect_mixed in cases:
-            plan, _, _, _ = self._assert_balanced(cap, dp, steps, lengths, aux_loads=aux)
+            plan, _, _, _ = self._assert_balanced(cap, dp, steps, lengths, mm_patch_counts=aux)
             assert_slot_aligned(plan, aux)
             if expect_mixed:
                 for s in range(steps):
@@ -484,7 +488,7 @@ class TestBalancedLPTPacker(unittest.TestCase):
 
         with _fixed_random_seed(0):
             lengths, aux = [10] * 16, [100] * 8 + [0] * 8
-            plan, _, _, _ = self._assert_balanced(10, 4, 2, lengths, aux_loads=aux, deterministic=False)
+            plan, _, _, _ = self._assert_balanced(10, 4, 2, lengths, mm_patch_counts=aux, deterministic=False)
             assert_slot_aligned(plan, aux)
 
     def test_sparse_steps_drop_globally_empty_steps(self):
@@ -498,17 +502,17 @@ class TestBalancedLPTPacker(unittest.TestCase):
             ):
                 for deterministic in (True, False):
                     self._assert_balanced(
-                        16, dp, steps, lengths, group_ids=gids, aux_loads=aux, deterministic=deterministic
+                        16, dp, steps, lengths, teacher_indices=gids, mm_patch_counts=aux, deterministic=deterministic
                     )
 
     def test_invalid_balance_args_raise(self):
-        # 长度不匹配或负数 aux_loads 抛出 ValueError。
+        # 长度不匹配或负数 mm_patch_counts 抛出 ValueError。
         packer = RLDataPacker(16, 2, 1, 1, pack_strategy="lpt")
-        with self.assertRaisesRegex(ValueError, "group_ids"):
-            packer.pack([8, 8], group_ids=[0])
-        for bad_aux in ([10], [-1, 0]):
-            with self.assertRaisesRegex(ValueError, "aux_loads"):
-                packer.pack([8, 8], aux_loads=bad_aux)
+        with self.assertRaisesRegex(ValueError, "teacher_indices"):
+            packer.pack([8, 8], teacher_indices=[0])
+        for bad_patches in ([10], [-1, 0]):
+            with self.assertRaisesRegex(ValueError, "mm_patch_counts"):
+                packer.pack([8, 8], mm_patch_counts=bad_patches)
 
 
 class TestMultimodalPatchCount(unittest.TestCase):

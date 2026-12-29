@@ -459,8 +459,8 @@ class TrainingController:
         loads = [count_mm_patches(state.mm_info) for state in rollout_items]
         return data_packer.plan(
             lengths,
-            group_ids=self.distillation.train_teacher_indices(rollout_items),
-            aux_loads=loads if any(loads) else None,
+            teacher_indices=self.distillation.train_teacher_indices(rollout_items),
+            mm_patch_counts=loads if any(loads) else None,
         )
 
     def _prepare_ppo_targets(
