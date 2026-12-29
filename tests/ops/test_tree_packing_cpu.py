@@ -3438,3 +3438,243 @@ class TestTreeConvBoundaryPatchInplace:
         assert out_sft.num_real_tokens == 4
         assert out_sft.input_ids[0, out_sft.sample_token_indices[0]].tolist() == [1, 2]
         assert out_sft.input_ids[0, out_sft.sample_token_indices[1]].tolist() == [9, 2]
+
+
+class TestMultimodalTreePackingTier2:
+    """CPU correctness & gradient parity tests for Tier 2 image prefix-tree packing."""
+
+    def test_bfs_multi_root_multi_turn_image_permutation_and_3d_mrope(self):
+        import numpy as np
+
+        IMG = 99
+        # Sample 0: Prompt1 [1, IMG, IMG, 2] -> Turn1 [10, IMG, IMG, 11] (ImgA + ImgB)
+        # Sample 1: Prompt1 [1, IMG, IMG, 2] -> Turn1 [20, IMG, IMG, 21] (ImgA + ImgC)
+        # Sample 2: Prompt2 [5, IMG, IMG, 6] -> Text [30, 31, 32, 33]   (ImgD only)
+        # BFS level order puts Prompt1 (ImgA) & Prompt2 (ImgD) at Level 0, then Branch0 (ImgB) & Branch1 (ImgC) at Level 1!
+        s0 = [1, IMG, IMG, 2, 10, IMG, IMG, 11, 12]
+        s1 = [1, IMG, IMG, 2, 20, IMG, IMG, 21, 22]
+        s2 = [5, IMG, IMG, 6, 30, 31, 32, 33, 34]
+        l0 = [-100, -100, -100, -100, -100, -100, -100, 11, 12]
+        l1 = [-100, -100, -100, -100, -100, -100, -100, 21, 22]
+        l2 = [-100, -100, -100, -100, 30, 31, 32, 33, 34]
+        img_spans = [
+            [(1, 3, "img_A"), (5, 7, "img_B")],
+            [(1, 3, "img_A"), (5, 7, "img_C")],
+            [(1, 3, "img_D")],
+        ]
+        # Build non-trivial 3D MRoPE positions (different T/H/W axes on image tokens).
+        def _make_pos3d(n: int, has_second_img: bool, base_id: int) -> np.ndarray:
+            pos = np.zeros((3, n), dtype=np.int64)
+            for t in range(n):
+                pos[:, t] = t
+            pos[0, 1:3] = 1
+            pos[1, 1:3] = [1, 1]
+            pos[2, 1:3] = [1, 2]
+            if has_second_img:
+                pos[0, 5:7] = 5 + base_id
+                pos[1, 5:7] = [2, 2]
+                pos[2, 5:7] = [1, 2]
+            return pos
+
+        pos_list = [_make_pos3d(8, True, 0), _make_pos3d(8, True, 1), _make_pos3d(8, False, 2)]
+        mm_type_list = [
+            np.array([0, 1, 1, 0, 0, 1, 1, 0], dtype=np.int64),
+            np.array([0, 1, 1, 0, 0, 1, 1, 0], dtype=np.int64),
+            np.array([0, 1, 1, 0, 0, 0, 0, 0], dtype=np.int64),
+        ]
+        out = pack_samples_to_tree(
+            [s0, s1, s2],
+            [l0, l1, l2],
+            pack_max_length=32,
+            advantages_list=[0.5, -0.5, 0.25],
+            image_spans_list=img_spans,
+            position_ids_list=pos_list,
+            mm_token_type_ids_list=mm_type_list,
+        )
+        # 5 input images -> 4 surviving unique images in exact physical BFS order!
+        assert len(out.surviving_images) == 4
+        # Every surviving image position matches out.input_ids == IMG and out.mm_token_type_ids == 1.
+        assert out.mm_token_type_ids is not None
+        assert int((out.mm_token_type_ids == 1).sum().item()) == 8
+        assert int((out.input_ids == IMG).sum().item()) == 8
+        surviving_keys = [img_spans[b][m][2] for _, b, m in out.surviving_images]
+        # Level 0 contains both Prompt1 (img_A) and Prompt2 (img_D) BEFORE Level 1 (img_B, img_C)!
+        assert set(surviving_keys[:2]) == {"img_A", "img_D"}
+        assert set(surviving_keys[2:]) == {"img_B", "img_C"}
+        # Physical offsets strictly increasing and aligned with IMG runs.
+        phys_positions = [p for p, _, _ in out.surviving_images]
+        assert phys_positions == sorted(phys_positions)
+        for p in phys_positions:
+            assert out.input_ids[0, p : p + 2].tolist() == [IMG, IMG]
+            assert out.mm_token_type_ids[0, p : p + 2].tolist() == [1, 1]
+        # 3D MRoPE positions match each original sample bitwise along sample_token_indices.
+        assert out.position_ids.shape == (3, 1, 32)
+        for b, idx in enumerate(out.sample_token_indices):
+            gathered = out.position_ids[:, 0, idx].numpy()
+            assert np.array_equal(gathered, pos_list[b])
+
+    def test_anti_collision_distinct_images_same_grid_fork_cleanly(self):
+        IMG = 99
+        # Identical token IDs, identical grid shape, DIFFERENT image keys -> must fork at IMG[0]!
+        s0 = [1, 2, IMG, IMG, 3, 4]
+        s1 = [1, 2, IMG, IMG, 3, 5]
+        l0 = [-100, -100, -100, -100, -100, 4]
+        l1 = [-100, -100, -100, -100, -100, 5]
+        out = pack_samples_to_tree(
+            [s0, s1],
+            [l0, l1],
+            pack_max_length=16,
+            advantages_list=[1.0, -1.0],
+            image_spans_list=[[(2, 4, "cat_img")], [(2, 4, "dog_img")]],
+        )
+        # Prefix [1, 2] shared (2 tokens) + 2 distinct branches of 3 tokens each = 8 tokens total.
+        assert out.num_real_tokens == 8
+        assert len(out.surviving_images) == 2
+        assert int((out.input_ids == IMG).sum().item()) == 4
+
+    def test_moe_r3_mid_image_divergence_atomic_rewind_and_bucket_scan(self):
+        import numpy as np
+
+        IMG = 99
+        # 3 siblings share prefix [1, IMG, IMG, IMG, IMG, 2] (4-token image at [1, 5)):
+        # - Sample 0 and Sample 1 diverge on R3 routed_experts at token 3 (MIDDLE of the 4-token image!)
+        # - Sample 2 matches Sample 1's R3 routes across the whole image -> must merge with Sample 1!
+        s0 = [1, IMG, IMG, IMG, IMG, 2, 10, 11]
+        s1 = [1, IMG, IMG, IMG, IMG, 2, 20, 21]
+        s2 = [1, IMG, IMG, IMG, IMG, 2, 30, 31]
+        l0 = [-100, -100, -100, -100, -100, -100, 10, 11]
+        l1 = [-100, -100, -100, -100, -100, -100, 20, 21]
+        l2 = [-100, -100, -100, -100, -100, -100, 30, 31]
+        r0 = torch.full((7, 2, 2), 1, dtype=torch.uint16)
+        r1 = r0.clone()
+        r1[3, 0, 0] = 7  # Diverges at offset 2 INSIDE the 4-token image [1, 5)!
+        r2 = r1.clone()  # Matches Sample 1's R3 routes!
+        spans = [[(1, 5, "shared_img")], [(1, 5, "shared_img")], [(1, 5, "shared_img")]]
+        out = pack_samples_to_tree(
+            [s0, s1, s2],
+            [l0, l1, l2],
+            pack_max_length=32,
+            advantages_list=[0.1, 0.2, 0.3],
+            routed_experts_list=[r0, r1, r2],
+            image_spans_list=spans,
+            mm_token_type_ids_list=[
+                np.array([0, 1, 1, 1, 1, 0, 0], dtype=np.int64),
+                np.array([0, 1, 1, 1, 1, 0, 0], dtype=np.int64),
+                np.array([0, 1, 1, 1, 1, 0, 0], dtype=np.int64),
+            ],
+        )
+        # Atomic rewind forks the ENTIRE 4-token image at pos 1 (never fractional!), while Sample 2 merges onto Sample 1!
+        assert len(out.surviving_images) == 2
+        assert int((out.input_ids == IMG).sum().item()) == 8
+        assert out.mm_token_type_ids is not None
+        assert int((out.mm_token_type_ids == 1).sum().item()) == 8
+        # Verify routed_experts along every sample's physical indices match original R3 exactly.
+        assert out.routed_experts is not None
+        for idx, ref_r in zip(out.sample_token_indices, (r0, r1, r2)):
+            assert torch.equal(out.routed_experts.to(torch.int32)[idx], ref_r.to(torch.int32))
+
+    def test_vit_projector_and_llm_gradient_parity_shared_image_k4(self):
+        import numpy as np
+
+        from xtuner.v1.ops.tree_packing import eager_tree_attention_from_meta
+
+        IMG = 15
+        torch.manual_seed(42)
+        hidden = 16
+        # Tiny ViT + Projector + LLM block proving 1x ViT pass in tree == 4x ViT passes in linear!
+        vit_proj = torch.nn.Sequential(torch.nn.Linear(4, hidden), torch.nn.SiLU(), torch.nn.Linear(hidden, hidden))
+        embed = torch.nn.Embedding(32, hidden)
+        q_proj = torch.nn.Linear(hidden, hidden, bias=False)
+        k_proj = torch.nn.Linear(hidden, hidden, bias=False)
+        v_proj = torch.nn.Linear(hidden, hidden, bias=False)
+        lm_head = torch.nn.Linear(hidden, 32, bias=False)
+
+        img_pixels = torch.randn(2, 4)  # 2 merged visual tokens
+        samples = [
+            [1, IMG, IMG, 2, 10 + i, 20 + i]
+            for i in range(4)
+        ]
+        labels = [[-100, -100, -100, -100, 10 + i, 20 + i] for i in range(4)]
+        advs = [0.5, -0.25, 0.75, -0.5]
+        spans = [[(1, 3, "same_img")] for _ in range(4)]
+        mm_types = [np.array([0, 1, 1, 0, 0], dtype=np.int64) for _ in range(4)]
+        tree = pack_samples_to_tree(
+            samples,
+            labels,
+            pack_max_length=32,
+            advantages_list=advs,
+            image_spans_list=spans,
+            mm_token_type_ids_list=mm_types,
+        )
+        assert len(tree.surviving_images) == 1  # ViT runs 1x instead of 4x!
+
+        def _zero_grads():
+            for m in (vit_proj, embed, q_proj, k_proj, v_proj, lm_head):
+                m.zero_grad()
+
+        # 1. Tree forward + backward (1 ViT pass for all 4 branches).
+        _zero_grads()
+        vit_feats_tree = vit_proj(img_pixels)  # (2, hidden)
+        h_tree = embed(tree.input_ids)
+        mask_tree = tree.mm_token_type_ids == 1
+        h_tree = h_tree.clone()
+        h_tree[mask_tree] = h_tree[mask_tree] * 0.0 + vit_feats_tree
+        q_t = q_proj(h_tree).view(1, 32, 2, 8).transpose(1, 2)
+        k_t = k_proj(h_tree).view(1, 32, 2, 8).transpose(1, 2)
+        v_t = v_proj(h_tree).view(1, 32, 2, 8).transpose(1, 2)
+        attn_t = eager_tree_attention_from_meta(q_t, k_t, v_t, tree.tree_meta).reshape(1, 32, hidden)
+        logits_t = lm_head(attn_t)
+        logp_t = torch.log_softmax(logits_t, dim=-1)
+        valid_t = tree.shifted_labels != -100
+        safe_lbl_t = tree.shifted_labels.clamp(min=0)
+        tok_lp_t = logp_t.gather(-1, safe_lbl_t.unsqueeze(-1)).squeeze(-1)
+        loss_tree = -(tok_lp_t * tree.advantages * valid_t.float()).sum()
+        loss_tree.backward()
+        tree_grads = [p.grad.clone() for m in (vit_proj, embed, q_proj, k_proj, v_proj, lm_head) for p in m.parameters()]
+
+        # 2. Linear reference forward + backward (4 separate ViT passes).
+        _zero_grads()
+        loss_lin = torch.tensor(0.0)
+        for s_toks, s_lbls, adv in zip(samples, labels, advs):
+            ids = torch.tensor([s_toks[:-1]], dtype=torch.long)
+            lbl = torch.tensor([s_lbls[1:]], dtype=torch.long)
+            vit_f = vit_proj(img_pixels)
+            h_l = embed(ids).clone()
+            m_l = ids == IMG
+            h_l[m_l] = h_l[m_l] * 0.0 + vit_f
+            L = ids.shape[1]
+            q_l = q_proj(h_l).view(1, L, 2, 8).transpose(1, 2)
+            k_l = k_proj(h_l).view(1, L, 2, 8).transpose(1, 2)
+            v_l = v_proj(h_l).view(1, L, 2, 8).transpose(1, 2)
+            attn_l = F.scaled_dot_product_attention(q_l, k_l, v_l, is_causal=True).transpose(1, 2).reshape(1, L, hidden)
+            logits_l = lm_head(attn_l)
+            logp_l = torch.log_softmax(logits_l, dim=-1)
+            valid_l = lbl != -100
+            tok_lp_l = logp_l.gather(-1, lbl.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+            loss_lin = loss_lin - (tok_lp_l * adv * valid_l.float()).sum()
+        loss_lin.backward()
+        lin_grads = [p.grad.clone() for m in (vit_proj, embed, q_proj, k_proj, v_proj, lm_head) for p in m.parameters()]
+
+        torch.testing.assert_close(loss_tree, loss_lin, atol=1e-5, rtol=1e-5)
+        for gt, gl in zip(tree_grads, lin_grads):
+            torch.testing.assert_close(gt, gl, atol=1e-5, rtol=1e-5)
+
+    def test_pack_samples_to_tree_accepts_2d_numpy_mm_token_type_ids(self):
+        import numpy as np
+
+        IMG = 15
+        out = pack_samples_to_tree(
+            [[1, IMG, IMG, 2, 10], [1, IMG, IMG, 2, 11]],
+            [[-100, -100, -100, -100, 10], [-100, -100, -100, -100, 11]],
+            pack_max_length=16,
+            advantages_list=[0.1, -0.1],
+            image_spans_list=[[(1, 3, "same")], [(1, 3, "same")]],
+            mm_token_type_ids_list=[
+                np.array([[0, 1, 1, 0]], dtype=np.int64),
+                np.array([[0, 1, 1, 0]], dtype=np.int64),
+            ],
+        )
+        assert out.mm_token_type_ids is not None
+        assert out.mm_token_type_ids.shape == (1, 16)
+        assert int((out.mm_token_type_ids == 1).sum().item()) == 2
+        assert len(out.surviving_images) == 1

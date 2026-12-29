@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -142,6 +142,10 @@ class _RadixSeg:
         "match_next",
         "exp_u8",
         "routed_experts",
+        "mm_tag",
+        "pos_3d",
+        "mm_type",
+        "img_records",
         "shifted_label",
         "loss_weight",
         "advantage",
@@ -172,6 +176,10 @@ class _RadixSeg:
         b_idx: int,
         start_offset: int,
         has_logprobs: bool,
+        mm_tag: np.ndarray | None = None,
+        pos_3d: np.ndarray | None = None,
+        mm_type: np.ndarray | None = None,
+        img_records: list[tuple[int, int, int, int]] | None = None,
     ) -> None:
         self.parent = parent
         self.depth = depth
@@ -183,6 +191,10 @@ class _RadixSeg:
         self.match_next = match_next
         self.exp_u8 = exp_u8
         self.routed_experts = routed_experts
+        self.mm_tag = mm_tag
+        self.pos_3d = pos_3d
+        self.mm_type = mm_type
+        self.img_records: list[tuple[int, int, int, int]] = img_records if img_records is not None else []
         self.shifted_label = np.full(length, ignore_idx, dtype=np.int64)
         self.loss_weight = np.zeros(length, dtype=np.float64)
         self.advantage = np.zeros(length, dtype=np.float32)
@@ -204,10 +216,24 @@ def _edge_key_value(
     exp_key: bytes | None,
     rl_mode: bool,
     has_experts: bool,
+    mm_tag: int = 0,
+    has_mm_tags: bool = False,
     *,
     real_in: int | None = None,
     real_next: int | None = None,
 ) -> tuple:
+    if has_mm_tags:
+        if rl_mode:
+            if real_in is not None:
+                return (real_in, tok_in, mm_tag, exp_key) if has_experts else (real_in, tok_in, mm_tag)
+            return (tok_in, mm_tag, exp_key) if has_experts else (tok_in, mm_tag)
+        if real_in is not None:
+            return (
+                (real_in, tok_in, real_next, tok_next, mm_tag, exp_key)
+                if has_experts
+                else (real_in, tok_in, real_next, tok_next, mm_tag)
+            )
+        return (tok_in, tok_next, mm_tag, exp_key) if has_experts else (tok_in, tok_next, mm_tag)
     if rl_mode:
         if real_in is not None:
             return (real_in, tok_in, exp_key) if has_experts else (real_in, tok_in)
@@ -219,7 +245,14 @@ def _edge_key_value(
     return (tok_in, tok_next, exp_key) if has_experts else (tok_in, tok_next)
 
 
-def _seg_edge_key(seg: _RadixSeg, rl_mode: bool, has_experts: bool, *, has_match: bool = False) -> tuple:
+def _seg_edge_key(
+    seg: _RadixSeg,
+    rl_mode: bool,
+    has_experts: bool,
+    has_mm_tags: bool = False,
+    *,
+    has_match: bool = False,
+) -> tuple:
     if has_experts:
         if seg.exp_u8 is None:
             raise RuntimeError("Internal error: routed_experts missing on a radix segment")
@@ -229,12 +262,15 @@ def _seg_edge_key(seg: _RadixSeg, rl_mode: bool, has_experts: bool, *, has_match
     tok_next = 0 if rl_mode else int(seg.match_next[0])
     real_in = int(seg.tok_in[0]) if has_match else None
     real_next = (0 if rl_mode else int(seg.tok_next[0])) if has_match else None
+    mm_tag = int(seg.mm_tag[0]) if (has_mm_tags and seg.mm_tag is not None) else 0
     return _edge_key_value(
         int(seg.match_in[0]),
         tok_next,
         exp_key,
         rl_mode,
         has_experts,
+        mm_tag,
+        has_mm_tags,
         real_in=real_in,
         real_next=real_next,
     )
@@ -245,6 +281,7 @@ def _split_radix_seg(
     k: int,
     rl_mode: bool,
     has_experts: bool,
+    has_mm_tags: bool = False,
     *,
     has_match: bool = False,
 ) -> _RadixSeg:
@@ -270,6 +307,37 @@ def _split_radix_seg(
         seg.routed_experts = seg.routed_experts[:k]
     else:
         suffix.routed_experts = None
+    if seg.mm_tag is not None:
+        suffix.mm_tag = seg.mm_tag[k:]
+        seg.mm_tag = seg.mm_tag[:k]
+    else:
+        suffix.mm_tag = None
+    if seg.pos_3d is not None:
+        suffix.pos_3d = seg.pos_3d[:, k:]
+        seg.pos_3d = seg.pos_3d[:, :k]
+    else:
+        suffix.pos_3d = None
+    if seg.mm_type is not None:
+        suffix.mm_type = seg.mm_type[k:]
+        seg.mm_type = seg.mm_type[:k]
+    else:
+        suffix.mm_type = None
+    if seg.img_records:
+        left_imgs: list[tuple[int, int, int, int]] = []
+        right_imgs: list[tuple[int, int, int, int]] = []
+        for off, slen, b_idx, m_idx in seg.img_records:
+            if off + slen <= k:
+                left_imgs.append((off, slen, b_idx, m_idx))
+            elif off >= k:
+                right_imgs.append((off - k, slen, b_idx, m_idx))
+            else:
+                raise RuntimeError(
+                    f"Internal error: radix split at {k} bisected atomic image span [{off}, {off + slen})"
+                )
+        seg.img_records = left_imgs
+        suffix.img_records = right_imgs
+    else:
+        suffix.img_records = []
     suffix.shifted_label = seg.shifted_label[k:]
     seg.shifted_label = seg.shifted_label[:k]
     suffix.loss_weight = seg.loss_weight[k:]
@@ -296,7 +364,7 @@ def _split_radix_seg(
     suffix.phys_start = -1
     suffix.final_id = -1
     seg.children = [suffix]
-    seg.child_buckets = {_seg_edge_key(suffix, rl_mode, has_experts, has_match=has_match): [suffix]}
+    seg.child_buckets = {_seg_edge_key(suffix, rl_mode, has_experts, has_mm_tags, has_match=has_match): [suffix]}
     seg.split_next = suffix
     seg.length = k
     seg.subtree_mass = 0
@@ -751,6 +819,8 @@ class TreePackedOutput:
     linear_tokens: int
     compression_ratio: float
     suggest_fallback: bool
+    mm_token_type_ids: torch.Tensor | None = None
+    surviving_images: tuple[tuple[int, int, int], ...] = ()
 
 
 def _decompose_radix_layout(
@@ -1085,6 +1155,9 @@ def pack_samples_to_tree(
     rollout_logprobs_list: Sequence[Sequence[float] | torch.Tensor | None] | None = None,
     routed_experts_list: Sequence[torch.Tensor | np.ndarray | None] | None = None,
     match_input_ids_list: Sequence[Sequence[int] | torch.Tensor] | None = None,
+    image_spans_list: Sequence[Sequence[tuple[int, int, Hashable]]] | None = None,
+    position_ids_list: Sequence[torch.Tensor | np.ndarray | None] | None = None,
+    mm_token_type_ids_list: Sequence[torch.Tensor | np.ndarray | None] | None = None,
     loss_reduction: Literal["token", "sample", "square"] = "token",
     ignore_idx: int = -100,
     pad_token_id: int = 0,
@@ -1162,13 +1235,25 @@ def pack_samples_to_tree(
         raise ValueError("routed_experts_list length mismatch")
     if match_input_ids_list is not None and len(match_input_ids_list) != num_samples:
         raise ValueError("match_input_ids_list length mismatch")
+    if image_spans_list is not None and len(image_spans_list) != num_samples:
+        raise ValueError("image_spans_list length mismatch")
+    if position_ids_list is not None and len(position_ids_list) != num_samples:
+        raise ValueError("position_ids_list length mismatch")
+    if mm_token_type_ids_list is not None and len(mm_token_type_ids_list) != num_samples:
+        raise ValueError("mm_token_type_ids_list length mismatch")
     has_logprobs = rollout_logprobs_list is not None and all(lp is not None for lp in rollout_logprobs_list)
     if rollout_logprobs_list is not None and any(lp is not None for lp in rollout_logprobs_list) and not has_logprobs:
         raise ValueError("rollout_logprobs must be all-present or all-absent")
     has_experts = routed_experts_list is not None and all(exp is not None for exp in routed_experts_list)
     if routed_experts_list is not None and any(exp is not None for exp in routed_experts_list) and not has_experts:
         raise ValueError("routed_experts must be all-present or all-absent")
+    has_mm_tags = image_spans_list is not None and any(bool(spans) for spans in image_spans_list)
+    has_pos_3d = position_ids_list is not None and all(p is not None for p in position_ids_list)
+    if position_ids_list is not None and any(p is not None for p in position_ids_list) and not has_pos_3d:
+        raise ValueError("position_ids_list must be all-present or all-absent")
+    has_mm_type = mm_token_type_ids_list is not None and any(m is not None for m in mm_token_type_ids_list)
     rl_mode = advantages_list is not None or rollout_logprobs_list is not None
+    img_uid_map: dict[Hashable, int] = {}
 
     root_segs: list[_RadixSeg] = []
     root_buckets: dict[tuple, list[_RadixSeg]] = {}
@@ -1239,27 +1324,134 @@ def pack_samples_to_tree(
             else:
                 seg.owner_count[idx] += 1
 
+        sample_spans = list(image_spans_list[b_idx]) if image_spans_list is not None else []
+        mm_tag_b: np.ndarray | None = None
+        span_start_b: np.ndarray | None = None
+        span_end_b: np.ndarray | None = None
+        if has_mm_tags:
+            mm_tag_b = np.zeros(num_edges, dtype=np.int64)
+            span_start_b = np.full(num_edges, -1, dtype=np.int64)
+            span_end_b = np.full(num_edges, -1, dtype=np.int64)
+            prev_end = 0
+            for s, e, img_key in sample_spans:
+                if s < prev_end or e <= s or e > num_edges:
+                    raise ValueError(
+                        f"Sample {b_idx} has invalid or overlapping image span [{s}, {e}) for num_edges={num_edges}"
+                    )
+                uid_id = img_uid_map.setdefault(img_key, len(img_uid_map) + 1)
+                mm_tag_b[s:e] = (uid_id << 32) | np.arange(e - s, dtype=np.int64)
+                span_start_b[s:e] = s
+                span_end_b[s:e] = e
+                prev_end = e
+
+        pos_3d_b: np.ndarray | None = None
+        if has_pos_3d:
+            assert position_ids_list is not None
+            raw_pos = position_ids_list[b_idx]
+            assert raw_pos is not None
+            pos_arr = raw_pos.detach().cpu().numpy() if isinstance(raw_pos, torch.Tensor) else np.asarray(raw_pos)
+            if pos_arr.ndim == 3 and pos_arr.shape[1] == 1:
+                pos_arr = pos_arr[:, 0, :]
+            if pos_arr.ndim != 2 or pos_arr.shape[0] != 3 or pos_arr.shape[1] < num_edges:
+                raise ValueError(
+                    f"Sample {b_idx} 3D position_ids shape {pos_arr.shape} incompatible with num_edges={num_edges}"
+                )
+            pos_3d_b = np.ascontiguousarray(pos_arr[:, :num_edges], dtype=np.int64)
+
+        mm_type_b: np.ndarray | None = None
+        if has_mm_type:
+            assert mm_token_type_ids_list is not None
+            raw_mm_type = mm_token_type_ids_list[b_idx]
+            if raw_mm_type is None:
+                mm_type_b = np.zeros(num_edges, dtype=np.int64)
+            else:
+                mm_type_arr = (
+                    raw_mm_type.detach().cpu().numpy()
+                    if isinstance(raw_mm_type, torch.Tensor)
+                    else np.asarray(raw_mm_type)
+                )
+                if mm_type_arr.ndim == 2 and mm_type_arr.shape[0] == 1:
+                    mm_type_arr = mm_type_arr[0]
+                if mm_type_arr.ndim != 1 or mm_type_arr.shape[0] < num_edges:
+                    raise ValueError(
+                        f"Sample {b_idx} mm_token_type_ids shape {mm_type_arr.shape} incompatible with num_edges={num_edges}"
+                    )
+                mm_type_b = np.ascontiguousarray(mm_type_arr[:num_edges], dtype=np.int64)
+
+        has_match = match_input_ids_list is not None
+
+        def _match_prefix_len(cand_seg: _RadixSeg, pos: int) -> int:
+            rem = num_edges - pos
+            m_len = min(cand_seg.length, rem)
+            eq_mask = cand_seg.match_in[:m_len] == match_in[pos : pos + m_len]
+            if has_match:
+                eq_mask &= cand_seg.tok_in[:m_len] == ids_in[pos : pos + m_len]
+            if mm_tag_b is not None:
+                assert cand_seg.mm_tag is not None
+                eq_mask &= cand_seg.mm_tag[:m_len] == mm_tag_b[pos : pos + m_len]
+            if pos_3d_b is not None:
+                assert cand_seg.pos_3d is not None
+                eq_mask &= np.all(cand_seg.pos_3d[:, :m_len] == pos_3d_b[:, pos : pos + m_len], axis=0)
+            if mm_type_b is not None:
+                assert cand_seg.mm_type is not None
+                eq_mask &= cand_seg.mm_type[:m_len] == mm_type_b[pos : pos + m_len]
+            if exp_u8_all is not None:
+                assert cand_seg.exp_u8 is not None
+                eq_mask &= np.all(cand_seg.exp_u8[:m_len] == exp_u8_all[pos : pos + m_len], axis=1)
+            if not rl_mode:
+                eq_mask &= cand_seg.match_next[:m_len] == match_next[pos : pos + m_len]
+                if has_match:
+                    eq_mask &= cand_seg.tok_next[:m_len] == ids_next[pos : pos + m_len]
+            else:
+                eq_mask &= ~((cand_seg.owner_count[:m_len] > 0) & sup_mask[pos : pos + m_len])
+            mm_idx = np.flatnonzero(~eq_mask)
+            k_len = int(mm_idx[0]) if mm_idx.size else m_len
+            # Atomic image-span invariant: never bisect [s, e) on R3/MRoPE/supervision mismatch.
+            if span_start_b is not None and k_len > 0 and pos + k_len < num_edges:
+                s0 = int(span_start_b[pos + k_len])
+                if s0 != -1 and s0 < pos + k_len:
+                    k_len = s0 - pos
+            return k_len
+
         spans: list[tuple[_RadixSeg, int]] = []
         cur_seg: _RadixSeg | None = None
         cur_children: list[_RadixSeg] = root_segs
         cur_buckets: dict[tuple, list[_RadixSeg]] = root_buckets
-        has_match = match_input_ids_list is not None
         t = 0
         while t < num_edges:
             supervised = bool(sup_mask[t])
             exp_bytes_t = exp_u8_all[t].tobytes() if exp_u8_all is not None else None
+            mm_tag_t = int(mm_tag_b[t]) if mm_tag_b is not None else 0
             key0 = _edge_key_value(
                 int(match_in[t]),
                 int(match_next[t]) if not rl_mode else 0,
                 exp_bytes_t,
                 rl_mode,
                 has_experts,
+                mm_tag_t,
+                has_mm_tags,
                 real_in=int(ids_in[t]) if has_match else None,
                 real_next=(int(ids_next[t]) if not rl_mode else 0) if has_match else None,
             )
             bucket = cur_buckets.get(key0)
             cand: _RadixSeg | None = None
-            if rl_mode:
+            precomputed_k: int | None = None
+            if span_start_b is not None and int(span_start_b[t]) == t:
+                assert span_end_b is not None
+                req_span = int(span_end_b[t]) - t
+                if bucket:
+                    iter_bucket = reversed(bucket) if (rl_mode and not supervised) else iter(bucket)
+                    for c in iter_bucket:
+                        if rl_mode and supervised and int(c.owner_count[0]) != 0:
+                            continue
+                        if c.length < req_span:
+                            continue
+                        k_try = _match_prefix_len(c, t)
+                        if k_try >= req_span:
+                            cand = c
+                            precomputed_k = k_try
+                            break
+            elif rl_mode:
                 if not supervised:
                     if bucket:
                         if len(bucket) == 1:
@@ -1269,12 +1461,15 @@ def pack_samples_to_tree(
                                 next_tok = int(match_in[t + 1])
                                 next_real = int(ids_in[t + 1]) if has_match else None
                                 next_exp_bytes = exp_u8_all[t + 1].tobytes() if exp_u8_all is not None else None
+                                next_mm_tag = int(mm_tag_b[t + 1]) if mm_tag_b is not None else 0
                                 next_key = _edge_key_value(
                                     next_tok,
                                     0,
                                     next_exp_bytes,
                                     True,
                                     has_experts,
+                                    next_mm_tag,
+                                    has_mm_tags,
                                     real_in=next_real,
                                     real_next=0 if has_match else None,
                                 )
@@ -1284,6 +1479,10 @@ def pack_samples_to_tree(
                                             continue
                                         if has_match and int(c.tok_in[1]) != next_real:
                                             continue
+                                        if mm_tag_b is not None:
+                                            assert c.mm_tag is not None
+                                            if int(c.mm_tag[1]) != next_mm_tag:
+                                                continue
                                         if exp_u8_all is not None:
                                             assert c.exp_u8 is not None
                                             if not np.array_equal(c.exp_u8[1], exp_u8_all[t + 1]):
@@ -1304,8 +1503,26 @@ def pack_samples_to_tree(
             else:
                 if bucket:
                     cand = bucket[0]
+            if cand is not None and precomputed_k is None:
+                k_try = _match_prefix_len(cand, t)
+                if k_try == 0:
+                    # 3D position_ids / mm_type mismatch at offset 0: try remaining siblings before forking.
+                    cand = None
+                    if bucket:
+                        iter_bucket = reversed(bucket) if (rl_mode and not supervised) else iter(bucket)
+                        for c in iter_bucket:
+                            if rl_mode and supervised and int(c.owner_count[0]) != 0:
+                                continue
+                            k_alt = _match_prefix_len(c, t)
+                            if k_alt > 0:
+                                cand = c
+                                precomputed_k = k_alt
+                                break
+                else:
+                    precomputed_k = k_try
             if cand is None:
                 remaining = num_edges - t
+                seg_imgs = [(s - t, e - s, b_idx, m_idx) for m_idx, (s, e, _) in enumerate(sample_spans) if s >= t]
                 new_seg = _RadixSeg(
                     parent=cur_seg,
                     depth=t,
@@ -1319,6 +1536,10 @@ def pack_samples_to_tree(
                     b_idx=b_idx,
                     start_offset=t,
                     has_logprobs=has_logprobs,
+                    mm_tag=mm_tag_b[t:] if mm_tag_b is not None else None,
+                    pos_3d=pos_3d_b[:, t:] if pos_3d_b is not None else None,
+                    mm_type=mm_type_b[t:] if mm_type_b is not None else None,
+                    img_records=seg_imgs,
                 )
                 cur_children.append(new_seg)
                 cur_buckets.setdefault(key0, []).append(new_seg)
@@ -1326,26 +1547,10 @@ def pack_samples_to_tree(
                 apply_supervised(new_seg, t, remaining)
                 spans.append((new_seg, new_seg.length))
                 break
-            remaining = num_edges - t
-            m = min(cand.length, remaining)
-            eq = cand.match_in[:m] == match_in[t : t + m]
-            if has_match:
-                eq &= cand.tok_in[:m] == ids_in[t : t + m]
-            if exp_u8_all is not None:
-                assert cand.exp_u8 is not None
-                eq &= np.all(cand.exp_u8[:m] == exp_u8_all[t : t + m], axis=1)
-            if not rl_mode:
-                eq &= cand.match_next[:m] == match_next[t : t + m]
-                if has_match:
-                    eq &= cand.tok_next[:m] == ids_next[t : t + m]
-            else:
-                eq &= ~((cand.owner_count[:m] > 0) & sup_mask[t : t + m])
-            mismatch = np.flatnonzero(~eq)
-            k = int(mismatch[0]) if mismatch.size else m
-            if k < 1:
-                raise RuntimeError("Radix segment mismatch at offset 0 despite matching edge key")
+            assert precomputed_k is not None and precomputed_k >= 1
+            k = precomputed_k
             if k < cand.length:
-                _split_radix_seg(cand, k, rl_mode, has_experts, has_match=has_match)
+                _split_radix_seg(cand, k, rl_mode, has_experts, has_mm_tags, has_match=has_match)
             apply_supervised(cand, t, k)
             spans.append((cand, k))
             t += k
@@ -1369,7 +1574,13 @@ def pack_samples_to_tree(
     tree_meta, phys_segs = _decompose_radix_layout(root_list, total_real_tokens, output_length, index_kpool)
 
     input_ids = torch.full((1, output_length), pad_token_id, dtype=torch.long)
-    position_ids = torch.zeros((1, output_length), dtype=torch.long)
+    position_ids = (
+        torch.zeros((3, 1, output_length), dtype=torch.long)
+        if has_pos_3d
+        else torch.zeros((1, output_length), dtype=torch.long)
+    )
+    mm_token_type_ids_t = torch.zeros((1, output_length), dtype=torch.long) if has_mm_type else None
+    surviving_images: list[tuple[int, int, int]] = []
     shifted_labels_t = torch.full((1, output_length), ignore_idx, dtype=torch.long)
     loss_weight_t = torch.zeros((1, output_length), dtype=torch.float32)
     advantages_t = torch.zeros((1, output_length), dtype=torch.float32)
@@ -1382,7 +1593,16 @@ def pack_samples_to_tree(
         p0 = seg.phys_start
         p1 = p0 + seg.length
         input_ids[0, p0:p1] = torch.from_numpy(seg.tok_in)
-        position_ids[0, p0:p1] = torch.arange(seg.depth, seg.depth + seg.length, dtype=torch.long)
+        if has_pos_3d:
+            assert seg.pos_3d is not None
+            position_ids[:, 0, p0:p1] = torch.from_numpy(seg.pos_3d)
+        else:
+            position_ids[0, p0:p1] = torch.arange(seg.depth, seg.depth + seg.length, dtype=torch.long)
+        if mm_token_type_ids_t is not None:
+            assert seg.mm_type is not None
+            mm_token_type_ids_t[0, p0:p1] = torch.from_numpy(seg.mm_type)
+        for local_off, _, src_b, src_m in seg.img_records:
+            surviving_images.append((p0 + local_off, src_b, src_m))
         shifted_labels_t[0, p0:p1] = torch.from_numpy(seg.shifted_label)
         loss_weight_t[0, p0:p1] = torch.from_numpy(seg.loss_weight.astype(np.float32))
         advantages_t[0, p0:p1] = torch.from_numpy(seg.advantage)
@@ -1442,6 +1662,8 @@ def pack_samples_to_tree(
         linear_tokens=linear_tokens,
         compression_ratio=compression_ratio,
         suggest_fallback=compression_ratio < fallback_compression_ratio,
+        mm_token_type_ids=mm_token_type_ids_t,
+        surviving_images=tuple(surviving_images),
     )
 
 
