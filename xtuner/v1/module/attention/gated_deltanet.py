@@ -15,6 +15,7 @@ from xtuner.v1.float8.config import Float8Config
 from xtuner.v1.module_core.decoder_layer.contract import AttentionConfig
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.ops import CausalConv1dOp, resolve_causal_conv1d_op, use_hf_oracle
+from xtuner.v1.ops_core.base import Conv1dBackendName, OpBackendConfig, resolve_backend_choice
 from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import get_logger
 
@@ -115,6 +116,7 @@ class GatedDeltaNetConfig(AttentionConfig):
         hidden_size: int,
         float8_cfg: Float8Config | None = None,
         layer_idx: int = 0,
+        op_cfg: OpBackendConfig | None = None,
         **kwargs: Any,
     ) -> "GatedDeltaNet":
         del kwargs
@@ -123,6 +125,7 @@ class GatedDeltaNetConfig(AttentionConfig):
             hidden_size=hidden_size,
             float8_cfg=float8_cfg,
             layer_idx=layer_idx,
+            op_cfg=op_cfg,
         )
 
 
@@ -142,6 +145,9 @@ class GatedDeltaNet(nn.Module):
         rms_norm_eps: float,
         layer_idx: int = 0,
         float8_cfg: Float8Config | None = None,
+        op_cfg: OpBackendConfig | None = None,
+        causal_conv1d_backend: Conv1dBackendName | CausalConv1dOp = "auto",
+        device: str | torch.device | None = None,
     ) -> None:
         super().__init__()
         self.name = f"layers.{layer_idx}.gate_deltanet"
@@ -189,12 +195,25 @@ class GatedDeltaNet(nn.Module):
         # namespace this module maps to on save.
         self.fp32_param_names = ("A_log", "norm.weight")
 
-        # 构造期解析生产卷积与递归内核；XTUNER_HF_IMPL 前向实时切回 oracle
+        # 构造期解析生产卷积算子并校验递归内核可用性；XTUNER_HF_IMPL 前向实时切回 oracle，不烘焙进实例属性
+        resolved_conv: Conv1dBackendName | CausalConv1dOp = (
+            resolve_backend_choice(op_cfg, "causal_conv1d", module_local_choice=causal_conv1d_backend)
+            if isinstance(causal_conv1d_backend, str)
+            else causal_conv1d_backend
+        )
         self.causal_conv1d_op: CausalConv1dOp = resolve_causal_conv1d_op(
-            "auto", kernel_size=conv_kernel_dim, respect_hf_oracle=False
+            resolved_conv,
+            kernel_size=conv_kernel_dim,
+            device=device,
+            respect_hf_oracle=False,
         )
         self.causal_conv1d_fn = self._causal_conv1d_forward
-        self.chunk_gated_delta_rule = get_chunk_gated_delta_rule_fn()
+        from xtuner.v1.ops.gated_deltanet._chunk_gated_delta_rule import (
+            chunk_gated_delta_rule as _prod_chunk_gated_delta_rule,
+        )
+
+        self._prod_chunk_gated_delta_rule: Any = _prod_chunk_gated_delta_rule
+        self._chunk_gated_delta_rule_override: Any = None
         self.norm = FusedRMSNormGated(self.head_v_dim, eps=self.rms_norm_eps, activation=self.activation)
 
         self.out_proj = build_linear(
@@ -229,6 +248,16 @@ class GatedDeltaNet(nn.Module):
             )
         }
 
+    @property
+    def chunk_gated_delta_rule(self) -> Any:
+        if self._chunk_gated_delta_rule_override is not None:
+            return self._chunk_gated_delta_rule_override
+        return get_chunk_gated_delta_rule_fn() if use_hf_oracle() else self._prod_chunk_gated_delta_rule
+
+    @chunk_gated_delta_rule.setter
+    def chunk_gated_delta_rule(self, fn: Any) -> None:
+        self._chunk_gated_delta_rule_override = fn
+
     def _causal_conv1d_forward(
         self,
         *,
@@ -241,7 +270,7 @@ class GatedDeltaNet(nn.Module):
         sp_mesh=None,
         shard_start: int = 0,
     ) -> torch.Tensor:
-        op = active_causal_conv1d_op(self.causal_conv1d_op, x.device.type)
+        op = active_causal_conv1d_op(self.causal_conv1d_op)
         return run_causal_conv1d(
             op,
             x,

@@ -38,6 +38,7 @@ from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFNConfig
 from xtuner.v1.module_core.decoder_layer.standard_decoder_layer import StandardDecoderLayerConfig
 from xtuner.v1.module_core.rms_norm import RMSNorm, RMSNormConfig
 from xtuner.v1.module_core.rope import DefaultRoPEConfig, RoPEConfig
+from xtuner.v1.ops_core.base import OpBackendConfig
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module, log_rank0
 
 from .compile_resolver import CompileResolver
@@ -359,6 +360,8 @@ class TransformerConfig(XTunerBaseModelConfig):
         "default"
     )
     mtp_config: DraftHeadConfig | None = None
+    # 构建期算子后端覆写配置（三态 None 默认不覆盖模块局部声明；纯运行态配置，绝不写入 state_dict 或 HF config.json）
+    op_cfg: OpBackendConfig | None = None
     # 预留冻结主干只训草稿头开关：服务 MTP/DSpark 等草稿微调场景；True 时主干走 no_grad 并交给 DraftHead，默认 False 正常训练主干
     freeze_backbone: bool = False
 
@@ -598,7 +601,7 @@ class TransformerConfig(XTunerBaseModelConfig):
         return self.norm_cfg.model_copy(update={"hidden_size": self.hidden_size})
 
     def build_norm(self) -> RMSNorm:
-        return self.to_rms_norm_config().build()
+        return self.to_rms_norm_config().build(op_cfg=self.op_cfg)
 
     def layer_config(
         self,

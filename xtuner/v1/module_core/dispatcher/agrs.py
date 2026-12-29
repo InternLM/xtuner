@@ -11,6 +11,8 @@ from torch.distributed._functional_collectives import (
 )
 from typing_extensions import override
 
+from xtuner.v1.ops import MoEPermuteOp
+from xtuner.v1.ops_core.base import MoEPermuteBackendName
 from xtuner.v1.utils import copy_method_signature, get_device, get_logger
 
 from . import XTUNER_DISPATCHER_DEBUG
@@ -290,6 +292,8 @@ class MoEAGRSDispatcher(
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
         router_weight_in_activation: bool = False,
+        moe_permute_backend: MoEPermuteBackendName | MoEPermuteOp = "auto",
+        device: str | torch.device | None = None,
     ):
         super().__init__(
             n_routed_experts=n_routed_experts,
@@ -297,6 +301,8 @@ class MoEAGRSDispatcher(
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
             router_weight_in_activation=router_weight_in_activation,
+            moe_permute_backend=moe_permute_backend,
+            device=device,
         )
         assert self._process_group is not None, (
             "Process group must be provided for `DeepEPDispatcher`. "

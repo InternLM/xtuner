@@ -111,8 +111,18 @@ class Glm53TextMoE(MoE):
         if config.mhc is None or layer_idx >= config.num_hidden_layers:
             return PlainResidual(), PlainResidual()
         return (
-            HyperConnection(config.hidden_size, mhc_cfg=config.mhc, norm_eps=config.rms_norm_eps),
-            HyperConnection(config.hidden_size, mhc_cfg=config.mhc, norm_eps=config.rms_norm_eps),
+            HyperConnection(
+                config.hidden_size,
+                mhc_cfg=config.mhc,
+                norm_eps=config.rms_norm_eps,
+                op_cfg=config.op_cfg,
+            ),
+            HyperConnection(
+                config.hidden_size,
+                mhc_cfg=config.mhc,
+                norm_eps=config.rms_norm_eps,
+                op_cfg=config.op_cfg,
+            ),
         )
 
 

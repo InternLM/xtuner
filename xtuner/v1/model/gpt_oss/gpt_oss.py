@@ -87,9 +87,11 @@ class GptOss(MoE):
         assert isinstance(config, GptOssConfig)
         attention_cfg = config.attention
         assert isinstance(attention_cfg, MHAConfig)
+        has_explicit_attn_op_cfg = config.op_cfg is not None and config.op_cfg.attn_for(layer_type) is not None
         attn_op_override = (
             GPT_OSS_FLASH_SINK_ATTN
-            if attention_cfg.with_sink
+            if not has_explicit_attn_op_cfg
+            and attention_cfg.with_sink
             and attention_cfg.attn_impl in ("flash_attention", "auto")
             and get_device() == "cuda"
             else None
@@ -101,6 +103,7 @@ class GptOss(MoE):
             rope_scaling_cfg=config.rope_scaling_cfg,
             generate_config=config.generate_config,
             float8_cfg=config.float8_cfg,
+            op_cfg=config.op_cfg,
             attn_op_override=attn_op_override,
         )
 

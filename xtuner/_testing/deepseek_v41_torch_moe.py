@@ -66,7 +66,7 @@ def torch_routed_experts(layer: Any, hidden_states: torch.Tensor, router_results
             continue
         gate_up, down = _fused_expert_weights(experts, expert)
         projected = F.linear(tokens[token_index], gate_up)
-        activated = experts.moe_act(projected, split_dim=-1, router_weights=topk_weights[token_index, slot])
+        activated = experts.moe_act.oracle_op()(projected, split_dim=-1, router_weights=topk_weights[token_index, slot])
         combined.index_add_(0, token_index, F.linear(activated, down).float())
     return combined.to(tokens.dtype).reshape(*hidden_states.shape)
 

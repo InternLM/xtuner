@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.ops_core.base import OpBackendConfig
 
 from ..ops import quantize_cache
 from .compressor import linear_as_input
@@ -127,7 +128,14 @@ class CSA2Indexer(nn.Module):
         layer_idx (int): Index of the decoder layer that owns the indexer.
     """
 
-    def __init__(self, hidden_size: int, config: CSA2Config, *, layer_idx: int) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        config: CSA2Config,
+        *,
+        layer_idx: int,
+        op_cfg: OpBackendConfig | None = None,
+    ) -> None:
         super().__init__()
         self.owns_keys = layer_idx in config.kv_source_layer_ids
         self.is_candidate_source = layer_idx == config.candidate_source_layer_id
@@ -142,7 +150,7 @@ class CSA2Indexer(nn.Module):
         self.weights_proj = build_linear(hidden_size, self.num_heads, bias=False)
         if self.owns_keys:
             self.wk = build_linear(config.head_dim, self.head_dim, bias=False)
-            self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+            self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, op_cfg=op_cfg)
         self.requires_grad_(False)
 
     @torch.no_grad()

@@ -33,12 +33,11 @@ def local_shard_cu_seqlens(
 
 def active_causal_conv1d_op(
     op: CausalConv1dOp,
-    device_type: str,
+    device_type: str | None = None,
 ) -> CausalConv1dOp:
-    # XTUNER_HF_IMPL 实时切回纯 Torch oracle；构造于 GPU 主机但输入在 CPU 时同样回退 oracle
-    if use_hf_oracle() or not op.is_available(device_type):
-        return op.oracle_op()
-    return op
+    del device_type
+    # 热路径仅保留 XTUNER_HF_IMPL 实时布尔分支；设备与依赖可用性在构造期一次锁死。
+    return op.oracle_op() if use_hf_oracle() else op
 
 
 def run_causal_conv1d(

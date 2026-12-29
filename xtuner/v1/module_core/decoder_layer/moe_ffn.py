@@ -31,6 +31,7 @@ from xtuner.v1.module_core.decoder_layer.moe_components import (
 from xtuner.v1.module_core.dispatcher import build_dispatcher
 from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher
 from xtuner.v1.module_core.linear import build_linear
+from xtuner.v1.ops_core.base import OpBackendConfig, resolve_backend_choice
 
 
 StateT = TypeVar("StateT")
@@ -135,6 +136,7 @@ class MoEFFNConfig(BaseModel):
         generate_config: GenerateConfig | None = None,
         gate_override: nn.Module | None = None,
         layer_fqn: str | None = None,
+        op_cfg: OpBackendConfig | None = None,
     ) -> "MoEFFN":
         """Build a :class:`MoEFFN` with runtime mesh and layer context.
 
@@ -172,6 +174,7 @@ class MoEFFNConfig(BaseModel):
             generate_config=generate_config,
             gate_override=gate_override,
             layer_fqn=layer_fqn,
+            op_cfg=op_cfg,
         )
 
 
@@ -191,6 +194,7 @@ class MoEFFN(nn.Module):
         generate_config: GenerateConfig | None = None,
         gate_override: nn.Module | None = None,
         layer_fqn: str | None = None,
+        op_cfg: OpBackendConfig | None = None,
     ) -> None:
         super().__init__()
         resolved_cfg = config
@@ -240,6 +244,7 @@ class MoEFFN(nn.Module):
             is_gated=resolved_cfg.is_gated,
             act_fn=resolved_cfg.act_fn,
             act_takes_router_weights=resolved_cfg.moe_act_fn_cfg.takes_router_weights,
+            op_cfg=op_cfg,
         )
         self.shared_experts: MoEMLP | None = None
         self.shared_expert_gate: nn.Module | None = None
@@ -260,6 +265,7 @@ class MoEFFN(nn.Module):
         process_group = ep_mesh.get_group() if ep_mesh is not None else None
         tp_group = expert_tp_mesh.get_group() if expert_tp_mesh is not None else None
         ep_tp_group = ep_tp_mesh._flatten().get_group() if ep_tp_mesh is not None else None
+        moe_permute_backend = resolve_backend_choice(op_cfg, "moe_permute")
         # 多态 dispatcher 具体签名略有差异（base.py 未遵循 LSP），这里按 GenericDispatcher 协议关键字调用
         self.dispatcher: Any = build_dispatcher(
             dispatcher=resolved_cfg.dispatcher,
@@ -270,6 +276,7 @@ class MoEFFN(nn.Module):
             training_dtype="fp8" if float8_cfg is not None else "bf16",
             generate_dtype=generate_config.dtype if generate_config is not None else "bf16",
             router_weight_in_activation=resolved_cfg.router_weight_in_activation,
+            moe_permute_backend=moe_permute_backend,
         )
 
     def route(

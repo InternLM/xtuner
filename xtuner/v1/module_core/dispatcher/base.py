@@ -11,6 +11,7 @@ from typing_extensions import TypedDict, override
 
 from xtuner.v1.ops import MoEPermuteOp, use_hf_oracle
 from xtuner.v1.ops.moe import resolve_moe_permute_op
+from xtuner.v1.ops_core.base import MoEPermuteBackendName
 
 from .expert_tp import ExpertTP
 
@@ -95,20 +96,33 @@ class GenericDispatcher(
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
         router_weight_in_activation: bool = False,
+        moe_permute_backend: MoEPermuteBackendName | MoEPermuteOp = "auto",
+        device: str | torch.device | None = None,
     ):
         self._process_group = process_group
         self._n_routed_experts = n_routed_experts
         self._training_dtype = training_dtype
         self._generate_dtype = generate_dtype
         self._router_weight_in_activation = router_weight_in_activation
-        # 构造期静态解析生产 MoE permute/unpermute 算子；前向按运行时设备与 XTUNER_HF_IMPL 实时切回 oracle
-        self._moe_permute_op: MoEPermuteOp = resolve_moe_permute_op("auto", respect_hf_oracle=False)
+        # 构造期静态解析生产 MoE permute/unpermute 算子；热路径仅保留 XTUNER_HF_IMPL 实时布尔分支。
+        self._moe_permute_op: MoEPermuteOp = resolve_moe_permute_op(
+            moe_permute_backend,
+            device=device,
+            respect_hf_oracle=False,
+        )
 
-    def _active_permute_op(self, tensor: torch.Tensor) -> MoEPermuteOp:
+    @property
+    def moe_permute_op(self) -> MoEPermuteOp:
+        return self._moe_permute_op
+
+    @moe_permute_op.setter
+    def moe_permute_op(self, op: MoEPermuteOp) -> None:
+        self._moe_permute_op = op
+
+    def _active_permute_op(self, tensor: torch.Tensor | None = None) -> MoEPermuteOp:
+        del tensor
         op = self._moe_permute_op
-        if use_hf_oracle() or not op.is_available(tensor.device.type):
-            return op.oracle_op()
-        return op
+        return op.oracle_op() if use_hf_oracle() else op
 
     def _use_expert_order(self) -> bool:
         return self.sum_in_expert_order or use_hf_oracle()
@@ -243,6 +257,8 @@ class NaiveDispatcher(
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
         router_weight_in_activation: bool = False,
+        moe_permute_backend: MoEPermuteBackendName | MoEPermuteOp = "auto",
+        device: str | torch.device | None = None,
     ):
         super().__init__(
             n_routed_experts=n_routed_experts,
@@ -250,6 +266,8 @@ class NaiveDispatcher(
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
             router_weight_in_activation=router_weight_in_activation,
+            moe_permute_backend=moe_permute_backend,
+            device=device,
         )
         if self._process_group is not None:
             assert self._process_group.size() == 1, "Naive dispatcher is only for ep=1."

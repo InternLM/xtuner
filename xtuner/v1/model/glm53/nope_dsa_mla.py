@@ -28,9 +28,15 @@ from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.module_core.rms_norm import LayerNorm
 from xtuner.v1.ops.fp32_linear import fp32_linear
-from xtuner.v1.ops.sparse_mla import SparseMLAProtocol, resolve_sparse_mla_op
+from xtuner.v1.ops.sparse_mla import TORCH_SPARSE_MLA, SparseMLAOp, SparseMLAProtocol, resolve_sparse_mla_op
 from xtuner.v1.ops.sparse_mla.flash_mla import _FLASH_MLA_HEAD_ALIGNMENT
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops_core.base import (
+    AttnBackendName,
+    OpBackendConfig,
+    SparseMLABackendName,
+    resolve_backend_choice,
+    use_hf_oracle,
+)
 from xtuner.v1.ops_core.comm import gather_for_sequence_parallel
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
@@ -245,6 +251,8 @@ class NoPEDSAMLAConfig(MLAConfig):
         rope_scaling_cfg: RopeScalingConfig | None = None,
         generate_config: GenerateConfig | None = None,
         float8_cfg: Float8Config | None = None,
+        op_backend: AttnBackendName | None = None,
+        op_cfg: OpBackendConfig | None = None,
     ) -> "NoPEDSAMultiLatentAttention":
         if not self.freeze_dsa_indexer:
             raise ValueError("freeze_dsa_indexer=False is not supported until the indexer has a differentiable output")
@@ -260,7 +268,14 @@ class NoPEDSAMLAConfig(MLAConfig):
                 balance_sp=self.indexer_balance_sp,
             )
         del layer_type, rope_scaling_cfg, generate_config  # NoPE: no rotary, unused.
-        return NoPEDSAMultiLatentAttention(self, hidden_size=hidden_size, layer_idx=layer_idx, float8_cfg=float8_cfg)
+        return NoPEDSAMultiLatentAttention(
+            self,
+            hidden_size=hidden_size,
+            layer_idx=layer_idx,
+            float8_cfg=float8_cfg,
+            op_backend=op_backend,
+            op_cfg=op_cfg,
+        )
 
 
 class NoPEDSAMultiLatentAttention(MultiLatentAttention):
@@ -286,15 +301,55 @@ class NoPEDSAMultiLatentAttention(MultiLatentAttention):
         hidden_size: int,
         layer_idx: int = 0,
         float8_cfg: Float8Config | None = None,
+        op_backend: AttnBackendName | None = None,
+        op_cfg: OpBackendConfig | None = None,
     ):
-        super().__init__(config, hidden_size=hidden_size, layer_idx=layer_idx, float8_cfg=float8_cfg)
+        super().__init__(
+            config,
+            hidden_size=hidden_size,
+            layer_idx=layer_idx,
+            float8_cfg=float8_cfg,
+            op_backend=op_backend,
+            op_cfg=op_cfg,
+        )
         index_topk = config.index_topk
         index_head_dim = config.index_head_dim
         index_n_heads = config.index_n_heads
         index_kpool = config.index_kpool
         index_kpool_always_select_tail = config.index_kpool_always_select_tail
         indexer_types = config.indexer_types
-        sparse_mla_backend = config.sparse_mla_backend
+        sparse_mla_backend: SparseMLABackendName = resolve_backend_choice(
+            op_cfg,
+            "sparse_mla",
+            module_local_choice=config.sparse_mla_backend,
+        )
+        if sparse_mla_backend == "auto":
+            # auto 解析出不兼容 NoPE（如 tilelang/cudnn_dsa/flash_mla）或头数不对齐的生产核时回退 TORCH_SPARSE_MLA
+            resolved_op: SparseMLAOp = resolve_sparse_mla_op("auto", respect_hf_oracle=False)
+            if resolved_op.name == "flash_mla_cudnn":
+                if config.num_attention_heads % _FLASH_MLA_HEAD_ALIGNMENT != 0:
+                    resolved_op = TORCH_SPARSE_MLA
+            elif resolved_op.name != "torch":
+                resolved_op = TORCH_SPARSE_MLA
+        else:
+            if sparse_mla_backend == "tilelang":
+                raise NotImplementedError(
+                    "sparse_mla_backend='tilelang' needs the tail_dim=0 TileLang kernel fix (design "
+                    "doc 3.5.2), which is not implemented yet. Use 'flash_mla_cudnn' (production) or "
+                    "'torch' (reference)."
+                )
+            if sparse_mla_backend not in ("torch", "flash_mla_cudnn"):
+                raise NotImplementedError(
+                    f"NoPEDSAMultiLatentAttention does not support sparse_mla_backend={sparse_mla_backend!r}; "
+                    "use 'flash_mla_cudnn' (production) or 'torch' (reference)."
+                )
+            if sparse_mla_backend == "flash_mla_cudnn" and config.num_attention_heads % _FLASH_MLA_HEAD_ALIGNMENT != 0:
+                raise ValueError(
+                    "sparse_mla_backend='flash_mla_cudnn' (FlashMLA forward) requires num_attention_heads "
+                    f"to be divisible by {_FLASH_MLA_HEAD_ALIGNMENT}, got {config.num_attention_heads}."
+                )
+            # 构造期固定生产 SparseMLA 后端（忽略瞬时 XTUNER_HF_IMPL）；前向实时按 use_hf_oracle() 切 oracle
+            resolved_op = resolve_sparse_mla_op(sparse_mla_backend, respect_hf_oracle=False)
         indexer_backend = config.indexer_backend
         indexer_topk_query_chunk_size = config.indexer_topk_query_chunk_size
         freeze_dsa_indexer = config.freeze_dsa_indexer
@@ -321,10 +376,10 @@ class NoPEDSAMultiLatentAttention(MultiLatentAttention):
         self.index_topk = index_topk
         self.index_kpool = index_kpool
         self.indexer_types = indexer_types
-        self.sparse_mla_backend = sparse_mla_backend
+        self.sparse_mla_backend = resolved_op.name
         self.freeze_dsa_indexer = freeze_dsa_indexer
-        self.sparse_mla_func: SparseMLAProtocol = resolve_sparse_mla_op(sparse_mla_backend)
-        self.alignment = _SPARSE_MLA_ALIGNMENT[sparse_mla_backend]
+        self.sparse_mla_func: SparseMLAProtocol = resolved_op
+        self.alignment = _SPARSE_MLA_ALIGNMENT[resolved_op.name]
 
         # No cute_dsl backend here, unlike GLM-5.2's per-token indexer: that kernel is
         # specialized to topk in {1024, 2048} (radix bin width, candidate tiles and compaction
@@ -349,6 +404,14 @@ class NoPEDSAMultiLatentAttention(MultiLatentAttention):
         )
         if freeze_dsa_indexer:
             self.indexer.requires_grad_(False)
+
+    @property
+    def sparse_mla_op(self) -> SparseMLAProtocol:
+        return self.sparse_mla_func
+
+    @sparse_mla_op.setter
+    def sparse_mla_op(self, op: SparseMLAProtocol) -> None:
+        self.sparse_mla_func = op
 
     def forward(
         self,
@@ -382,7 +445,12 @@ class NoPEDSAMultiLatentAttention(MultiLatentAttention):
         else:
             topk_ids = self.indexer(hidden_states, q_resid, seq_ctx)
 
-        out = self.sparse_mla_func(query_states, key_states, topk_ids, self.softmax_scale, value_dim=self.kv_lora_rank)
+        active_sparse_mla = self.sparse_mla_func
+        if use_hf_oracle():
+            oracle_op = getattr(active_sparse_mla, "oracle_op", None)
+            if callable(oracle_op):
+                active_sparse_mla = cast(SparseMLAProtocol, oracle_op())
+        out = active_sparse_mla(query_states, key_states, topk_ids, self.softmax_scale, value_dim=self.kv_lora_rank)
         raw_output = torch.einsum("shm,hdm->shd", out.raw_output, w_vc)
         raw_output = raw_output.reshape(bsz, seq_len, self.num_attention_heads * self.v_head_dim).contiguous()
         projected_output = self.o_proj(raw_output)

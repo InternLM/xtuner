@@ -12,6 +12,7 @@ from pydantic import ConfigDict, model_validator
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module_core.decoder_layer.contract import SelfAttentionConfig
 from xtuner.v1.ops.sparse_mla.flash_mla import _FLASH_MLA_HEAD_ALIGNMENT
+from xtuner.v1.ops_core.base import OpBackendConfig, SparseMLABackendName, resolve_backend_choice, use_hf_oracle
 
 
 if TYPE_CHECKING:
@@ -189,6 +190,7 @@ class CSA2Config(SelfAttentionConfig):
         rope_scaling_cfg: Any = None,
         generate_config: Any = None,
         float8_cfg: Any = None,
+        op_cfg: OpBackendConfig | None = None,
     ) -> "CSA2Attention":
         """Build the attention module of one decoder layer.
 
@@ -204,6 +206,7 @@ class CSA2Config(SelfAttentionConfig):
                 no generation path.
             float8_cfg (Any): Accepted for the shared calling convention; the attention's
                 projections have no FP8 path.
+            op_cfg (OpBackendConfig | None): Optional per-model backend override config.
 
         Returns:
             CSA2Attention: The attention of decoder layer ``layer_idx``.
@@ -219,15 +222,72 @@ class CSA2Config(SelfAttentionConfig):
             raise NotImplementedError(
                 "CSA² attention has no FP8 path; only the experts would run in FP8. Set float8_cfg=None."
             )
-        if self.sparse_attn_backend == "flash_mla_cudnn":
-            from xtuner.v1.ops.sparse_mla import TORCH_SPARSE_MLA, resolve_sparse_mla_op
-            from xtuner.v1.utils import XTUNER_DETERMINISTIC
+        sparse_mla_op = resolve_csa2_sparse_mla_op(self, op_cfg=op_cfg)
+        return CSA2Attention(
+            hidden_size=hidden_size,
+            layer_idx=layer_idx,
+            config=self,
+            op_cfg=op_cfg,
+            sparse_mla_op=sparse_mla_op,
+        )
 
-            op = resolve_sparse_mla_op("flash_mla_cudnn")
-            op.require_available(attn_sink=True)
-            if XTUNER_DETERMINISTIC and op is not TORCH_SPARSE_MLA:
-                raise NotImplementedError(
-                    "flash_mla_cudnn has no deterministic backward for the attention sink; run with "
-                    "XTUNER_DETERMINISTIC=false or sparse_attn_backend='torch'."
-                )
-        return CSA2Attention(hidden_size=hidden_size, layer_idx=layer_idx, config=self)
+
+def resolve_csa2_sparse_mla_op(config: CSA2Config, *, op_cfg: OpBackendConfig | None = None) -> Any:
+    """Resolve and validate the CSA² ``SparseMLAOp`` under shape, sink, and determinism contracts."""
+    from xtuner.v1.ops.sparse_mla import (
+        FLASH_MLA_CUDNN_SPARSE_MLA,
+        TORCH_SPARSE_MLA,
+        SparseMLAOp,
+        resolve_sparse_mla_op,
+    )
+    from xtuner.v1.utils import XTUNER_DETERMINISTIC
+
+    resolved_backend: SparseMLABackendName = resolve_backend_choice(
+        op_cfg,
+        "sparse_mla",
+        module_local_choice=config.sparse_attn_backend,
+    )
+    shape_ok_for_flash_mla = (
+        config.num_attention_heads % _FLASH_MLA_HEAD_ALIGNMENT == 0
+        and config.head_dim == _FLASH_MLA_CUDNN_HEAD_DIM
+    )
+    if resolved_backend == "auto":
+        sparse_mla_op: SparseMLAOp = resolve_sparse_mla_op("auto", with_sink=True, respect_hf_oracle=False)
+        # auto 解析出 flash_mla_cudnn 但当前形状或确定性模式不满足约束时，自动回退 TORCH_SPARSE_MLA
+        if sparse_mla_op is FLASH_MLA_CUDNN_SPARSE_MLA and (not shape_ok_for_flash_mla or XTUNER_DETERMINISTIC):
+            return TORCH_SPARSE_MLA
+        return sparse_mla_op
+
+    if resolved_backend == "flash_mla_cudnn":
+        if config.num_attention_heads % _FLASH_MLA_HEAD_ALIGNMENT != 0:
+            raise ValueError(
+                "sparse_attn_backend='flash_mla_cudnn' (FlashMLA forward) requires num_attention_heads "
+                f"to be divisible by {_FLASH_MLA_HEAD_ALIGNMENT}, got {config.num_attention_heads}."
+            )
+        if config.head_dim != _FLASH_MLA_CUDNN_HEAD_DIM:
+            raise ValueError(
+                "sparse_attn_backend='flash_mla_cudnn' (FlashMLA forward) requires head_dim "
+                f"== {_FLASH_MLA_CUDNN_HEAD_DIM}, got {config.head_dim}."
+            )
+        if use_hf_oracle():
+            # XTUNER_HF_IMPL=true 构建期允许在不探测 FlashMLA 运行时及确定性模式下构造，同时保留生产算子以支持实时回切
+            return FLASH_MLA_CUDNN_SPARSE_MLA
+
+    sparse_mla_op = resolve_sparse_mla_op(resolved_backend, with_sink=True, respect_hf_oracle=False)
+    if sparse_mla_op is FLASH_MLA_CUDNN_SPARSE_MLA:
+        if config.num_attention_heads % _FLASH_MLA_HEAD_ALIGNMENT != 0:
+            raise ValueError(
+                "sparse_attn_backend='flash_mla_cudnn' (FlashMLA forward) requires num_attention_heads "
+                f"to be divisible by {_FLASH_MLA_HEAD_ALIGNMENT}, got {config.num_attention_heads}."
+            )
+        if config.head_dim != _FLASH_MLA_CUDNN_HEAD_DIM:
+            raise ValueError(
+                "sparse_attn_backend='flash_mla_cudnn' (FlashMLA forward) requires head_dim "
+                f"== {_FLASH_MLA_CUDNN_HEAD_DIM}, got {config.head_dim}."
+            )
+        if XTUNER_DETERMINISTIC:
+            raise NotImplementedError(
+                "flash_mla_cudnn has no deterministic backward for the attention sink; run with "
+                "XTUNER_DETERMINISTIC=false or sparse_attn_backend='torch'."
+            )
+    return sparse_mla_op

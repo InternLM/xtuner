@@ -7,8 +7,8 @@ from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tenso
 
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.float8.float8_gmm_tile_wise import TileWiseFloat8GroupedLinear
-from xtuner.v1.ops import GroupGemmOp, resolve_group_gemm_op
-from xtuner.v1.ops_core.base import resolve_device_type, use_hf_oracle
+from xtuner.v1.ops import Float8GroupGemmOp, GroupGemmOp, resolve_fp8_group_gemm_op, resolve_group_gemm_op
+from xtuner.v1.ops_core.base import GroupGemmBackendName, resolve_device_type, use_hf_oracle
 from xtuner.v1.utils.interleaved_shard import InterleavedShard
 
 
@@ -28,6 +28,8 @@ class GroupedLinear(nn.Module):
         parallel_style: GroupedLinearParallelStyle | None = None,
         ep_tp_mesh: DeviceMesh | None = None,
         num_fused_projections: int = 1,
+        group_gemm_backend: GroupGemmBackendName | GroupGemmOp = "auto",
+        device: str | torch.device | None = None,
     ):
         super().__init__()
         self.in_features = in_features
@@ -115,10 +117,14 @@ class GroupedLinear(nn.Module):
                 self.weight = nn.Parameter(weight)
 
         self.moe_bias = moe_bias
-        # 构造期解析并预热生产分组 GEMM 算子；前向按运行时 XTUNER_HF_IMPL 与 dtype 切回 oracle
-        self.group_gemm_op: GroupGemmOp = resolve_group_gemm_op("auto", respect_hf_oracle=False)
+        # 构造期解析并预热生产分组 GEMM 算子；前向仅保留 XTUNER_HF_IMPL 实时布尔分支。
+        self.group_gemm_op: GroupGemmOp = resolve_group_gemm_op(
+            group_gemm_backend,
+            device=device,
+            respect_hf_oracle=False,
+        )
         # 编译外构建时按需预热生产分组 GEMM kernel，避免 fullgraph 首次追踪触发冷启动。
-        if not torch.compiler.is_compiling() and not use_hf_oracle() and resolve_device_type(None) == "cuda":
+        if not torch.compiler.is_compiling() and not use_hf_oracle() and resolve_device_type(device) == "cuda":
             self.group_gemm_op.warmup()
         if self.moe_bias:
             if self.parallel_style == "column":
@@ -168,13 +174,7 @@ class GroupedLinear(nn.Module):
     def forward(self, x: torch.Tensor, tokens_per_expert: torch.Tensor, decoding: bool = False):
         weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
         weight = weight.view(-1, self.local_out_features, self.local_in_features)
-        active_op: GroupGemmOp = self.group_gemm_op
-        if (
-            use_hf_oracle()
-            or x.dtype not in (torch.bfloat16, torch.float16)
-            or not active_op.is_available(x.device.type)
-        ):
-            active_op = active_op.oracle_op()
+        active_op: GroupGemmOp = self.group_gemm_op.oracle_op() if use_hf_oracle() else self.group_gemm_op
         out = active_op(x, weight, tokens_per_expert)
 
         if self.moe_bias:
@@ -197,9 +197,13 @@ def build_grouped_linear(
     float8_cfg: Float8Config | None = None,
     ep_tp_mesh: DeviceMesh | None = None,
     num_fused_projections: int = 1,
+    group_gemm_backend: GroupGemmBackendName | GroupGemmOp | Float8GroupGemmOp = "auto",
+    device: str | torch.device | None = None,
 ):
     """Build a grouped linear layer with optional float8 support."""
     if float8_cfg is None or float8_cfg.scaling_granularity_grouped_gemm is None:
+        if isinstance(group_gemm_backend, Float8GroupGemmOp):
+            raise TypeError("BF16 GroupedLinear expects a GroupGemmBackendName or GroupGemmOp, got Float8GroupGemmOp")
         return GroupedLinear(
             in_features,
             out_features,
@@ -210,8 +214,17 @@ def build_grouped_linear(
             parallel_style=parallel_style,
             ep_tp_mesh=ep_tp_mesh,
             num_fused_projections=num_fused_projections,
+            group_gemm_backend=group_gemm_backend,
+            device=device,
         )
     elif float8_cfg.scaling_granularity_grouped_gemm == ScalingGranularity.TILEWISE:
+        if isinstance(group_gemm_backend, GroupGemmOp):
+            raise TypeError(
+                "TileWiseFloat8GroupedLinear expects a GroupGemmBackendName or Float8GroupGemmOp, got GroupGemmOp"
+            )
+        fp8_backend: GroupGemmBackendName | Float8GroupGemmOp = group_gemm_backend
+        if device is not None and isinstance(fp8_backend, str):
+            fp8_backend = resolve_fp8_group_gemm_op(fp8_backend, device=device, respect_hf_oracle=False)
         return TileWiseFloat8GroupedLinear(
             in_features,
             out_features,
@@ -222,6 +235,7 @@ def build_grouped_linear(
             parallel_style=parallel_style,
             ep_tp_mesh=ep_tp_mesh,
             num_fused_projections=num_fused_projections,
+            group_gemm_backend=fp8_backend,
         )
     else:
         raise NotImplementedError(

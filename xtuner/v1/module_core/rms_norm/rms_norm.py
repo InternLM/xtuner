@@ -8,6 +8,7 @@ from torch.distributed.tensor import DTensor
 
 from xtuner.v1.ops import RMSNormBackendName, RMSNormOp, resolve_rms_norm_op, use_hf_oracle
 from xtuner.v1.ops.rms_norm import TorchRMSNormOp
+from xtuner.v1.ops_core.base import OpBackendConfig, resolve_backend_choice
 
 
 class RMSNormConfig(BaseModel):
@@ -21,16 +22,28 @@ class RMSNormConfig(BaseModel):
     op_backend: RMSNormBackendName = "auto"
     cast_before_affine: bool = False
 
-    def build(self, *, hidden_size: int | None = None) -> "RMSNorm":
+    def build(
+        self,
+        *,
+        hidden_size: int | None = None,
+        op_cfg: OpBackendConfig | None = None,
+        device: str | torch.device | None = None,
+    ) -> "RMSNorm":
         resolved_hidden_size = hidden_size if hidden_size is not None else self.hidden_size
         if resolved_hidden_size is None:
             raise ValueError("RMSNormConfig.build requires hidden_size")
+        resolved_backend: RMSNormBackendName = resolve_backend_choice(
+            op_cfg,
+            "rms_norm",
+            module_local_choice=self.op_backend,
+        )
         return RMSNorm(
             hidden_size=resolved_hidden_size,
             eps=self.eps,
             type=self.type,
-            op_backend=self.op_backend,
+            op_backend=resolved_backend,
             cast_before_affine=self.cast_before_affine,
+            device=device,
         )
 
 
@@ -45,6 +58,9 @@ class RMSNorm(nn.Module):
         type: Literal["default", "zero_centered"] = "default",
         op_backend: RMSNormBackendName | RMSNormOp = "auto",
         cast_before_affine: bool = False,
+        *,
+        op_cfg: OpBackendConfig | None = None,
+        device: str | torch.device | None = None,
     ):
         """RMSNorm is equivalent to T5LayerNorm."""
         super().__init__()
@@ -62,9 +78,15 @@ class RMSNorm(nn.Module):
 
         if cast_before_affine and self.zero_centered:
             raise ValueError("cast_before_affine=True is incompatible with zero_centered RMSNorm")
-        # 构造期始终解析生产融合算子（忽略瞬时 XTUNER_HF_IMPL）；HF oracle/CPU 回退另存为 _oracle_op。
+        resolved_backend: RMSNormBackendName | RMSNormOp = (
+            resolve_backend_choice(op_cfg, "rms_norm", module_local_choice=op_backend)
+            if isinstance(op_backend, str)
+            else op_backend
+        )
+        # 构造期始终解析生产融合算子（忽略瞬时 XTUNER_HF_IMPL）；HF oracle 另存为 _oracle_op。
         self.rms_norm_op: RMSNormOp = resolve_rms_norm_op(
-            "zero_centered" if type == "zero_centered" else op_backend,
+            "zero_centered" if type == "zero_centered" else resolved_backend,
+            device=device,
             respect_hf_oracle=False,
         )
         self._oracle_op: RMSNormOp = (
@@ -77,10 +99,8 @@ class RMSNorm(nn.Module):
         else:
             weight = self.weight
 
-        # XTUNER_HF_IMPL 实时开关与 CPU 张量回退（如 CUDA 主机 XTUNER_USE_NATIVE_RMSNORM=0 时的 Triton 后端不支持 CPU）
+        # 热路径仅保留 XTUNER_HF_IMPL 实时布尔分支；设备与依赖可用性在构造期一次锁死。
         active_op: RMSNormOp = self._oracle_op if use_hf_oracle() else self.rms_norm_op
-        if hidden_states.device.type == "cpu" and not active_op.is_available("cpu"):
-            active_op = self._oracle_op
         return active_op(hidden_states, weight, self.variance_epsilon)
 
     def init_weights(self):

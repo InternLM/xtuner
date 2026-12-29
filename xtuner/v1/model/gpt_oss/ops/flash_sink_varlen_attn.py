@@ -60,8 +60,18 @@ class GptOssFlashSinkAttnOp(AttnOp):
         causal: bool = True,
         deterministic: bool = False,
         s_aux: torch.Tensor | None = None,
+        cu_seqlens_q_cpu: torch.Tensor | None = None,
     ) -> AttnOpOutputs:
-        _ = (cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, dropout_p, causal, deterministic)
+        _ = (
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale,
+            dropout_p,
+            causal,
+            deterministic,
+            cu_seqlens_q_cpu,
+        )
         assert q.size(0) == 1, "GptOssFlashSinkAttnOp expects packed batch size 1 in [B, H, S, D]"
         if s_aux is None:
             raise ValueError("GptOssFlashSinkAttnOp requires s_aux attention sinks")

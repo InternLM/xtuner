@@ -486,13 +486,25 @@ class TestRMSNormOracleAndCpuFallback:
         torch.testing.assert_close(out_oracle, out_prod, rtol=0, atol=0)
 
     def test_cpu_tensor_triton_fallback_fullgraph(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # 验证 Triton 后端在 CPU 张量上回退 Torch 且 XTUNER_USE_NATIVE_RMSNORM=0 auto 解析与 fullgraph=True 编译均通过
+        # 验证移除热路径设备回退后：显式 torch/device='cpu' 构造的 RMSNorm 支持 CPU 与 fullgraph=True，CUDA 专属算子在 CPU 输入下不静默回退
         from xtuner.v1.utils import get_device
 
+        monkeypatch.delenv("XTUNER_HF_IMPL", raising=False)
+        monkeypatch.setenv("XTUNER_USE_NATIVE_RMSNORM", "0")
+        x = torch.randn(1, 4, 16)
+
+        # 显式以 op_cfg(rms_norm="torch") 与 device="cpu" 构造 CPU RMSNorm，不受宿主机 CUDA/XTUNER_USE_NATIVE_RMSNORM=0 影响
+        norm_torch = RMSNorm(16, op_cfg=OpBackendConfig(rms_norm="torch"))
+        norm_cpu = RMSNorm(16, device="cpu")
+        assert norm_torch.rms_norm_op is TORCH_RMS_NORM and norm_cpu.rms_norm_op is TORCH_RMS_NORM
+        ref = TORCH_RMS_NORM(x, norm_torch.weight.detach(), norm_torch.variance_epsilon)
+        torch.testing.assert_close(norm_torch(x), ref, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(torch.compile(norm_torch, fullgraph=True)(x), ref, rtol=1e-5, atol=1e-6)
+
+        # CUDA 专属算子遇到 CPU 张量不再做热路径静默回退，仅在显式 XTUNER_HF_IMPL=true 时切回 oracle
         if get_device() == "cuda":
-            monkeypatch.setenv("XTUNER_USE_NATIVE_RMSNORM", "0")
-            norm = RMSNorm(16)
-            assert isinstance(norm.rms_norm_op, TritonRMSNormOp)
+            cuda_norm = RMSNorm(16)
+            assert isinstance(cuda_norm.rms_norm_op, TritonRMSNormOp)
         else:
 
             class _CudaOnlyRMS:
@@ -511,23 +523,20 @@ class TestRMSNormOracleAndCpuFallback:
 
                 def __call__(
                     self,
-                    x: torch.Tensor,
+                    x_in: torch.Tensor,
                     weight: torch.Tensor,
                     eps: float = 1e-6,
                     *,
                     out_dtype: torch.dtype | None = None,
                 ) -> torch.Tensor:
-                    raise AssertionError("CUDA-only op must never be called on CPU tensors")
+                    raise RuntimeError("CUDA-only RMSNorm op requires cuda")
 
-            norm = RMSNorm(16, op_backend=_CudaOnlyRMS())  # type: ignore[arg-type]
+            cuda_norm = RMSNorm(16, op_backend=_CudaOnlyRMS())  # type: ignore[arg-type]
 
-        x = torch.randn(1, 4, 16)
-        ref = TORCH_RMS_NORM(x, norm.weight.detach(), norm.variance_epsilon)
-        out = norm(x)
-        torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-6)
-        out_c = torch.compile(norm, fullgraph=True)(x)
-        torch.testing.assert_close(out_c, ref, rtol=1e-5, atol=1e-6)
+        with pytest.raises(RuntimeError):
+            cuda_norm(x)
 
         monkeypatch.setenv("XTUNER_HF_IMPL", "true")
-        out_oracle_c = torch.compile(norm, fullgraph=True)(x)
-        torch.testing.assert_close(out_oracle_c, ref, rtol=1e-5, atol=1e-6)
+        ref_cuda_norm = TORCH_RMS_NORM(x, cuda_norm.weight.detach(), cuda_norm.variance_epsilon)
+        out_oracle_c = torch.compile(cuda_norm, fullgraph=True)(x)
+        torch.testing.assert_close(out_oracle_c, ref_cuda_norm, rtol=1e-5, atol=1e-6)

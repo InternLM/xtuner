@@ -42,6 +42,7 @@ from xtuner.v1.module_core.decoder_layer import (
     StandardDecoderLayer,
 )
 from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.ops_core.base import OpBackendConfig
 
 
 def _g(grad: torch.Tensor | None) -> torch.Tensor:
@@ -91,7 +92,11 @@ def _make_moe_ffn(hidden_size: int = 32, n_experts: int = 8, layer_idx: int = 0,
         num_experts_per_tok=2, moe_bias=moe_bias, is_gated=is_gated, n_shared_experts=n_shared_experts, hidden_act="silu",
         router_config=NoAuxRouterConfig(scoring_func="sigmoid", router_scaling_factor=1.0, norm_topk_prob=True,
             n_group=1, topk_group=1))
-    mlp = MoEFFN(config=cfg, layer_idx=layer_idx).to(device="cpu", dtype=torch.float32)
+    mlp = MoEFFN(
+        config=cfg,
+        layer_idx=layer_idx,
+        op_cfg=OpBackendConfig(group_gemm="torch", moe_permute="torch"),
+    ).to(device="cpu", dtype=torch.float32)
     for p in mlp.parameters():
         nn.init.normal_(p, std=0.05)
     for b in mlp.buffers():

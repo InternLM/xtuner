@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict
 from typing_extensions import TypedDict
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.ops_core.base import OpBackendConfig
 
 
 if TYPE_CHECKING:
@@ -44,7 +45,17 @@ class AttentionConfig(BaseModel, ABC):
     model_config = ConfigDict(extra="forbid")
 
     @abstractmethod
-    def build(self, *args: Any, **kwargs: Any) -> nn.Module: ...
+    def build(
+        self,
+        *,
+        hidden_size: int,
+        layer_type: Any = None,
+        layer_idx: int = 0,
+        rope_scaling_cfg: Any = None,
+        generate_config: Any = None,
+        float8_cfg: Any = None,
+        op_cfg: OpBackendConfig | None = None,
+    ) -> nn.Module: ...
 
 
 class SelfAttentionConfig(AttentionConfig):
@@ -84,7 +95,13 @@ class ResidualConfig(BaseModel, ABC):
     model_config = ConfigDict(extra="forbid")
 
     @abstractmethod
-    def build(self, hidden_size: int, layer_idx: int = 0) -> nn.Module: ...
+    def build(
+        self,
+        hidden_size: int,
+        layer_idx: int = 0,
+        *,
+        op_cfg: OpBackendConfig | None = None,
+    ) -> nn.Module: ...
 
 
 class DecoderLayerContract(nn.Module):

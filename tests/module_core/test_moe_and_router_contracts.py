@@ -60,6 +60,7 @@ from xtuner.v1.module_core.decoder_layer import (
 )
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.ops_core.base import OpBackendConfig
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -183,7 +184,7 @@ class TestAttentionOutputContracts:
             qk_nope_head_dim=12,
             v_head_dim=12,
             head_dim=16,
-        ).build(hidden_size=32)
+        ).build(hidden_size=32, op_cfg=OpBackendConfig(attn="torch"))
         mla_out = mla(x, (torch.randn(1, 8, 4), torch.randn(1, 8, 4)), seq_ctx)
         assert isinstance(mla_out, AttentionOutput) and mla_out.softmax_lse is not None
 
@@ -194,7 +195,12 @@ class TestAttentionOutputContracts:
             "xtuner.v1.ops.gated_deltanet._rms_norm_gated.rms_norm_gated",
             lambda x, g, w, b, act, **kw: x * torch.sigmoid(g),
         )
-        kda_out = KimiDeltaAttention(hidden_size=32, num_heads=4, head_dim=8)(x, seq_ctx)
+        kda_out = KimiDeltaAttention(
+            hidden_size=32,
+            num_heads=4,
+            head_dim=8,
+            op_cfg=OpBackendConfig(causal_conv1d="torch"),
+        )(x, seq_ctx)
         assert isinstance(kda_out, AttentionOutput) and kda_out.raw_output is not None and kda_out.softmax_lse is None
 
         # GatedDeltaNet 仅替换外部门控 delta 内核边界（卷积走 CPU TorchCausalConv1dOp 真实路径）
@@ -207,6 +213,7 @@ class TestAttentionOutputContracts:
             conv_kernel_dim=4,
             hidden_act="silu",
             rms_norm_eps=1e-6,
+            op_cfg=OpBackendConfig(causal_conv1d="torch"),
         )
         monkeypatch.setattr(gdn, "causal_conv1d_fn", lambda x, **kw: x)
         monkeypatch.setattr(gdn, "chunk_gated_delta_rule", lambda q, k, v, **kw: (v, None))
@@ -338,7 +345,11 @@ class TestF5F6LayerRouterLinearAndSPContracts:
                     **router_kwargs,
                 )
 
-        mlp = _RecordingMoEFFN(config=cfg, layer_idx=0)
+        mlp = _RecordingMoEFFN(
+            config=cfg,
+            layer_idx=0,
+            op_cfg=OpBackendConfig(group_gemm="torch", moe_permute="torch"),
+        )
         shared_sentinel = torch.randn(1, seq_len, hidden)
 
         class _InjectStepLayer(StandardDecoderLayer):

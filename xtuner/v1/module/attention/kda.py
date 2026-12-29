@@ -34,7 +34,7 @@ from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.ops import CausalConv1dOp, resolve_causal_conv1d_op
 from xtuner.v1.ops.fp32_linear import fp32_linear
 from xtuner.v1.ops.kda import get_chunk_kda_fn, get_fused_kda_gate_fn
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops_core.base import Conv1dBackendName, OpBackendConfig, resolve_backend_choice, use_hf_oracle
 from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
@@ -120,6 +120,10 @@ class KDAShortConvolution(nn.Conv1d):
         backend: str = "triton",
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
+        *,
+        op_cfg: OpBackendConfig | None = None,
+        causal_conv1d_backend: Conv1dBackendName | CausalConv1dOp = "auto",
+        causal_conv1d_op: CausalConv1dOp | None = None,
         **kwargs: Any,
     ) -> None:
         del kwargs
@@ -142,6 +146,20 @@ class KDAShortConvolution(nn.Conv1d):
         elif activation is not None:
             raise ValueError(f"Activation `{activation}` not supported yet.")
         self.backend = backend
+        if causal_conv1d_op is not None:
+            self.causal_conv1d_op: CausalConv1dOp = causal_conv1d_op
+        else:
+            resolved_conv: Conv1dBackendName | CausalConv1dOp = (
+                resolve_backend_choice(op_cfg, "causal_conv1d", module_local_choice=causal_conv1d_backend)
+                if isinstance(causal_conv1d_backend, str)
+                else causal_conv1d_backend
+            )
+            self.causal_conv1d_op = resolve_causal_conv1d_op(
+                resolved_conv,
+                kernel_size=kernel_size,
+                device=device,
+                respect_hf_oracle=False,
+            )
 
     def materialize_weight_bias(self) -> tuple[torch.Tensor, torch.Tensor | None]:
         weight = rearrange(materialize_full(self.weight), "d 1 w -> d w")
@@ -160,10 +178,7 @@ class KDAShortConvolution(nn.Conv1d):
             weight, bias = self.materialize_weight_bias()
         if cu_seqlens is None:
             cu_seqlens = torch.tensor([0, x.size(1)], dtype=torch.int32, device=x.device)
-        op = resolve_causal_conv1d_op(
-            "auto", kernel_size=weight.shape[-1], device=x.device.type, respect_hf_oracle=False
-        )
-        active = active_causal_conv1d_op(op, x.device.type)
+        active = active_causal_conv1d_op(self.causal_conv1d_op)
         out = active(
             x,
             weight,
@@ -204,6 +219,7 @@ class KDAConfig(AttentionConfig):
         hidden_size: int,
         float8_cfg: Float8Config | None = None,
         layer_idx: int = 0,
+        op_cfg: OpBackendConfig | None = None,
         **kwargs: Any,
     ) -> KimiDeltaAttention:
         del kwargs  # layer_type / rope_scaling_cfg / generate_config: KDA is NoPE, unused.
@@ -212,6 +228,7 @@ class KDAConfig(AttentionConfig):
             hidden_size=hidden_size,
             float8_cfg=float8_cfg,
             layer_idx=layer_idx,
+            op_cfg=op_cfg,
         )
 
 
@@ -243,17 +260,21 @@ class KimiDeltaAttention(nn.Module):
         gate_projection_block_size: int = 0,
         layer_idx: int = 0,
         float8_cfg: Float8Config | None = None,
+        op_cfg: OpBackendConfig | None = None,
+        causal_conv1d_backend: Conv1dBackendName | CausalConv1dOp = "auto",
+        device: str | torch.device | None = None,
     ) -> None:
         super().__init__()
+        # 构造期按生产路径预热并缓存自定义内核（忽略瞬时 XTUNER_HF_IMPL）；前向经属性实时按 use_hf_oracle() 切核并保留模块级 monkeypatch 接缝
         try:
-            resolved_chunk_kda = get_chunk_kda_fn()
-            resolved_fused_kda_gate = get_fused_kda_gate_fn()
+            from xtuner.v1.ops.kda._chunk_kda import chunk_kda as _prod_chunk_kda
+            from xtuner.v1.ops.kda._fused_kda_gate import fused_kda_gate as _prod_fused_kda_gate
+            from xtuner.v1.ops.kda._fused_kda_gate import torch_fused_kda_gate as _oracle_fused_kda_gate
         except (ImportError, ModuleNotFoundError) as exc:
             raise ImportError("Please install fla (`pip install -U fla-core`)") from exc
-        self._chunk_kda = chunk_kda if chunk_kda is not _lazy_chunk_kda else resolved_chunk_kda
-        self._fused_kda_gate = (
-            fused_kda_gate if fused_kda_gate is not _lazy_fused_kda_gate else resolved_fused_kda_gate
-        )
+        self._prod_chunk_kda: Any = _prod_chunk_kda
+        self._prod_fused_kda_gate: Any = _prod_fused_kda_gate
+        self._oracle_fused_kda_gate: Any = _oracle_fused_kda_gate
 
         self.name = f"layers.{layer_idx}.self_attn"
         self.hidden_size = hidden_size
@@ -276,17 +297,34 @@ class KimiDeltaAttention(nn.Module):
         self.k_proj = build_linear(hidden_size, projection_size, bias=False, float8_cfg=float8_cfg)
         self.v_proj = build_linear(hidden_size, projection_size, bias=False, float8_cfg=float8_cfg)
 
-        self.q_conv1d = KDAShortConvolution(
-            hidden_size=projection_size, kernel_size=conv_kernel_size, activation="silu"
-        )
-        self.k_conv1d = KDAShortConvolution(
-            hidden_size=projection_size, kernel_size=conv_kernel_size, activation="silu"
-        )
-        self.v_conv1d = KDAShortConvolution(
-            hidden_size=projection_size, kernel_size=conv_kernel_size, activation="silu"
+        resolved_conv: Conv1dBackendName | CausalConv1dOp = (
+            resolve_backend_choice(op_cfg, "causal_conv1d", module_local_choice=causal_conv1d_backend)
+            if isinstance(causal_conv1d_backend, str)
+            else causal_conv1d_backend
         )
         self.causal_conv1d_op: CausalConv1dOp = resolve_causal_conv1d_op(
-            "auto", kernel_size=conv_kernel_size, respect_hf_oracle=False
+            resolved_conv,
+            kernel_size=conv_kernel_size,
+            device=device,
+            respect_hf_oracle=False,
+        )
+        self.q_conv1d = KDAShortConvolution(
+            hidden_size=projection_size,
+            kernel_size=conv_kernel_size,
+            activation="silu",
+            causal_conv1d_op=self.causal_conv1d_op,
+        )
+        self.k_conv1d = KDAShortConvolution(
+            hidden_size=projection_size,
+            kernel_size=conv_kernel_size,
+            activation="silu",
+            causal_conv1d_op=self.causal_conv1d_op,
+        )
+        self.v_conv1d = KDAShortConvolution(
+            hidden_size=projection_size,
+            kernel_size=conv_kernel_size,
+            activation="silu",
+            causal_conv1d_op=self.causal_conv1d_op,
         )
 
         self.f_a_proj = build_linear(hidden_size, head_dim, bias=False, float8_cfg=gate_float8_cfg)
@@ -310,6 +348,18 @@ class KimiDeltaAttention(nn.Module):
         self.o_norm = FusedRMSNormGated(head_dim, eps=rms_norm_eps, activation="sigmoid")
         self.o_proj = build_linear(projection_size, hidden_size, bias=False, float8_cfg=float8_cfg)
 
+    @property
+    def _chunk_kda(self) -> Any:
+        if chunk_kda is not _lazy_chunk_kda:
+            return chunk_kda
+        return get_chunk_kda_fn() if use_hf_oracle() else self._prod_chunk_kda
+
+    @property
+    def _fused_kda_gate(self) -> Any:
+        if fused_kda_gate is not _lazy_fused_kda_gate:
+            return fused_kda_gate
+        return self._oracle_fused_kda_gate if use_hf_oracle() else self._prod_fused_kda_gate
+
     def _conv1d(
         self,
         conv: KDAShortConvolution,
@@ -321,7 +371,7 @@ class KimiDeltaAttention(nn.Module):
         shard_start: int = 0,
     ) -> torch.Tensor:
         weight, bias = conv.materialize_weight_bias()
-        op = active_causal_conv1d_op(self.causal_conv1d_op, x.device.type)
+        op = active_causal_conv1d_op(self.causal_conv1d_op)
         return run_causal_conv1d(
             op,
             x,
@@ -625,7 +675,7 @@ class KimiDeltaAttention(nn.Module):
         weight = weight.chunk(sp_size, dim=0)[sp_rank]
         if bias is not None:
             bias = bias.chunk(sp_size, dim=0)[sp_rank]
-        op = active_causal_conv1d_op(self.causal_conv1d_op, x.device.type)
+        op = active_causal_conv1d_op(self.causal_conv1d_op)
         return run_causal_conv1d(
             op,
             x,

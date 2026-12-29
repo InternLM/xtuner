@@ -7,6 +7,8 @@ import torch.distributed as dist
 from mmengine.utils import is_installed
 from typing_extensions import override
 
+from xtuner.v1.ops import MoEPermuteOp
+from xtuner.v1.ops_core.base import MoEPermuteBackendName
 from xtuner.v1.ops_core.comm.deepep_op import (
     buffer_capture,
     combine_backward,
@@ -273,6 +275,8 @@ class DeepEPDispatcher(
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
         router_weight_in_activation: bool = False,
+        moe_permute_backend: MoEPermuteBackendName | MoEPermuteOp = "auto",
+        device: str | torch.device | None = None,
     ):
         """DeepEP-backed MoE dispatcher.
 
@@ -304,6 +308,8 @@ class DeepEPDispatcher(
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
             router_weight_in_activation=router_weight_in_activation,
+            moe_permute_backend=moe_permute_backend,
+            device=device,
         )
         assert self._process_group is not None, (
             "Process group must be provided for `DeepEPDispatcher`. "

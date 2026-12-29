@@ -63,6 +63,7 @@ from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.module.residual.hyper_connection import HyperConnection
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module_core.decoder_layer import DenseMLP, MoEFFN, StandardDecoderLayer
+from xtuner.v1.ops_core.base import OpBackendConfig
 
 
 @pytest.fixture(autouse=True)
@@ -331,7 +332,9 @@ class TestGlm52MoEConformance(SyntheticModelConformanceSuite):
 
     def test_cross_layer_dsa_topk_sharing_eager_domino_ac(self) -> None:
         # 验证 shared 层通过 Glm52StackHooks 复用源层 dsa_topk_ids，且在 eager、Domino 与重入 AC 下均成立
-        cfg = _glm52_cfg()
+        cfg = _glm52_cfg().model_copy(
+            update={"op_cfg": OpBackendConfig(group_gemm="torch", moe_permute="torch", rms_norm="torch")}
+        )
         assert cfg.attention.indexer_types == ["full", "shared", "shared"]
         source_layers = (0, 0, 0)
 

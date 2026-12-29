@@ -9,6 +9,7 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.ops_core.base import OpBackendConfig
 
 
 class MTPOutput(TypedDict):
@@ -70,13 +71,14 @@ class MTPLayer(nn.Module):
         rms_norm_type: Literal["default", "zero_centered"],
         decoder_layer: nn.Module,
         float8_cfg=None,
+        op_cfg: OpBackendConfig | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
 
         # MTP-specific preprocessing components
-        self.enorm = RMSNorm(hidden_size, eps=rms_norm_eps, type=rms_norm_type)
-        self.hnorm = RMSNorm(hidden_size, eps=rms_norm_eps, type=rms_norm_type)
+        self.enorm = RMSNorm(hidden_size, eps=rms_norm_eps, type=rms_norm_type, op_cfg=op_cfg)
+        self.hnorm = RMSNorm(hidden_size, eps=rms_norm_eps, type=rms_norm_type, op_cfg=op_cfg)
         self.eh_proj = build_linear(
             hidden_size * 2,
             hidden_size,
@@ -88,7 +90,7 @@ class MTPLayer(nn.Module):
         self.decoder_layer = decoder_layer
 
         # MTP-specific postprocessing component
-        self.final_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps, type=rms_norm_type)
+        self.final_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps, type=rms_norm_type, op_cfg=op_cfg)
 
     def forward(
         self,

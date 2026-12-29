@@ -14,6 +14,7 @@ from typing_extensions import Self
 from xtuner.v1.config.generate import GenerateConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8 import Float8Config
+from xtuner.v1.ops_core.base import OpBackendConfig
 
 from ..rms_norm import RMSNormConfig
 from .contract import AttentionConfig, DecoderLayerContract, PositionEmbeddings, ResidualConfig, RouterResults
@@ -56,6 +57,7 @@ class StandardDecoderLayerConfig(BaseModel):
         generate_config: GenerateConfig | None = None,
         rope_scaling_cfg: Any = None,
         attn_kwargs: Mapping[str, Any] | None = None,
+        op_cfg: OpBackendConfig | None = None,
     ) -> StandardDecoderLayer:
         resolved_layer_type = layer_type if layer_type is not None else self.layer_type
 
@@ -68,6 +70,7 @@ class StandardDecoderLayerConfig(BaseModel):
                 "rope_scaling_cfg": rope_scaling_cfg,
                 "generate_config": generate_config,
                 "float8_cfg": float8_cfg,
+                "op_cfg": op_cfg,
             }
             if attn_kwargs:
                 attention_build_kwargs.update(attn_kwargs)
@@ -81,29 +84,32 @@ class StandardDecoderLayerConfig(BaseModel):
                 mesh_ctx=mesh_ctx,
                 float8_cfg=float8_cfg,
                 generate_config=generate_config,
+                op_cfg=op_cfg,
             )
         elif self.mlp_cfg is not None:
             mlp = self.mlp_cfg.build(hidden_size=hidden_size, float8_cfg=float8_cfg)
 
-        input_layernorm = self.norm_cfg.build(hidden_size=hidden_size) if attention is not None else None
-        post_attention_layernorm = self.norm_cfg.build(hidden_size=hidden_size) if mlp is not None else None
+        input_layernorm = self.norm_cfg.build(hidden_size=hidden_size, op_cfg=op_cfg) if attention is not None else None
+        post_attention_layernorm = (
+            self.norm_cfg.build(hidden_size=hidden_size, op_cfg=op_cfg) if mlp is not None else None
+        )
         attn_output_norm = (
-            self.attn_output_norm_cfg.build(hidden_size=hidden_size)
+            self.attn_output_norm_cfg.build(hidden_size=hidden_size, op_cfg=op_cfg)
             if attention is not None and self.attn_output_norm_cfg is not None
             else None
         )
         mlp_output_norm = (
-            self.mlp_output_norm_cfg.build(hidden_size=hidden_size)
+            self.mlp_output_norm_cfg.build(hidden_size=hidden_size, op_cfg=op_cfg)
             if mlp is not None and self.mlp_output_norm_cfg is not None
             else None
         )
         attn_residual = (
-            cast(ResidualConnector, self.residual_cfg.build(hidden_size=hidden_size, layer_idx=layer_idx))
+            cast(ResidualConnector, self.residual_cfg.build(hidden_size=hidden_size, layer_idx=layer_idx, op_cfg=op_cfg))
             if attention is not None and self.residual_cfg is not None
             else None
         )
         ffn_residual = (
-            cast(ResidualConnector, self.residual_cfg.build(hidden_size=hidden_size, layer_idx=layer_idx))
+            cast(ResidualConnector, self.residual_cfg.build(hidden_size=hidden_size, layer_idx=layer_idx, op_cfg=op_cfg))
             if mlp is not None and self.residual_cfg is not None
             else None
         )

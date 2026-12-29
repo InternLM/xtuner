@@ -60,6 +60,7 @@ from xtuner.v1.module_core.rope import (
 from xtuner.v1.ops.moe import TORCH_MOE_PERMUTE
 from xtuner.v1.ops.moe.protocol import MoEPermuteOp
 from xtuner.v1.ops.rms_norm import ZERO_CENTERED_RMS_NORM, TorchRMSNormOp
+from xtuner.v1.ops_core.base import OpBackendConfig
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -121,9 +122,16 @@ class _ToyRouterConfig(RouterConfig):
 
 
 class _PlainResidualConfig(ResidualConfig):
-    def build(self, hidden_size: int, layer_idx: int = 0) -> nn.Module:
+    def build(
+        self,
+        hidden_size: int,
+        layer_idx: int = 0,
+        *,
+        op_cfg: OpBackendConfig | None = None,
+    ) -> nn.Module:
         from xtuner.v1.module_core.decoder_layer.residual_connector import PlainResidual
 
+        del hidden_size, layer_idx, op_cfg
         return PlainResidual()
 
 
@@ -394,7 +402,11 @@ class TestStandardDecoderLayerConfig:
             layer_type="full_attention",
         )
         assert moe_cfg.moe_ffn_cfg is not None and moe_cfg.moe_ffn_cfg.hidden_size is None
-        moe_layer = moe_cfg.build(hidden_size=16, layer_idx=1)
+        moe_layer = moe_cfg.build(
+            hidden_size=16,
+            layer_idx=1,
+            op_cfg=OpBackendConfig(group_gemm="torch", moe_permute="torch"),
+        )
         assert isinstance(moe_layer, StandardDecoderLayer) and moe_layer.is_moe
         assert moe_cfg.moe_ffn_cfg.hidden_size is None
         assert moe_layer.mlp is not None and moe_layer.mlp.gate.gating_dim == 16  # type: ignore[union-attr]

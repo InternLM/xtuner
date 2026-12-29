@@ -38,7 +38,7 @@ from xtuner.v1.module_core.decoder_layer.contract import PositionEmbeddings
 from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead, DraftHeadOutput
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.module_core.rms_norm import RMSNorm
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops_core.base import OpBackendConfig, use_hf_oracle
 from xtuner.v1.utils import IGNORE_INDEX, get_device
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
@@ -1101,10 +1101,11 @@ class DeepseekV41DSparkAttention(CSA2Attention):
         layer_idx: int,
         config: CSA2Config,
         attn_backend: Literal["sdpa", "eager"] = "sdpa",
+        op_cfg: OpBackendConfig | None = None,
     ) -> None:
         if attn_backend not in ("sdpa", "eager"):
             raise ValueError(f"DeepSeek-V4.1 DSpark attention supports 'sdpa' or 'eager', got {attn_backend!r}")
-        super().__init__(hidden_size=hidden_size, layer_idx=layer_idx, config=config)
+        super().__init__(hidden_size=hidden_size, layer_idx=layer_idx, config=config, op_cfg=op_cfg)
         if self.compress_ratio != 0 or self.compressor is not None or self.indexer is not None:
             raise ValueError("DeepSeek-V4.1 DSpark layers must be SWA-only with compress_ratio=0")
         self.attn_backend = attn_backend
@@ -1257,6 +1258,7 @@ class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
             layer_idx=layer_idx,
             config=config.attention,
             attn_backend=dspark_cfg.attn_backend,
+            op_cfg=getattr(config, "op_cfg", None),
         )
         components = build_v41_layer_components(
             config,

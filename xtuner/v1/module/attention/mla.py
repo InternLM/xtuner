@@ -25,7 +25,7 @@ from xtuner.v1.ops import (
     resolve_rope_op,
     use_hf_oracle,
 )
-from xtuner.v1.ops_core.base import AttnBackendName
+from xtuner.v1.ops_core.base import AttnBackendName, OpBackendConfig, resolve_backend_choice
 from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_logger
 
@@ -82,6 +82,7 @@ class MLAConfig(SelfAttentionConfig):
         generate_config: GenerateConfig | None = None,
         float8_cfg: Float8Config | None = None,
         op_backend: AttnBackendName | None = None,
+        op_cfg: OpBackendConfig | None = None,
     ) -> "MultiLatentAttention":
         return MultiLatentAttention(
             self,
@@ -91,7 +92,8 @@ class MLAConfig(SelfAttentionConfig):
             rope_scaling_cfg=rope_scaling_cfg,
             generate_config=generate_config,
             float8_cfg=float8_cfg,
-            op_backend=self.op_backend if op_backend is None else op_backend,
+            op_backend=op_backend,
+            op_cfg=op_cfg,
         )
 
 
@@ -194,6 +196,7 @@ class MultiLatentAttention(nn.Module):
         float8_cfg: Float8Config | None = None,
         generate_config: GenerateConfig | None = None,
         op_backend: AttnBackendName | None = None,
+        op_cfg: OpBackendConfig | None = None,
     ):
         super().__init__()
         head_dim = config.head_dim
@@ -247,7 +250,7 @@ class MultiLatentAttention(nn.Module):
             # whole text stack; HF and Automodel build both a-layernorms from the text
             # config's eps. The RMSNorm class default (1e-6) is only a fallback for
             # callers without a config; GLM53 must pass the config value through.
-            self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=rms_norm_eps)
+            self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=rms_norm_eps, op_cfg=op_cfg)
             self.q_b_proj = build_linear(
                 self.q_lora_rank,
                 self.num_attention_heads * self.q_head_dim,
@@ -261,7 +264,7 @@ class MultiLatentAttention(nn.Module):
             bias=self.qkv_bias,
             float8_cfg=self.float8_cfg,
         )
-        self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=rms_norm_eps)
+        self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=rms_norm_eps, op_cfg=op_cfg)
         self.kv_b_proj = build_linear(
             self.kv_lora_rank,
             self.num_attention_heads * (self.q_head_dim - self.qk_rope_head_dim + self.v_head_dim),
@@ -280,7 +283,13 @@ class MultiLatentAttention(nn.Module):
         # 构造期解析生产 RoPE 算子；HF MLA 相邻对交织布局等价于偶数/奇数重排后的 split_half
         self.rope_op: RoPEOp = resolve_rope_op("split_half", respect_hf_oracle=False)
         # 构造期解析并预热生产注意力算子；XTUNER_HF_IMPL 仅在前向实时切回 oracle_op
-        resolved_op_backend = config.op_backend if op_backend is None else op_backend
+        resolved_op_backend: AttnBackendName = resolve_backend_choice(
+            op_cfg,
+            "attn",
+            op_override=op_backend,
+            layer_type=layer_type,
+            module_local_choice=config.op_backend,
+        )
         self.op_backend: AttnBackendName = resolved_op_backend
         self.attn_op: AttnOp = resolve_attn_op(resolved_op_backend, respect_hf_oracle=False)
 
@@ -648,14 +657,13 @@ class MultiLatentAttention(nn.Module):
         raw_output: torch.Tensor
         softmax_lse: torch.Tensor | None = None
         active_op = self.attn_op.oracle_op() if use_hf_oracle() else self.attn_op
-        if hidden_states.device.type == "cpu" and not active_op.is_available("cpu"):
-            active_op = active_op.oracle_op()
         attn_op_outputs = active_op(
             query_states,
             key_states,
             value_states,
             cu_seqlens_q=seq_ctx.cu_seq_lens_q,
             cu_seqlens_k=seq_ctx.cu_seq_lens_k,
+            cu_seqlens_q_cpu=seq_ctx.cu_seq_lens_q_cpu,
             max_seqlen_q=seq_ctx.max_length_q,
             max_seqlen_k=seq_ctx.max_length_k,
             window_size=self.window_size,

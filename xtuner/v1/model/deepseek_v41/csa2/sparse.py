@@ -8,7 +8,7 @@ any backend that gathers by index can run the attention.
 
 import torch
 
-from xtuner.v1.ops.sparse_mla import resolve_sparse_mla_op
+from xtuner.v1.ops.sparse_mla import SparseMLAOp, resolve_sparse_mla_op
 from xtuner.v1.ops_core.base import use_hf_oracle
 
 from .config import CSA2SparseAttnBackend
@@ -89,9 +89,10 @@ def sparse_attention(
     sinks: torch.Tensor,
     scale: float,
     *,
-    backend: CSA2SparseAttnBackend,
+    backend: CSA2SparseAttnBackend = "torch",
+    op: SparseMLAOp | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run the sparse attention with the requested backend.
+    """Run the sparse attention with a pre-resolved op or the requested backend.
 
     Args:
         query (torch.Tensor): Queries of shape ``[batch, sequence, heads, head_dim]``.
@@ -99,7 +100,8 @@ def sparse_attention(
         slots (torch.Tensor): Slot indices of shape ``[batch, sequence, n_slots]``.
         sinks (torch.Tensor): Per-head sink logits of shape ``[heads]``.
         scale (float): Multiplier of the query-key dot products.
-        backend (Literal["torch", "flash_mla_cudnn"]): Kernel of the attention core.
+        backend (Literal["torch", "flash_mla_cudnn"]): Kernel of the attention core when ``op`` is ``None``.
+        op (SparseMLAOp | None): Pre-resolved sparse MLA op (preferred hot-path entry from ``CSA2Attention``).
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: The attention output of shape
@@ -109,15 +111,21 @@ def sparse_attention(
     A backend that is not wired up, or more than one row on a backend that runs one packed row at
     a time, raises ``NotImplementedError``.
     """
-    if backend not in ("torch", "flash_mla_cudnn"):
-        raise NotImplementedError(f"Unknown CSA2 sparse attention backend: {backend!r}")
     batch = query.shape[0]
-    if batch != 1 and backend != "torch" and not use_hf_oracle():
-        raise NotImplementedError("The flash_mla_cudnn backend of DeepSeek-V4.1 runs one packed row at a time")
-    if batch == 0:
-        return query.new_empty(query.shape), torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+    if op is None:
+        if backend not in ("torch", "flash_mla_cudnn"):
+            raise NotImplementedError(f"Unknown CSA2 sparse attention backend: {backend!r}")
+        if batch != 1 and backend != "torch" and not use_hf_oracle():
+            raise NotImplementedError("The flash_mla_cudnn backend of DeepSeek-V4.1 runs one packed row at a time")
+        if batch == 0:
+            return query.new_empty(query.shape), torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+        op = resolve_sparse_mla_op(backend, device=query.device, with_sink=True)
+    else:
+        if batch != 1 and op.name != "torch":
+            raise NotImplementedError("The flash_mla_cudnn backend of DeepSeek-V4.1 runs one packed row at a time")
+        if batch == 0:
+            return query.new_empty(query.shape), torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
 
-    op = resolve_sparse_mla_op(backend, device=query.device)
     sink_fp32 = sinks.float()
     head_dim = query.shape[-1]
     if batch == 1:

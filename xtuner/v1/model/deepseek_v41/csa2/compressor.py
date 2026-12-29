@@ -8,6 +8,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.ops_core.base import OpBackendConfig
 from xtuner.v1.utils.dtensor import materialize_full
 
 
@@ -41,12 +42,20 @@ class CSA2Compressor(nn.Module):
         eps (float): RMSNorm epsilon.
     """
 
-    def __init__(self, hidden_size: int, head_dim: int, *, ratio: int, eps: float) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        head_dim: int,
+        *,
+        ratio: int,
+        eps: float,
+        op_cfg: OpBackendConfig | None = None,
+    ) -> None:
         super().__init__()
         self.ratio = ratio
         # The pooling weights are reference-sensitive: keep them FP32 whatever the model dtype.
         self.wkv = nn.Linear(hidden_size, head_dim, bias=False, dtype=torch.float32)
-        self.norm = RMSNorm(head_dim, eps=eps)
+        self.norm = RMSNorm(head_dim, eps=eps, op_cfg=op_cfg)
         if ratio > 1:
             self.wgate = nn.Linear(hidden_size, head_dim, bias=False, dtype=torch.float32)
             self.fp32_param_names: tuple[str, ...] = ("wkv.weight", "wgate.weight")

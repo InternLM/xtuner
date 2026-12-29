@@ -6,6 +6,8 @@ from torch.autograd.function import Function
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from typing_extensions import override
 
+from xtuner.v1.ops import MoEPermuteOp
+from xtuner.v1.ops_core.base import MoEPermuteBackendName
 from xtuner.v1.ops_core.comm.all_to_all import all_to_all_single_autograd
 from xtuner.v1.ops_core.moe_permute import (
     permuted_rows_of,
@@ -320,6 +322,8 @@ class TorchAll2AllDispatcher(
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
         router_weight_in_activation: bool = False,
+        moe_permute_backend: MoEPermuteBackendName | MoEPermuteOp = "auto",
+        device: str | torch.device | None = None,
     ):
         super().__init__(
             n_routed_experts=n_routed_experts,
@@ -327,6 +331,8 @@ class TorchAll2AllDispatcher(
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
             router_weight_in_activation=router_weight_in_activation,
+            moe_permute_backend=moe_permute_backend,
+            device=device,
         )
         if router_weight_in_activation and tp_group is not None and tp_group.size() > 1:
             raise NotImplementedError(

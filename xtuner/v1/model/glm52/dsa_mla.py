@@ -17,24 +17,26 @@ from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.module_core.rms_norm import LayerNorm
 from xtuner.v1.ops.sparse_mla import (
-    CUDNN_DSA_SPARSE_MLA,
     CUTE_DSL_INDEXER,
     DEEP_GEMM_FP8_INDEXER,
-    FLASH_MLA_CUDNN_SPARSE_MLA,
-    FLASH_MLA_SPARSE_MLA,
     TILELANG_DEEP_SELECT_INDEXER,
     TILELANG_DSA_INDEXER,
-    TILELANG_SPARSE_MLA,
     TORCH_DSA_INDEXER,
-    TORCH_SPARSE_MLA,
     DSAIndexerBackend,
     DSATopKIndicesProtocol,
     SparseMLABackend,
+    SparseMLAOp,
     SparseMLAProtocol,
     resolve_dsa_indexer_op,
     resolve_sparse_mla_op,
 )
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops_core.base import (
+    AttnBackendName,
+    OpBackendConfig,
+    SparseMLABackendName,
+    resolve_backend_choice,
+    use_hf_oracle,
+)
 from xtuner.v1.ops_core.comm import gather_for_sequence_parallel
 
 from .dsa_topk_sharing import dsa_topk_source_layer
@@ -75,25 +77,9 @@ def _resolve_production_dsa_indexer_op(backend: DSAIndexerBackend) -> DSATopKInd
             assert_never(backend)
 
 
-def _resolve_production_sparse_mla_op(backend: SparseMLABackend) -> SparseMLAProtocol:
+def _resolve_production_sparse_mla_op(backend: SparseMLABackendName) -> SparseMLAOp:
     # 构造期固定生产后端（忽略瞬时 XTUNER_HF_IMPL）；前向按 use_hf_oracle() 实时切 oracle_op()
-    match backend:
-        case "torch":
-            return TORCH_SPARSE_MLA
-        case "tilelang":
-            TILELANG_SPARSE_MLA.require_available()
-            return TILELANG_SPARSE_MLA
-        case "cudnn_dsa":
-            CUDNN_DSA_SPARSE_MLA.require_available()
-            return CUDNN_DSA_SPARSE_MLA
-        case "flash_mla":
-            FLASH_MLA_SPARSE_MLA.require_available()
-            return FLASH_MLA_SPARSE_MLA
-        case "flash_mla_cudnn":
-            FLASH_MLA_CUDNN_SPARSE_MLA.require_available()
-            return FLASH_MLA_CUDNN_SPARSE_MLA
-        case _:
-            assert_never(backend)
+    return resolve_sparse_mla_op(backend, respect_hf_oracle=False)
 
 
 def _validate_indexer_backend_config(
@@ -256,6 +242,8 @@ class DSAMLAConfig(MLAConfig):
         rope_scaling_cfg: RopeScalingConfig | None = None,
         generate_config: GenerateConfig | None = None,
         float8_cfg: Float8Config | None = None,
+        op_backend: AttnBackendName | None = None,
+        op_cfg: OpBackendConfig | None = None,
     ) -> "DSAMultiLatentAttention":
         if not self.freeze_dsa_indexer:
             raise ValueError("freeze_dsa_indexer=False is not supported until the indexer has a differentiable output")
@@ -270,10 +258,16 @@ class DSAMLAConfig(MLAConfig):
             indexer_backend,
             field_name="indexer_topk_query_chunk_size",
         )
-        if self.sparse_mla_backend in ("tilelang", "cudnn_dsa", "flash_mla"):
-            resolve_sparse_mla_op("tilelang").require_available()
-        resolve_dsa_indexer_op(indexer_backend).require_available()
-        resolve_sparse_mla_op(self.sparse_mla_backend).require_available()
+        resolved_sparse_mla: SparseMLABackendName = resolve_backend_choice(
+            op_cfg,
+            "sparse_mla",
+            module_local_choice=self.sparse_mla_backend,
+        )
+        resolve_dsa_indexer_op(indexer_backend, respect_hf_oracle=False).require_available()
+        sparse_mla_op = resolve_sparse_mla_op(resolved_sparse_mla, respect_hf_oracle=False)
+        sparse_mla_op.require_available()
+        if sparse_mla_op.name in ("tilelang", "cudnn_dsa", "flash_mla"):
+            resolve_sparse_mla_op("tilelang", respect_hf_oracle=False).require_available()
 
         return DSAMultiLatentAttention(
             self,
@@ -283,6 +277,8 @@ class DSAMLAConfig(MLAConfig):
             rope_scaling_cfg=rope_scaling_cfg,
             generate_config=generate_config,
             float8_cfg=float8_cfg,
+            op_backend=op_backend,
+            op_cfg=op_cfg,
         )
 
 
@@ -300,6 +296,8 @@ class DSAMultiLatentAttention(MultiLatentAttention):
         rope_scaling_cfg: RopeScalingConfig | None = None,
         float8_cfg: Float8Config | None = None,
         generate_config: GenerateConfig | None = None,
+        op_backend: AttnBackendName | None = None,
+        op_cfg: OpBackendConfig | None = None,
     ):
         super().__init__(
             config,
@@ -309,6 +307,8 @@ class DSAMultiLatentAttention(MultiLatentAttention):
             rope_scaling_cfg=rope_scaling_cfg,
             float8_cfg=float8_cfg,
             generate_config=generate_config,
+            op_backend=op_backend,
+            op_cfg=op_cfg,
         )
         index_topk = config.index_topk
         index_head_dim = config.index_head_dim
@@ -317,7 +317,11 @@ class DSAMultiLatentAttention(MultiLatentAttention):
         index_skip_topk_offset = config.index_skip_topk_offset
         indexer_rope_interleave = config.indexer_rope_interleave
         indexer_types = config.indexer_types
-        sparse_mla_backend = config.sparse_mla_backend
+        sparse_mla_backend: SparseMLABackendName = resolve_backend_choice(
+            op_cfg,
+            "sparse_mla",
+            module_local_choice=config.sparse_mla_backend,
+        )
         indexer_backend = config.indexer_backend
         freeze_dsa_indexer = config.freeze_dsa_indexer
         indexer_topk_query_chunk_size = config.indexer_topk_query_chunk_size
@@ -378,6 +382,14 @@ class DSAMultiLatentAttention(MultiLatentAttention):
         )
         if self.freeze_dsa_indexer:
             self.indexer.requires_grad_(False)
+
+    @property
+    def sparse_mla_op(self) -> SparseMLAProtocol:
+        return self.sparse_mla_func
+
+    @sparse_mla_op.setter
+    def sparse_mla_op(self, op: SparseMLAProtocol) -> None:
+        self.sparse_mla_func = op
 
     def get_muon_split_sizes(self) -> dict[nn.Parameter, tuple[int, ...]]:
         """Return the logical row blocks used by GLM MuonSplit."""

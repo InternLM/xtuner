@@ -26,6 +26,7 @@ from xtuner.v1.ops import (
     RoPEStyleName,
     flash_attn_varlen_func,
     resolve_attn_op,
+    resolve_backend_choice,
     resolve_rope_op,
     slice_sinks_for_sp,
     use_hf_oracle,
@@ -262,8 +263,8 @@ class MultiHeadAttention(nn.Module):
             self.o_gate_proj = build_linear(self.hidden_size, num_attention_heads, bias=False, float8_cfg=gate_f8)
 
         if self.qk_norm:
-            self.q_norm = RMSNorm(self.head_dim, eps=self.rms_norm_eps, type=self.rms_norm_type)
-            self.k_norm = RMSNorm(self.head_dim, eps=self.rms_norm_eps, type=self.rms_norm_type)
+            self.q_norm = RMSNorm(self.head_dim, eps=self.rms_norm_eps, type=self.rms_norm_type, op_cfg=op_cfg)
+            self.k_norm = RMSNorm(self.head_dim, eps=self.rms_norm_eps, type=self.rms_norm_type, op_cfg=op_cfg)
 
         self.with_sink = with_sink
         if self.with_sink:
@@ -288,20 +289,24 @@ class MultiHeadAttention(nn.Module):
             self.rope_op = None
         self.apply_rotary_emb = self.rope_op
 
-        mapped_backend: AttnBackendName
-        if op_cfg is not None:
-            mapped_backend = op_cfg.attn_for(layer_type)
-        elif attn_impl in _LEGACY_ATTN_BACKEND_MAP:
-            mapped_backend = _LEGACY_ATTN_BACKEND_MAP[attn_impl]
-        else:
-            mapped_backend = cast(AttnBackendName, attn_impl)
-
+        local_backend: AttnBackendName = (
+            _LEGACY_ATTN_BACKEND_MAP[attn_impl]
+            if attn_impl in _LEGACY_ATTN_BACKEND_MAP
+            else cast(AttnBackendName, attn_impl)
+        )
+        resolved_attn: AttnBackendName | AttnOp = resolve_backend_choice(
+            op_cfg,
+            "attn",
+            op_override=attn_op_override,
+            layer_type=layer_type,
+            module_local_choice=local_backend,
+        )
         # 在 __init__（torch.compile 外）预热并保存生产注意力算子；显式忽略瞬时 XTUNER_HF_IMPL 且不篡改进程环境变量
-        if attn_op_override is not None:
-            attn_op_override.require_available(get_device())
-            self.attn_op: AttnOp = attn_op_override
+        if isinstance(resolved_attn, AttnOp):
+            resolved_attn.require_available(get_device())
+            self.attn_op: AttnOp = resolved_attn
         else:
-            self.attn_op = resolve_attn_op(mapped_backend, respect_hf_oracle=False)
+            self.attn_op = resolve_attn_op(resolved_attn, respect_hf_oracle=False)
         self.supports_fullgraph_compile: bool = self.attn_op.supports_fullgraph_compile
         self.query_scale_op = query_scale_op
         self.attn_impl_func = self.attn_op
@@ -535,6 +540,7 @@ class MultiHeadAttention(nn.Module):
             value_states,
             cu_seqlens_q=seq_ctx.cu_seq_lens_q,
             cu_seqlens_k=seq_ctx.cu_seq_lens_k,
+            cu_seqlens_q_cpu=seq_ctx.cu_seq_lens_q_cpu,
             max_seqlen_q=seq_ctx.max_length_q,
             max_seqlen_k=seq_ctx.max_length_k,
             window_size=self.window_size,

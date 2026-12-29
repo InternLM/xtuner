@@ -24,6 +24,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -43,11 +44,13 @@ from xtuner.v1.ops import (
     CausalConv1dOp,
     GroupGemmOp,
     MoEPermuteOp,
+    OpBackendConfig,
     RoPEOp,
     resolve_causal_conv1d_op,
     resolve_group_gemm_op,
 )
 from xtuner.v1.ops.causal_conv1d import TORCH_CAUSAL_CONV1D
+from xtuner.v1.ops.moe import TORCH_GROUP_GEMM, TORCH_MOE_PERMUTE
 from xtuner.v1.ops.rotary_emb import INTERLEAVED_ROPE
 
 
@@ -111,7 +114,7 @@ class TestActFnModuleWiring:
             torch.testing.assert_close(shared(x), shared.down_proj(shared.gate_proj(x) * shared.up_proj(x)))
 
             act_cfg = MoEActFnConfig(act_type="clamped_swiglu_fp32", clip_limit=2.0)
-            act_op = act_cfg.build()
+            act_op = act_cfg.build(device="cpu")
             assert isinstance(act_op, ActFnOp) and act_op.takes_router_weights
             fused = (torch.randn(6, 8) * 4).requires_grad_(True)
             rw = torch.rand(6, requires_grad=True)
@@ -129,6 +132,8 @@ class TestActFnModuleWiring:
                 moe_intermediate_size=4,
                 n_routed_experts=2,
                 moe_act_fn_cfg=MoEActFnConfig(act_type="clamped_swiglu_fp32", clip_limit=2.0),
+                op_cfg=OpBackendConfig(group_gemm="torch"),
+                device="cpu",
             )
             _init_params(block, 5)
             assert isinstance(block.moe_act, ActFnOp)
@@ -138,7 +143,14 @@ class TestActFnModuleWiring:
             assert out_plain.shape == (6, 4) and out_weighted.shape == (6, 4)
             assert block.non_gated_act is None and block.fused_w1 is None
 
-            ungated_block = MoEBlock(hidden_size=4, moe_intermediate_size=4, n_routed_experts=2, is_gated=False)
+            ungated_block = MoEBlock(
+                hidden_size=4,
+                moe_intermediate_size=4,
+                n_routed_experts=2,
+                is_gated=False,
+                op_cfg=OpBackendConfig(group_gemm="torch"),
+                device="cpu",
+            )
             _init_params(ungated_block, 6)
             assert isinstance(ungated_block.non_gated_act, ActFnOp) and ungated_block.fused_w1 is not None
             xb = torch.randn(6, 4)
@@ -159,7 +171,14 @@ class TestActFnModuleWiring:
         # 验证 MoEBlock/MoEMLP 构造期忽略瞬时 XTUNER_HF_IMPL 保留生产后端，forward 按开关实时切回 oracle_op
         _set_env(monkeypatch, "true")
         cfg = MoEActFnConfig(act_type="clamped_swiglu_fp32", clip_limit=2.0)
-        oracle_built = MoEBlock(hidden_size=4, moe_intermediate_size=4, n_routed_experts=2, moe_act_fn_cfg=cfg)
+        oracle_built = MoEBlock(
+            hidden_size=4,
+            moe_intermediate_size=4,
+            n_routed_experts=2,
+            moe_act_fn_cfg=cfg,
+            op_cfg=OpBackendConfig(group_gemm="torch"),
+            device="cpu",
+        )
         shared_oracle_built = MoEMLP(
             hidden_size=4,
             n_shared_experts=1,
@@ -169,7 +188,14 @@ class TestActFnModuleWiring:
             act_in_fp32=True,
         )
         _set_env(monkeypatch, None)
-        prod_built = MoEBlock(hidden_size=4, moe_intermediate_size=4, n_routed_experts=2, moe_act_fn_cfg=cfg)
+        prod_built = MoEBlock(
+            hidden_size=4,
+            moe_intermediate_size=4,
+            n_routed_experts=2,
+            moe_act_fn_cfg=cfg,
+            op_cfg=OpBackendConfig(group_gemm="torch"),
+            device="cpu",
+        )
         shared_prod_built = MoEMLP(
             hidden_size=4,
             n_shared_experts=1,
@@ -200,6 +226,36 @@ class TestActFnModuleWiring:
         out_oracle = prod_built(x, tpe, permuted_weights=pw)
         assert oracle_calls == [1]
         torch.testing.assert_close(out_oracle, out_prod, atol=0, rtol=0)
+
+        if torch.cuda.is_available():
+            # GPU 上默认解析为 TritonClampedSwiGLUFP32Op 且构造期不烘焙 XTUNER_HF_IMPL；对 CPU 张量不静默回退
+            _set_env(monkeypatch, "true")
+            cuda_oracle_built = MoEBlock(
+                hidden_size=4,
+                moe_intermediate_size=4,
+                n_routed_experts=2,
+                moe_act_fn_cfg=cfg,
+                op_cfg=OpBackendConfig(group_gemm="torch"),
+            )
+            _set_env(monkeypatch, None)
+            cuda_prod_built = MoEBlock(
+                hidden_size=4,
+                moe_intermediate_size=4,
+                n_routed_experts=2,
+                moe_act_fn_cfg=cfg,
+                op_cfg=OpBackendConfig(group_gemm="torch"),
+            )
+            assert type(cuda_oracle_built.moe_act) is type(cuda_prod_built.moe_act)
+            assert cuda_prod_built.moe_act.name == "triton_clamped_swiglu_fp32"
+            _init_params(cuda_prod_built, 9)
+            with pytest.raises((RuntimeError, ValueError)):
+                cuda_prod_built(x, tpe, permuted_weights=pw)
+            cuda_prod_built = cuda_prod_built.cuda()
+            x_cu, tpe_cu, pw_cu = x.cuda(), tpe.cuda(), pw.cuda()
+            out_cu_prod = cuda_prod_built(x_cu, tpe_cu, permuted_weights=pw_cu)
+            _set_env(monkeypatch, "true")
+            out_cu_oracle = cuda_prod_built(x_cu, tpe_cu, permuted_weights=pw_cu)
+            torch.testing.assert_close(out_cu_oracle, out_cu_prod, atol=1e-5, rtol=1e-5)
 
     def test_act_fn_modules_compile_fullgraph(self, monkeypatch) -> None:
         # 验证 DenseMLP/MoEMLP 在 torch.compile(fullgraph=True) 下无断图且与 eager 输出一致
@@ -283,23 +339,51 @@ class TestRoPEModuleWiring:
                 qk_rope_head_dim=2,
                 qk_nope_head_dim=2,
                 v_head_dim=2,
-            ).build(hidden_size=8)
+            ).build(hidden_size=8, op_cfg=OpBackendConfig(attn="torch"))
             seq_ctx = SequenceContext.from_input_ids((torch.ones(1, 4, dtype=torch.long),), device="cpu")
             out = mla(torch.randn(1, 4, 8), (torch.randn(1, 4, 2), torch.randn(1, 4, 2)), seq_ctx)
             assert out.projected_output.shape == (1, 4, 8) and out.softmax_lse is not None
+
+        # 移除热路径动态设备回退后：CUDA 宿主机默认解析的 CUDA AttnOp 遇到 CPU 张量不再静默回退
+        _set_env(monkeypatch, None)
+        mla_auto = MLAConfig(
+            num_attention_heads=2,
+            head_dim=4,
+            kv_lora_rank=4,
+            q_lora_rank=None,
+            qk_rope_head_dim=2,
+            qk_nope_head_dim=2,
+            v_head_dim=2,
+        ).build(hidden_size=8)
+        if not mla_auto.attn_op.is_available("cpu"):
+            seq_ctx_cpu = SequenceContext.from_input_ids((torch.ones(1, 4, dtype=torch.long),), device="cpu")
+            with pytest.raises((RuntimeError, AssertionError)):
+                mla_auto(torch.randn(1, 4, 8), (torch.randn(1, 4, 2), torch.randn(1, 4, 2)), seq_ctx_cpu)
 
 
 class TestGroupGemmModuleWiring:
     """验证 GroupGemmOp 回接 GroupedLinear 并保留 bias/梯度。"""
 
     def test_grouped_linear_uses_group_gemm_op_and_bias(self, monkeypatch) -> None:
-        # 验证默认与 XTUNER_HF_IMPL=true 下 GroupedLinear 走解析 GroupGemmOp，数值与 bias 梯度正确
+        # 验证默认与 XTUNER_HF_IMPL=true 下 GroupedLinear 走解析 GroupGemmOp，无热路径设备静默回退且 bias 梯度正确
         for env_value in (None, "true"):
             _set_env(monkeypatch, env_value)
-            layer = GroupedLinear(in_features=4, out_features=6, num_routed_experts=2, moe_bias=True)
+            auto_layer = GroupedLinear(in_features=4, out_features=6, num_routed_experts=2, moe_bias=True)
+            assert isinstance(auto_layer.group_gemm_op, GroupGemmOp)
+            assert auto_layer.group_gemm_op is resolve_group_gemm_op("auto", respect_hf_oracle=False)
+            if env_value is None and not auto_layer.group_gemm_op.is_available("cpu"):
+                with pytest.raises(RuntimeError):
+                    auto_layer(torch.randn(5, 4), torch.tensor([2, 3]))
+
+            layer = GroupedLinear(
+                in_features=4,
+                out_features=6,
+                num_routed_experts=2,
+                moe_bias=True,
+                device="cpu",
+            )
             _init_params(layer, 7)
-            assert isinstance(layer.group_gemm_op, GroupGemmOp)
-            assert layer.group_gemm_op is resolve_group_gemm_op("auto", respect_hf_oracle=False)
+            assert layer.group_gemm_op is TORCH_GROUP_GEMM
             x = torch.randn(5, 4, requires_grad=True)
             tpe = torch.tensor([2, 3])
             out = layer(x, tpe)
@@ -322,12 +406,12 @@ class TestCausalConvModuleWiring:
     """验证 CausalConv1dOp 与 causal_halo_exchange 回接 KDA/GatedDeltaNet。"""
 
     def test_kda_gated_deltanet_resolve_causal_conv_op(self, monkeypatch) -> None:
-        # 验证 KDA/GDN 构造解析 CausalConv1dOp 且 CPU 公开 forward 真实走 Torch oracle 完成计算
+        # 验证 KDA/GDN 构造解析 CausalConv1dOp、无热路径设备静默回退，显式 torch 后端可在 CPU 完成公开 forward
         for env_value in (None, "true"):
             _set_env(monkeypatch, env_value)
-            kda = KimiDeltaAttention(hidden_size=8, num_heads=2, head_dim=4, conv_kernel_size=4)
-            assert isinstance(kda.causal_conv1d_op, CausalConv1dOp)
-            gdn = GatedDeltaNet(
+            kda_auto = KimiDeltaAttention(hidden_size=8, num_heads=2, head_dim=4, conv_kernel_size=4)
+            assert isinstance(kda_auto.causal_conv1d_op, CausalConv1dOp)
+            gdn_auto = GatedDeltaNet(
                 hidden_size=8,
                 num_value_heads=2,
                 num_key_heads=2,
@@ -337,15 +421,31 @@ class TestCausalConvModuleWiring:
                 hidden_act="silu",
                 rms_norm_eps=1e-6,
             )
-            assert isinstance(gdn.causal_conv1d_op, CausalConv1dOp)
-            assert kda.causal_conv1d_op is resolve_causal_conv1d_op("auto", kernel_size=4, respect_hf_oracle=False)
-            assert gdn.causal_conv1d_op is resolve_causal_conv1d_op("auto", kernel_size=4, respect_hf_oracle=False)
+            assert isinstance(gdn_auto.causal_conv1d_op, CausalConv1dOp)
+            assert kda_auto.causal_conv1d_op is resolve_causal_conv1d_op("auto", kernel_size=4, respect_hf_oracle=False)
+            assert gdn_auto.causal_conv1d_op is resolve_causal_conv1d_op("auto", kernel_size=4, respect_hf_oracle=False)
             if env_value == "true":
                 assert TORCH_CAUSAL_CONV1D.is_available("cpu")
 
             x = torch.randn(1, 5, 8, requires_grad=True)
             cu = torch.tensor([0, 2, 5], dtype=torch.int32)
             weight = torch.randn(8, 4)
+            if env_value is None and not gdn_auto.causal_conv1d_op.is_available("cpu"):
+                with pytest.raises(RuntimeError):
+                    gdn_auto.causal_conv1d_fn(x=x, weight=weight, activation="silu", cu_seqlens=cu)
+
+            gdn = GatedDeltaNet(
+                hidden_size=8,
+                num_value_heads=2,
+                num_key_heads=2,
+                key_head_dim=2,
+                value_head_dim=2,
+                conv_kernel_dim=4,
+                hidden_act="silu",
+                rms_norm_eps=1e-6,
+                op_cfg=OpBackendConfig(causal_conv1d="torch"),
+            )
+            assert gdn.causal_conv1d_op is TORCH_CAUSAL_CONV1D
             y = gdn.causal_conv1d_fn(x=x, weight=weight, activation="silu", cu_seqlens=cu)
             ref = TORCH_CAUSAL_CONV1D(x, weight, cu_seqlens=cu, activation="silu")
             torch.testing.assert_close(y, ref, atol=0, rtol=0)
@@ -359,7 +459,13 @@ class TestCausalConvModuleWiring:
                 "xtuner.v1.ops.gated_deltanet._rms_norm_gated.rms_norm_gated",
                 lambda x_, g_, w_, b_, act, **kw: x_ * torch.sigmoid(g_),
             )
-            kda = KimiDeltaAttention(hidden_size=8, num_heads=2, head_dim=4, conv_kernel_size=4)
+            kda = KimiDeltaAttention(
+                hidden_size=8,
+                num_heads=2,
+                head_dim=4,
+                conv_kernel_size=4,
+                op_cfg=OpBackendConfig(causal_conv1d="torch"),
+            )
             seq_ctx = SequenceContext.from_input_ids((torch.ones(1, 5, dtype=torch.long),), device="cpu")
             out = kda(x, seq_ctx)
             assert out.projected_output.shape == (1, 5, 8)
@@ -497,13 +603,25 @@ class TestDispatcherPermuteWiring:
     """验证 Dispatcher 经 resolve_moe_permute_op 调用 MoEPermuteOp。"""
 
     def test_dispatcher_resolves_moe_permute_op(self, monkeypatch) -> None:
-        # 验证 NaiveDispatcher 使用解析 MoEPermuteOp，默认与 XTUNER_HF_IMPL=true 下前反向结果一致
+        # 验证 NaiveDispatcher 使用解析 MoEPermuteOp、无热路径设备静默回退，默认与 XTUNER_HF_IMPL=true 下前反向结果一致
+        _set_env(monkeypatch, None)
+        d_auto = NaiveDispatcher(n_routed_experts=4, router_weight_in_activation=True)
+        assert isinstance(d_auto.moe_permute_op, MoEPermuteOp)
+        if not d_auto.moe_permute_op.is_available("cpu"):
+            x_probe = torch.randn(5, 8)
+            ids_probe = torch.tensor([[0, 1], [2, 3], [1, 0], [3, 2], [0, 3]], dtype=torch.float32)
+            w_probe = torch.softmax(torch.randn(5, 2), dim=-1)
+            pre_p = d_auto.dispatch_preprocess(hidden_states=x_probe, topk_ids=ids_probe, topk_weights=w_probe)
+            disp_p = d_auto.dispatch(pre_dispatched=pre_p, topk_weights=w_probe)
+            with pytest.raises(RuntimeError):
+                d_auto.dispatch_postprocess(pre_dispatched=pre_p, dispatched=disp_p)
+
         results = []
         for env_value in (None, "true"):
             _set_env(monkeypatch, env_value)
-            d = NaiveDispatcher(n_routed_experts=4, router_weight_in_activation=True)
+            d = NaiveDispatcher(n_routed_experts=4, router_weight_in_activation=True, device="cpu")
             d.sum_in_expert_order = True
-            assert isinstance(d._moe_permute_op, MoEPermuteOp)
+            assert d.moe_permute_op is TORCH_MOE_PERMUTE and d._moe_permute_op is TORCH_MOE_PERMUTE
             torch.manual_seed(21)
             x = torch.randn(5, 8, requires_grad=True)
             topk_ids = torch.tensor([[0, 1], [2, 3], [1, 0], [3, 2], [0, 3]], dtype=torch.float32)
@@ -537,7 +655,7 @@ class TestDispatcherPermuteWiring:
     def test_dispatcher_expert_order_live_toggle(self, monkeypatch) -> None:
         # 验证 NaiveDispatcher 在 XTUNER_HF_IMPL=true 时实时启用专家序合并，结果与显式 sum_in_expert_order=True 逐位一致
         _set_env(monkeypatch, None)
-        live = NaiveDispatcher(n_routed_experts=4, router_weight_in_activation=True)
+        live = NaiveDispatcher(n_routed_experts=4, router_weight_in_activation=True, device="cpu")
         assert live.sum_in_expert_order is False and live._use_expert_order() is False
         _set_env(monkeypatch, "true")
         assert live._use_expert_order() is True
@@ -578,7 +696,7 @@ class TestDispatcherPermuteWiring:
             return out.detach(), x.grad.detach(), topk_w.grad.detach()
 
         live_out = run(live, "true")
-        forced = NaiveDispatcher(n_routed_experts=4, router_weight_in_activation=True)
+        forced = NaiveDispatcher(n_routed_experts=4, router_weight_in_activation=True, device="cpu")
         forced.sum_in_expert_order = True
         forced_out = run(forced, "false")
         for a, b in zip(live_out, forced_out, strict=True):

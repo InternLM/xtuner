@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
@@ -39,10 +38,4 @@ def get_dropout():
     return native_dropout
 
 
-# TODO(W1-C): removed once intern_s1/vision.py switches to functional dropout
-class Dropout(nn.Dropout):
-    def forward(self, input: Tensor) -> Tensor:
-        return dropout(input, p=self.p, training=self.training, inplace=self.inplace)
-
-
-__all__ = ["dropout", "native_dropout", "npu_dropout", "get_dropout", "Dropout"]
+__all__ = ["dropout", "native_dropout", "npu_dropout", "get_dropout"]

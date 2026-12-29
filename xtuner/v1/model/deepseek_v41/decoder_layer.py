@@ -152,6 +152,7 @@ def build_v41_layer_components(
             f"got {act_cfg.act_type!r}"
         )
 
+    op_cfg = getattr(config, "op_cfg", None)
     if attention is None:
         attn_cfg = attention_config if attention_config is not None else config.attention
         attention = attn_cfg.build(
@@ -161,25 +162,28 @@ def build_v41_layer_components(
             rope_scaling_cfg=config.rope_scaling_cfg,
             layer_type=layer_type if layer_type in ("full_attention", "sliding_attention") else None,
             float8_cfg=config.float8_cfg,
+            op_cfg=op_cfg,
         )
 
     if hasattr(config, "to_rms_norm_config"):
         norm_cfg = config.to_rms_norm_config()
     else:
         norm_cfg = RMSNormConfig(hidden_size=config.hidden_size, eps=config.rms_norm_eps, type=config.rms_norm_type)
-    input_layernorm = norm_cfg.build()
-    post_attention_layernorm = norm_cfg.build()
+    input_layernorm = norm_cfg.build(op_cfg=op_cfg)
+    post_attention_layernorm = norm_cfg.build(op_cfg=op_cfg)
     attn_hc = SinglePassHC(
         config.hidden_size,
         hc,
         norm_eps=config.rms_norm_eps,
         initializer_range=config.initializer_range,
+        op_cfg=op_cfg,
     )
     ffn_hc = SinglePassHC(
         config.hidden_size,
         hc,
         norm_eps=config.rms_norm_eps,
         initializer_range=config.initializer_range,
+        op_cfg=op_cfg,
     )
 
     engram: DeepseekV41Engram | None = None
@@ -211,6 +215,7 @@ def build_v41_layer_components(
         float8_cfg=config.float8_cfg,
         generate_config=config.generate_config,
         gate_override=gate,
+        op_cfg=op_cfg,
     )
 
     return {

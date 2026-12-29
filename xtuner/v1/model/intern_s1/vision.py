@@ -20,7 +20,7 @@ from xtuner.v1.module.attention.attn_outputs import AttnOutputs
 from xtuner.v1.module_core.rms_norm import RMSNorm
 from xtuner.v1.ops import AttnBackendName, AttnOp, AttnOpOutputs, resolve_attn_op, use_hf_oracle
 from xtuner.v1.ops.act_fn import get_act_fn
-from xtuner.v1.ops.others import Dropout
+from xtuner.v1.ops.others import dropout as functional_dropout
 from xtuner.v1.utils import (
     XTUNER_DETERMINISTIC,
     get_device,
@@ -63,6 +63,15 @@ def init_world_mesh():
 
 
 NORM2FN = {"layer_norm": nn.LayerNorm, "rms_norm": RMSNorm}
+
+
+class _Dropout(nn.Dropout):
+    """Thin nn.Dropout wrapper delegating to pure functional ``xtuner.v1.ops.others.dropout``."""
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        return functional_dropout(input, p=self.p, training=self.training, inplace=self.inplace)
+
+
 _LEGACY_ATTN_BACKEND_MAP: dict[str, AttnBackendName] = {
     "flash_attention": "auto",
     "flex_attention": "flex",
@@ -91,7 +100,7 @@ class InternS1VisionAttention(nn.Module):
         self.k_proj = nn.Linear(self.embed_dim, self.num_heads * self.head_dim, bias=config.attention_bias)
         self.v_proj = nn.Linear(self.embed_dim, self.num_heads * self.head_dim, bias=config.attention_bias)
         self.projection_layer = nn.Linear(self.embed_dim, self.embed_dim)
-        self.projection_dropout = Dropout(proj_dropout) if proj_dropout > 0 else nn.Identity()
+        self.projection_dropout = _Dropout(proj_dropout) if proj_dropout > 0 else nn.Identity()
 
         self.q_norm = RMSNorm(self.embed_dim) if qk_norm else nn.Identity()
         self.k_norm = RMSNorm(self.embed_dim) if qk_norm else nn.Identity()
@@ -175,7 +184,7 @@ class InternS1VisionLayer(nn.Module):
         init_values = config.layer_scale_init_value
         self.lambda_1 = nn.Parameter(init_values * torch.ones(config.hidden_size), requires_grad=True)
         self.lambda_2 = nn.Parameter(init_values * torch.ones(config.hidden_size), requires_grad=True)
-        self.dropout = Dropout(config.hidden_dropout_prob)
+        self.dropout = _Dropout(config.hidden_dropout_prob)
 
         if drop_path_rate > 0.0:
             if not has_timm:
@@ -282,7 +291,7 @@ class InternS1VisionEncoder(nn.Module):
 class InternS1VisionEmbeddings(InternVLVisionEmbeddings):
     def __init__(self, config: InternS1VisionConfig) -> None:
         super().__init__(config)  # type: ignore[arg-type]
-        self.dropout = Dropout(config.hidden_dropout_prob)
+        self.dropout = _Dropout(config.hidden_dropout_prob)
 
 
 class InternS1VisionModel(BaseModel):

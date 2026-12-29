@@ -7,7 +7,8 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from xtuner.v1.float8 import Float8Config
 from xtuner.v1.module_core.grouped_linear.moe_group_linear import build_grouped_linear
-from xtuner.v1.ops import ActFnOp, resolve_act_op, use_hf_oracle
+from xtuner.v1.ops import ActFnOp, Float8GroupGemmOp, GroupGemmOp, resolve_act_op, use_hf_oracle
+from xtuner.v1.ops_core.base import GroupGemmBackendName, OpBackendConfig, resolve_backend_choice
 
 
 MoEActFn = ActFnOp
@@ -42,14 +43,14 @@ class MoEActFnConfig(BaseModel):
             raise ValueError(f"act_type={self.act_type!r} requires clip_limit")
         return self
 
-    def build(self) -> MoEActFn:
+    def build(self, *, device: str | torch.device | None = "auto") -> MoEActFn:
         if self.act_type == "clipped_swiglu":
             return resolve_act_op(
-                "clipped_swiglu", alpha=self.clip_alpha, limit=self.clip_limit, respect_hf_oracle=False
+                "clipped_swiglu", alpha=self.clip_alpha, limit=self.clip_limit, device=device, respect_hf_oracle=False
             )
         if self.act_type in ("clamped_swiglu", "clamped_swiglu_fp32"):
-            return resolve_act_op(self.act_type, limit=self.clip_limit, respect_hf_oracle=False)
-        return resolve_act_op(self.act_type, respect_hf_oracle=False)
+            return resolve_act_op(self.act_type, limit=self.clip_limit, device=device, respect_hf_oracle=False)
+        return resolve_act_op(self.act_type, device=device, respect_hf_oracle=False)
 
 
 class MoEBlock(nn.Module):
@@ -68,6 +69,9 @@ class MoEBlock(nn.Module):
         is_gated: bool = True,
         act_fn: Callable[..., torch.Tensor] | None = None,
         act_takes_router_weights: bool | None = None,
+        op_cfg: OpBackendConfig | None = None,
+        group_gemm_backend: GroupGemmBackendName | GroupGemmOp | Float8GroupGemmOp | None = None,
+        device: str | torch.device | None = "auto",
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -78,6 +82,11 @@ class MoEBlock(nn.Module):
         self.is_gated = is_gated
         self.act_fn: Callable[..., torch.Tensor] | None = act_fn
         act_cfg = moe_act_fn_cfg or MoEActFnConfig()
+        resolved_group_gemm: GroupGemmBackendName | GroupGemmOp | Float8GroupGemmOp = (
+            resolve_backend_choice(op_cfg, "group_gemm", module_local_choice=group_gemm_backend)
+            if group_gemm_backend is None or isinstance(group_gemm_backend, str)
+            else group_gemm_backend
+        )
         self.fused_w1w3 = (
             build_grouped_linear(
                 self.hidden_size,
@@ -90,6 +99,8 @@ class MoEBlock(nn.Module):
                 float8_cfg=float8_cfg,
                 ep_tp_mesh=ep_tp_mesh,
                 num_fused_projections=2,
+                group_gemm_backend=resolved_group_gemm,
+                device=device,
             )
             if is_gated
             else None
@@ -106,6 +117,8 @@ class MoEBlock(nn.Module):
                 float8_cfg=float8_cfg,
                 ep_tp_mesh=ep_tp_mesh,
                 num_fused_projections=1,
+                group_gemm_backend=resolved_group_gemm,
+                device=device,
             )
             if not is_gated
             else None
@@ -120,9 +133,11 @@ class MoEBlock(nn.Module):
             parallel_style="row",
             float8_cfg=float8_cfg,
             ep_tp_mesh=ep_tp_mesh,
+            group_gemm_backend=resolved_group_gemm,
+            device=device,
         )
-        self.moe_act: MoEActFn = act_cfg.build()
-        self.non_gated_act: MoEActFn | None = resolve_act_op("relu2") if not is_gated else None
+        self.moe_act: MoEActFn = act_cfg.build(device=device)
+        self.non_gated_act: MoEActFn | None = resolve_act_op("relu2", device=device) if not is_gated else None
         self.act_takes_router_weights = (
             act_cfg.takes_router_weights if act_takes_router_weights is None else act_takes_router_weights
         )

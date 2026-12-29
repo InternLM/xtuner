@@ -11,13 +11,14 @@ import torch.nn.functional as F
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.module_core.rms_norm import RMSNorm
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops.sparse_mla import SparseMLAOp
+from xtuner.v1.ops_core.base import OpBackendConfig, use_hf_oracle
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
 
 from ..ops import quantize_cache
 from .compressor import CSA2Compressor
-from .config import CSA2Config
+from .config import CSA2Config, resolve_csa2_sparse_mla_op
 from .indexer import CSA2Indexer
 from .rope import apply_tail_rope, rope_angles
 from .sequence import CSA2Carry, CSA2StaticMeta, initial_state
@@ -71,7 +72,15 @@ class CSA2Attention(nn.Module):
         config (CSA2Config): CSA² configuration of the stack.
     """
 
-    def __init__(self, *, hidden_size: int, layer_idx: int, config: CSA2Config) -> None:
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        layer_idx: int,
+        config: CSA2Config,
+        op_cfg: OpBackendConfig | None = None,
+        sparse_mla_op: SparseMLAOp | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
@@ -89,10 +98,10 @@ class CSA2Attention(nn.Module):
         self.is_index_source = layer_idx in config.index_source_layer_ids
         eps = config.rms_norm_eps
         self.wq_a = build_linear(hidden_size, config.q_lora_rank, bias=False)
-        self.q_norm = RMSNorm(config.q_lora_rank, eps=eps)
+        self.q_norm = RMSNorm(config.q_lora_rank, eps=eps, op_cfg=op_cfg)
         self.wq_b = build_linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
         self.wkv = build_linear(hidden_size, self.head_dim, bias=False)
-        self.kv_norm = RMSNorm(self.head_dim, eps=eps)
+        self.kv_norm = RMSNorm(self.head_dim, eps=eps, op_cfg=op_cfg)
         self.wo_a = GroupedLinear(
             self.num_heads * self.head_dim // self.num_groups, config.o_lora_rank, self.num_groups
         )
@@ -100,12 +109,19 @@ class CSA2Attention(nn.Module):
         # One learned logit per head, joined to the softmax denominator with a zero value vector.
         self.attn_sink = nn.Parameter(torch.zeros(self.num_heads, dtype=torch.float32))
         self.fp32_param_names = ("attn_sink",)
+        if sparse_mla_op is not None:
+            self.sparse_mla_op: SparseMLAOp = sparse_mla_op
+        else:
+            self.sparse_mla_op = resolve_csa2_sparse_mla_op(config, op_cfg=op_cfg)
+        self.sparse_attn_backend: str = self.sparse_mla_op.name
         self.compressor = (
-            CSA2Compressor(hidden_size, self.head_dim, ratio=self.compress_ratio, eps=eps)
+            CSA2Compressor(hidden_size, self.head_dim, ratio=self.compress_ratio, eps=eps, op_cfg=op_cfg)
             if self.is_kv_source
             else None
         )
-        self.indexer = CSA2Indexer(hidden_size, config, layer_idx=layer_idx) if self.is_index_source else None
+        self.indexer = (
+            CSA2Indexer(hidden_size, config, layer_idx=layer_idx, op_cfg=op_cfg) if self.is_index_source else None
+        )
 
     def get_muon_split_sizes(self) -> dict[nn.Parameter, tuple[int, ...]]:
         """The row blocks Muon is to treat as separate matrices.
@@ -262,7 +278,7 @@ class CSA2Attention(nn.Module):
                     offsets=offsets,
                     query_start=static_meta.query_start,
                     projection_rows=projection_rows,
-                    match_fused_indexer=oracle and self.config.sparse_attn_backend == "flash_mla_cudnn",
+                    match_fused_indexer=oracle and self.sparse_attn_backend == "flash_mla_cudnn",
                 )
             if carry.compressed_kv is None or carry.topk_indices is None:
                 raise ValueError("A Reuse CSA2 layer requires the main KV and a selection from a preceding layer")
@@ -286,13 +302,15 @@ class CSA2Attention(nn.Module):
             slots = slots.masked_fill(slots < 0, sentinel).sort(dim=-1).values
             slots = slots.masked_fill(slots == sentinel, -1)
             slots = F.pad(slots, (0, -slots.size(-1) % 512), value=-1)
+        active_sparse_mla = self.sparse_mla_op.oracle_op() if oracle else self.sparse_mla_op
         attended, log_sum = sparse_attention(
             query,
             kv,
             slots,
             materialize_full(self.attn_sink, name="attn_sink"),
             self.head_dim**-0.5,
-            backend=self.config.sparse_attn_backend,
+            backend=cast(Any, self.sparse_attn_backend),
+            op=active_sparse_mla,
         )
         rotated = apply_tail_rope(attended, angles, inverse=True)
         grouped = rotated.reshape(batch, sequence, self.num_groups, -1)

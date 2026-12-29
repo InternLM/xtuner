@@ -9,10 +9,18 @@ from typing import Any, NamedTuple
 import torch
 import torch.nn as nn
 
-from xtuner.v1.module.residual.mhc import MHCConfig, _hc_post_eager, hc_post, hc_pre, sinkhorn_normalize
+from xtuner.v1.module.residual.mhc import (
+    MHCConfig,
+    _hc_post_eager,
+    hc_post,
+    hc_pre,
+    resolve_mhc_backend,
+    sinkhorn_normalize,
+)
 from xtuner.v1.module_core.decoder_layer.residual_connector import ResidualConnector
 from xtuner.v1.ops import use_hf_oracle
 from xtuner.v1.ops.fp32_linear import fp32_linear
+from xtuner.v1.ops_core.base import MHCBackendName, OpBackendConfig, resolve_backend_choice
 from xtuner.v1.utils.compile import maybe_compile
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
@@ -35,9 +43,15 @@ class SinglePassHCConfig(MHCConfig):
 
     hc_mult: int = 4
 
-    def build(self, hidden_size: int, layer_idx: int = 0) -> SinglePassHC:
+    def build(
+        self,
+        hidden_size: int,
+        layer_idx: int = 0,
+        *,
+        op_cfg: OpBackendConfig | None = None,
+    ) -> SinglePassHC:
         del layer_idx
-        return SinglePassHC(hidden_size, mhc_cfg=self)
+        return SinglePassHC(hidden_size, mhc_cfg=self, op_cfg=op_cfg)
 
 
 class HCMix(NamedTuple):
@@ -73,6 +87,8 @@ class HyperConnection(ResidualConnector):
         hc_eps: float = 1e-6,
         hc_sinkhorn_iters: int = 20,
         projection_block_size: int = 0,
+        op_cfg: OpBackendConfig | None = None,
+        mhc_backend: MHCBackendName | None = None,
     ) -> None:
         super().__init__()
         if mhc_cfg is not None:
@@ -85,6 +101,8 @@ class HyperConnection(ResidualConnector):
         self.hc_eps = hc_eps
         self.hc_sinkhorn_iters = hc_sinkhorn_iters
         self.projection_block_size = projection_block_size
+        chosen_mhc: MHCBackendName = resolve_backend_choice(op_cfg, "mhc", module_local_choice=mhc_backend)
+        self.mhc_backend = resolve_mhc_backend(chosen_mhc)
 
         width = (2 + hc_mult) * hc_mult
         self.fn = nn.Parameter(torch.zeros(width, hc_mult * hidden_size, dtype=torch.float32))
@@ -130,7 +148,7 @@ class HyperConnection(ResidualConnector):
             return state.post.to(dtype).unsqueeze(-1) * delta.unsqueeze(-2) + torch.matmul(
                 state.comb.to(dtype).transpose(-1, -2), state.streams
             )
-        return hc_post(delta, state.streams, state.post, state.comb)
+        return hc_post(delta, state.streams, state.post, state.comb, backend=self.mhc_backend)
 
 
 class SinglePassHC(ResidualConnector):
@@ -165,6 +183,8 @@ class SinglePassHC(ResidualConnector):
         hc_sinkhorn_iters: int = 20,
         projection_block_size: int = 0,
         initializer_range: float = 0.02,
+        op_cfg: OpBackendConfig | None = None,
+        mhc_backend: MHCBackendName | None = None,
     ) -> None:
         super().__init__()
         if mhc_cfg is not None:
@@ -178,6 +198,8 @@ class SinglePassHC(ResidualConnector):
         self.hc_sinkhorn_iters = hc_sinkhorn_iters
         self.projection_block_size = projection_block_size
         self.initializer_range = initializer_range
+        chosen_mhc: MHCBackendName = resolve_backend_choice(op_cfg, "mhc", module_local_choice=mhc_backend)
+        self.mhc_backend = resolve_mhc_backend(chosen_mhc)
 
         width = (2 + hc_mult) * hc_mult
         self.fn = nn.Parameter(torch.zeros(width, hc_mult * hidden_size, dtype=torch.float32))
@@ -225,7 +247,7 @@ class SinglePassHC(ResidualConnector):
         return y, _SinglePassHCState(x, mix.post, mix.comb, mix.pre)
 
     def post(self, delta: torch.Tensor, state: _SinglePassHCState) -> torch.Tensor:
-        return hc_post(delta, state.streams, state.post, state.comb)
+        return hc_post(delta, state.streams, state.post, state.comb, backend=self.mhc_backend)
 
 
 def hc_coefficients(

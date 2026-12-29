@@ -238,6 +238,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
                 rope_scaling_cfg=config.rope_scaling_cfg,
                 generate_config=config.generate_config,
                 float8_cfg=config.float8_cfg,
+                op_cfg=config.op_cfg,
             )
         if layer_type not in ("full_attention", "sliding_attention"):
             raise ValueError(f"Unsupported layer type {layer_type} at layer {layer_idx}")
@@ -248,6 +249,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
             rope_scaling_cfg=config.rope_scaling_cfg,
             generate_config=config.generate_config,
             float8_cfg=config.float8_cfg,
+            op_cfg=config.op_cfg,
         )
 
     def _build_layer_ffn(self, config: TransformerConfig, layer_idx: int, is_moe: bool) -> nn.Module:
@@ -262,6 +264,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
             ep_tp_mesh=self.ep_tp_mesh,
             float8_cfg=config.float8_cfg,
             generate_config=config.generate_config,
+            op_cfg=config.op_cfg,
         )
         if getattr(config, "freeze_routers", False):
             mlp.gate.requires_grad_(False)
@@ -293,8 +296,8 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
             layer_type=layer_type,
             attention=attention,
             mlp=mlp,
-            input_layernorm=layer_config.norm_cfg.build(hidden_size=config.hidden_size),
-            post_attention_layernorm=layer_config.norm_cfg.build(hidden_size=config.hidden_size),
+            input_layernorm=layer_config.norm_cfg.build(hidden_size=config.hidden_size, op_cfg=config.op_cfg),
+            post_attention_layernorm=layer_config.norm_cfg.build(hidden_size=config.hidden_size, op_cfg=config.op_cfg),
             attn_residual=attn_residual,
             ffn_residual=ffn_residual,
         )
@@ -326,6 +329,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
             mesh_ctx=mesh_ctx,
             generate_config=config.generate_config,
             rope_scaling_cfg=config.rope_scaling_cfg,
+            op_cfg=config.op_cfg,
         )
         if is_moe and getattr(config, "freeze_routers", False) and isinstance(layer.mlp, MoEFFN):
             layer.mlp.gate.requires_grad_(False)
@@ -384,6 +388,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
             build_decoder_layer=_build_decoder_layer,
             mtp_layer_cls=self.mtp_layer_cls,
             mtp_block_cls=self.mtp_block_cls,
+            op_cfg=config.op_cfg,
         )
 
     def fully_shard(self, fsdp_config: FSDPConfig, *, materialize_device: torch.device | str | None = None) -> Self:

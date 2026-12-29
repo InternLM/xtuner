@@ -8,6 +8,7 @@ from torch import nn
 
 from xtuner.v1.float8.config import Float8Config
 from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead, DraftHeadConfig
+from xtuner.v1.ops_core.base import OpBackendConfig
 
 
 class MTPConfig(DraftHeadConfig):
@@ -84,6 +85,7 @@ class MTPConfig(DraftHeadConfig):
         float8_cfg: Float8Config | None = None,
         mtp_layer_cls: type[nn.Module] | None = None,
         mtp_block_cls: type[nn.Module] | None = None,
+        op_cfg: OpBackendConfig | None = None,
         **kwargs: Any,
     ) -> DraftHead:
         """Build an MTP block over decoder layers supplied by the backbone.
@@ -103,6 +105,7 @@ class MTPConfig(DraftHeadConfig):
             rms_norm_type if rms_norm_type is not None else getattr(config, "rms_norm_type", "default")
         )
         resolved_float8_cfg = float8_cfg if float8_cfg is not None else getattr(config, "float8_cfg", None)
+        resolved_op_cfg = op_cfg if op_cfg is not None else getattr(config, "op_cfg", None)
         if resolved_hidden_size is None:
             raise ValueError("MTPConfig.build requires hidden_size or a config with hidden_size")
 
@@ -116,6 +119,7 @@ class MTPConfig(DraftHeadConfig):
                     rms_norm_type=resolved_rms_norm_type,
                     decoder_layer=decoder_layer,
                     float8_cfg=resolved_float8_cfg,
+                    op_cfg=resolved_op_cfg,
                 )
                 for decoder_layer in decoder_layers
             ]
@@ -136,6 +140,7 @@ class MTPConfig(DraftHeadConfig):
                     rms_norm_type=resolved_rms_norm_type,
                     decoder_layer=build_decoder_layer(i),
                     float8_cfg=resolved_float8_cfg,
+                    op_cfg=resolved_op_cfg,
                 )
                 for i in range(num_physical_layers)
             ]
