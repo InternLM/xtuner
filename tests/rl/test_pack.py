@@ -458,7 +458,7 @@ class TestBalancedLPTPacker(unittest.TestCase):
                 )
 
     def test_interleaved_steps_and_nondeterministic_alignment(self):
-        # 覆盖偶数/单槽位/奇数宽度跨 DP 视觉槽位对齐，及非确定性共享洗牌跨 DP 同步。
+        # 覆盖偶数/奇数宽度跨 DP 视觉槽位对齐、非确定性共享洗牌跨 DP 同步，及单槽稀疏带图包步间分散。
         def assert_slot_aligned(plan, aux):
             for s in range(len(plan[0])):
                 for slot in range(len(plan[0][s])):
@@ -466,7 +466,6 @@ class TestBalancedLPTPacker(unittest.TestCase):
 
         cases = [
             (10, 4, 2, [10] * 16, [100] * 8 + [0] * 8, True),
-            (128, 2, 2, [128] * 4, [100, 0, 100, 0], False),
             (10, 2, 2, [10] * 6, [100, 100, 50, 50, 0, 0], False),
         ]
         for cap, dp, steps, lengths, aux, expect_mixed in cases:
@@ -476,10 +475,74 @@ class TestBalancedLPTPacker(unittest.TestCase):
                 for s in range(steps):
                     self.assertEqual({sum(aux[i] for i in p) for p in plan[0][s]}, {0, 100})
 
+        sparse_aux = [100, 0, 100, 0]
+        sparse_plan, _, _, _ = self._assert_balanced(128, 2, 2, [128] * 4, mm_patch_counts=sparse_aux)
+        step_mm = [
+            sum(1 for rank in sparse_plan for pack in rank[s] if any(sparse_aux[i] > 0 for i in pack))
+            for s in range(2)
+        ]
+        self.assertEqual(step_mm, [1, 1])
+
         with _fixed_random_seed(0):
             lengths, aux = [10] * 16, [100] * 8 + [0] * 8
             plan, _, _, _ = self._assert_balanced(10, 4, 2, lengths, mm_patch_counts=aux, deterministic=False)
             assert_slot_aligned(plan, aux)
+
+    def test_spread_sparse_mm_across_steps(self):
+        # 稀疏带图包跨 optimizer_step 受控分散：均衡各 step 视觉包数、守恒各 DP 总视觉负载，且不破坏无 0-MM step 对齐。
+        def step_mm_counts(plan, aux):
+            return [
+                sum(1 for rank in plan for pack in rank[s] if any(aux[i] > 0 for i in pack))
+                for s in range(len(plan[0]))
+            ]
+
+        # 1) 类 mopd_1218 场景（DP=8, steps=4, 32 包下 8/16 个带图包，确定性与非确定性）
+        with _fixed_random_seed(0):
+            for num_mm in (8, 16):
+                lengths, aux = [10] * 32, [100] * num_mm + [0] * (32 - num_mm)
+                for deterministic in (True, False):
+                    plan, _, _, _ = self._assert_balanced(
+                        10, 8, 4, lengths, mm_patch_counts=aux, deterministic=deterministic
+                    )
+                    counts = step_mm_counts(plan, aux)
+                    self.assertGreaterEqual(min(counts), 1)
+                    self.assertLessEqual(max(counts) - min(counts), 1)
+                    self.assertEqual(
+                        [sum(aux[i] for s in r for p in s for i in p) for r in plan], [num_mm // 8 * 100] * 8
+                    )
+
+        # 2) total_mm < num_steps：尽可能分散至 [0, 0, 1, 1]
+        few_aux = [100, 100] + [0] * 14
+        few_plan, _, _, _ = self._assert_balanced(10, 4, 4, [10] * 16, mm_patch_counts=few_aux)
+        self.assertEqual(sorted(step_mm_counts(few_plan, few_aux)), [0, 0, 1, 1])
+
+        # 3) 多 Teacher + 稀疏 MM + 含空包 []：Teacher repack 与无分散一致、无全局空 step 且带图包分散
+        mt_lengths = [16] * 10
+        mt_gids = [0] * 6 + [1] * 4
+        mt_aux = [100] * 4 + [0] * 6
+        packer = RLDataPacker(16, 4, 1, 3, pack_strategy="lpt")
+        with (
+            patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True),
+            patch.object(packer, "_spread_sparse_mm_across_steps", return_value=None),
+        ):
+            unspread_plan, _ = packer.pack(mt_lengths, teacher_indices=mt_gids, mm_patch_counts=mt_aux)
+        mt_plan, _, _, _ = self._assert_balanced(16, 4, 3, mt_lengths, teacher_indices=mt_gids, mm_patch_counts=mt_aux)
+        self.assertTrue(any(not pack for rank in mt_plan for step in rank for pack in step))
+        self.assertEqual(
+            _teacher_repack_stats(mt_plan, mt_lengths, mt_gids, 16),
+            _teacher_repack_stats(unspread_plan, mt_lengths, mt_gids, 16),
+        )
+        mt_counts = step_mm_counts(mt_plan, mt_aux)
+        self.assertGreaterEqual(min(mt_counts), 1)
+        self.assertLessEqual(max(mt_counts) - min(mt_counts), 1)
+
+        # 4) 无 0-MM step 时不触发分散，即使 step 间带图包数不等也保持原有 slot 对齐
+        dense_aux = [100] * 12 + [0] * 4
+        dense_plan, _, _, _ = self._assert_balanced(10, 4, 2, [10] * 16, mm_patch_counts=dense_aux)
+        self.assertEqual(step_mm_counts(dense_plan, dense_aux), [8, 4])
+        for s in range(2):
+            for slot in range(len(dense_plan[0][s])):
+                self.assertEqual(len({sum(dense_aux[i] for i in rank[s][slot]) for rank in dense_plan}), 1)
 
     def test_sparse_steps_drop_globally_empty_steps(self):
         # 稀疏 batch 跨 DP 同步剔除全局空 step，零包数膨胀且保留全部样本。

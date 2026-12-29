@@ -567,7 +567,7 @@ class RLDataPacker:
                     ordered.extend(run)
                 ordered.extend([] for _ in range(target_packs - len(ordered)))
                 per_dp[dp_rank] = ordered
-            return self._schedule_balanced_packs(per_dp)
+            return self._schedule_balanced_packs(per_dp, data_lengths, active_mm_patches)
 
         # 2. Global LPT path (baseline or visual-load balanced).
         packs = get_lpt_pack_infos(
@@ -590,7 +590,7 @@ class RLDataPacker:
             packs[i : i + self.dp_size][::-1] if (i // self.dp_size) % 2 else packs[i : i + self.dp_size]
             for i in range(0, len(packs), self.dp_size)
         ]
-        return self._schedule_balanced_packs([list(col) for col in zip(*rows)])
+        return self._schedule_balanced_packs([list(col) for col in zip(*rows)], data_lengths, active_mm_patches)
 
     def _assign_grouped_samples_to_dp(
         self,
@@ -650,13 +650,18 @@ class RLDataPacker:
 
         return dp_samples
 
-    def _schedule_balanced_packs(self, per_dp: list[list[PackIndices]]) -> PackedDataIndices:
+    def _schedule_balanced_packs(
+        self,
+        per_dp: list[list[PackIndices]],
+        data_lengths: Sequence[int],
+        mm_patch_counts: Sequence[int] | None = None,
+    ) -> PackedDataIndices:
         """Schedule per-DP sorted packs across optimizer steps.
 
         Slots are interleaved by ``slot % num_steps`` so multi-pack steps mix heavy and light
-        packs while keeping each micro-batch slot aligned across DP ranks. Note that when
-        ``width == optimizer_steps`` (one pack per DP per step), cross-DP micro-step alignment
-        takes precedence over intra-step modality mixing.
+        packs while keeping each micro-batch slot aligned across DP ranks. When any step still
+        has zero visual packs, intra-DP swaps spread visual packs across optimizer steps while
+        preserving cross-DP slot counts.
         """
         width = len(per_dp[0])
         num_steps = self.optimizer_steps
@@ -669,11 +674,70 @@ class RLDataPacker:
 
         # Drop globally empty steps synchronously across all DP ranks to prevent zero-gradient optimizer steps.
         valid_steps = [step for step in range(num_steps) if any(pack for rank in partitioned for pack in rank[step])]
-        return (
+        result = (
             partitioned
             if len(valid_steps) == num_steps
             else [[rank[step] for step in valid_steps] for rank in partitioned]
         )
+        if mm_patch_counts is not None:
+            self._spread_sparse_mm_across_steps(result, data_lengths, mm_patch_counts)
+        return result
+
+    def _spread_sparse_mm_across_steps(
+        self,
+        partitioned: PackedDataIndices,
+        data_lengths: Sequence[int],
+        mm_patch_counts: Sequence[int],
+    ) -> None:
+        num_steps = len(partitioned[0])
+        if num_steps <= 1:
+            return
+
+        def is_mm(pack: PackIndices) -> bool:
+            return any(mm_patch_counts[index] > 0 for index in pack)
+
+        def pack_len(pack: PackIndices) -> int:
+            return sum(data_lengths[index] for index in pack)
+
+        step_mm = [sum(1 for rank in partitioned for pack in rank[step] if is_mm(pack)) for step in range(num_steps)]
+        if min(step_mm) > 0 or max(step_mm) <= 1:
+            return
+
+        while True:
+            src = max(range(num_steps), key=step_mm.__getitem__)
+            dst = min(range(num_steps), key=step_mm.__getitem__)
+            if step_mm[src] - step_mm[dst] <= 1:
+                break
+
+            src_mm = [sum(1 for pack in rank[src] if is_mm(pack)) for rank in partitioned]
+            dst_mm = [sum(1 for pack in rank[dst] if is_mm(pack)) for rank in partitioned]
+            slot_dst_mm = [
+                sum(1 for rank in partitioned if is_mm(rank[dst][di])) for di in range(len(partitioned[0][dst]))
+            ]
+            candidates = [
+                (
+                    not dst_pack,
+                    dst_mm[dp],
+                    -src_mm[dp],
+                    -slot_dst_mm[di],
+                    abs(pack_len(src_pack) - pack_len(dst_pack)),
+                    dp,
+                    si,
+                    di,
+                )
+                for dp, rank in enumerate(partitioned)
+                for si, src_pack in enumerate(rank[src])
+                if is_mm(src_pack)
+                for di, dst_pack in enumerate(rank[dst])
+                if not is_mm(dst_pack)
+            ]
+            if not candidates:
+                break
+
+            _, _, _, _, _, dp, si, di = min(candidates)
+            partitioned[dp][src][si], partitioned[dp][dst][di] = partitioned[dp][dst][di], partitioned[dp][src][si]
+            step_mm[src] -= 1
+            step_mm[dst] += 1
 
     def _pack_indices(self, data_indices: Sequence[int], data_lengths: Sequence[int]) -> OptimizerStepPackIndices:
         scheduled_lengths = [self._get_scheduled_length(data_index, data_lengths) for data_index in data_indices]
