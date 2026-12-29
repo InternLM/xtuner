@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Literal, cast
@@ -91,6 +90,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
     layers: nn.ModuleDict
     mtp_block: DraftHead | None
     rotary_emb: nn.Module | nn.ModuleDict | None
+    _is_moe_arch: bool
     aux_loss: AuxLossContext | None
     moe_runtime: MoERuntime | None
     ep_mesh: DeviceMesh | None
@@ -117,16 +117,25 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
         self._configure_model_specific_layers()
         self.stack_hooks = self._build_stack_hooks()
         self.offload_stream = torch.cuda.Stream() if torch.cuda.is_available() else None
+        self._is_moe_arch = isinstance(config, MoEConfig) or any(
+            getattr(unwrap_checkpoint(layer), "is_moe", False) for layer in self.layers.values()
+        )
         if isinstance(config, MoEConfig):
-            self.aux_loss = config.aux_loss_cfg.build(
-                n_routed_experts=config.n_routed_experts,
-                num_experts_per_tok=config.num_experts_per_tok,
+            self.aux_loss = (
+                config.aux_loss_cfg.build(
+                    n_routed_experts=config.n_routed_experts,
+                    num_experts_per_tok=config.num_experts_per_tok,
+                )
+                if config.aux_loss_cfg is not None
+                else None
             )
             self.moe_runtime = MoERuntime(self, ep_size=config.ep_size, expert_tp_size=config.expert_tp_size)
             self.moe_runtime.validate_ep_divisibility()
         else:
             self.aux_loss = None
-            self.moe_runtime = MoERuntime(self) if (iter_moe_blocks(self) or iter_moe_ffns(self)) else None
+            self.moe_runtime = (
+                MoERuntime(self) if (self._is_moe_arch or iter_moe_blocks(self) or iter_moe_ffns(self)) else None
+            )
 
         if config.tie_head:
             self.lm_head.weight = self.embed_tokens.weight
@@ -138,6 +147,11 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
         self._compile_cfg = self._compiler.resolve_compile_cfg(self.config)
         self._init_load_spec()
         self._maybe_enable_compile(self.compile_cfg)
+
+    @property
+    def is_moe(self) -> bool:
+        """True for MoE configs/layers (even when aux_loss is None) or models with MoE aux_loss attached."""
+        return self._is_moe_arch or self.aux_loss is not None
 
     def _validate_moe_config(self, config: ConfigT) -> None:
         if not isinstance(config, MoEConfig) or config.dispatcher != "agrs":
@@ -320,9 +334,8 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
         self, data_batch: list[dict[str, Any]], sp_mesh: DeviceMesh | None = None
     ) -> list[dict[str, Any]]:
         res = super().build_loss_ctx_batch(data_batch, sp_mesh)
-        if self.aux_loss is None:
+        if not self.is_moe or self.moe_runtime is None:
             return res
-        assert self.moe_runtime is not None
         return cast(list[dict[str, Any]], self.moe_runtime.build_loss_ctx_batch(data_batch, sp_mesh, res))
 
     def pre_micro_batch_forward(self, data_batches: Sequence[ModelItem]) -> DataBatchInfo:
@@ -334,7 +347,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
 
     def post_micro_batch_forward(self, batch_outputs: Sequence[ModelOutputs]) -> BatchForwardInfo:
         base_info = super().post_micro_batch_forward(batch_outputs)
-        if self.aux_loss is None or self.moe_runtime is None:
+        if self.moe_runtime is None:
             return base_info
         return self.moe_runtime.finalize_step_metrics(cast(Sequence[MoEModelOutputs], batch_outputs), base_info)
 
@@ -353,7 +366,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
         layers = getattr(self, "layers", None)
         if layers is not None:
             for layer in layers.values():
-                for res in (getattr(layer, "attn_residual", None), getattr(layer, "ffn_residual", None)):
+                for res in (getattr(layer, "attn_residual", None), getattr(layer, "mlp_residual", None)):
                     if isinstance(res, ResidualConnector):
                         raw.update(res.default_compile_targets())
         return CompileResolver.normalize_compile_cfg(raw)
@@ -385,7 +398,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
         self, seq_ctx: SequenceContext | None = None, *, is_domino: bool = False
     ) -> bool:
         del seq_ctx, is_domino
-        return bool(int(os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0")) == 1)
+        return self.activation_offload_enabled
 
     def _embed_inputs(self, seq_ctx: SequenceContext, *, is_domino: bool = False) -> torch.Tensor:
         # 优先消费 inputs_embeds 同时保留 seq_ctx.input_ids；activation_offload 原地 resize_(0) 时必须 clone 隔离存储
@@ -452,10 +465,13 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
         layer_idx: int,
         hidden_states: torch.Tensor | list[torch.Tensor],
         extra_offload_tensors: list[torch.Tensor],
+        *,
+        activation_offload: bool | None = None,
     ) -> list[torch.Tensor]:
         offload_tensors: list[torch.Tensor] = []
         first_k = getattr(self.config, "first_k_dense_replace", 0)
-        if layer_idx >= first_k and int(os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0")) == 1:
+        offload_enabled = self.activation_offload_enabled if activation_offload is None else activation_offload
+        if layer_idx >= first_k and offload_enabled:
             offload_tensors.extend(hidden_states if isinstance(hidden_states, list) else [hidden_states])
         offload_tensors.extend(extra_offload_tensors)
         return offload_tensors
@@ -493,7 +509,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
             ]
         hidden_states_list = list(cat_hidden_states.chunk(len(seq_ctx_list), dim=1))
         first_k = getattr(self.config, "first_k_dense_replace", 0)
-        if first_k == 0 or inputs_embeds_first or os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0") == "1":
+        if first_k == 0 or inputs_embeds_first or self.activation_offload_enabled:
             hidden_states_list = [h.clone() for h in hidden_states_list]
         return hidden_states_list, position_embeddings_list, pos_caches
 
@@ -545,6 +561,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
         carries: list[CarryT | None] = [item[2] for item in before]
 
         offload_block_idx = 0
+        activation_offload = self.activation_offload_enabled
         use_per_layer_pos = self.rotary_emb is None or isinstance(self.rotary_emb, nn.ModuleDict)
         pos_caches = pos_caches if pos_caches is not None else [{} for _ in hidden_states_list]
         if (
@@ -567,7 +584,10 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
                 for t in hooks.offload_tensors_for_layer(step_idx, h, c)
             ]
             offload_tensors = self._layer_offload_tensors(
-                step_idx, hidden_states_list if is_micro_batch else hidden_states_list[0], extra_offload
+                step_idx,
+                hidden_states_list if is_micro_batch else hidden_states_list[0],
+                extra_offload,
+                activation_offload=activation_offload,
             )
             layer_pos_list = (
                 [
@@ -602,7 +622,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
 
             hidden_states_list = [o.hidden_states for o in outs]
             rrs: list[RouterResults] = [o.router_results for o in outs if o.router_results is not None]
-            if rrs and len(rrs) == len(outs) and self.aux_loss is not None:
+            if rrs and len(rrs) == len(outs):
                 if is_micro_batch and keep_router and router_logits_list is not None:
                     for i, rr in enumerate(rrs):
                         router_logits_list[i][r_key] = self._maybe_offload_router(rr["logits"])
@@ -611,30 +631,31 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
                         output["router_logits"][r_key] = self._maybe_offload_router(rrs[0]["logits"])
                         if isinstance(output.get("router_weights"), dict):
                             output["router_weights"][r_key] = self._maybe_offload_router(rrs[0]["router_weights"])
-                router_payload = (
-                    {
-                        "logits": torch.cat([rr["logits"] for rr in rrs], dim=0),
-                        "router_weights": torch.cat([rr["router_weights"] for rr in rrs], dim=0),
-                        "topk_ids": torch.cat([rr["topk_ids"] for rr in rrs], dim=0),
-                    }
-                    if is_micro_batch
-                    else {
-                        "logits": rrs[0]["logits"],
-                        "router_weights": rrs[0]["router_weights"],
-                        "topk_ids": rrs[0]["topk_ids"],
-                    }
-                )
-                assert nonpad_indices is not None and self.moe_runtime is not None
-                hidden_states_list[0] = self.moe_runtime.accumulate_layer_router(
-                    hidden_states_list[0],
-                    router_payload,
-                    nonpad_indices=nonpad_indices,
-                    balancing_ctx=balancing_ctx,
-                    z_ctx=z_ctx,
-                    num_tokens_local=non_pad_token,
-                    num_tokens_global=num_tokens_global,
-                    world_size=z_world_size,
-                )
+                if self.aux_loss is not None:
+                    router_payload = (
+                        {
+                            "logits": torch.cat([rr["logits"] for rr in rrs], dim=0),
+                            "router_weights": torch.cat([rr["router_weights"] for rr in rrs], dim=0),
+                            "topk_ids": torch.cat([rr["topk_ids"] for rr in rrs], dim=0),
+                        }
+                        if is_micro_batch
+                        else {
+                            "logits": rrs[0]["logits"],
+                            "router_weights": rrs[0]["router_weights"],
+                            "topk_ids": rrs[0]["topk_ids"],
+                        }
+                    )
+                    assert nonpad_indices is not None and self.moe_runtime is not None
+                    hidden_states_list[0] = self.moe_runtime.accumulate_layer_router(
+                        hidden_states_list[0],
+                        router_payload,
+                        nonpad_indices=nonpad_indices,
+                        balancing_ctx=balancing_ctx,
+                        z_ctx=z_ctx,
+                        num_tokens_local=non_pad_token,
+                        num_tokens_global=num_tokens_global,
+                        world_size=z_world_size,
+                    )
 
             after = [hooks.after_layer(layer_idx, h, o, m, c) for h, o, m, c in zip(hidden_states_list, outs, metas, carries)]
             hidden_states_list, carries = [a[0] for a in after], [a[1] for a in after]
@@ -718,7 +739,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
     ) -> ModelOutputs:
         if self.moe_runtime is not None:
             self.moe_runtime.ep_runtime.prepare_forward(seq_ctx)
-        is_moe = self.aux_loss is not None
+        is_moe = self.is_moe
         freeze = self.config.freeze_backbone
         keep_router = bool(getattr(self.config, "return_router_results", False) or return_router_logits)
 
@@ -783,9 +804,10 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
             merge_draft_output(output, draft_out, is_moe=is_moe)
 
         if is_moe:
-            self._finalize_moe_aux_loss(
-                output, balancing_ctx=balancing_ctx, z_ctx=z_ctx, non_pad_token=non_pad_token
-            )
+            if self.aux_loss is not None:
+                self._finalize_moe_aux_loss(
+                    output, balancing_ctx=balancing_ctx, z_ctx=z_ctx, non_pad_token=non_pad_token
+                )
             if keep_router and output.get("router_logits"):
                 for layer_name, r_logits in list(output["router_logits"].items()):
                     if torch.is_tensor(r_logits) and r_logits.ndim == 2:
@@ -800,7 +822,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
             self.moe_runtime.ep_runtime.prepare_forward(seq_ctx_list)
         if self.config.return_hidden_states:
             raise NotImplementedError
-        is_moe = self.aux_loss is not None
+        is_moe = self.is_moe
         if loss_ctx_list is None and is_moe and not self.config.freeze_backbone:
             raise NotImplementedError("loss_ctx must be provided for intra-layer bsz > 1")
         loss_ctx_list = [{} for _ in seq_ctx_list] if loss_ctx_list is None else loss_ctx_list
@@ -870,9 +892,10 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
             output["logits"] = logits
 
         if is_moe:
-            self._finalize_moe_aux_loss(
-                output, balancing_ctx=balancing_ctx, z_ctx=z_ctx, non_pad_token=non_pad_token
-            )
+            if self.aux_loss is not None:
+                self._finalize_moe_aux_loss(
+                    output, balancing_ctx=balancing_ctx, z_ctx=z_ctx, non_pad_token=non_pad_token
+                )
             if keep_router:
                 names = list(router_logits_list[0].keys()) if router_logits_list and router_logits_list[0] else []
                 output["router_logits"] = {

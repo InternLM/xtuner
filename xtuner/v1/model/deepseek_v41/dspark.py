@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, Mapping, NamedTuple, Sequence, cast
+from typing import Any, ClassVar, Literal, Mapping, NamedTuple, Sequence, cast
 
 import torch
 import torch.nn as nn
@@ -324,6 +324,8 @@ class DeepseekV41ConfidenceHead(nn.Module):
 
 class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
     """One native DeepSeek-V4.1 DSpark stage (``mtp.{stage_idx}``) on Layer 4's composed decoder layer."""
+
+    fsdp_cast_forward_inputs: ClassVar[bool] = False
 
     def __init__(
         self,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import torch
 import torch.nn as nn
@@ -116,6 +116,8 @@ class DecoderLayerContract(nn.Module):
     # 预留按层覆写 AC（True 强制 / False 禁用）；None 时回退全局 recompute_ratio
     activation_checkpoint_override: bool | None = None
     supports_fullgraph_compile: bool = True
+    # 默认与 PyTorch FSDP2 一致启用前向输入自动强转；跨层传 FP32 pre_mix 等混合精度负载的层显式声明为 False
+    fsdp_cast_forward_inputs: ClassVar[bool] = True
 
     @property
     def supports_domino(self) -> bool:

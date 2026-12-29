@@ -294,8 +294,8 @@ class MoERuntime:
 
     def need_update_bias(self, model: TransformerBackbone[Any, Any, Any] | None = None) -> bool:
         target = self._resolve_model(model)
-        router_config = cast(RouterConfig, target.config.router)
-        if not router_config.supports_bias_update:
+        router_config = cast(RouterConfig | None, getattr(target.config, "router", None))
+        if router_config is None or not router_config.supports_bias_update:
             return False
         return float(getattr(router_config, "router_bias_update_speed", 0.0)) > 0
 
@@ -377,8 +377,8 @@ class MoERuntime:
         config = model.config
         cu_seq_lens_list = [data["seq_ctx"].cu_seq_lens_k for data in data_batch]
 
-        model._add_auxiliary_loss("balancing", config.balancing_loss_cfg, data_batch, res)
-        model._add_auxiliary_loss("z_loss", config.z_loss_cfg, data_batch, res)
+        model._add_auxiliary_loss("balancing", getattr(config, "balancing_loss_cfg", None), data_batch, res)
+        model._add_auxiliary_loss("z_loss", getattr(config, "z_loss_cfg", None), data_batch, res)
 
         if model._mtp_training_enabled:
             mtp_config = config.mtp_config
@@ -489,10 +489,17 @@ class MoERuntime:
         logs_info = base_info["logs_info"]
         logs_info.update(self._ep_load_info())
 
-        first_tokens_per_expert = batch_outputs[0]["tokens_per_expert_global"]
-        tokens_per_expert_global = torch.zeros_like(first_tokens_per_expert)
-        for output in batch_outputs:
-            tokens_per_expert_global += output["tokens_per_expert_global"]
+        tpe_list = [
+            tpe
+            for output in batch_outputs
+            if (tpe := getattr(output, "tokens_per_expert_global", None)) is not None
+        ]
+        if not tpe_list:
+            return cast(MoEBatchForwardInfo, base_info)
+
+        tokens_per_expert_global = torch.zeros_like(tpe_list[0])
+        for tpe in tpe_list:
+            tokens_per_expert_global += tpe
 
         avg_count_load = tokens_per_expert_global.float().mean(1)
         max_load_i, _ = torch.max(tokens_per_expert_global, dim=1)

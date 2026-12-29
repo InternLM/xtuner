@@ -263,13 +263,18 @@ class InternS1VisionEncoder(nn.Module):
         self,
         hidden_states: torch.Tensor,
         output_hidden_states: bool = False,
+        *,
+        activation_offload: bool | None = None,
     ) -> Union[tuple, BaseModelOutput]:
         all_hidden_states = () if output_hidden_states else None
+        offload_enabled = (
+            os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0") == "1" if activation_offload is None else activation_offload
+        )
 
         for i, layer_module in enumerate(self.layer):
             if output_hidden_states:
                 all_hidden_states = all_hidden_states + (hidden_states,)  # type: ignore
-            if int(os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0")) == 1:
+            if offload_enabled:
                 if self.offload_stream is None:
                     self.offload_stream = torch.cuda.Stream()
                 with async_save_on_cpu(
@@ -364,7 +369,11 @@ class InternS1VisionModel(BaseModel):
         emb_out = self.embeddings(pixel_values, bool_masked_pos=bool_masked_pos)
         embedding_output = emb_out[0] if isinstance(emb_out, tuple) else emb_out
 
-        encoder_outputs = self.encoder(embedding_output, output_hidden_states=output_hidden_states)
+        encoder_outputs = self.encoder(
+            embedding_output,
+            output_hidden_states=output_hidden_states,
+            activation_offload=self.activation_offload_enabled,
+        )
         sequence_output = encoder_outputs[0]
         sequence_output = self.layernorm(sequence_output)
 
@@ -388,6 +397,7 @@ class InternS1VisionModel(BaseModel):
         materialize_device: torch.device | str | None = None,
     ) -> Self:
         self.fsdp_config = fsdp_config
+        self._lock_activation_offload(fsdp_config)
         checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state
         if not checkpoint_preserve_rng_state and self.config.drop_path_rate > 0.0:
             checkpoint_preserve_rng_state = True

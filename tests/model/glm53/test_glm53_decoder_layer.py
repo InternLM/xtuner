@@ -3,7 +3,7 @@
 TestGlm53StandardDenseLayer
     test_forward_finite_and_shape_preserving  mHC 四流前向保持形状且数值有限
     test_plain_residual_matches_pre_norm_math  PlainResidual 等价标准 pre-norm 残差公式
-    test_grad_flows_through_hc_params         梯度到达 attn_residual/ffn_residual 参数
+    test_grad_flows_through_hc_params         梯度到达 attn_residual/mlp_residual 参数
 TestGlm53StandardMoELayer
     test_mhc_moe_forward_and_grad             mHC MoE 前向与 hc/expert 梯度
     test_plain_residual_moe_forward_and_grad  PlainResidual MoE（MTP 形态）前向与梯度
@@ -56,7 +56,7 @@ def _make_dense_layer(mhc_cfg: MHCConfig | None, rms_norm_eps: float = 1e-6) -> 
         input_layernorm=RMSNorm(HIDDEN, eps=rms_norm_eps),
         post_attention_layernorm=RMSNorm(HIDDEN, eps=rms_norm_eps),
         attn_residual=attn_res,
-        ffn_residual=ffn_res,
+        mlp_residual=ffn_res,
     )
 
 
@@ -83,7 +83,7 @@ def _make_moe_layer(mhc_cfg: MHCConfig | None, rms_norm_eps: float = 1e-6) -> St
         input_layernorm=RMSNorm(HIDDEN, eps=rms_norm_eps),
         post_attention_layernorm=RMSNorm(HIDDEN, eps=rms_norm_eps),
         attn_residual=attn_res,
-        ffn_residual=ffn_res,
+        mlp_residual=ffn_res,
     )
 
 
@@ -129,13 +129,13 @@ class TestGlm53StandardDenseLayer:
         torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-6)
 
     def test_grad_flows_through_hc_params(self):
-        # 反向梯度可到达 attn_residual / ffn_residual 的 fn/base/scale
+        # 反向梯度可到达 attn_residual / mlp_residual 的 fn/base/scale
         layer = _init_layer(_make_dense_layer(MHCConfig(hc_mult=HC_MULT))).cuda()
         layer.train()
         streams = (torch.randn(1, 16, HC_MULT, HIDDEN, device="cuda") * 0.1).requires_grad_(True)
         out = layer(streams, position_embeddings=None, seq_ctx=_seq_ctx(16, "cuda")).hidden_states
         out.float().square().mean().backward()
-        for site in ("attn_residual", "ffn_residual"):
+        for site in ("attn_residual", "mlp_residual"):
             res = getattr(layer, site)
             for p in (res.fn, res.base, res.scale):
                 assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
@@ -155,14 +155,14 @@ class TestGlm53StandardMoELayer:
         assert out.shape == streams.shape and torch.isfinite(out).all()
         out.float().square().mean().backward()
         assert layer.attn_residual.fn.grad is not None and torch.isfinite(layer.attn_residual.fn.grad).all()
-        assert layer.ffn_residual.fn.grad is not None and torch.isfinite(layer.ffn_residual.fn.grad).all()
+        assert layer.mlp_residual.fn.grad is not None and torch.isfinite(layer.mlp_residual.fn.grad).all()
         assert layer.mlp.experts.fused_w1w3.weight.grad is not None
 
     def test_plain_residual_moe_forward_and_grad(self):
         # PlainResidual MoE 层（与 MTP 物理层同构）不含 mHC 参数且梯度正常
         layer = _init_layer(_make_moe_layer(None)).cuda().to(torch.bfloat16)
         layer.train()
-        assert isinstance(layer.attn_residual, PlainResidual) and isinstance(layer.ffn_residual, PlainResidual)
+        assert isinstance(layer.attn_residual, PlainResidual) and isinstance(layer.mlp_residual, PlainResidual)
         assert not any(
             name.endswith((".base", ".scale")) or ".fn" in name for name, _ in layer.attn_residual.named_parameters()
         )
@@ -178,7 +178,7 @@ class TestGlm53DecoderLayerNormEpsilon:
     """对照 HF HyperConnection 参考验证两个 mHC 入口的 epsilon 接线。"""
 
     @pytest.mark.parametrize("kind", ["dense", "moe"])
-    @pytest.mark.parametrize("active_site", ["attn", "ffn"])
+    @pytest.mark.parametrize("active_site", ["attn", "mlp"])
     @torch.no_grad()
     def test_configured_epsilon_matches_hf_residual_mix(self, kind: str, active_site: str) -> None:
         # 将真实子模块输出置零，单独观测 mHC 残差；另一站点置近似恒等混合，避免抹去误差
@@ -199,7 +199,7 @@ class TestGlm53DecoderLayerNormEpsilon:
             layer.mlp.shared_experts.down_proj.weight.zero_()  # type: ignore[operator, union-attr]
         layer.self_attn.o_proj.weight.zero_()  # type: ignore[operator, union-attr]
         references = []
-        for site in ("attn_residual", "ffn_residual"):
+        for site in ("attn_residual", "mlp_residual"):
             res = getattr(layer, site)
             res.scale.fill_(1.0)
             if site == f"{active_site}_residual":

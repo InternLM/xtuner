@@ -675,7 +675,7 @@ class MoEConfig(TransformerConfig):
     return_router_results: bool = False
     freeze_routers: bool = False
     router_async_offload: bool = False
-    aux_loss_cfg: AuxLossConfig = AuxLossConfig()
+    aux_loss_cfg: AuxLossConfig | None = AuxLossConfig()
     # TODO: `FSDPConfig` should be model-specific; temporarily keep
     # `embed_reshard_after_forward` here until per-submodule FSDP config is supported.
     # Compose models call `self.embed_tokens` multiple times per step, so default to

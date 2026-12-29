@@ -47,7 +47,9 @@ class _AsyncSaveMixin:
         def init_load_spec(self) -> None: ...
         def assert_load_spec_initialized(self) -> None: ...
         def _require_hf_save_source(self) -> None: ...
-        def _dispatch_hook(self, hook_name: str, *args: Any, **kwargs: Any) -> Any: ...
+        def _partition_save_params(
+            self, hf_dir: Path, safetensors_prefix: str, save_dtype: torch.dtype
+        ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str], dict[str, torch.dtype]]: ...
         def _get_hf_param(
             self,
             params: list[tuple[torch.Tensor, LoadSpec]],
@@ -318,13 +320,13 @@ class _AsyncSaveMixin:
         if device is None:
             device = self._async_runtime_io()[0]
         file_to_names: list[tuple[str, list[str]]] = []
-        params, weight_map = self._dispatch_hook("prepare_hf_save_params", hf_dir, safetensors_prefix)
-        exported_dtypes: dict[str, torch.dtype] = {}
+        params, weight_map, exported_dtypes = self._partition_save_params(hf_dir, safetensors_prefix, save_dtype)
         for safetensor_name, name_list, hf_tensor_list in self._iter_hf_save_chunks(
             params=params,
             save_dtype=save_dtype,
             safetensors_prefix=safetensors_prefix,
             device=device,
+            skip_names=set(weight_map),
         ):
             cached_names: list[str] = []
             for name, hf_tensor in zip(name_list, hf_tensor_list):

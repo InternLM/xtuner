@@ -169,9 +169,9 @@ class TestSinglePassHCConnector:
         # 验证单遍交接：attn 站用传入 pre_mix 折叠、ffn 站用 attn_state.next_pre 折叠，且互不覆盖 next_pre
         torch.manual_seed(7)
         attn_hc = SinglePassHC(16, SinglePassHCConfig(hc_mult=4), norm_eps=1e-5, initializer_range=0.05)
-        ffn_hc = SinglePassHC(16, SinglePassHCConfig(hc_mult=4), norm_eps=1e-5, initializer_range=0.05)
+        mlp_hc = SinglePassHC(16, SinglePassHCConfig(hc_mult=4), norm_eps=1e-5, initializer_range=0.05)
         attn_hc.init_weights()
-        ffn_hc.init_weights()
+        mlp_hc.init_weights()
         streams = torch.randn(1, 8, 4, 16)
         incoming = torch.rand(1, 8, 4)
         incoming = incoming / incoming.sum(-1, keepdim=True)
@@ -181,10 +181,10 @@ class TestSinglePassHCConnector:
         assert not torch.allclose(attn_in, hc_collapse(streams, attn_state.next_pre), atol=1e-3)
         streams_mid = attn_hc.post(torch.randn(1, 8, 16), attn_state)
 
-        ffn_in, ffn_state = ffn_hc.pre(streams_mid, incoming_pre=attn_state.next_pre)
-        torch.testing.assert_close(ffn_in, hc_collapse(streams_mid, attn_state.next_pre), rtol=1e-6, atol=1e-6)
-        assert ffn_state.next_pre.shape == (1, 8, 4) and ffn_state.next_pre.dtype == torch.float32
-        assert torch.isfinite(ffn_hc.post(torch.randn(1, 8, 16), ffn_state)).all()
+        mlp_in, mlp_state = mlp_hc.pre(streams_mid, incoming_pre=attn_state.next_pre)
+        torch.testing.assert_close(mlp_in, hc_collapse(streams_mid, attn_state.next_pre), rtol=1e-6, atol=1e-6)
+        assert mlp_state.next_pre.shape == (1, 8, 4) and mlp_state.next_pre.dtype == torch.float32
+        assert torch.isfinite(mlp_hc.post(torch.randn(1, 8, 16), mlp_state)).all()
 
     def test_projection_block_size_matches_plain_and_stretch(self):
         # 验证 projection_block_size（含 pre 单次覆盖）与不分块数值一致，且分块内同一 token 跨 stretch 逐位相同

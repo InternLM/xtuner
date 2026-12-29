@@ -173,7 +173,7 @@ class TestGlm53TextMoEInitWeights:
         layer0 = model.layers["0"]
         torch.testing.assert_close(layer0.self_attn.A_log, torch.zeros_like(layer0.self_attn.A_log))
         torch.testing.assert_close(layer0.attn_residual.base, torch.zeros_like(layer0.attn_residual.base))
-        torch.testing.assert_close(layer0.ffn_residual.scale, torch.ones_like(layer0.ffn_residual.scale))
+        torch.testing.assert_close(layer0.mlp_residual.scale, torch.ones_like(layer0.mlp_residual.scale))
         # dt_bias is log-uniform(1e-3, 1e-1) regardless of the gate bound.
         assert (layer0.self_attn.dt_bias.exp() > 1e-3 - 1e-6).all()
         assert (layer0.self_attn.dt_bias.exp() < 1e-1 + 1e-6).all()
@@ -191,7 +191,7 @@ class TestGlm53CompileCfg:
         for ep_size in (1, 2):
             m = object.__new__(Glm53TextMoE)
             m.config = _tiny_cfg(ep_size=ep_size)
-            m.layers = {"0": SimpleNamespace(attn_residual=HyperConnection(16), ffn_residual=HyperConnection(16))}
+            m.layers = {"0": SimpleNamespace(attn_residual=HyperConnection(16), mlp_residual=HyperConnection(16))}
             cfgs.append(m.default_compile_cfg)
         assert cfgs[0] == cfgs[1]
         for cfg_name, cfg in (("non-EP", cfgs[0]), ("EP", cfgs[1])):
@@ -244,7 +244,7 @@ class TestGlm53TextMoEFp32Params:
     def test_sensitive_parameters_are_pinned_to_fp32(self):
         # Preserve sinkhorn and gate scalar precision through the HF key mapping; conv1d weights stay native bf16.
         model = _tiny_cfg().build()
-        pattern = r"(attn_residual|ffn_residual)\.(base|scale)|A_log|dt_bias"
+        pattern = r"(attn_residual|mlp_residual)\.(base|scale)|A_log|dt_bias"
         pinned = {name for name, _ in model.named_parameters() if re.search(pattern, name)}
         assert pinned, "tiny config should carry mHC and KDA gate scalars"
         assert pinned <= model.precision.param_names
@@ -659,7 +659,7 @@ class TestGlm53StandardLayerHFRoundTrip:
                 if p.is_floating_point():
                     p.normal_(0, 0.05)
             model.layers["0"].attn_residual.base.normal_(0, 0.05)
-            model.layers["0"].ffn_residual.scale.normal_(1, 0.05)
+            model.layers["0"].mlp_residual.scale.normal_(1, 0.05)
 
         ckpt_io = CheckpointIO(model=model)
         hf_tensors: dict[str, torch.Tensor] = {}
@@ -686,7 +686,7 @@ class TestGlm53StandardLayerHFRoundTrip:
             assert f.get_tensor("model.language_model.layers.0.hc_attn_base").dtype == torch.float32
             assert "model.language_model.layers.5.shared_head.norm.weight" in f.keys()
             assert "model.language_model.layers.5.eh_proj.weight" in f.keys()
-            assert not any("attn_residual" in k or "ffn_residual" in k for k in f.keys())
+            assert not any("attn_residual" in k or "mlp_residual" in k for k in f.keys())
             all_loaded = {k: f.get_tensor(k).cuda() for k in f.keys()}
 
         for name, (param, spec, hf_keys) in dst_map.items():

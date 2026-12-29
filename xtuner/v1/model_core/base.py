@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import os
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future
 from pathlib import Path
@@ -88,6 +90,22 @@ class BaseModel(nn.Module, Generic[ConfigT]):
         self._compiler = CompileResolver(self)
         self._compile_cfg = self._compiler.resolve_compile_cfg(self.config)
         self._float8_handler: Float8Handler | None = None
+        self._activation_offload_cached: bool | None = None
+
+    def _lock_activation_offload(self, fsdp_config: FSDPConfig) -> bool:
+        enabled = (
+            fsdp_config.activation_offload
+            if fsdp_config.activation_offload is not None
+            else (os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0") == "1")
+        )
+        self._activation_offload_cached = enabled
+        return enabled
+
+    @property
+    def activation_offload_enabled(self) -> bool:
+        if self._activation_offload_cached is not None:
+            return self._activation_offload_cached
+        return os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0") == "1"
 
     def bind_checkpoint_io(self, io: CheckpointService) -> None:
         self._checkpoint_io = io
@@ -447,70 +465,118 @@ class BaseModel(nn.Module, Generic[ConfigT]):
             res[i][loss_name] = ctx
 
     def pre_micro_batch_forward(self, data_batches: Sequence[ModelItem]) -> DataBatchInfo:
-        step_consumed_tokens = torch.tensor(0, device=DEVICE)
+        step_consumed_tokens = 0
         step_seqlen_tokens = 0
-        step_consumed_img_tokens = torch.tensor(0.0, device=DEVICE)
-        efficient_forward_tokens = torch.tensor(0, device=DEVICE, dtype=torch.long)
-        total_forward_tokens = torch.tensor(0, device=DEVICE, dtype=torch.long)
-        img_efficient_forward_tokens = torch.tensor(0, device=DEVICE, dtype=torch.long)
-        img_total_forward_tokens = torch.tensor(0, device=DEVICE, dtype=torch.long)
+        step_consumed_img_tokens = 0
+        efficient_forward_tokens = 0
+        total_forward_tokens = 0
+        img_efficient_forward_tokens = 0
+        img_total_forward_tokens = 0
 
         seq_ctx: SequenceContext | None = None
         for data in data_batches:
             seq_ctx = data["seq_ctx"]
-            mask = seq_ctx.mask
-            step_consumed_tokens += mask.sum()
-            step_seqlen_tokens += mask.numel()
-            num_tokens = seq_ctx.cu_seq_lens_k[1:] - seq_ctx.cu_seq_lens_k[:-1]
-            efficient_forward_tokens += (num_tokens.long() ** 2).sum()
-            total_forward_tokens += (num_tokens.long().sum()) ** 2
+            cu_k = seq_ctx.cu_seq_lens_k
+            cu_q_cpu = seq_ctx.cu_seq_lens_q_cpu
+            if cu_q_cpu is not None and seq_ctx.cu_seq_lens_q is cu_k and cu_q_cpu.device.type == "cpu":
+                offsets = cu_q_cpu.tolist()
+            elif cu_k.device.type == "cpu":
+                offsets = cu_k.tolist()
+            else:
+                offsets = cu_k.detach().cpu().tolist()
+
+            if len(offsets) >= 2:
+                doc_lens = [offsets[i + 1] - offsets[i] for i in range(len(offsets) - 1)]
+                total_len = offsets[-1] - offsets[0]
+                efficient_forward_tokens += sum(length * length for length in doc_lens)
+                total_forward_tokens += total_len * total_len
+            else:
+                total_len = 0
+
+            # 仅读 host 侧张量元数据形状与本 rank 尾部 padding，SP 与多 batch 下与 seq_ctx.mask 逐 bit 等价且零 GPU kernel
+            shape: tuple[int, ...]
+            if seq_ctx.input_ids is not None:
+                shape = tuple(seq_ctx.input_ids.shape)
+            elif seq_ctx.inputs_embeds is not None:
+                shape = tuple(seq_ctx.inputs_embeds.shape[:-1])
+            else:
+                shape = (int(total_len),)
+            local_numel = math.prod(shape)
+            pad = int(seq_ctx.num_padding)
+            if pad > 0 and shape:
+                batch = math.prod(shape[:-1])
+                local_consumed = local_numel - batch * min(pad, shape[-1])
+            else:
+                local_consumed = local_numel
+            step_seqlen_tokens += local_numel
+            step_consumed_tokens += local_consumed
 
             if seq_ctx.num_img_tokens is not None:
-                total_num_img_tokens = torch.tensor(0, dtype=torch.long)
+                total_num_img_tokens = 0
                 for num_img_token in seq_ctx.num_img_tokens:
-                    step_consumed_img_tokens += sum(num_img_token)
-                    num_img_tokens_ = torch.tensor(num_img_token, dtype=torch.long)
-                    total_num_img_tokens += num_img_tokens_.sum()
-                    img_efficient_forward_tokens += (num_img_tokens_**2).sum()
-                img_total_forward_tokens += total_num_img_tokens**2
+                    sample_img_tokens = sum(num_img_token)
+                    step_consumed_img_tokens += sample_img_tokens
+                    total_num_img_tokens += sample_img_tokens
+                    img_efficient_forward_tokens += sum(t * t for t in num_img_token)
+                img_total_forward_tokens += total_num_img_tokens * total_num_img_tokens
 
-        efficient_attn_ratio = efficient_forward_tokens.float() / total_forward_tokens.float()
-        img_efficient_attn_ratio = img_efficient_forward_tokens.float() / (img_total_forward_tokens.float() + 1e-8)
+        efficient_attn_ratio = (
+            float(efficient_forward_tokens) / float(total_forward_tokens) if total_forward_tokens > 0 else 0.0
+        )
+        img_efficient_attn_ratio = float(img_efficient_forward_tokens) / (float(img_total_forward_tokens) + 1e-8)
+        consumed_img_f = float(step_consumed_img_tokens)
         if seq_ctx is not None and seq_ctx.sequence_parallel_mesh:
-            step_consumed_img_tokens /= seq_ctx.sequence_parallel_mesh.size()
+            consumed_img_f /= seq_ctx.sequence_parallel_mesh.size()
         return {
-            "step_consumed_tokens": cast(int, step_consumed_tokens.item()),
-            "step_seqlen_tokens": step_seqlen_tokens,
-            "step_consumed_img_tokens": cast(float, step_consumed_img_tokens.item()),
-            "efficient_attn_ratio": cast(float, efficient_attn_ratio.item()),
-            "img_efficient_attn_ratio": cast(float, img_efficient_attn_ratio.item()),
+            "step_consumed_tokens": int(step_consumed_tokens),
+            "step_seqlen_tokens": int(step_seqlen_tokens),
+            "step_consumed_img_tokens": consumed_img_f,
+            "efficient_attn_ratio": efficient_attn_ratio,
+            "img_efficient_attn_ratio": img_efficient_attn_ratio,
         }
 
     def post_micro_batch_forward(self, batch_outputs: Sequence[ModelOutputs]) -> BatchForwardInfo:
         train_engine_extra_info = ModelForwardExtraLogInfo()
-        local_total_loss = torch.tensor(0.0, device=DEVICE)
-        reduced_other_losses: dict[str, float] = {}
+        acc_tensors: dict[str, torch.Tensor] = {}
         for output in batch_outputs:
-            output_copy = output.model_copy()
-            for name in output_copy.model_fields:
-                obj = getattr(output_copy, name)
-                if "loss" in name and isinstance(obj, torch.Tensor):
-                    loss_item = obj.item()
-                    local_total_loss += loss_item
+            for name in type(output).model_fields:
+                if "loss" not in name:
+                    continue
+                obj = getattr(output, name)
+                if isinstance(obj, torch.Tensor):
+                    scalar = obj.detach().float().reshape(())
                     reduced_name = f"reduced_{name}"
-                    if reduced_name not in reduced_other_losses:
-                        reduced_other_losses[reduced_name] = loss_item
+                    if reduced_name not in acc_tensors:
+                        acc_tensors[reduced_name] = scalar
                     else:
-                        reduced_other_losses[reduced_name] += loss_item
-            if "extra_info" in output_copy:
-                extra_info = output["extra_info"]
-                train_engine_extra_info.append(extra_info)
-        for name, loss in reduced_other_losses.items():
-            tensor_loss = torch.tensor(loss, device=DEVICE)
-            dist.all_reduce(tensor_loss.div_(dist.get_world_size()), op=dist.ReduceOp.SUM)
-            reduced_other_losses[name] = tensor_loss.item()
-        if "reduced_loss" in reduced_other_losses:
-            reduced_other_losses["reduced_llm_loss"] = reduced_other_losses.pop("reduced_loss")
+                        prev = acc_tensors[reduced_name]
+                        acc_tensors[reduced_name] = prev + (
+                            scalar if scalar.device == prev.device else scalar.to(prev.device)
+                        )
+            if output.extra_info:
+                train_engine_extra_info.append(output.extra_info)
+
+        reduced_other_losses: dict[str, float] = {}
+        if acc_tensors:
+            # 跨 rank 确定性排序后单次堆叠 all_reduce，防止不同 rank 可选 loss 插入顺序不同导致错位归约
+            names = sorted(acc_tensors.keys())
+            if dist.is_initialized():
+                reduce_device = torch.device("cpu") if dist.get_backend() == "gloo" else torch.device(DEVICE)
+                stacked = torch.stack([acc_tensors[n].to(device=reduce_device) for n in names])
+                dist.all_reduce(stacked, op=dist.ReduceOp.SUM)
+                stacked.div_(dist.get_world_size())
+            else:
+                first_device = acc_tensors[names[0]].device
+                stacked = torch.stack(
+                    [
+                        acc_tensors[n] if acc_tensors[n].device == first_device else acc_tensors[n].to(first_device)
+                        for n in names
+                    ]
+                )
+            vals = [float(v) for v in stacked.cpu().tolist()]
+            reduced_other_losses = dict(zip(names, vals, strict=True))
+            if "reduced_loss" in reduced_other_losses:
+                reduced_other_losses["reduced_llm_loss"] = reduced_other_losses.pop("reduced_loss")
         return BatchForwardInfo(logs_info=reduced_other_losses, extra_info=train_engine_extra_info)
 
     def _disable_compile_cfg(self, obj: object) -> None:

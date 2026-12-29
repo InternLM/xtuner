@@ -505,8 +505,8 @@ def _restore_source_fp32_params(model: nn.Module, hf_dir: Path) -> None:
     alias_map = (
         (".hc_attn_base", ".attn_hc.base"),
         (".hc_attn_scale", ".attn_hc.scale"),
-        (".hc_ffn_base", ".ffn_hc.base"),
-        (".hc_ffn_scale", ".ffn_hc.scale"),
+        (".hc_ffn_base", ".mlp_hc.base"),
+        (".hc_ffn_scale", ".mlp_hc.scale"),
         (".self_attn.A_log", ".self_attn.forget_gate.A_log"),
         (".self_attn.dt_bias", ".self_attn.forget_gate.dt_bias"),
     )

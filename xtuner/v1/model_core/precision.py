@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 
 import torch
 import torch.nn as nn
@@ -15,6 +15,13 @@ from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn, unwrap_chec
 
 if TYPE_CHECKING:
     from xtuner.v1.model_core.base import BaseModel
+
+
+@runtime_checkable
+class FSDPCastPolicyModule(Protocol):
+    """Explicit class-level contract declaring whether FSDP2 may cast forward inputs."""
+
+    fsdp_cast_forward_inputs: ClassVar[bool]
 
 
 class PrecisionPolicy:
@@ -117,17 +124,19 @@ class PrecisionPolicy:
                 Units with ``fsdp_cast_forward_inputs=False`` keep mixed-dtype forward inputs.
         """
         raw = unwrap_checkpoint(module)
+        unit_cast_inputs = raw.fsdp_cast_forward_inputs if isinstance(raw, FSDPCastPolicyModule) else True
+        effective_cast_inputs = self.cast_forward_inputs and unit_cast_inputs
         if module in self._fp32_units or raw in self._fp32_units:
             return MixedPrecisionPolicy(
                 param_dtype=torch.float32,
                 reduce_dtype=torch.float32,
-                cast_forward_inputs=self.cast_forward_inputs and getattr(raw, "fsdp_cast_forward_inputs", True),
+                cast_forward_inputs=effective_cast_inputs,
             )
         assert self._default_mp_policy is not None, (
             f"{type(self._model).__name__}.fully_shard must call `precision.set_default_mp_policy` "
             "before sharding any unit."
         )
-        if not self.cast_forward_inputs or getattr(raw, "fsdp_cast_forward_inputs", True) is False:
+        if not effective_cast_inputs:
             return replace(self._default_mp_policy, cast_forward_inputs=False)
         return self._default_mp_policy
 

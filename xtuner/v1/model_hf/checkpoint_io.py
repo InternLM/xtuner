@@ -182,18 +182,38 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
         fn = getattr(self.model, "_clean_param_name", None)
         return fn(name) if callable(fn) else name.replace("_orig_mod.", "")
 
-    def _dispatch_hook(self, hook_name: str, *args: Any, **kwargs: Any) -> Any:
-        extension = self.extension
-        if extension is not None:
-            method = getattr(extension, hook_name, None)
-            if callable(method) and getattr(method, "__func__", None) is not getattr(
-                CheckpointExtension, hook_name, None
-            ):
-                return method(*args, **kwargs)
-        if hook_name == "read_hf_tensor":
-            # 单键读取保留 BaseModel._read_hf_tensor 覆盖点（其默认实现回到本服务的 _read_hf_tensor）。
-            return self.model._read_hf_tensor(*args, **kwargs)
-        return getattr(self, f"_{hook_name}")(*args, **kwargs)
+    def _partition_save_params(
+        self, hf_dir: Path, safetensors_prefix: str, save_dtype: torch.dtype
+    ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str], dict[str, torch.dtype]]:
+        """Partition save params via ``CheckpointExtension.save_custom_param``, tracking custom keys and dtypes."""
+        del save_dtype
+        params = self._load_spec_params()
+        if self.extension is None:
+            return params, {}, {}
+        buffer_names = {self._clean_name(name) for name, _ in self.model.named_buffers()}
+        remaining: list[tuple[torch.Tensor, LoadSpec]] = []
+        custom_weight_map: dict[str, str] = {}
+        custom_dtypes: dict[str, torch.dtype] = {}
+        for param, spec in params:
+            actual_dtype = (
+                self.model.precision.save_dtype(spec.name, param.dtype, is_buffer=spec.name in buffer_names)
+                if param.is_floating_point()
+                else param.dtype
+            )
+            filename = self.extension.save_custom_param(
+                param,
+                spec,
+                hf_dir=hf_dir,
+                safetensors_prefix=safetensors_prefix,
+                save_dtype=actual_dtype,
+            )
+            if filename is None:
+                remaining.append((param, spec))
+            else:
+                for hf_key in spec.global_hf_keys:
+                    custom_weight_map[hf_key] = filename
+                    custom_dtypes[hf_key] = actual_dtype
+        return remaining, custom_weight_map, custom_dtypes
 
     def _iter_model_entries(self) -> Iterable[tuple[str, torch.Tensor]]:
         """Yield cleaned parameter/buffer names with tensors in module order (explicit stack, no recursion cycle)."""
@@ -419,7 +439,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
         self.assert_load_spec_initialized()
         self.set_hf(hf_path)
         hf_loader = HFCheckpointLoader(str(hf_path))
-        head_load = self._dispatch_hook("prepare_head_load", hf_loader)
+        head_load = self._prepare_head_load(hf_loader)
         loaded_keys, unloaded_keys, missing_keys = self._load_params(
             hf_loader, strict=strict, head_load=head_load, load_device=load_device
         )
@@ -433,29 +453,35 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
             and self._head_config_init is None
             and getattr(getattr(self.model, "config", None), "head_config", None) is None
         ) or getattr(self.head_policy, "type", "lm_head") is None:
-            return HeadLoadPlan(set(), set())
-        checkpoint_keys = set(checkpoint_loader.weight_map)
-        self.head_policy.validate_checkpoint(checkpoint_keys)
-        adapter = cast(HFWeightAdapter | None, self.hf_weight_adapter)
-        actor_hf_keys = self._apply_hf_key_mapping(
-            adapter.to_hf_key_list("lm_head.weight")
-            if adapter is not None
-            else self.model._model_hf_keys("lm_head.weight")
-        )
-        head_load = self.head_policy.load_exceptions(
-            self.load_spec_mapping.get("lm_head.weight"), checkpoint_keys, actor_hf_keys
-        )
-        rule = adapter.mtp_rule if isinstance(adapter, StandardHFWeightAdapter) else None
-        if (
-            rule is not None
-            and isinstance(adapter, StandardHFWeightAdapter)
-            and getattr(self.model, "mtp_block", None) is None
-            and getattr(self.model, "mtp", None) is None
-            and (rule.mode != "append_after_backbone" or rule.num_backbone_layers > 0)
-        ):
-            # 未构建 MTP 时豁免 checkpoint 中合法的 MTP 键（append_after_backbone 仅豁免主干后追加层）
-            unbuilt_mtp = {k for k in checkpoint_keys if rule.is_mtp_hf_key(k, prefix=adapter.prefix)}
-            return HeadLoadPlan(head_load.allowed_missing, head_load.allowed_extra | unbuilt_mtp)
+            head_load = HeadLoadPlan(set(), set())
+        else:
+            checkpoint_keys = set(checkpoint_loader.weight_map)
+            self.head_policy.validate_checkpoint(checkpoint_keys)
+            adapter = cast(HFWeightAdapter | None, self.hf_weight_adapter)
+            actor_hf_keys = self._apply_hf_key_mapping(
+                adapter.to_hf_key_list("lm_head.weight")
+                if adapter is not None
+                else self.model._model_hf_keys("lm_head.weight")
+            )
+            head_load = self.head_policy.load_exceptions(
+                self.load_spec_mapping.get("lm_head.weight"), checkpoint_keys, actor_hf_keys
+            )
+            rule = adapter.mtp_rule if isinstance(adapter, StandardHFWeightAdapter) else None
+            if (
+                rule is not None
+                and isinstance(adapter, StandardHFWeightAdapter)
+                and getattr(self.model, "mtp_block", None) is None
+                and getattr(self.model, "mtp", None) is None
+                and (rule.mode != "append_after_backbone" or rule.num_backbone_layers > 0)
+            ):
+                # 未构建 MTP 时豁免 checkpoint 中合法的 MTP 键（append_after_backbone 仅豁免主干后追加层）
+                unbuilt_mtp = {k for k in checkpoint_keys if rule.is_mtp_hf_key(k, prefix=adapter.prefix)}
+                head_load = HeadLoadPlan(head_load.allowed_missing, head_load.allowed_extra | unbuilt_mtp)
+        if self.extension is not None:
+            expected_keys = {hk for spec in self.load_spec_mapping.values() for hk in spec.global_hf_keys}
+            extra = self.extension.extra_tolerated_keys(checkpoint_loader, expected_keys)
+            if extra:
+                head_load = HeadLoadPlan(head_load.allowed_missing, head_load.allowed_extra | set(extra))
         return head_load
 
     @torch.no_grad()
@@ -533,12 +559,6 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
             config_scope=config_scope, tower_name=tower_name,
         )
 
-    def _prepare_hf_save_params(
-        self, hf_dir: Path, safetensors_prefix: str
-    ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str]]:
-        # Models can stream params that cannot be reconstructed on one device; return remaining params + index entries.
-        return self._load_spec_params(), {}
-
     def _wait_save_task(self, tasks: list[Future[None]]) -> None:
         """Limit the number of concurrent save tasks to avoid OOM."""
         # The older version of xtuner does not have hf_save_worker attributes, using `getattr` avoid from unpickling
@@ -564,11 +584,9 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
             DEVICE_MODULE.empty_cache()
         assert save_dtype in [torch.float8_e4m3fn, torch.bfloat16], f"save_dtype {save_dtype} is not supported"
         self.validate_weight_mapping_bijection()
-        params, weight_map = self._dispatch_hook("prepare_hf_save_params", hf_dir, safetensors_prefix)
-        weight_map = dict(weight_map)
+        params, weight_map, exported_dtypes = self._partition_save_params(hf_dir, safetensors_prefix, save_dtype)
         save_executor = ThreadPoolExecutor(max_workers=self.model.config.hf_save_cfg.worker_per_rank)
         save_futures: list[Future[None]] = []
-        exported_dtypes: dict[str, torch.dtype] = {}
         try:
             for safetensor_name, names, tensors in self._iter_hf_save_chunks(
                 params, save_dtype=save_dtype, safetensors_prefix=safetensors_prefix, skip_names=set(weight_map)
@@ -722,7 +740,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
         self.assert_load_spec_initialized()
         self.set_hf(hf_path)
         checkpoint_loader = HFCheckpointLoader(str(hf_path))
-        head_load = self._dispatch_hook("prepare_head_load", checkpoint_loader)
+        head_load = self._prepare_head_load(checkpoint_loader)
         expected_keys = set(self.model.state_dict())
         if strict:
             self.validate_against_checkpoint_index(
@@ -787,7 +805,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
         present_hf_keys: set[str] = set(checkpoint_loader.weight_map)
         expected_keys = set(self.model.state_dict())
         if head_load is None:
-            head_load = self._dispatch_hook("prepare_head_load", checkpoint_loader)
+            head_load = self._prepare_head_load(checkpoint_loader)
         if strict:
             self.validate_against_checkpoint_index(
                 present_hf_keys, allowed_missing=head_load.allowed_missing, allowed_extra=head_load.allowed_extra
@@ -800,7 +818,13 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
                 if name not in expected_keys:
                     continue
                 load_spec = self._require_load_spec(name)
-                param_missing = self._dispatch_hook("load_hf_param", param, load_spec, checkpoint_loader)
+                param_missing = (
+                    self.extension.load_custom_param(param, load_spec, checkpoint_loader)
+                    if self.extension is not None
+                    else None
+                )
+                if param_missing is None:
+                    param_missing = self._load_hf_param(param, load_spec, checkpoint_loader)
                 missing_keys.update(param_missing)
                 if not param_missing:
                     loaded_keys.add(name)
@@ -835,20 +859,28 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
 
     def _read_hf_tensor(self, hf_key: str, checkpoint_loader: HFCheckpointLoader) -> torch.Tensor | None:
         dequantizer = self.weight_dequantizer
+        tensor: torch.Tensor | None
         if isinstance(dequantizer, FP8Block128Dequantizer):
             if not (checkpoint_loader.is_key_exist(hf_key) and checkpoint_loader.is_key_exist(f"{hf_key}_scale_inv")):
-                return checkpoint_loader.load(hf_key)
-            dev, dev_mod = DEVICE, DEVICE_MODULE
-            if dev != "cuda" or not dev_mod.is_available() or dev_mod.get_device_capability() < (8, 9):
-                raise RuntimeError(
-                    f"Float8 is not available on {dev}. Please convert the checkpoint from float8 "
-                    "to bfloat16 on SM89 or later (H100+ GPUs)."
-                )
-            return dequantizer.dequantize(hf_key, checkpoint_loader.load, device=dev)
-        if not checkpoint_loader.is_key_exist(hf_key):
+                tensor = checkpoint_loader.load(hf_key)
+            else:
+                dev, dev_mod = DEVICE, DEVICE_MODULE
+                if dev != "cuda" or not dev_mod.is_available() or dev_mod.get_device_capability() < (8, 9):
+                    raise RuntimeError(
+                        f"Float8 is not available on {dev}. Please convert the checkpoint from float8 "
+                        "to bfloat16 on SM89 or later (H100+ GPUs)."
+                    )
+                tensor = dequantizer.dequantize(hf_key, checkpoint_loader.load, device=dev)
+        elif not checkpoint_loader.is_key_exist(hf_key):
             return None
-        target_device = self._read_device if self._read_device is not None else torch.device(DEVICE)
-        return dequantizer.dequantize(hf_key, checkpoint_loader.load, device=target_device)
+        else:
+            target_device = self._read_device if self._read_device is not None else torch.device(DEVICE)
+            tensor = dequantizer.dequantize(hf_key, checkpoint_loader.load, device=target_device)
+        if tensor is None:
+            return None
+        if self.extension is not None:
+            return self.extension.decode_loaded_tensor(hf_key, tensor, checkpoint_loader, rows=None)
+        return tensor
 
     def _read_hf_tensors(
         self, hf_keys: list[str], checkpoint_loader: HFCheckpointLoader, *, device: torch.device
@@ -866,7 +898,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
                     or checkpoint_loader.is_key_exist(f"{hf_key}_scale_inv")
                 ):
                     raise NotImplementedError("Loading FP8 checkpoint tensors directly to CPU is not supported")
-                tensor = self._dispatch_hook("read_hf_tensor", hf_key, checkpoint_loader)
+                # 单键读取保留 BaseModel._read_hf_tensor 临时覆盖点（默认回到本服务 _read_hf_tensor + extension.decode_loaded_tensor）
+                tensor = self.model._read_hf_tensor(hf_key, checkpoint_loader)
                 if tensor is None:
                     missing_keys.append(hf_key)
                 else:

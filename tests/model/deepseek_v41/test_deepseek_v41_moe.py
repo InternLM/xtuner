@@ -408,14 +408,14 @@ def test_init_weights_gives_the_documented_starting_values():
     model = build()
     layer = model.layers["2"]
     assert torch.equal(layer.attn_hc.base, torch.zeros_like(layer.attn_hc.base))
-    assert torch.equal(layer.ffn_hc.scale, torch.ones_like(layer.ffn_hc.scale))
+    assert torch.equal(layer.mlp_hc.scale, torch.ones_like(layer.mlp_hc.scale))
     assert torch.equal(layer.self_attn.attn_sink, torch.zeros_like(layer.self_attn.attn_sink))
     assert 0.0 < float(layer.attn_hc.fn.std()) < 0.1
     assert layer.self_attn.compressor.wkv.weight.dtype == torch.float32
     # The three hyper-connection tensors per site, the sink and the compressor stay FP32 under FSDP.
     assert set(layer.attn_hc.fp32_param_names) == {"fn", "base", "scale"}
     pinned = set(model.precision.param_names)
-    assert {f"layers.2.{site}_hc.{name}" for site in ("attn", "ffn") for name in ("fn", "base", "scale")} <= pinned
+    assert {f"layers.2.{site}_hc.{name}" for site in ("attn", "mlp") for name in ("fn", "base", "scale")} <= pinned
     assert set(layer.self_attn.fp32_param_names) == {"attn_sink"}
     assert set(layer.self_attn.compressor.fp32_param_names) == {"wkv.weight", "wgate.weight"}
 

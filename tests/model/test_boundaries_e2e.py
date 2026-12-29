@@ -639,8 +639,8 @@ class TestMergedRuntimeBoundaryBehaviors:
         assert {"LayerForwardOutput", "PreMLPStep", "DispatchTicket", "MoEFFN"} <= set(classes)
         mlp_methods = {n.name for n in classes["MoEFFN"].body if isinstance(n, ast.FunctionDef)}
         assert "execute" not in mlp_methods and "run_domino" not in mlp_methods
+        assert "prepare_single_input" not in mlp_methods and "prepare_layer_inputs" not in mlp_methods
         assert {
-            "prepare_single_input",
             "route",
             "pre_dispatch",
             "shared_experts_forward",
@@ -661,7 +661,7 @@ class TestMergedRuntimeBoundaryBehaviors:
             for n in ast.walk(run_tickets_def)
         )
         assert any(
-            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "mark_dynamic"
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "maybe_mark_dynamic"
             for n in ast.walk(run_tickets_def)
         )
         fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}

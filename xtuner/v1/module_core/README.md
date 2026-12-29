@@ -14,7 +14,7 @@ Rank 3 纯血层与分布式原语，只依赖 `ops_core(1)`/`ops(2)`，上游�
 ## 2. `StandardDecoderLayer`、`AttentionOutput` 与 `PlainResidual`
 
 - 标准层唯一实现 `StandardDecoderLayer(DecoderLayerContract)`（`decoder_layer/standard_decoder_layer.py`），组合可选注意力、
-  残差槽 `attn_residual`/`ffn_residual`、`self.mlp`（`DenseMLP`/`MoEFFN`）与 post-subblock norm，只注册非 `None`
+  残差槽 `attn_residual`/`mlp_residual`、`self.mlp`（`DenseMLP`/`MoEFFN`）与 post-subblock norm，只注册非 `None`
   槽位；严禁恢复 `DenseDecoderLayer`/`MoEDecoderLayer`/旧 `*DecoderLayer`（`R6`）。
 - 层返回 `LayerForwardOutput`（`NamedTuple`：`hidden_states`/`router_results`/`layer_extra` 等，原生 PyTree 非
   dataclass）；`DecoderLayerContract` 暴露 `supports_fullgraph_compile` 与 `activation_checkpoint_override`。

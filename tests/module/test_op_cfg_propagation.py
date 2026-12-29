@@ -210,7 +210,7 @@ class TestModuleCoreAndModuleOpCfgWiring:
         assert layer.mlp.experts.fused_w2.group_gemm_op is TORCH_GROUP_GEMM  # type: ignore[union-attr]
         assert layer.mlp.dispatcher.moe_permute_op is TORCH_MOE_PERMUTE  # type: ignore[union-attr]
         assert isinstance(layer.attn_residual, HyperConnection) and layer.attn_residual.mhc_backend == "torch"
-        assert isinstance(layer.ffn_residual, HyperConnection) and layer.ffn_residual.mhc_backend == "torch"
+        assert isinstance(layer.mlp_residual, HyperConnection) and layer.mlp_residual.mhc_backend == "torch"
 
     def test_build_grouped_linear_propagates_group_gemm_to_bf16_and_fp8(self) -> None:
         # 验证 build_grouped_linear 与 MoEBlock 将 op_cfg.group_gemm 同时透传给 BF16 GroupedLinear 与 FP8 TileWiseFloat8GroupedLinear

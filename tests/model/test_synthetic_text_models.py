@@ -455,16 +455,16 @@ class TestGlm53TextMoEConformance(SyntheticModelConformanceSuite):
     )
 
     def test_hyperconnection_nope_and_shared_mtp_contract(self) -> None:
-        # 验证 HyperConnection attn_residual/ffn_residual FP32 参数策略、NoPE rotary_emb=None 及共享 MTP 深度契约
+        # 验证 HyperConnection attn_residual/mlp_residual FP32 参数策略、NoPE rotary_emb=None 及共享 MTP 深度契约
         model = _glm53_text_cfg().build()
         assert model.rotary_emb is None
         assert isinstance(model.layers["1"].attn_residual, HyperConnection)
-        assert isinstance(model.layers["1"].ffn_residual, HyperConnection)
-        for pname in ("attn_residual.base", "attn_residual.scale", "ffn_residual.base", "ffn_residual.scale"):
+        assert isinstance(model.layers["1"].mlp_residual, HyperConnection)
+        for pname in ("attn_residual.base", "attn_residual.scale", "mlp_residual.base", "mlp_residual.scale"):
             full = f"layers.1.{pname}"
             assert full in model.precision.param_names, f"{full} missing from FP32 persistence policy"
         for name, p in model.named_parameters():
-            if name.endswith(("attn_residual.base", "attn_residual.scale", "attn_residual.fn", "ffn_residual.fn")):
+            if name.endswith(("attn_residual.base", "attn_residual.scale", "attn_residual.fn", "mlp_residual.fn")):
                 assert p.dtype == torch.float32, f"{name} must be FP32"
 
         mtp_cfg = _glm53_text_cfg()

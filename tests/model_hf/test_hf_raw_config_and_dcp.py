@@ -435,7 +435,7 @@ class TestDCPPre3BGuardAndMTPDualField:
                 "layers.0.mlp.shared_experts.gate_proj.weight",
                 "layers.0.attn_residual.base",
                 "model.layers.0.attn_residual.fn",
-                "layers.0.ffn_residual.scale",
+                "layers.0.mlp_residual.scale",
             ]
         )
         for bad in (

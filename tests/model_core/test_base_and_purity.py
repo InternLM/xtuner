@@ -16,6 +16,10 @@
   - test_invalid_attention_forms_are_rejected, test_csa2_and_mha_configs_are_accepted
 - TestMoERuntimeAndAuxLossContracts
   - test_moe_runtime_per_block_ep_divisibility, test_aux_loss_single_heterogeneous_bucket_uses_bucket_spec
+- TestZeroSyncBatchHooksAndOffload
+  - test_pre_micro_batch_forward_zero_sync_matches_mask_across_sp_and_multibatch
+  - test_post_micro_batch_forward_batched_all_reduce_deterministic_order_and_empty_guard
+  - test_activation_offload_config_lock_and_env_fallback
 """
 
 from __future__ import annotations
@@ -764,3 +768,271 @@ class TestMoERuntimeAndAuxLossContracts:
         assert tpe.shape == (1, 128)
         assert b_loss is not None
         assert b_loss.item() == pytest.approx(0.01, rel=1e-6), f"expected 0.01, got {b_loss.item()}"
+
+
+class _SyncTrapTensor(torch.Tensor):
+    """系统边界 D2H 同步陷阱：禁止对 device 侧 cu_seq_lens 触发 .item() / .tolist()。"""
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor) -> "_SyncTrapTensor":
+        return torch.Tensor._make_subclass(cls, data, data.requires_grad)
+
+    def item(self) -> Any:
+        raise RuntimeError("D2H sync trap triggered: .item() called on cu_seq_lens")
+
+    def tolist(self) -> Any:
+        raise RuntimeError("D2H sync trap triggered: .tolist() called on cu_seq_lens")
+
+
+def _post_micro_batch_gloo_worker(rank: int, world_size: int, store_path: str, out_dir: str) -> None:
+    import json
+    from unittest.mock import patch
+
+    from xtuner.v1.model_core.outputs import MoEModelOutputs
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=world_size)
+    try:
+        model = _TinyModel()
+        # 两 rank 故意按相反顺序出现可选 loss（rank 0 先 z_loss 后 balancing_loss；rank 1 先 balancing_loss 后 z_loss）
+        if rank == 0:
+            batch_outputs = [
+                MoEModelOutputs(
+                    loss=torch.tensor(1.0),
+                    z_loss=torch.tensor([10.0]),
+                    extra_info={"local_base_loss": torch.tensor(1.0)},
+                ),
+                MoEModelOutputs(
+                    loss=torch.tensor(2.0),
+                    balancing_loss=torch.tensor(100.0),
+                    extra_info={"local_base_loss": torch.tensor(2.0)},
+                ),
+            ]
+        else:
+            batch_outputs = [
+                MoEModelOutputs(
+                    loss=torch.tensor(3.0),
+                    balancing_loss=torch.tensor([200.0]),
+                    extra_info={"local_base_loss": torch.tensor(3.0)},
+                ),
+                MoEModelOutputs(
+                    loss=torch.tensor(4.0),
+                    z_loss=torch.tensor(20.0),
+                    extra_info={"local_base_loss": torch.tensor(4.0)},
+                ),
+            ]
+
+        all_reduce_calls = 0
+        orig_all_reduce = dist.all_reduce
+
+        def _counting_all_reduce(*args: Any, **kwargs: Any) -> Any:
+            nonlocal all_reduce_calls
+            all_reduce_calls += 1
+            return orig_all_reduce(*args, **kwargs)
+
+        with patch.object(dist, "all_reduce", _counting_all_reduce):
+            info = model.post_micro_batch_forward(batch_outputs)
+            empty_info = model.post_micro_batch_forward([])
+
+        payload = {
+            "logs_info": info["logs_info"],
+            "extra_sum": info["extra_info"].get()["local_base_loss"],
+            "empty_logs_info": empty_info["logs_info"],
+            "all_reduce_calls": all_reduce_calls,
+        }
+        (Path(out_dir) / f"rank{rank}.json").write_text(json.dumps(payload), encoding="utf-8")
+    finally:
+        dist.destroy_process_group()
+
+
+class TestZeroSyncBatchHooksAndOffload:
+    """BaseModel 热路径零同步统计、批量 all_reduce 与 FSDPConfig.activation_offload 缓存契约测试。"""
+
+    def test_pre_micro_batch_forward_zero_sync_matches_mask_across_sp_and_multibatch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 验证 pre_micro_batch_forward 0-sync、0 seq_ctx.mask 分配，并在单卡/多 batch/inputs_embeds/SP 下与原 mask 语义逐 bit 一致
+        # 示例:
+        #   SP=2 全局 10 token (doc 6+4), pad=3:
+        #     rank0: local shape=(1,5), num_padding=0 -> seqlen=5, consumed=5 (改前按 cu_seq_lens[-1] 会错放大 2x 成 10)
+        #     rank1: local shape=(1,5), num_padding=3 -> seqlen=5, consumed=2
+        from types import SimpleNamespace
+
+        from xtuner.v1.data_proto import SequenceContext
+
+        model = _TinyModel()
+
+        # 空批次安全不除零
+        empty = model.pre_micro_batch_forward([])
+        assert empty["step_consumed_tokens"] == 0 and empty["step_seqlen_tokens"] == 0
+        assert empty["efficient_attn_ratio"] == 0.0 and empty["step_consumed_img_tokens"] == 0.0
+
+        # 0) 真实 SequenceContext.from_input_ids 路径与原 mask 语义逐 bit 对齐
+        real_ctx = SequenceContext.from_input_ids(
+            (torch.arange(1, 7).unsqueeze(0), torch.arange(1, 5).unsqueeze(0)),
+            device="cpu",
+        )
+        expected_seqlen = int(real_ctx.mask.numel())
+        expected_consumed = int(real_ctx.mask.sum().item())
+
+        # 构造带同步陷阱的 cu_seq_lens_k（验证热路径只读 cu_seq_lens_q_cpu 且绝不触发 seq_ctx.mask）
+        raw_cu = torch.tensor([0, 6, 10], dtype=torch.int32)
+        trap_cu = _SyncTrapTensor(raw_cu.clone())
+
+        def _forbid_mask(self: Any) -> Any:
+            raise AssertionError("pre_micro_batch_forward must not allocate seq_ctx.mask")
+
+        monkeypatch.setattr(SequenceContext, "mask", property(_forbid_mask))
+
+        info_real = model.pre_micro_batch_forward([{"seq_ctx": real_ctx, "loss_ctx": None}])
+        assert info_real["step_seqlen_tokens"] == expected_seqlen
+        assert info_real["step_consumed_tokens"] == expected_consumed
+        assert info_real["efficient_attn_ratio"] == pytest.approx(52.0 / 100.0, rel=1e-6)
+
+        # 1) SP=2 rank0 (pad=0) 与 rank1 (pad=3) + 图像 token 统计
+        sp_mesh = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0)
+        ctx_r0 = SequenceContext(
+            input_ids=torch.zeros(1, 5, dtype=torch.long),
+            cu_seq_lens_q=trap_cu,  # type: ignore[arg-type]
+            cu_seq_lens_k=trap_cu,  # type: ignore[arg-type]
+            cu_seq_lens_q_cpu=raw_cu,  # type: ignore[arg-type]
+            max_length_q=6,
+            max_length_k=6,
+            num_padding=0,
+            sequence_parallel_mesh=sp_mesh,  # type: ignore[arg-type]
+            position_ids=torch.zeros(1, 5, dtype=torch.long),
+            num_img_tokens=[[2, 4]],
+        )
+        # CPU 构造时 SequenceContext.__init__ 会把 cu_seq_lens_q_cpu 别名到 cu_seq_lens_q；
+        # 显式挂回独立 host 副本以复现 CUDA 态「device cu_seq_lens + host cu_seq_lens_q_cpu」布局
+        ctx_r0.cu_seq_lens_q_cpu = raw_cu  # type: ignore[assignment]
+        ctx_r1 = SequenceContext(
+            input_ids=torch.zeros(1, 5, dtype=torch.long),
+            cu_seq_lens_q=trap_cu,  # type: ignore[arg-type]
+            cu_seq_lens_k=trap_cu,  # type: ignore[arg-type]
+            cu_seq_lens_q_cpu=raw_cu,  # type: ignore[arg-type]
+            max_length_q=6,
+            max_length_k=6,
+            num_padding=3,
+            sequence_parallel_mesh=sp_mesh,  # type: ignore[arg-type]
+            position_ids=torch.zeros(1, 5, dtype=torch.long),
+            num_img_tokens=[[2, 4]],
+        )
+        ctx_r1.cu_seq_lens_q_cpu = raw_cu  # type: ignore[assignment]
+        info_r0 = model.pre_micro_batch_forward([{"seq_ctx": ctx_r0, "loss_ctx": None}])
+        info_r1 = model.pre_micro_batch_forward([{"seq_ctx": ctx_r1, "loss_ctx": None}])
+        assert info_r0["step_seqlen_tokens"] == 5 and info_r0["step_consumed_tokens"] == 5
+        assert info_r1["step_seqlen_tokens"] == 5 and info_r1["step_consumed_tokens"] == 2
+        # efficient_attn_ratio = (6^2 + 4^2) / 10^2 = 52 / 100 = 0.52
+        assert info_r0["efficient_attn_ratio"] == pytest.approx(0.52, rel=1e-6)
+        assert info_r1["efficient_attn_ratio"] == pytest.approx(0.52, rel=1e-6)
+        # step_consumed_img_tokens = (2+4)/sp_size(2) = 3.0; img_efficient_attn_ratio = (4+16)/(36+1e-8)
+        assert info_r0["step_consumed_img_tokens"] == pytest.approx(3.0)
+        assert info_r0["img_efficient_attn_ratio"] == pytest.approx(20.0 / (36.0 + 1e-8), rel=1e-6)
+
+        # 2) 多 batch (B=2, S=4, pad=1) + inputs_embeds-only (B=1, S=4, H=8, pad=6 超长截断为 0)
+        cu_mb = torch.tensor([0, 4], dtype=torch.int32)
+        trap_mb = _SyncTrapTensor(cu_mb.clone())
+        ctx_b2 = SequenceContext(
+            input_ids=torch.zeros(2, 4, dtype=torch.long),
+            cu_seq_lens_q=trap_mb,  # type: ignore[arg-type]
+            cu_seq_lens_k=trap_mb,  # type: ignore[arg-type]
+            cu_seq_lens_q_cpu=cu_mb,  # type: ignore[arg-type]
+            max_length_q=4,
+            max_length_k=4,
+            num_padding=1,
+            position_ids=torch.zeros(2, 4, dtype=torch.long),
+        )
+        ctx_b2.cu_seq_lens_q_cpu = cu_mb  # type: ignore[assignment]
+        ctx_emb = SequenceContext(
+            input_ids=None,
+            inputs_embeds=torch.zeros(1, 4, 8),
+            cu_seq_lens_q=trap_mb,  # type: ignore[arg-type]
+            cu_seq_lens_k=trap_mb,  # type: ignore[arg-type]
+            cu_seq_lens_q_cpu=cu_mb,  # type: ignore[arg-type]
+            max_length_q=4,
+            max_length_k=4,
+            num_padding=6,
+            position_ids=torch.zeros(1, 4, dtype=torch.long),
+        )
+        ctx_emb.cu_seq_lens_q_cpu = cu_mb  # type: ignore[assignment]
+        info_mb = model.pre_micro_batch_forward(
+            [{"seq_ctx": ctx_b2, "loss_ctx": None}, {"seq_ctx": ctx_emb, "loss_ctx": None}]
+        )
+        # ctx_b2: seqlen=8, consumed=8-2*1=6; ctx_emb: seqlen=4, consumed=0 -> total seqlen=12, consumed=6
+        assert info_mb["step_seqlen_tokens"] == 12
+        assert info_mb["step_consumed_tokens"] == 6
+        assert info_mb["efficient_attn_ratio"] == pytest.approx(1.0)
+
+    def test_post_micro_batch_forward_batched_all_reduce_deterministic_order_and_empty_guard(
+        self, tmp_path: Path
+    ) -> None:
+        # 验证 post_micro_batch_forward 跨 rank 确定性键序仅 1 次 all_reduce 归约全部 loss，且空/无 loss 安全返回 {}
+        # 示例:
+        #   rank0: loss=1+2=3, z_loss=10, balancing_loss=100 (按 z -> balancing 顺序出现)
+        #   rank1: loss=3+4=7, balancing_loss=200, z_loss=20 (按 balancing -> z 顺序出现)
+        #   all_reduce 次数=1, 两 rank 均得 llm=5.0, balancing=150.0, z=15.0
+        import json
+
+        import torch.multiprocessing as mp
+
+        from xtuner.v1.model_core.outputs import ModelOutputs
+
+        model = _TinyModel()
+        assert model.post_micro_batch_forward([])["logs_info"] == {}
+        assert model.post_micro_batch_forward([ModelOutputs(logits=torch.ones(1, 2))])["logs_info"] == {}
+
+        store = tmp_path / "gloo_store"
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        mp.spawn(
+            _post_micro_batch_gloo_worker,
+            args=(2, str(store), str(out_dir)),
+            nprocs=2,
+            join=True,
+        )
+        for rank in (0, 1):
+            res = json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8"))
+            assert res["all_reduce_calls"] == 1
+            assert res["empty_logs_info"] == {}
+            assert res["logs_info"]["reduced_llm_loss"] == pytest.approx(5.0)
+            assert res["logs_info"]["reduced_balancing_loss"] == pytest.approx(150.0)
+            assert res["logs_info"]["reduced_z_loss"] == pytest.approx(15.0)
+            assert "reduced_loss" not in res["logs_info"]
+            assert res["extra_sum"] == pytest.approx(3.0 if rank == 0 else 7.0)
+
+    def test_activation_offload_config_lock_and_env_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 验证未分片模型动态回退 XTUNER_ACTIVATION_OFFLOAD；fully_shard 后按 FSDPConfig 锁定并 0 次读环境变量
+        import os
+
+        from xtuner.v1.config import FSDPConfig
+
+        m_unsharded = _TinyModel()
+        monkeypatch.setenv("XTUNER_ACTIVATION_OFFLOAD", "0")
+        assert m_unsharded.activation_offload_enabled is False
+        monkeypatch.setenv("XTUNER_ACTIVATION_OFFLOAD", "1")
+        assert m_unsharded.activation_offload_enabled is True
+
+        dist.init_process_group("gloo", init_method=f"file://{tmp_path}/offload_pg", rank=0, world_size=1)
+        try:
+            # 显式 FSDPConfig.activation_offload=False 覆写环境变量 "1"，锁定后不再调用 os.getenv
+            m_false = _TinyModel().fully_shard(FSDPConfig(activation_offload=False))
+            # FSDPConfig.activation_offload=None 捕获分片时环境变量 "1"，之后修改环境变量不影响缓存结果
+            m_env = _TinyModel().fully_shard(FSDPConfig(activation_offload=None))
+            monkeypatch.setenv("XTUNER_ACTIVATION_OFFLOAD", "0")
+
+            getenv_calls = 0
+            orig_getenv = os.getenv
+
+            def _spy_getenv(*args: Any, **kwargs: Any) -> Any:
+                nonlocal getenv_calls
+                getenv_calls += 1
+                return orig_getenv(*args, **kwargs)
+
+            monkeypatch.setattr(os, "getenv", _spy_getenv)
+            assert m_false.activation_offload_enabled is False
+            assert m_env.activation_offload_enabled is True
+            assert getenv_calls == 0
+        finally:
+            dist.destroy_process_group()

@@ -336,13 +336,22 @@ class TestDSparkConfig:
         from xtuner.v1.model.deepseek_v41.text import DeepseekV41
 
         assert isinstance(model._require_checkpoint_io().extension, DeepseekV41CheckpointExtension)
-        for hook_name in ("_prepare_hf_save_params", "_prepare_head_load", "_load_hf_param", "_read_hf_tensor"):
+        for hook_name in (
+            "_prepare_hf_save_params",
+            "_prepare_head_load",
+            "_load_hf_param",
+            "_read_hf_tensor",
+            "save_custom_param",
+            "extra_tolerated_keys",
+            "load_custom_param",
+            "decode_loaded_tensor",
+        ):
             assert hook_name not in DeepseekV41.__dict__, hook_name
 
         pinned = model.precision.param_names
         assert "mtp.0.self_attn.attn_sink" in pinned
         assert "mtp.0.attn_hc.fn" in pinned
-        assert "mtp.2.ffn_hc.scale" in pinned
+        assert "mtp.2.mlp_hc.scale" in pinned
         assert "mtp.2.confidence_head.proj.weight" in pinned
         assert model.mtp[-1].confidence_head.proj.weight.dtype == torch.float32
 

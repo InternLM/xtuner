@@ -110,7 +110,7 @@ class StandardDecoderLayerConfig(BaseModel):
             if attention is not None and self.residual_cfg is not None
             else None
         )
-        ffn_residual = (
+        mlp_residual = (
             cast(ResidualConnector, self.residual_cfg.build(hidden_size=hidden_size, layer_idx=layer_idx, op_cfg=op_cfg))
             if mlp is not None and self.residual_cfg is not None
             else None
@@ -125,7 +125,7 @@ class StandardDecoderLayerConfig(BaseModel):
             attn_output_norm=attn_output_norm,
             mlp_output_norm=mlp_output_norm,
             attn_residual=attn_residual,
-            ffn_residual=ffn_residual,
+            mlp_residual=mlp_residual,
             hidden_factor=self.hidden_factor,
             activation_checkpoint_override=self.activation_checkpoint_override,
         )
@@ -146,7 +146,7 @@ class StandardDecoderLayer(DecoderLayerContract):
         attn_output_norm: nn.Module | None = None,
         mlp_output_norm: nn.Module | None = None,
         attn_residual: ResidualConnector | None = None,
-        ffn_residual: ResidualConnector | None = None,
+        mlp_residual: ResidualConnector | None = None,
         hidden_factor: float = 1.0,
         layer_type: str = "default",
         activation_checkpoint_override: bool | None = None,
@@ -181,12 +181,12 @@ class StandardDecoderLayer(DecoderLayerContract):
             self.post_attention_layernorm = None
             self.mlp = None
             self.mlp_output_norm = None
-            self.ffn_residual = None
+            self.mlp_residual = None
         else:
             self.post_attention_layernorm = post_attention_layernorm
             self.mlp = mlp
             self.mlp_output_norm = mlp_output_norm
-            self.ffn_residual = ffn_residual if ffn_residual is not None else PlainResidual()
+            self.mlp_residual = mlp_residual if mlp_residual is not None else PlainResidual()
 
     @property
     def is_moe(self) -> bool:
@@ -223,9 +223,9 @@ class StandardDecoderLayer(DecoderLayerContract):
         pos_emb: PositionEmbeddings | None,
         layer_ctx: Any = None,
     ) -> PreMLPStep[_StandardLayerState]:
-        assert self.ffn_residual is not None
+        assert self.mlp_residual is not None
         hidden_states, layer_extra = self._run_attn(hidden_states, seq_ctx, pos_emb, layer_ctx)
-        x, ffn_state = self.ffn_residual.pre(hidden_states)
+        x, ffn_state = self.mlp_residual.pre(hidden_states)
         if self.post_attention_layernorm is not None:
             x = self.post_attention_layernorm(x)
         return PreMLPStep(x, _StandardLayerState(ffn_state=ffn_state, layer_extra=layer_extra))
@@ -233,10 +233,10 @@ class StandardDecoderLayer(DecoderLayerContract):
     def _after_mlp(
         self, mlp_out: torch.Tensor, router_res: RouterResults, step: PreMLPStep[_StandardLayerState]
     ) -> LayerForwardOutput:
-        assert self.ffn_residual is not None
+        assert self.mlp_residual is not None
         if self.mlp_output_norm is not None:
             mlp_out = self.mlp_output_norm(mlp_out)
-        out = self.ffn_residual.post(mlp_out, step.state.ffn_state)
+        out = self.mlp_residual.post(mlp_out, step.state.ffn_state)
         return LayerForwardOutput(hidden_states=out, router_results=router_res, layer_extra=step.state.layer_extra)
 
     def _forward_non_moe(
@@ -249,8 +249,8 @@ class StandardDecoderLayer(DecoderLayerContract):
     ) -> LayerForwardOutput:
         hidden_states, layer_extra = self._run_attn(hidden_states, seq_ctx, pos_emb, layer_ctx)
         if self.mlp is not None:
-            assert self.ffn_residual is not None
-            x, ffn_state = self.ffn_residual.pre(hidden_states)
+            assert self.mlp_residual is not None
+            x, ffn_state = self.mlp_residual.pre(hidden_states)
             if self.post_attention_layernorm is not None:
                 x = self.post_attention_layernorm(x)
             mlp_out = self.mlp(x)
@@ -258,7 +258,7 @@ class StandardDecoderLayer(DecoderLayerContract):
                 mlp_out = self.mlp_output_norm(mlp_out)
             if self.hidden_factor != 1.0:
                 mlp_out = mlp_out * self.hidden_factor
-            hidden_states = self.ffn_residual.post(mlp_out, ffn_state)
+            hidden_states = self.mlp_residual.post(mlp_out, ffn_state)
         return LayerForwardOutput(hidden_states=hidden_states, router_results=None, layer_extra=layer_extra)
 
     def forward(
@@ -313,12 +313,10 @@ class StandardDecoderLayer(DecoderLayerContract):
 
         assert isinstance(seq_ctx, SequenceContext) and not isinstance(position_embeddings, list)
         assert not isinstance(layer_ctx, list)
-        x, l_state = self.mlp.prepare_single_input(hidden_states)
-        step = self._before_mlp(x, seq_ctx=seq_ctx, pos_emb=position_embeddings, layer_ctx=layer_ctx)
+        step = self._before_mlp(hidden_states, seq_ctx=seq_ctx, pos_emb=position_embeddings, layer_ctx=layer_ctx)
         mlp_out, router_res = self.mlp(
             step.ffn_input,
             seq_ctx,
-            layer_state=l_state,
             shared_input=step.shared_input,
             route_step_idx=step.route_step_idx,
             **step.router_kwargs,

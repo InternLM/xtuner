@@ -18,7 +18,7 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.float8.float8_handler import Float8Handler
 from xtuner.v1.model_core import checkpointing as ckpt_utils
 from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn, unwrap_checkpoint
-from xtuner.v1.model_core.types import DEVICE_MODULE
+from xtuner.v1.model_core.types import DEVICE_MODULE, MoEConfig
 from xtuner.v1.module_core.grouped_linear import MoEBlock
 from xtuner.v1.utils import get_device, get_logger, is_sharded_placement, log_rank0
 from xtuner.v1.utils.dist_utils import get_device_mesh
@@ -31,6 +31,11 @@ if TYPE_CHECKING:
 
 logger = get_logger()
 DEVICE = get_device()
+
+
+def _is_moe_model(model: Any) -> bool:
+    """Resolve whether ``model`` uses MoE FSDP topology from ``model.is_moe`` (fallback: ``MoEConfig``)."""
+    return bool(getattr(model, "is_moe", isinstance(getattr(model, "config", None), MoEConfig)))
 
 
 def reduce_replicated_grads(
@@ -142,6 +147,7 @@ class FSDPTopology:
     ) -> Any:
         model = self._model
         model.fsdp_config = fsdp_config
+        model._lock_activation_offload(fsdp_config)
         model._before_fsdp_shard(fsdp_config)
         self._world_mesh = self._init_world_mesh()
         model.fsdp_mesh = self._world_mesh
@@ -261,7 +267,7 @@ class FSDPTopology:
         # Dense 冻结推理用 mtp_block 不参与前向：不作为活跃草稿阶段占用 AC 预算或强制 layers[-1] reshard
         if (
             mtp_block is not None
-            and getattr(model.config, "ep_size", None) is None
+            and not _is_moe_model(model)
             and mtp_cfg is not None
             and bool(getattr(mtp_cfg, "frozen", False))
         ):
@@ -289,7 +295,7 @@ class FSDPTopology:
         expert_tp_size = expert_tp_size if expert_tp_size > 1 else 1
         mesh_prefix = getattr(config, "mesh_prefix", "default")
 
-        if getattr(config, "ep_size", None) is None:
+        if not _is_moe_model(model):
             if fsdp_config.hsdp_sharding_size is None:
                 model_mesh = get_device_mesh(
                     device,
@@ -361,14 +367,15 @@ class FSDPTopology:
         """Unified ``fully_shard`` for ``TransformerBackbone`` (Dense, MoE, custom stacks)."""
         model = self._model
         config = model.config
-        is_moe = getattr(config, "ep_size", None) is not None
+        is_moe = _is_moe_model(model)
         expert_tp_size = getattr(config, "expert_tp_size", 1)
         if is_moe and fsdp_config.hsdp_sharding_size is not None and expert_tp_size > 1:
             raise NotImplementedError("HSDP with ExpertTP is not supported")
 
         model.fsdp_config = fsdp_config
+        model._lock_activation_offload(fsdp_config)
         model._before_fsdp_shard(fsdp_config)
-        if is_moe:
+        if isinstance(config, MoEConfig):
             assert fsdp_config.ep_size == config.ep_size
         if config.head_fp32(fsdp_config):
             model.precision.pin_unit(model.lm_head)
@@ -744,7 +751,7 @@ class FSDPTopology:
         num_layers = len(model.layers)
         draft_stages = self.iter_draft_stages() if stages is None else list(stages)
         if is_moe is None:
-            is_moe = getattr(model.config, "ep_size", None) is not None
+            is_moe = _is_moe_model(model)
         total_layers = num_layers + len(draft_stages)
         recompute_ratio = model.fsdp_config.recompute_ratio if model.fsdp_config is not None else 0.0
         num_recompute_layers = int(total_layers * recompute_ratio)
@@ -761,7 +768,7 @@ class FSDPTopology:
     @torch.no_grad()
     def scale_and_reduce_grad(self) -> None:
         model = self._model
-        is_moe = getattr(model.config, "ep_size", None) is not None
+        is_moe = _is_moe_model(model)
         if not is_moe:
             pinned = model.precision.param_names
             if not pinned:

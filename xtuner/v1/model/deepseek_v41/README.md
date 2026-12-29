@@ -17,7 +17,7 @@ Rank 7 自包含家族包：文本 MoE + 视觉 Compose、CSA² + `SinglePassHC`
 ## 2. 组合式 `DeepseekV41DecoderLayer` 契约
 
 - 组合 `MoEFFN`（`self.mlp`，`gate_override` 注入 `DeepseekV41Gate` 支持 `vision_bias`/`image_mask`）、`SinglePassHC`
-  （`attn_hc`/`ffn_hc`）与 `CSA2Attention`（`self_attn`），继承 `DecoderLayerContract`；不定义自身 `init_weights`。
+  （`attn_hc`/`mlp_hc`）与 `CSA2Attention`（`self_attn`），继承 `DecoderLayerContract`；不定义自身 `init_weights`。
   `vision_bias=True` 持 `e_score_correction_bias_vl`（仅选专家、权重取不加偏置分数，与 `use_grouped_router` 互斥）。
 - `SinglePassHC`：FP32 预测 `(pre, post, comb)`，`pre(x, incoming_pre=...)` 优先用上游 `incoming_pre`；Sinkhorn 复用
   `mhc.sinkhorn_normalize`/`hc_post`；`fn/base/scale` 钉 FP32 落盘，`fn` 归 Muon 2D，`projection_block_size` 固定
@@ -25,7 +25,7 @@ Rank 7 自包含家族包：文本 MoE + 视觉 Compose、CSA² + `SinglePassHC`
 - 跨层只传 `layer_ctx: DeepseekV41LayerCtx`（`NamedTuple`，`StackHooks.build_layer_ctx` 注入）；单批要求
   `seq_ctx: SequenceContext` 且非 list；`LayerCtx`/`LayerExtra` 保持 `NamedTuple`（原生 PyTree 保 AC 梯度，
   非 dataclass 防 FSDP2 replace）。
-- 单批 `forward` 内联 `self.mlp.prepare_single_input` → `_before_mlp`（`PreMLPStep`）→ `self.mlp(...)` → `_after_mlp`；
+- 单批 `forward` 内联 `_before_mlp`（`PreMLPStep`）→ `self.mlp(...)` → `_after_mlp`；
   微批委派 `forward_domino_moe_layer`；只读 `static_meta.plan` 在 `_before_mlp` 内取出供 `_after_mlp` 还原路由布局。
 - `mm_token_type_ids` 顶层保持 `ModalityId`（0=TEXT/1=IMAGE/2=VIDEO/3=AUDIO）；V4.1 原生 `-1..3` 标记放
   `V41ImageMarkersExtra`（`ContextExtra`），绝不写顶层 `token_types`/`v41_image_markers`。
@@ -44,7 +44,7 @@ Rank 7 自包含家族包：文本 MoE + 视觉 Compose、CSA² + `SinglePassHC`
 
 - Engram v2（`engram*.py`）：N-gram 哈希残差记忆查表，按 `routing_policy`（`auto` 以 2 GiB 分流 `intra_group_fsdp` /
   `hierarchical_all2all`）+ 跳前去重 + AC 零重算查表 + 跨层预取 + SP halo 运行；`HasLogicalRows` 支持跨拓扑 DCP，
-  `prepare_hf_save_params` 流式写单键 safetensors。
+  `save_custom_param` 流式写单键 safetensors。
 - 量化清理与草稿配置对齐在写 `config.json` 前内存执行（`patch_hf_config_for_export`）；默认 6 区域编译见
   `DEEPSEEK_V41_COMPILE_CFG`。
 

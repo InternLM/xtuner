@@ -77,13 +77,12 @@ def _pre_dispatch_with_torch_moe(
     seq_ctx: SequenceContext | None = None,
     *,
     shared_input: torch.Tensor | None = None,
-    layer_state: Any = None,
     route_step_idx: int | None = None,
     async_op: bool = True,
     **router_kwargs: Any,
 ) -> DispatchTicket:
     """Route without touching dispatcher kernels; ``_run_tickets_with_torch_moe`` consumes the ticket."""
-    del layer_state, async_op
+    del async_op
     rr = self.route(ffn_input, seq_ctx, route_step_idx=route_step_idx, **router_kwargs)
     return DispatchTicket(ffn_input=ffn_input, router_results=rr, pre_dispatched=None, shared_input=shared_input)
 

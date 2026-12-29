@@ -1,11 +1,11 @@
 """``StandardDecoderLayer`` 公开前向、残差、跨层负载与编译契约测试。
 - TestStandardDecoderLayer
   - test_dense_forward_and_micro_batch_parity 验证 Dense StandardDecoderLayer 单批返回 LayerForwardOutput 且微批 list 与逐微批单批一致
-  - test_moe_single_batch_inline_self_mlp_call 验证 MoE 单批通过 prepare_single_input 后内联直调 self.mlp 模块 forward 并返回 router_results
+  - test_moe_single_batch_inline_self_mlp_call 验证 MoE 单批内联直调 self.mlp 模块 forward 并返回 router_results
   - test_moe_domino_parity_and_pure_moe 验证普通 MoE 与 attention=None 纯 MoE 单算子层在 Domino 微批路径与逐微批单批前向结果一致
   - test_four_norm_sandwich_slots 验证 attn_output_norm 与 mlp_output_norm 仅作用于分支输出 delta 且参数键注册正确
   - test_single_operator_mode_no_dangling_keys 验证 attention=None / mlp=None 时强制清空传入的对应 norm/残差，state_dict 无悬空键且前向走通
-  - test_hyperconnection_residual_math_parity 验证 HyperConnection 作为 attn_residual/ffn_residual 时与 GLM-5.3 mHC hc_pre/hc_post 参考流程数值一致
+  - test_hyperconnection_residual_math_parity 验证 HyperConnection 作为 attn_residual/mlp_residual 时与 GLM-5.3 mHC hc_pre/hc_post 参考流程数值一致
   - test_layer_ctx_forwarding_and_layer_extra 验证声明 accepts_layer_ctx=True 的 self_attn 收到跨层负载且 layer_extra 进入 LayerForwardOutput，未声明者不传该形参
   - test_compile_fullgraph_and_resolver_downgrade 验证三个编译目标 fullgraph=True 可追踪执行，且 CompileResolver 对含 GDN/KDA 子树实例自动降级 fullgraph=False
   - test_true_async_domino_hyperconnection_parity 验证绕过 NaiveDispatcher 同步回退的真实异步 Domino（pre_dispatch async_op=True + forward_domino）与 HyperConnection 前反向一致
@@ -165,7 +165,7 @@ class TestStandardDecoderLayer:
             post_attention_layernorm=RMSNorm(h_dim),
         )
         assert layer.layer_idx == 3 and layer.layer_type == "default"
-        assert isinstance(layer.attn_residual, PlainResidual) and isinstance(layer.ffn_residual, PlainResidual)
+        assert isinstance(layer.attn_residual, PlainResidual) and isinstance(layer.mlp_residual, PlainResidual)
         assert not layer.supports_domino and not layer.is_moe
 
         h0 = torch.randn(1, 8, h_dim)
@@ -180,10 +180,8 @@ class TestStandardDecoderLayer:
         torch.testing.assert_close(mb_out[0].hidden_states, single0.hidden_states)
         torch.testing.assert_close(mb_out[1].hidden_states, single1.hidden_states)
 
-    def test_moe_single_batch_inline_self_mlp_call(
-        self, cpu_moe_kernels: None, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # 验证 MoE 单批通过 prepare_single_input 后内联直调 self.mlp 模块 forward 并返回 router_results
+    def test_moe_single_batch_inline_self_mlp_call(self, cpu_moe_kernels: None) -> None:
+        # 验证 MoE 单批内联直调 self.mlp 模块 forward 并返回 router_results
         torch.manual_seed(12)
         layer = StandardDecoderLayer(
             layer_idx=2,
@@ -197,20 +195,12 @@ class TestStandardDecoderLayer:
         assert isinstance(mlp, MoEFFN)
         calls: list[str] = []
         handle = mlp.register_forward_hook(lambda mod, args, out: calls.append("mlp_forward"))
-        prepare_calls: list[str] = []
-        orig_prepare = mlp.prepare_single_input
-
-        def _spy_prepare(h: torch.Tensor) -> Any:
-            prepare_calls.append("prepare")
-            return orig_prepare(h)
-
-        monkeypatch.setattr(mlp, "prepare_single_input", _spy_prepare)
         try:
             h = torch.randn(1, 10, 32, requires_grad=True)
             out = layer(h, seq_ctx=_make_seq_ctx(10), position_embeddings=None)
         finally:
             handle.remove()
-        assert calls == ["mlp_forward"] and prepare_calls == ["prepare"]
+        assert calls == ["mlp_forward"]
         assert isinstance(out, LayerForwardOutput) and isinstance(out.hidden_states, torch.Tensor)
         assert out.router_results is not None
         assert out.router_results["router_weights"].shape[-1] == 8
@@ -312,18 +302,18 @@ class TestStandardDecoderLayer:
             input_layernorm=RMSNorm(h_dim),
             post_attention_layernorm=RMSNorm(h_dim),
             mlp_output_norm=RMSNorm(h_dim),
-            ffn_residual=HyperConnection(h_dim),
+            mlp_residual=HyperConnection(h_dim),
         )
         assert attn_only.mlp is None and attn_only.post_attention_layernorm is None
-        assert attn_only.mlp_output_norm is None and attn_only.ffn_residual is None
+        assert attn_only.mlp_output_norm is None and attn_only.mlp_residual is None
         assert attn_only.self_attn is not None
         keys_a = list(attn_only.state_dict().keys())
-        assert keys_a and all(not k.startswith(("mlp.", "ffn_residual.", "post_attention_layernorm.")) for k in keys_a)
+        assert keys_a and all(not k.startswith(("mlp.", "mlp_residual.", "post_attention_layernorm.")) for k in keys_a)
         out_a = attn_only(torch.randn(1, 4, h_dim), seq_ctx=_make_seq_ctx(4), position_embeddings=None)
         assert out_a.hidden_states.shape == (1, 4, h_dim)
 
     def test_hyperconnection_residual_math_parity(self) -> None:
-        # 验证 HyperConnection 作为 attn_residual/ffn_residual 时与 GLM-5.3 mHC hc_pre/hc_post 参考流程数值一致
+        # 验证 HyperConnection 作为 attn_residual/mlp_residual 时与 GLM-5.3 mHC hc_pre/hc_post 参考流程数值一致
         torch.manual_seed(15)
         h_dim, hc_mult, eps = 32, 4, 1e-6
         hc_a = HyperConnection(h_dim, hc_mult=hc_mult, norm_eps=eps)
@@ -341,7 +331,7 @@ class TestStandardDecoderLayer:
             input_layernorm=ln1,
             post_attention_layernorm=ln2,
             attn_residual=hc_a,
-            ffn_residual=hc_f,
+            mlp_residual=hc_f,
         )
         assert layer.state_dict().keys() >= {"attn_residual.fn", "attn_residual.base", "attn_residual.scale"}
         streams = torch.randn(1, 6, hc_mult, h_dim, requires_grad=True)
@@ -526,7 +516,7 @@ class TestStandardDecoderLayer:
             attention=None,
             mlp=mlp,
             post_attention_layernorm=RMSNorm(h_dim),
-            ffn_residual=HyperConnection(h_dim, hc_mult=4),
+            mlp_residual=HyperConnection(h_dim, hc_mult=4),
         ).to(device="cpu", dtype=torch.float32)
 
         pd_flags: list[bool] = []

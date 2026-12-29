@@ -11,7 +11,7 @@ TestMoEFFNSeams:
   - test_route_step_idx_selects_rollout_step: route 的 route_step_idx 覆盖默认 layer_idx 做路由回放且 seq_ctx=None 跳过回放
   - test_single_batch_combine_postprocess_before_shared_experts: 单批 forward 先完成 combine_postprocess 再执行 shared_experts 且输出梯度不变
   - test_single_batch_forward_hook_scope_excludes_self_attn: 单批标准 mlp forward 的 hook 作用域只包 MoEFFN 不卷入 self_attn
-  - test_prepare_single_input_and_shared_input_routing: prepare_single_input、shared_input、return_split 与 hidden_factor 守卫行为正确
+  - test_shared_input_routing_and_hidden_factor: shared_input、return_split 与 hidden_factor 守卫行为正确
   - test_forward_domino_moe_layer_naive_fallback_and_async_fail_fast: 无 ETP Naive 走同步回退且不吞其他 dispatcher 的 async NotImplementedError
   - test_reuse_during_recompute_outside_fullgraph_with_ac_and_compile: reuse_during_recompute 在 AC 与 compile 边界外配合标准 mlp(normed, seq_ctx) 正常复用
   - test_combine_epilogue_zero_op_and_factor_scaling: _combine_epilogue 零分配直通/因子缩放正确且在单批、同步 Domino 与异步 Loop D 中于 shared_experts 后调用
@@ -398,19 +398,10 @@ class TestMoEFFNSeams:
         assert hook_order == ["attn_done", "mlp_start", "mlp_done"], hook_order
         assert layer.mlp.gate.weight.grad is not None
 
-    def test_prepare_single_input_and_shared_input_routing(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证 prepare_single_input 委派 prepare_layer_inputs，shared_input 分支路由、return_split 与 hidden_factor!=1 守卫正确
+    def test_shared_input_routing_and_hidden_factor(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证 shared_input 分支路由、return_split 与 hidden_factor!=1 守卫行为正确
         _apply_cpu_moe_shims(monkeypatch)
         hidden = 32
-
-        class _PrepareDispatcher(NaiveDispatcher):
-            def __init__(self) -> None:
-                super().__init__(n_routed_experts=4)
-                self.seen_inputs: list[list[torch.Tensor]] = []
-
-            def prepare_layer_inputs(self, xs: list[torch.Tensor]) -> tuple[list[torch.Tensor], list[Any]]:
-                self.seen_inputs.append(list(xs))
-                return [x * 2.0 for x in xs], [f"moon_state_{i}" for i in range(len(xs))]
 
         torch.manual_seed(11)
         m1 = MoEFFN(
@@ -439,17 +430,10 @@ class TestMoEFFNSeams:
             for p in m.parameters():
                 torch.nn.init.normal_(p, std=0.05)
         m2.load_state_dict(m1.state_dict())
-        prep_d = _PrepareDispatcher()
-        m1.dispatcher = prep_d
-        m2.dispatcher = _PrepareDispatcher()
 
         x = torch.randn(1, 8, hidden)
         shared_in = x + 5.0
-        prepared, state = m1.prepare_single_input(x)
-        assert torch.equal(prepared, x * 2.0) and state == "moon_state_0"
-        assert len(prep_d.seen_inputs) == 1 and prep_d.seen_inputs[0][0] is x
-
-        ffn_in = torch.nn.functional.rms_norm(prepared, (hidden,))
+        ffn_in = torch.nn.functional.rms_norm(x, (hidden,))
         seq_ctx = SequenceContext.from_input_ids(
             (cast(torch.LongTensor, torch.ones(1, 8, dtype=torch.long)),), device="cpu"
         )

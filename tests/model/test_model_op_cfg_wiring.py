@@ -304,7 +304,7 @@ class TestRank7SparseModelsOpCfgAndLiveOracle:
         assert layer0.self_attn.kv_norm.rms_norm_op is TORCH_RMS_NORM
         assert layer0.input_layernorm.rms_norm_op is TORCH_RMS_NORM
         assert layer0.post_attention_layernorm.rms_norm_op is TORCH_RMS_NORM
-        assert layer0.attn_hc.mhc_backend == "torch" and layer0.ffn_hc.mhc_backend == "torch"
+        assert layer0.attn_hc.mhc_backend == "torch" and layer0.mlp_hc.mhc_backend == "torch"
         assert layer0.mlp.experts.fused_w1w3.group_gemm_op is TORCH_GROUP_GEMM
         assert layer0.mlp.dispatcher.moe_permute_op is TORCH_MOE_PERMUTE
 
@@ -459,7 +459,7 @@ class TestRank7SparseModelsOpCfgAndLiveOracle:
         dsa_layer = model.layers["1"]
         assert kda_layer.self_attn.causal_conv1d_op is TORCH_CAUSAL_CONV1D
         assert isinstance(kda_layer.attn_residual, HyperConnection) and kda_layer.attn_residual.mhc_backend == "torch"
-        assert isinstance(kda_layer.ffn_residual, HyperConnection) and kda_layer.ffn_residual.mhc_backend == "torch"
+        assert isinstance(kda_layer.mlp_residual, HyperConnection) and kda_layer.mlp_residual.mhc_backend == "torch"
         assert dsa_layer.self_attn.sparse_mla_op is TORCH_SPARSE_MLA
         assert dsa_layer.self_attn.q_a_layernorm.rms_norm_op is TORCH_RMS_NORM
         assert dsa_layer.self_attn.kv_a_layernorm.rms_norm_op is TORCH_RMS_NORM

@@ -2,7 +2,7 @@
 """DeepseekV41DecoderLayer 组合式公开行为测试（MoEFFN + SinglePassHC + CSA² + Engram）。
 
 TestDeepseekV41DecoderLayerStructure:
-  - test_composition_and_default_contract: 直接继承 nn.Module 并组合 mlp/attn_hc/ffn_hc/self_attn，默认配置与 NamedTuple 契约类型正确
+  - test_composition_and_default_contract: 直接继承 nn.Module 并组合 mlp/attn_hc/mlp_hc/self_attn，默认配置与 NamedTuple 契约类型正确
   - test_init_weights_and_precision_policy_discovery: init_weights 初始化全部参数且 PrecisionPolicy 发现 FP32 声明
   - test_child_init_weights_run_exactly_once: 层自身无 init_weights，递归初始化下每个直接子模块 init_weights 恰好执行一次
   - test_engram_missing_hash_rows_raises: Engram 层缺少 engram_hash_ids 时明确报 ValueError
@@ -284,7 +284,7 @@ class TestDeepseekV41DecoderLayerStructure:
         assert isinstance(layer, DecoderLayerContract)
         assert layer.fsdp_cast_forward_inputs is False
         assert isinstance(layer.mlp, MoEFFN) and isinstance(layer.self_attn, CSA2Attention)
-        assert isinstance(layer.attn_hc, SinglePassHC) and isinstance(layer.ffn_hc, SinglePassHC)
+        assert isinstance(layer.attn_hc, SinglePassHC) and isinstance(layer.mlp_hc, SinglePassHC)
         assert isinstance(layer.input_layernorm, RMSNorm) and isinstance(layer.post_attention_layernorm, RMSNorm)
         assert isinstance(layer.mlp.gate, DeepseekV41Gate)
         assert isinstance(layer.mlp.gate.router, DeepseekV41NoAuxRouter)
@@ -314,7 +314,7 @@ class TestDeepseekV41DecoderLayerStructure:
         model.init_weights()  # BaseModel.init_weights 会对漏初始化参数抛 RuntimeError
 
         names = model.precision.param_names
-        for site in ("attn_hc", "ffn_hc"):
+        for site in ("attn_hc", "mlp_hc"):
             for p in ("fn", "base", "scale"):
                 full = f"layers.0.{site}.{p}"
                 assert full in names
@@ -341,7 +341,7 @@ class TestDeepseekV41DecoderLayerStructure:
         assert {name for name, _ in children} >= {
             "engram",
             "attn_hc",
-            "ffn_hc",
+            "mlp_hc",
             "input_layernorm",
             "post_attention_layernorm",
             "self_attn",
@@ -483,9 +483,9 @@ class TestDeepseekV41DecoderLayerForward:
             "attn_hc.fn",
             "attn_hc.base",
             "attn_hc.scale",
-            "ffn_hc.fn",
-            "ffn_hc.base",
-            "ffn_hc.scale",
+            "mlp_hc.fn",
+            "mlp_hc.base",
+            "mlp_hc.scale",
             "mlp.gate.weight",
             "mlp.experts.fused_w1w3",
             "mlp.experts.fused_w2",
@@ -550,7 +550,7 @@ class TestDeepseekV41DecoderLayerForward:
         (o1.hidden_states.float().square().mean() + o1.layer_extra.pre_mix.mean() * 0.01).backward()
         for l in (l0, l1):
             assert l.attn_hc.fn.grad is not None and l.attn_hc.fn.grad.abs().sum() > 0
-            assert l.ffn_hc.fn.grad is not None and l.ffn_hc.fn.grad.abs().sum() > 0
+            assert l.mlp_hc.fn.grad is not None and l.mlp_hc.fn.grad.abs().sum() > 0
             assert (
                 l.mlp.experts.fused_w2.weight.grad is not None and l.mlp.experts.fused_w2.weight.grad.abs().sum() > 0
             )
@@ -662,11 +662,11 @@ class TestDeepseekV41DecoderLayerForward:
             streams1 = _oracle_hc_post(attn_res.projected_output, streams0, attn_mix.post, attn_mix.comb)
             ffn_mix = hc_coefficients(
                 streams1,
-                layer.ffn_hc.fn,
-                layer.ffn_hc.scale,
-                layer.ffn_hc.base,
+                layer.mlp_hc.fn,
+                layer.mlp_hc.scale,
+                layer.mlp_hc.base,
                 hc_mult=hc.hc_mult,
-                norm_eps=layer.ffn_hc.norm_eps,
+                norm_eps=layer.mlp_hc.norm_eps,
                 iters=hc.hc_sinkhorn_iters,
                 eps=hc.hc_eps,
                 projection_block_size=hc.projection_block_size,

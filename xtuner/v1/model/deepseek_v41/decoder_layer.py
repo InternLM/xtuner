@@ -6,12 +6,12 @@ Single-pass mHC 围绕 CSA² 注意力和 MoEFFN 组织：每个子层站点从�
 ``pre_mix``（FP32）与纯张量 ``CSA2Carry`` 传递动态状态，只读元数据放 ``CSA2StaticMeta``。
 
 本层继承 ``DecoderLayerContract`` 并组合 Layer 1 的 ``MoEFFN``（挂在 ``self.mlp``）、
-``SinglePassHC``（``self.attn_hc`` / ``self.ffn_hc``）和 ``CSA2Attention``（``self.self_attn``），
+``SinglePassHC``（``self.attn_hc`` / ``self.mlp_hc``）和 ``CSA2Attention``（``self.self_attn``），
 继承 ``DecoderLayerContract`` 并组合 MoE/HC 子模块，不依赖类级 attach 参数注入。
 """
 
 from collections.abc import Callable
-from typing import Any, NamedTuple, cast
+from typing import Any, ClassVar, NamedTuple, cast
 
 import torch
 import torch.nn as nn
@@ -180,7 +180,7 @@ def build_v41_layer_components(
         initializer_range=config.initializer_range,
         op_cfg=op_cfg,
     )
-    ffn_hc = SinglePassHC(
+    mlp_hc = SinglePassHC(
         config.hidden_size,
         hc,
         norm_eps=config.rms_norm_eps,
@@ -224,7 +224,7 @@ def build_v41_layer_components(
         "attention": attention,
         "mlp": mlp,
         "attn_hc": attn_hc,
-        "ffn_hc": ffn_hc,
+        "mlp_hc": mlp_hc,
         "input_layernorm": input_layernorm,
         "post_attention_layernorm": post_attention_layernorm,
         "engram": engram,
@@ -250,7 +250,7 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
     """
 
     # 主干和 DSpark 都会跨层传递 FP32 的 pre_mix。FSDP 若把它转成 BF16，层内再转回 FP32 也会丢精度。
-    fsdp_cast_forward_inputs = False
+    fsdp_cast_forward_inputs: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -259,7 +259,7 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
         attention: nn.Module,
         mlp: MoEFFN,
         attn_hc: SinglePassHC,
-        ffn_hc: SinglePassHC,
+        mlp_hc: SinglePassHC,
         input_layernorm: RMSNorm,
         post_attention_layernorm: RMSNorm,
         engram: DeepseekV41Engram | None = None,
@@ -283,7 +283,7 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
         self.self_attn = attention
         self.attn_hc = attn_hc
         self.post_attention_layernorm = post_attention_layernorm
-        self.ffn_hc = ffn_hc
+        self.mlp_hc = mlp_hc
         self.mlp = mlp
 
     @property
@@ -354,13 +354,11 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
             position_embeddings is None or isinstance(position_embeddings, tuple)
         )
         assert not isinstance(layer_ctx, list)
-        s0, l_state = self.mlp.prepare_single_input(hidden_states)
-        step = self._before_mlp(s0, seq_ctx=seq_ctx, pos_emb=position_embeddings, layer_ctx=layer_ctx)
+        step = self._before_mlp(hidden_states, seq_ctx=seq_ctx, pos_emb=position_embeddings, layer_ctx=layer_ctx)
         mlp_out, router_res = self.mlp(
             step.ffn_input,
             seq_ctx,
             shared_input=step.shared_input,
-            layer_state=l_state,
             route_step_idx=step.route_step_idx,
             **step.router_kwargs,
         )
@@ -380,12 +378,12 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
         projection_rows: int | None,
         run_attn: Callable[[torch.Tensor], tuple[torch.Tensor, Any]],
     ) -> tuple[torch.Tensor, _SinglePassHCState, Any]:
-        """执行 attn_hc.pre → input_layernorm → 注意力 → attn_hc.post → ffn_hc.pre → post_attention_layernorm。"""
+        """执行 attn_hc.pre → input_layernorm → 注意力 → attn_hc.post → mlp_hc.pre → post_attention_layernorm。"""
         pre = self._default_pre_mix(streams) if incoming_pre is None else incoming_pre
         attn_in, attn_state = self.attn_hc.pre(streams, incoming_pre=pre, projection_block_size=projection_rows)
         attn_out, attn_extra = run_attn(self.input_layernorm(attn_in))
         streams_mid = self.attn_hc.post(attn_out, attn_state)
-        ffn_in, ffn_state = self.ffn_hc.pre(
+        ffn_in, ffn_state = self.mlp_hc.pre(
             streams_mid, incoming_pre=attn_state.next_pre, projection_block_size=projection_rows
         )
         return self.post_attention_layernorm(ffn_in), ffn_state, attn_extra
@@ -401,16 +399,15 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
         router_kwargs: dict[str, Any] | None = None,
     ) -> tuple[torch.Tensor, _SinglePassHCState, RouterResults, Any]:
         """单批 mHC + 注意力 + MoE + 写回残差流（主干与 DSpark 草稿段共用）。"""
-        streams_in, l_state = self.mlp.prepare_single_input(hidden_states)
         moe_input, ffn_state, attn_extra = self._run_attn_and_ffn_pre(
-            streams_in,
+            hidden_states,
             incoming_pre=incoming_pre,
             projection_rows=projection_rows,
             run_attn=run_attn,
         )
         mlp_kwargs = {"projection_block_size": projection_rows, **(router_kwargs or {})}
-        mlp_out, router_results = self.mlp(moe_input, seq_ctx, layer_state=l_state, **mlp_kwargs)
-        return self.ffn_hc.post(mlp_out, ffn_state), ffn_state, router_results, attn_extra
+        mlp_out, router_results = self.mlp(moe_input, seq_ctx, **mlp_kwargs)
+        return self.mlp_hc.post(mlp_out, ffn_state), ffn_state, router_results, attn_extra
 
     def _before_mlp(
         self,
@@ -483,7 +480,7 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
     ) -> LayerForwardOutput:
         """把 ``MoEFFN`` 合并输出写回单遍 HC 残差流，并封装跨层 ``DeepseekV41LayerExtra``。"""
         st = step.state.ffn_state
-        out = self.ffn_hc.post(mlp_out, st)
+        out = self.mlp_hc.post(mlp_out, st)
         return LayerForwardOutput(
             hidden_states=out,
             router_results=_restore_router_results(router_results, step.state.router_layout),

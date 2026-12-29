@@ -11,6 +11,9 @@
   - test_ep_execution_runtime_four_stages_and_exec_order, test_domino_legacy_mtp_zloss_attached_to_main_loss
   - test_ep_execution_runtime_five_stages_destroy_and_four_method_compat
   - test_destroy_runtime_resources_cascades_compose_and_preserves_device_mesh
+- TestIsMoEDecouplingAndCastPolicy
+  - test_moe_without_aux_loss_returns_moe_outputs_and_router_logits
+  - test_plain_transformer_config_with_moe_layer_and_fsdp_cast_policy_protocol
 """
 
 from __future__ import annotations
@@ -242,7 +245,7 @@ class TestBackboneCoreContracts:
             "attention",
             "mlp",
             "attn_hc",
-            "ffn_hc",
+            "mlp_hc",
             "input_layernorm",
             "post_attention_layernorm",
             "engram",
@@ -253,7 +256,7 @@ class TestBackboneCoreContracts:
             "attention",
             "mlp",
             "attn_hc",
-            "ffn_hc",
+            "mlp_hc",
             "input_layernorm",
             "post_attention_layernorm",
             "engram",
@@ -268,7 +271,7 @@ class TestBackboneCoreContracts:
             "attention",
             "mlp",
             "attn_hc",
-            "ffn_hc",
+            "mlp_hc",
             "input_layernorm",
             "post_attention_layernorm",
             "engram",
@@ -345,13 +348,13 @@ class TestBackboneCoreContracts:
         )
         glm53_model = self._build_meta(glm53_cfg)
         assert isinstance(glm53_model.layers["0"].attn_residual, HyperConnection)
-        assert isinstance(glm53_model.layers["0"].ffn_residual, HyperConnection)
-        assert glm53_model.layers["0"].attn_residual is not glm53_model.layers["0"].ffn_residual
+        assert isinstance(glm53_model.layers["0"].mlp_residual, HyperConnection)
+        assert glm53_model.layers["0"].attn_residual is not glm53_model.layers["0"].mlp_residual
         assert glm53_model.layers["0"].attn_residual.norm_eps == 1e-5
-        assert glm53_model.layers["0"].ffn_residual.norm_eps == 1e-5
+        assert glm53_model.layers["0"].mlp_residual.norm_eps == 1e-5
         mtp_layer0 = glm53_model.mtp_block.layers[0].decoder_layer
         assert isinstance(mtp_layer0.attn_residual, PlainResidual)
-        assert isinstance(mtp_layer0.ffn_residual, PlainResidual)
+        assert isinstance(mtp_layer0.mlp_residual, PlainResidual)
 
         bad_glm53 = glm53_cfg.model_copy(update={"mtp_config": MTPConfig(num_layers=1, share_weights=False)})
         with pytest.raises(ValueError, match="shared physical MTP layer"):
@@ -973,3 +976,145 @@ class TestBackboneDraftHeadAndMoERuntime:
             probe = torch.tensor([1.0])
             dist.all_reduce(probe, group=same_mesh.get_group())
             assert probe.item() == 1.0
+
+
+class TestIsMoEDecouplingAndCastPolicy:
+    """self.is_moe 与 aux_loss 解耦、纯 TransformerConfig 混插 MoE 层及 FSDPCastPolicyModule 契约测试。"""
+
+    def test_moe_without_aux_loss_returns_moe_outputs_and_router_logits(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 回归：aux_loss_cfg=None 的 MoE 模型在单批与 Domino 下均返回 MoEModelOutputs 与 router_logits（改前会静默退化并丢路由）
+        # 示例:
+        #   MoEConfig(aux_loss_cfg=None, n_routed_experts=4, num_hidden_layers=2)
+        #   single(T=6) -> isinstance(MoEModelOutputs), router_logits["layer0"].shape == (1, 6, 4), tokens_per_expert_global is None
+        #   domino(2x6) -> isinstance(MoEModelOutputs), router_logits["layer0"].shape == (1, 2, 6, 4)
+        from xtuner.v1.model_core.moe import MoE
+        from xtuner.v1.model_core.outputs import MoEModelOutputs
+        from xtuner.v1.model_core.types import MoEConfig
+        from xtuner.v1.ops_core.base import OpBackendConfig
+
+        orig_histc = torch.histc
+
+        def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
+            if input.device.type == "cpu":
+                idx = input.reshape(-1).long().clamp(0, bins - 1)
+                counts = torch.zeros(bins, dtype=torch.float32, device=input.device)
+                counts.scatter_add_(0, idx, torch.ones_like(idx, dtype=torch.float32))
+                return counts
+            return orig_histc(input, bins=bins, min=min, max=max)
+
+        monkeypatch.setattr(torch, "histc", _histc_cpu)
+
+        cfg = MoEConfig(  # type: ignore[call-arg]
+            vocab_size=32,
+            max_position_embeddings=64,
+            eos_token_id=1,
+            pad_token_id=0,
+            num_hidden_layers=2,
+            hidden_size=16,
+            intermediate_size=32,
+            moe_intermediate_size=16,
+            rms_norm_eps=1e-5,
+            hidden_act="silu",
+            attention=MHAConfig(num_attention_heads=2, num_key_value_heads=2, head_dim=8, attn_impl="eager_attention"),
+            n_routed_experts=4,
+            n_shared_experts=0,
+            num_experts_per_tok=2,
+            first_k_dense_replace=0,
+            router=GreedyRouterConfig(scoring_func="softmax", norm_topk_prob=True, router_scaling_factor=1.0),
+            aux_loss_cfg=None,
+            balancing_loss_cfg=None,
+            z_loss_cfg=None,
+            compile_cfg=False,
+            op_cfg=OpBackendConfig(group_gemm="torch", moe_permute="torch"),
+        )
+        model = MoE(cfg)
+        assert model.is_moe is True
+        assert model.aux_loss is None
+
+        ids = cast(torch.LongTensor, torch.randint(1, 30, (1, 6), dtype=torch.long))
+        seq_ctx = SequenceContext.from_input_ids((ids,), device="cpu")
+        out_single = model(seq_ctx, None, return_router_logits=True)
+        assert isinstance(out_single, MoEModelOutputs)
+        assert out_single.tokens_per_expert_global is None
+        assert out_single.router_logits is not None
+        assert set(out_single.router_logits) == {"layer0", "layer1"}
+        assert out_single.router_logits["layer0"].shape == (1, 6, 4)
+
+        out_domino = model([seq_ctx, seq_ctx], [{}, {}], return_router_logits=True)
+        assert isinstance(out_domino, MoEModelOutputs)
+        assert out_domino.tokens_per_expert_global is None
+        assert out_domino.router_logits is not None
+        assert set(out_domino.router_logits) == {"layer0", "layer1"}
+        assert out_domino.router_logits["layer0"].shape == (1, 2, 6, 4)
+
+        # post_micro_batch_forward 在无 tokens_per_expert_global 时安全跳过 maxvio 而不崩溃
+        post = model.post_micro_batch_forward([out_single])
+        assert "maxvio" not in post["logs_info"]
+
+    def test_plain_transformer_config_with_moe_layer_and_fsdp_cast_policy_protocol(self) -> None:
+        # 验证纯 TransformerConfig 混插 MoE 层时 is_moe=True 且 FSDP 拓扑不访问缺失 ep_size；显式 FSDPCastPolicyModule 契约生效
+        from torch.distributed.fsdp import MixedPrecisionPolicy
+
+        from xtuner.v1.model.deepseek_v41.decoder_layer import DeepseekV41DecoderLayer
+        from xtuner.v1.model.deepseek_v41.dspark import DeepseekV41MTPStage
+        from xtuner.v1.model_core.fsdp_topology import _is_moe_model
+        from xtuner.v1.model_core.precision import FSDPCastPolicyModule
+        from xtuner.v1.module_core.decoder_layer import (
+            DecoderLayerContract,
+            MoEFFNConfig,
+            StandardDecoderLayer,
+        )
+        from xtuner.v1.ops_core.base import OpBackendConfig
+
+        class _MixedMoEBackbone(TransformerBackbone):
+            def build_layers(self, config: Any) -> nn.ModuleDict:
+                moe_mlp = MoEFFNConfig(
+                    hidden_size=config.hidden_size,
+                    moe_intermediate_size=16,
+                    n_routed_experts=4,
+                    num_experts_per_tok=2,
+                    router_config=GreedyRouterConfig(
+                        scoring_func="softmax", norm_topk_prob=True, router_scaling_factor=1.0
+                    ),
+                ).build(layer_idx=0, op_cfg=OpBackendConfig(group_gemm="torch", moe_permute="torch"))
+                layer0 = StandardDecoderLayer(layer_idx=0, attention=None, mlp=moe_mlp)
+                layer1 = self._build_decoder_layer(config, 1, "full_attention", is_moe=False)
+                return nn.ModuleDict({"0": layer0, "1": layer1})
+
+        cfg = _dense_cfg(num_hidden_layers=2)
+        assert not hasattr(cfg, "ep_size")
+        mixed = _MixedMoEBackbone(cfg)
+        assert mixed.is_moe is True
+        assert _is_moe_model(mixed) is True
+        assert mixed.moe_runtime is not None
+        mixed.fsdp_config = FSDPConfig(recompute_ratio=1.0)
+        # MoE 末层保留不重计算语义（纯 Dense ratio=1.0 会返回 True）
+        assert mixed._fsdp._should_recompute(layer_idx=0) is True
+        assert mixed._fsdp._should_recompute(layer_idx=1) is False
+
+        # 显式 ClassVar 契约与 FSDPCastPolicyModule 协议校验
+        assert DecoderLayerContract.fsdp_cast_forward_inputs is True
+        assert StandardDecoderLayer.fsdp_cast_forward_inputs is True
+        assert DeepseekV41DecoderLayer.fsdp_cast_forward_inputs is False
+        assert DeepseekV41MTPStage.fsdp_cast_forward_inputs is False
+
+        class _NoCastLayer(DecoderLayerContract):
+            fsdp_cast_forward_inputs = False
+
+        no_cast = _NoCastLayer()
+        plain_linear = nn.Linear(8, 8)
+        assert isinstance(no_cast, FSDPCastPolicyModule)
+        assert isinstance(mixed.layers["0"], FSDPCastPolicyModule)
+        assert not isinstance(plain_linear, FSDPCastPolicyModule)
+
+        mixed.precision.set_default_mp_policy(
+            MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+        )
+        assert mixed.precision.mp_policy(mixed.layers["0"]).cast_forward_inputs is True
+        assert mixed.precision.mp_policy(no_cast).cast_forward_inputs is False
+        assert mixed.precision.mp_policy(plain_linear).cast_forward_inputs is True
+        mixed.precision.pin_unit(no_cast)
+        pinned_mp = mixed.precision.mp_policy(no_cast)
+        assert pinned_mp.param_dtype == torch.float32 and pinned_mp.cast_forward_inputs is False

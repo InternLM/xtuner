@@ -315,25 +315,6 @@ class MoEFFN(nn.Module):
             )
         return cast(RouterResults, self.gate(x, rollout_routed_experts, **router_kwargs))
 
-    def prepare_layer_inputs(self, hidden_states_list: list[torch.Tensor]) -> tuple[list[torch.Tensor], list[Any]]:
-        """Run MoonEP ``prepare_layer_inputs`` when the dispatcher provides it, else pass through.
-
-        Args:
-            hidden_states_list (list[torch.Tensor]): Per-micro-batch hidden states.
-
-        Returns:
-            tuple[list[torch.Tensor], list[Any]]: Prepared inputs and per-micro-batch layer states.
-        """
-        prepare_fn = getattr(self.dispatcher, "prepare_layer_inputs", None)
-        if prepare_fn is None:
-            return hidden_states_list, [None] * len(hidden_states_list)
-        return prepare_fn(hidden_states_list)
-
-    def prepare_single_input(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, Any]:
-        """Run ``prepare_layer_inputs`` for one sequence and unwrap the single input and layer state."""
-        inputs, states = self.prepare_layer_inputs([hidden_states])
-        return inputs[0], states[0]
-
     def shared_experts_forward(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         """Run the shared-experts branch (with optional sigmoid gate), or return ``None``."""
         if self.shared_experts is None:
@@ -357,7 +338,6 @@ class MoEFFN(nn.Module):
         seq_ctx: SequenceContext | None = None,
         *,
         shared_input: torch.Tensor | None = None,
-        layer_state: Any = None,
         route_step_idx: int | None = None,
         async_op: bool = True,
         **router_kwargs: Any,
@@ -495,7 +475,6 @@ class MoEFFN(nn.Module):
         seq_ctx: SequenceContext | None = None,
         *,
         shared_input: torch.Tensor | None = None,
-        layer_state: Any = None,
         route_step_idx: int | None = None,
         return_split: Literal[False] = False,
         **router_kwargs: Any,
@@ -508,7 +487,6 @@ class MoEFFN(nn.Module):
         seq_ctx: SequenceContext | None = None,
         *,
         shared_input: torch.Tensor | None = None,
-        layer_state: Any = None,
         route_step_idx: int | None = None,
         return_split: Literal[True],
         **router_kwargs: Any,
@@ -521,7 +499,6 @@ class MoEFFN(nn.Module):
         seq_ctx: SequenceContext | None = None,
         *,
         shared_input: torch.Tensor | None = None,
-        layer_state: Any = None,
         route_step_idx: int | None = None,
         return_split: bool,
         **router_kwargs: Any,
@@ -533,7 +510,6 @@ class MoEFFN(nn.Module):
         seq_ctx: SequenceContext | None = None,
         *,
         shared_input: torch.Tensor | None = None,
-        layer_state: Any = None,
         route_step_idx: int | None = None,
         return_split: bool = False,
         **router_kwargs: Any,
@@ -549,7 +525,6 @@ class MoEFFN(nn.Module):
             ffn_input,
             seq_ctx,
             shared_input=shared_input,
-            layer_state=layer_state,
             route_step_idx=route_step_idx,
             async_op=False,
             **router_kwargs,
@@ -579,19 +554,17 @@ def forward_domino_moe_layer(
     so each micro-batch falls back to synchronous ``mlp(...)``. Other dispatchers (e.g. ``TorchAll2All``
     with ``router_weight_in_activation=True``) keep their explicit ``async_op=True`` fail-fast contract.
     """
-    hs_list, l_states = mlp.prepare_layer_inputs(hidden_states_list)
-    ctxs = layer_ctx_list if layer_ctx_list is not None else [None] * len(hs_list)
+    ctxs = layer_ctx_list if layer_ctx_list is not None else [None] * len(hidden_states_list)
     if isinstance(mlp.dispatcher, NaiveDispatcher) and mlp.dispatcher._expert_tp is None:
         fallback_outs: list[LayerForwardOutput] = []
-        for h_i, ls_i, s_ctx_i, pos_i, l_ctx_i in zip(
-            hs_list, l_states, seq_ctx_list, position_embeddings_list, ctxs, strict=True
+        for h_i, s_ctx_i, pos_i, l_ctx_i in zip(
+            hidden_states_list, seq_ctx_list, position_embeddings_list, ctxs, strict=True
         ):
             step_i = before_mlp(h_i, seq_ctx=s_ctx_i, pos_emb=pos_i, layer_ctx=l_ctx_i)
             out_i, rr_i = mlp(
                 step_i.ffn_input,
                 s_ctx_i,
                 shared_input=step_i.shared_input,
-                layer_state=ls_i,
                 route_step_idx=step_i.route_step_idx,
                 return_split=return_split,
                 **step_i.router_kwargs,
@@ -602,8 +575,8 @@ def forward_domino_moe_layer(
     # Loop A：逐微批交错执行 before_mlp 与 pre_dispatch(async_op=True)，保持反向 Autograd sequence_nr_ 交错重叠
     steps: list[PreMLPStep[StateT]] = []
     tickets: list[DispatchTicket] = []
-    for h_i, ls_i, s_ctx_i, pos_i, l_ctx_i in zip(
-        hs_list, l_states, seq_ctx_list, position_embeddings_list, ctxs, strict=True
+    for h_i, s_ctx_i, pos_i, l_ctx_i in zip(
+        hidden_states_list, seq_ctx_list, position_embeddings_list, ctxs, strict=True
     ):
         step_i = before_mlp(h_i, seq_ctx=s_ctx_i, pos_emb=pos_i, layer_ctx=l_ctx_i)
         tickets.append(
@@ -611,7 +584,6 @@ def forward_domino_moe_layer(
                 step_i.ffn_input,
                 s_ctx_i,
                 shared_input=step_i.shared_input,
-                layer_state=ls_i,
                 route_step_idx=step_i.route_step_idx,
                 async_op=True,
                 **step_i.router_kwargs,

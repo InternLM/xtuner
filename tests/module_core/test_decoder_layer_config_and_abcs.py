@@ -391,7 +391,7 @@ class TestStandardDecoderLayerConfig:
         assert dense_layer.hidden_factor == 1.5 and dense_layer.activation_checkpoint_override is True
         assert dense_layer.input_layernorm is not None and dense_layer.post_attention_layernorm is not None
         assert dense_layer.attn_output_norm is not None and dense_layer.mlp_output_norm is not None
-        assert dense_layer.attn_residual is not None and dense_layer.ffn_residual is not None
+        assert dense_layer.attn_residual is not None and dense_layer.mlp_residual is not None
         assert not dense_layer.is_moe
         dense_out = dense_layer(torch.randn(1, 5, 16), seq_ctx=_make_seq_ctx(5))
         assert dense_out.hidden_states.shape == (1, 5, 16) and torch.isfinite(dense_out.hidden_states).all()

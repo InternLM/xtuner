@@ -18,6 +18,8 @@
   - test_export_hf_config_dict_lazy_init_and_hf_config_fallback 首次 init_load_spec 前导出 config 触发懒初始化并回退 model.config.hf_config
   - test_stacked_3d_in_out_uses_custom_down_proj_name 3D 专家映射读取 expert_proj_names 的 down 名并完成真实往返
   - test_checkpoint_service_and_adapter_abc_contracts CheckpointService/ComposeCheckpointService/HFWeightAdapter/CheckpointExtension ABC 契约
+- TestAdditiveCheckpointExtensionE2E
+  - test_four_additive_hooks_roundtrip_save_and_strict_load 4 个增量钩子端到端流式保存、伴生键豁免、自定义加载与反量化解码，及 engram_io 零私有回调
 """
 
 from __future__ import annotations
@@ -671,27 +673,182 @@ class TestF6ModelHFContractFixes:
 
         assert issubclass(CheckpointExtension, ABC)
         extension_base = CheckpointExtension()
-        assert extension_base.prepare_hf_save_params(Path("."), "model") is None
-        assert extension_base.prepare_head_load(cast(Any, object())) is None
-        assert extension_base.load_hf_param(torch.ones(1), cast(Any, None), cast(Any, None)) is None
-        assert extension_base.read_hf_tensor("k", cast(Any, object())) is None
+        probe_tensor = torch.ones(2, 2)
+        assert (
+            extension_base.save_custom_param(
+                probe_tensor, cast(Any, None), hf_dir=Path("."), safetensors_prefix="model", save_dtype=torch.bfloat16
+            )
+            is None
+        )
+        assert extension_base.extra_tolerated_keys(cast(Any, object()), frozenset({"model.proj.weight"})) == frozenset()
+        assert extension_base.load_custom_param(probe_tensor, cast(Any, None), cast(Any, None)) is None
+        assert extension_base.decode_loaded_tensor("k", probe_tensor, cast(Any, object())) is probe_tensor
 
         class _RecordingExtension(CheckpointExtension):
             def __init__(self) -> None:
                 self.keys: list[str] = []
 
-            def read_hf_tensor(
-                self, hf_key: str, checkpoint_loader: Any, rows: tuple[int, int] | None = None
+            def decode_loaded_tensor(
+                self,
+                hf_key: str,
+                tensor: torch.Tensor,
+                checkpoint_loader: Any,
+                *,
+                rows: tuple[int, int] | None = None,
             ) -> torch.Tensor:
+                del checkpoint_loader, rows
                 self.keys.append(hf_key)
-                return torch.full((2, 2), 7.0)
+                return tensor * 7.0
 
         extension = _RecordingExtension()
         ext_model = _TinyBackbone()
         ext_io = bind_hf_checkpoint_io(
             ext_model, adapter=StandardHFWeightAdapter(prefix="model."), extension=extension
         )
-        loader = SimpleNamespace(weight_map={}, is_key_exist=lambda _key: False)
+        loader = SimpleNamespace(
+            weight_map={"model.proj.weight": "model.safetensors"},
+            is_key_exist=lambda key: key == "model.proj.weight",
+            load=lambda key: torch.ones(2, 2) if key == "model.proj.weight" else None,
+        )
         tensors, missing = ext_io.read_hf_tensors(["model.proj.weight"], cast(Any, loader), device=torch.device("cpu"))
         assert extension.keys == ["model.proj.weight"]
         assert missing == [] and len(tensors) == 1 and torch.equal(tensors[0], torch.full((2, 2), 7.0))
+
+
+class TestAdditiveCheckpointExtensionE2E:
+    """CheckpointExtension 4 个正交增量钩子端到端保存/严格加载/反量化与零私有回调契约。"""
+
+    def test_four_additive_hooks_roundtrip_save_and_strict_load(self, tmp_path: Path) -> None:
+        # 验证 save_custom_param / extra_tolerated_keys / load_custom_param / decode_loaded_tensor 端到端协作且 engram_io 零 cast(CheckpointIO)._*
+        # 示例:
+        #   custom_table.weight -> save_custom_param 单独写 model-custom.safetensors 并入 weight_map/dtypes；load_custom_param 按行加载
+        #   proj.weight -> 走默认桶保存，加载时由 decode_loaded_tensor 乘伴生 .scale 解码；extra_tolerated_keys 豁免 .scale 与未构建键
+        import json
+
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+
+        class _TwoParamModel(CoreBaseModel):
+            def __init__(self, extension: CheckpointExtension) -> None:
+                super().__init__(XTunerBaseModelConfig(compile_cfg=False))
+                self.proj = nn.Linear(4, 4, bias=False)
+                self.custom_table = nn.Embedding(6, 4)
+                bind_hf_checkpoint_io(
+                    self,
+                    adapter=StandardHFWeightAdapter(prefix="model."),
+                    raw_hf_config={"model_type": "toy"},
+                    extension=extension,
+                )
+                self._init_load_spec()
+
+        class _AdditiveExt(CheckpointExtension):
+            def __init__(self) -> None:
+                self.saved_custom: list[str] = []
+                self.loaded_custom: list[str] = []
+                self.decoded: list[str] = []
+
+            def save_custom_param(
+                self,
+                param: torch.Tensor,
+                spec: Any,
+                *,
+                hf_dir: Path,
+                safetensors_prefix: str,
+                save_dtype: torch.dtype,
+            ) -> str | None:
+                if spec.name != "custom_table.weight":
+                    return None
+                (hf_key,) = spec.global_hf_keys
+                filename = f"{safetensors_prefix}-custom.safetensors"
+                save_file({hf_key: param.detach().to(save_dtype).cpu()}, str(hf_dir / filename))
+                self.saved_custom.append(hf_key)
+                return filename
+
+            def extra_tolerated_keys(self, checkpoint_loader: Any, expected_keys: Any) -> set[str]:
+                extra = {
+                    k.removesuffix(".weight") + ".scale"
+                    for k in expected_keys
+                    if k.endswith(".weight") and (k.removesuffix(".weight") + ".scale") in checkpoint_loader.weight_map
+                }
+                extra |= {k for k in checkpoint_loader.weight_map if k.startswith("unbuilt.")}
+                return extra
+
+            def load_custom_param(self, param: torch.Tensor, load_spec: Any, checkpoint_loader: Any) -> list[str] | None:
+                if load_spec.name != "custom_table.weight":
+                    return None
+                (hf_key,) = load_spec.global_hf_keys
+                raw = checkpoint_loader.load_rows(hf_key, 0, param.shape[0])
+                if raw is None:
+                    return [hf_key]
+                with torch.no_grad():
+                    param.copy_(self.decode_loaded_tensor(hf_key, raw, checkpoint_loader, rows=(0, param.shape[0])))
+                self.loaded_custom.append(hf_key)
+                return []
+
+            def decode_loaded_tensor(
+                self,
+                hf_key: str,
+                tensor: torch.Tensor,
+                checkpoint_loader: Any,
+                *,
+                rows: tuple[int, int] | None = None,
+            ) -> torch.Tensor:
+                self.decoded.append(hf_key)
+                scale_key = hf_key.removesuffix(".weight") + ".scale"
+                if hf_key.endswith(".weight") and checkpoint_loader.is_key_exist(scale_key):
+                    scale = checkpoint_loader.load(scale_key) if rows is None else checkpoint_loader.load_rows(scale_key, *rows)
+                    assert scale is not None
+                    return tensor.float() * scale.float()
+                return tensor
+
+        torch.manual_seed(42)
+        src_ext = _AdditiveExt()
+        src = _TwoParamModel(src_ext)
+        with torch.no_grad():
+            src.proj.weight.copy_(torch.arange(16, dtype=torch.float32).view(4, 4))
+            src.custom_table.weight.copy_(torch.arange(24, dtype=torch.float32).view(6, 4))
+
+        out_dir = tmp_path / "ckpt"
+        report = src.save_hf(out_dir, save_dtype=torch.bfloat16, safetensors_prefix="model")
+        assert src_ext.saved_custom == ["model.custom_table.weight"]
+        assert report.weight_map["model.custom_table.weight"] == "model-custom.safetensors"
+        assert report.weight_map["model.proj.weight"].startswith("model-")
+        assert report.weight_map["model.proj.weight"] != "model-custom.safetensors"
+        assert report.dtypes["model.custom_table.weight"] == "torch.bfloat16"
+        assert report.dtypes["model.proj.weight"] == "torch.bfloat16"
+        with safe_open(str(out_dir / "model-custom.safetensors"), framework="pt") as f:
+            assert list(f.keys()) == ["model.custom_table.weight"]
+
+        # 往 checkpoint 注入合法伴生 .scale 与 unbuilt.* 键，验证 strict=True 豁免并执行 decode_loaded_tensor
+        extra_shard = "model-extra.safetensors"
+        save_file(
+            {"model.proj.scale": torch.full((4, 4), 2.0), "unbuilt.vision.weight": torch.ones(2, 2)},
+            str(out_dir / extra_shard),
+        )
+        index_path = out_dir / "model.safetensors.index.json"
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        index["weight_map"]["model.proj.scale"] = extra_shard
+        index["weight_map"]["unbuilt.vision.weight"] = extra_shard
+        index_path.write_text(json.dumps(index), encoding="utf-8")
+
+        dst_ext = _AdditiveExt()
+        dst = _TwoParamModel(dst_ext)
+        loaded, unloaded, missing = dst.from_hf(out_dir, strict=True, load_device="cpu")
+        assert loaded == {"proj.weight", "custom_table.weight"} and not unloaded and not missing
+        assert dst_ext.loaded_custom == ["model.custom_table.weight"]
+        assert set(dst_ext.decoded) == {"model.proj.weight", "model.custom_table.weight"}
+        torch.testing.assert_close(dst.proj.weight, src.proj.weight.bfloat16().float() * 2.0)
+        torch.testing.assert_close(dst.custom_table.weight, src.custom_table.weight.bfloat16().float())
+
+        # 未豁免的 rogue 键仍触发 strict=True 失败
+        index["weight_map"]["rogue.weight"] = extra_shard
+        index_path.write_text(json.dumps(index), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="rogue.weight"):
+            _TwoParamModel(_AdditiveExt()).from_hf(out_dir, strict=True, load_device="cpu")
+
+        # 静态确认 engram_io.py 彻底清零 cast(CheckpointIO, ...)._* 私有回调
+        engram_io_src = (
+            Path(__file__).resolve().parents[2] / "xtuner" / "v1" / "model" / "deepseek_v41" / "engram_io.py"
+        ).read_text(encoding="utf-8")
+        assert "CheckpointIO" not in engram_io_src
+        assert "_require_checkpoint_io" not in engram_io_src

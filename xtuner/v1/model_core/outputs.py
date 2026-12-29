@@ -159,7 +159,7 @@ class MoEModelOutputs(ModelOutputs):
     router_weights: dict[str, torch.Tensor] | None = None
     balancing_loss: torch.Tensor | None = None
     z_loss: torch.Tensor | None = None
-    tokens_per_expert_global: torch.Tensor
+    tokens_per_expert_global: torch.Tensor | None = None
     mtp_loss: torch.Tensor | None = None
 
     def free_nongrad_feature(self):

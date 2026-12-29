@@ -116,10 +116,9 @@ def _execute_moeffn_once(
 ) -> tuple[Any, Any]:
     if not isinstance(x, list):
         assert isinstance(seq_ctx, SequenceContext)
-        h0, l_state = m.prepare_single_input(x)
-        normed = torch.nn.functional.rms_norm(h0, (h0.shape[-1],))
-        out, rr = m(normed, seq_ctx, layer_state=l_state)
-        return h0 + out, rr["logits"]
+        normed = torch.nn.functional.rms_norm(x, (x.shape[-1],))
+        out, rr = m(normed, seq_ctx)
+        return x + out, rr["logits"]
 
     assert isinstance(seq_ctx, list)
 

@@ -394,7 +394,7 @@ class ComposeCheckpointIO(CheckpointIO, ComposeCheckpointService):
                     )
                 owner_by_key[hf_key] = spec.name
             expected_hf_all.update(expected_hf)
-            head_load = tower_cio._dispatch_hook("prepare_head_load", loader)
+            head_load = tower_cio._prepare_head_load(loader)
             allowed_missing = set(head_load.allowed_missing)
             allowed_missing_by_tower[spec.name] = allowed_missing
             allowed_missing_all.update(allowed_missing)

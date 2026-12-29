@@ -80,7 +80,7 @@ class Glm53TextMoE(MoE):
                 tie_word_embeddings=config.tie_word_embeddings,
                 literal_rewrites=(
                     (".attn_residual.", ".hc_attn_"),
-                    (".ffn_residual.", ".hc_ffn_"),
+                    (".mlp_residual.", ".hc_ffn_"),
                     ("router.e_score_correction_bias", "e_score_correction_bias"),
                 ),
                 mtp_rule=MTPKeyRule("append_after_backbone", num_backbone_layers=config.num_hidden_layers),

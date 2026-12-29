@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,28 +60,47 @@ class HeadLoadPlan(NamedTuple):
 
 
 class CheckpointExtension(ABC):
-    """Explicit hook contract for model-specific checkpoint extensions (e.g. external tables)."""
+    """Explicit additive hook contract for model-specific checkpoint extensions (e.g. external tables)."""
 
-    def prepare_hf_save_params(
-        self, hf_dir: Path, safetensors_prefix: str
-    ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str]] | None:
+    def save_custom_param(
+        self,
+        param: torch.Tensor,
+        spec: LoadSpec,
+        *,
+        hf_dir: Path,
+        safetensors_prefix: str,
+        save_dtype: torch.dtype,
+    ) -> str | None:
+        """Return relative safetensors filename if streamed directly, else ``None`` for default bucket save."""
         return None
 
-    def prepare_head_load(self, checkpoint_loader: HFCheckpointLoader) -> HeadLoadPlan | None:
-        return None
+    def extra_tolerated_keys(
+        self,
+        checkpoint_loader: HFCheckpointLoader,
+        expected_keys: AbstractSet[str],
+    ) -> AbstractSet[str]:
+        """Return extra tolerated HF checkpoint keys unioned into ``HeadLoadPlan.allowed_extra``."""
+        return frozenset()
 
-    def load_hf_param(
-        self, param: torch.Tensor, load_spec: LoadSpec, checkpoint_loader: HFCheckpointLoader
+    def load_custom_param(
+        self,
+        param: torch.Tensor,
+        load_spec: LoadSpec,
+        checkpoint_loader: HFCheckpointLoader,
     ) -> list[str] | None:
+        """Return missing ``hf_key`` list (empty on success) if handled custom, else ``None`` for default load."""
         return None
 
-    def read_hf_tensor(
+    def decode_loaded_tensor(
         self,
         hf_key: str,
+        tensor: torch.Tensor,
         checkpoint_loader: HFCheckpointLoader,
+        *,
         rows: tuple[int, int] | None = None,
-    ) -> torch.Tensor | None:
-        return None
+    ) -> torch.Tensor:
+        """Post-process a loaded HF tensor (e.g. companion scale dequantization); defaults to identity."""
+        return tensor
 
 
 class CheckpointService(ABC):
