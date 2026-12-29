@@ -4,6 +4,7 @@
   - test_init_assigns_zero_hf_fields_and_pydantic_forbid, test_loss_and_log_info_reverse_edge_eliminated
 - TestBaseModelPureExecutionAndPorts
   - test_unbound_pure_forward_backward_precision_fsdp, test_checkpoint_port_facade_and_unbound_error
+  - test_destroy_runtime_resources_unbound_noop_and_engine_del_fallback
 - TestOptimParamRolesAndTowerKeysF2F5
   - test_single_model_roles_and_ac_cleaned_fqn, test_parent_hooks_child_params_and_tied_aliases
   - test_compose_roles_and_verbatim_hf_key_collision
@@ -419,6 +420,29 @@ class TestBaseModelPureExecutionAndPorts:
         assert isinstance(ExportedWeightReport(), ExportedWeightReport)
         rep = TowerExportReport(tower_name="t", config_scope="text_config")
         assert rep.config_scope == "text_config"
+
+    def test_destroy_runtime_resources_unbound_noop_and_engine_del_fallback(self) -> None:
+        # 验证未绑定 CheckpointService 时 BaseModel.destroy_runtime_resources 默认 no-op，且 TrainEngine.__del__ 兜底调用不误伤
+        from xtuner.v1.engine.train_engine import TrainEngine
+
+        unbound = _TinyModel()
+        unbound.destroy_runtime_resources()
+        unbound.destroy_runtime_resources()
+
+        destroyed: list[str] = []
+
+        class _RecordingModel(_TinyModel):
+            def destroy_runtime_resources(self) -> None:
+                destroyed.append(self._hf_prefix)
+
+        rec = _RecordingModel(hf_prefix="engine_model")
+        engine = object.__new__(TrainEngine)
+        engine.model = rec
+        engine._async_checkpoint_pg = None
+        engine._async_state_dict_cache = None
+        # 即使未绑定 CheckpointService（destroy_async_hf_resources 会抛 RuntimeError），__del__ 仍能兜底触发 destroy_runtime_resources
+        engine.__del__()
+        assert destroyed == ["engine_model"]
 
 
 class TestOptimParamRolesAndTowerKeysF2F5:

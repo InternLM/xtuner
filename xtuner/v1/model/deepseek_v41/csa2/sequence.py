@@ -22,6 +22,7 @@ class CSA2StaticMeta:
 
     __slots__ = (
         "doc_offsets",
+        "doc_spans",
         "engram_hash_ids",
         "image_mask",
         "position_ids",
@@ -40,6 +41,7 @@ class CSA2StaticMeta:
         seq_ids: torch.Tensor | None = None,
         image_mask: torch.Tensor | None = None,
         doc_offsets: tuple[int, ...] | None = None,
+        doc_spans: tuple[tuple[int, int], ...] | None = None,
         engram_hash_ids: torch.Tensor | None = None,
         row_token_valid: torch.Tensor | None = None,
         row_seq_ids: torch.Tensor | None = None,
@@ -51,6 +53,7 @@ class CSA2StaticMeta:
         self.seq_ids = seq_ids
         self.image_mask = image_mask
         self.doc_offsets = doc_offsets
+        self.doc_spans = doc_spans
         self.engram_hash_ids = engram_hash_ids
         self.row_token_valid = row_token_valid
         self.row_seq_ids = row_seq_ids
@@ -139,8 +142,12 @@ def initial_state(seq_ctx: SequenceContext) -> CSA2StaticMeta:
     """
     token_valid = seq_ctx.mask
     offsets = document_offsets(seq_ctx)
+    doc_spans = tuple(zip(offsets[:-1], offsets[1:]))
     return CSA2StaticMeta(
-        token_valid=token_valid, seq_ids=document_ids(offsets, token_valid.shape[-1], token_valid), doc_offsets=offsets
+        token_valid=token_valid,
+        seq_ids=document_ids(offsets, token_valid.shape[-1], token_valid),
+        doc_offsets=offsets,
+        doc_spans=doc_spans,
     )
 
 
@@ -348,10 +355,12 @@ def compression_aligned_row(seq_ctx: SequenceContext, alignment: int) -> Aligned
     )
     token_valid = torch.zeros(1, aligned_length, dtype=torch.bool, device=device)
     token_valid.view(-1)[kept] = seq_ctx.mask.view(-1)[kept_source]
+    doc_spans = tuple((aligned_start, aligned_start + tokens) for _, aligned_start, tokens in documents)
     state = CSA2StaticMeta(
         token_valid=token_valid,
         seq_ids=document_ids(maps.offsets, aligned_length, token_valid),
         doc_offsets=maps.offsets,
+        doc_spans=doc_spans,
     )
     return AlignedRow(source, maps.target, alignment, context, state)
 

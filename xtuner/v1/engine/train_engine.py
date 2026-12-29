@@ -537,6 +537,10 @@ class TrainEngine:
             self.destroy_async_checkpoint_pg()
         except Exception:
             pass
+        try:
+            self.model.destroy_runtime_resources()
+        except Exception:
+            pass
 
     def load_dcp(
         self,

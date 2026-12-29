@@ -1,4 +1,4 @@
-"""Pluggable ``MoERuntime`` and 4-stage ``EPExecutionRuntime`` lifecycle seam."""
+"""Pluggable ``MoERuntime`` and 5-stage ``EPExecutionRuntime`` lifecycle seam."""
 
 from __future__ import annotations
 
@@ -59,9 +59,9 @@ def _router_gate_of(module: nn.Module) -> nn.Module | None:
     return gate if isinstance(gate, nn.Module) else None
 
 
-# 预留接缝：EP 执行运行时 4 阶段生命周期（register_moe_blocks / shard_and_attach / prepare_forward / scale_and_reduce_grad），为未来 HybridEP/通信重叠留出无侵入替换口
+# 预留接缝：EP 执行运行时 5 阶段生命周期（register_moe_blocks / shard_and_attach / prepare_forward / scale_and_reduce_grad / destroy），为未来 HybridEP/DeepEP 缓冲管理与通信重叠留出无侵入替换口
 class EPExecutionRuntime:
-    """Replaceable 4-stage EP execution lifecycle."""
+    """Replaceable 5-stage EP execution lifecycle."""
 
     def register_moe_blocks(self, blocks: Sequence[tuple[str, MoEBlock]]) -> None:
         raise NotImplementedError
@@ -76,6 +76,10 @@ class EPExecutionRuntime:
 
     def scale_and_reduce_grad(self, model: TransformerBackbone[Any, Any, Any]) -> None:
         raise NotImplementedError
+
+    def destroy(self) -> None:
+        """Release EP runtime-owned buffers/handles (never destroy cached ``DeviceMesh`` process groups)."""
+        return None
 
 
 class DefaultEPExecutionRuntime(EPExecutionRuntime):
@@ -103,6 +107,10 @@ class DefaultEPExecutionRuntime(EPExecutionRuntime):
 
     def scale_and_reduce_grad(self, model: TransformerBackbone[Any, Any, Any]) -> None:
         model._fsdp.scale_and_reduce_grad()
+
+    def destroy(self) -> None:
+        self.blocks.clear()
+        self.exec_order.clear()
 
 
 # 预留接缝：异构 MoE 层扩展点——按 MoEBlock 独立校验 n_experts % ep_size == 0，并按层动态 (n_experts, top_k) 分桶累计跨微批 AuxLoss（支持主干 384 专家与草稿 128 专家共存）
@@ -500,3 +508,9 @@ class MoERuntime:
     def scale_and_reduce_grad(self, model: TransformerBackbone[Any, Any, Any] | None = None) -> None:
         target = self._resolve_model(model)
         self.ep_runtime.scale_and_reduce_grad(target)
+
+    def destroy(self) -> None:
+        """Release EP runtime resources and clear token hooks without touching cached DeviceMeshes."""
+        self._ep_recv_tokens = None
+        self.set_recv_tokens_hook(None)
+        self.ep_runtime.destroy()

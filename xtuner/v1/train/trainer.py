@@ -989,6 +989,8 @@ class Trainer:
             self._wait_for_pending_checkpoint()
             self._engine.destroy_async_checkpoint_pg()
 
+        self._engine.model.destroy_runtime_resources()
+
         # TODO: Should use flush rather than close
         if self._async_hf_export or self._async_checkpoint:
             self._async_save_monitor.stop()

@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from xtuner.v1.model_core.checkpointing import reuse_during_recompute
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.module_core.rms_norm import RMSNorm
 from xtuner.v1.ops_core.base import OpBackendConfig
@@ -116,6 +117,132 @@ def select_topk(scores: torch.Tensor, key_ids: torch.Tensor, topk: int) -> torch
     return torch.where(valid, key_ids[ordered], torch.full_like(ordered, -1))
 
 
+@torch.no_grad()
+def _csa2_select_indices(
+    indexer: "CSA2Indexer",
+    hidden_states: torch.Tensor,
+    *,
+    query_latent: torch.Tensor,
+    latent: torch.Tensor | None,
+    angles: torch.Tensor,
+    compressed_angles: torch.Tensor,
+    static_meta: CSA2StaticMeta,
+    carry: CSA2Carry,
+    positions: torch.Tensor,
+    offsets: tuple[int, ...],
+    query_start: int = 0,
+    projection_rows: int | None = None,
+    match_fused_indexer: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
+    """Compute frozen CSA² index keys, top-k positions, and optional candidate pool.
+
+    Module-level stable callable passed to ``reuse_during_recompute`` so reentrant activation
+    checkpointing matches the same bucket key on replay and caches only newly produced no-grad
+    tensors ``(new_keys, indices, new_candidates)`` while keeping gradient-carrying
+    ``CSA2Carry.compressed_kv`` and upstream checkpoint outputs outside the replay cache.
+    """
+    if offsets is None:
+        raise ValueError("The CSA2 indexer requires the document offsets of the packed row")
+    keys = carry.index_keys
+    if indexer.owns_keys:
+        if latent is None:
+            raise ValueError("A Full CSA2 layer must provide its unrotated main KV")
+        keys = apply_tail_rope(indexer.k_norm(linear_as_input(indexer.wk, latent)), compressed_angles)
+        keys = quantize_cache(keys, format="mxfp4", block_size=32)
+    if keys is None:
+        raise ValueError("A Reindex CSA2 layer requires index keys from a preceding Full layer")
+    batch, sequence, _ = hidden_states.shape
+    if batch != 1:
+        raise NotImplementedError(f"CSA² takes one row at a time, got a batch of {batch}")
+    width = keys.shape[1]
+    ratio = indexer.compression_ratio
+    candidates = carry.candidates
+    block_count = math.ceil(width / indexer.candidate_block_size)
+    if indexer.uses_candidates and (candidates is None or candidates.shape != (batch, sequence, block_count)):
+        raise ValueError("A hierarchical Reindex layer requires a candidate pool from its source layer")
+    indices = torch.full((batch, sequence, min(indexer.topk, width)), -1, dtype=torch.long, device=hidden_states.device)
+    if width == 0:
+        if indexer.is_candidate_source:
+            candidates = torch.zeros(batch, sequence, 0, dtype=torch.bool, device=hidden_states.device)
+        return (
+            keys if indexer.owns_keys else None,
+            indices,
+            candidates if indexer.is_candidate_source else None,
+        )
+    if projection_rows is not None and projection_rows > sequence:
+        padding = (0, 0, 0, projection_rows - sequence)
+        query_latent = F.pad(query_latent, padding)
+        hidden_states = F.pad(hidden_states, padding)
+    queries = indexer.wq_b(query_latent)[:, :sequence].unflatten(-1, (indexer.num_heads, indexer.head_dim))
+    queries = quantize_cache(apply_tail_rope(queries, angles), format="mxfp4", block_size=32)
+    weights = linear_as_input(indexer.weights_proj, hidden_states)[:, :sequence]
+    weights = weights * (indexer.head_dim**-0.5 * indexer.num_heads**-0.5)
+    if indexer.is_candidate_source:
+        candidates = torch.zeros(batch, sequence, block_count, dtype=torch.bool, device=hidden_states.device)
+    # 生产路径已由 CSA2StaticMeta.doc_spans 在 CPU 预填，零 cumsum / 零 .tolist() 同步；
+    # 仅外部单测直接构造且未提供 doc_spans 时按 offsets 推导兜底。
+    doc_spans = (
+        static_meta.doc_spans if static_meta.doc_spans is not None else tuple(zip(offsets[:-1], offsets[1:]))
+    )
+    for begin, end in doc_spans:
+        key_begin, key_end = begin // ratio, end // ratio
+        if key_begin * ratio != begin or key_end < key_begin:
+            raise ValueError(
+                f"Document starting at token {begin} is not aligned to compression groups of {ratio} tokens"
+            )
+        if key_end == key_begin:
+            continue
+        # The queries of this rank's stretch of the document.
+        first, last = max(begin, query_start), min(end, query_start + sequence)
+        if last <= first:
+            continue
+        key_ids = torch.arange(key_begin, key_end, device=hidden_states.device)
+        document_keys = keys[:, key_begin:key_end]
+        document_valid = None
+        if carry.compressed_valid is not None:
+            document_valid = carry.compressed_valid[:, key_begin:key_end]
+        # Keep the whole document key width: top-k tie-breaking depends on it. Only the query
+        # axis is tiled, bounding the score storage on long documents.
+        tile = max(128, 1024 * 1024 // key_ids.numel())
+        for query_begin in range(first, last, tile):
+            query_end = min(query_begin + tile, last)
+            local = slice(query_begin - query_start, query_end - query_start)
+            visible = (positions[local] + 1) // ratio
+            allowed = key_ids.unsqueeze(0) < visible.unsqueeze(1)
+            if document_valid is not None:
+                allowed = allowed & document_valid.unsqueeze(1)
+            scores = indexer_scores(
+                queries[:, local],
+                document_keys,
+                weights[:, local],
+                allowed,
+                match_fused_indexer=match_fused_indexer,
+            )
+            if indexer.is_candidate_source:
+                assert candidates is not None, "allocated above for the candidate source"
+                block_visible = torch.isfinite(scores).sum(-1, keepdim=True)
+                keep = select_candidate_blocks(
+                    scores,
+                    block_visible,
+                    topk_blocks=indexer.candidate_topk_blocks,
+                    block_size=indexer.candidate_block_size,
+                )
+                candidates[0, local, : keep.shape[-1]] = keep[0]
+            elif indexer.uses_candidates:
+                assert candidates is not None, "checked above for a consumer of the candidate pool"
+                block_ids = torch.arange(key_ids.numel(), device=hidden_states.device)
+                block_ids = block_ids // indexer.candidate_block_size
+                keep = candidates[0, local][:, block_ids]
+                scores = scores.masked_fill(~keep.unsqueeze(0), float("-inf"))
+            chosen = select_topk(scores, key_ids, indexer.topk)
+            indices[0, local, : chosen.shape[-1]] = chosen[0]
+    return (
+        keys if indexer.owns_keys else None,
+        indices,
+        candidates if indexer.is_candidate_source else None,
+    )
+
+
 class CSA2Indexer(nn.Module):
     """Frozen indexer of one Full or Reindex layer.
 
@@ -200,99 +327,29 @@ class CSA2Indexer(nn.Module):
         A Reindex layer that has no keys or candidate pool to reuse, or a document that does not
         start on a compression-group boundary, raises ``ValueError``.
         """
-        if offsets is None:
-            raise ValueError("The CSA2 indexer requires the document offsets of the packed row")
-        keys = carry.index_keys
-        if self.owns_keys:
-            if latent is None:
-                raise ValueError("A Full CSA2 layer must provide its unrotated main KV")
-            keys = apply_tail_rope(self.k_norm(linear_as_input(self.wk, latent)), compressed_angles)
-            keys = quantize_cache(keys, format="mxfp4", block_size=32)
-        if keys is None:
-            raise ValueError("A Reindex CSA2 layer requires index keys from a preceding Full layer")
-        batch, sequence, _ = hidden_states.shape
-        if batch != 1:
-            raise NotImplementedError(f"CSA² takes one row at a time, got a batch of {batch}")
-        width = keys.shape[1]
-        ratio = self.compression_ratio
-        candidates = carry.candidates
-        block_count = math.ceil(width / self.candidate_block_size)
-        if self.uses_candidates and (candidates is None or candidates.shape != (batch, sequence, block_count)):
-            raise ValueError("A hierarchical Reindex layer requires a candidate pool from its source layer")
-        indices = torch.full(
-            (batch, sequence, min(self.topk, width)), -1, dtype=torch.long, device=hidden_states.device
+        new_keys, indices, new_candidates = reuse_during_recompute(
+            _csa2_select_indices,
+            self,
+            hidden_states,
+            query_latent=query_latent,
+            latent=latent,
+            angles=angles,
+            compressed_angles=compressed_angles,
+            static_meta=static_meta,
+            carry=carry,
+            positions=positions,
+            offsets=offsets,
+            query_start=query_start,
+            projection_rows=projection_rows,
+            match_fused_indexer=match_fused_indexer,
         )
-        if width == 0:
-            if self.is_candidate_source:
-                candidates = torch.zeros(batch, sequence, 0, dtype=torch.bool, device=hidden_states.device)
-            return carry._replace(index_keys=keys, topk_indices=indices, candidates=candidates)
-        if projection_rows is not None and projection_rows > sequence:
-            padding = (0, 0, 0, projection_rows - sequence)
-            query_latent = F.pad(query_latent, padding)
-            hidden_states = F.pad(hidden_states, padding)
-        queries = self.wq_b(query_latent)[:, :sequence].unflatten(-1, (self.num_heads, self.head_dim))
-        queries = quantize_cache(apply_tail_rope(queries, angles), format="mxfp4", block_size=32)
-        weights = linear_as_input(self.weights_proj, hidden_states)[:, :sequence]
-        weights = weights * (self.head_dim**-0.5 * self.num_heads**-0.5)
-        if self.is_candidate_source:
-            candidates = torch.zeros(batch, sequence, block_count, dtype=torch.bool, device=hidden_states.device)
-        # Only real tokens are queries. On an aligned row the padding that follows a document closes
-        # its span; counting it would widen the score tensor and change how top-k breaks ties.
-        assert static_meta.token_valid is not None
-        row_valid = static_meta.row_token_valid if static_meta.row_token_valid is not None else static_meta.token_valid
-        real_prefix = torch.cat((row_valid.new_zeros(1, dtype=torch.long), row_valid[0].cumsum(0)))
-        real_before = [int(count) for count in real_prefix.tolist()]
-        for begin, end in zip(offsets[:-1], offsets[1:]):
-            end = begin + real_before[end] - real_before[begin]
-            key_begin, key_end = begin // ratio, end // ratio
-            if key_begin * ratio != begin or key_end < key_begin:
-                raise ValueError(
-                    f"Document starting at token {begin} is not aligned to compression groups of {ratio} tokens"
-                )
-            if key_end == key_begin:
-                continue
-            # The queries of this rank's stretch of the document.
-            first, last = max(begin, query_start), min(end, query_start + sequence)
-            if last <= first:
-                continue
-            key_ids = torch.arange(key_begin, key_end, device=hidden_states.device)
-            document_keys = keys[:, key_begin:key_end]
-            document_valid = None
-            if carry.compressed_valid is not None:
-                document_valid = carry.compressed_valid[:, key_begin:key_end]
-            # Keep the whole document key width: top-k tie-breaking depends on it. Only the query
-            # axis is tiled, bounding the score storage on long documents.
-            tile = max(128, 1024 * 1024 // key_ids.numel())
-            for query_begin in range(first, last, tile):
-                query_end = min(query_begin + tile, last)
-                local = slice(query_begin - query_start, query_end - query_start)
-                visible = (positions[local] + 1) // ratio
-                allowed = key_ids.unsqueeze(0) < visible.unsqueeze(1)
-                if document_valid is not None:
-                    allowed = allowed & document_valid.unsqueeze(1)
-                scores = indexer_scores(
-                    queries[:, local],
-                    document_keys,
-                    weights[:, local],
-                    allowed,
-                    match_fused_indexer=match_fused_indexer,
-                )
-                if self.is_candidate_source:
-                    assert candidates is not None, "allocated above for the candidate source"
-                    block_visible = torch.isfinite(scores).sum(-1, keepdim=True)
-                    keep = select_candidate_blocks(
-                        scores,
-                        block_visible,
-                        topk_blocks=self.candidate_topk_blocks,
-                        block_size=self.candidate_block_size,
-                    )
-                    candidates[0, local, : keep.shape[-1]] = keep[0]
-                elif self.uses_candidates:
-                    assert candidates is not None, "checked above for a consumer of the candidate pool"
-                    block_ids = torch.arange(key_ids.numel(), device=hidden_states.device)
-                    block_ids = block_ids // self.candidate_block_size
-                    keep = candidates[0, local][:, block_ids]
-                    scores = scores.masked_fill(~keep.unsqueeze(0), float("-inf"))
-                chosen = select_topk(scores, key_ids, self.topk)
-                indices[0, local, : chosen.shape[-1]] = chosen[0]
-        return carry._replace(index_keys=keys, topk_indices=indices, candidates=candidates)
+        # 须返回独立 Tensor 视图（detach），避免 PyTorch reentrant CheckpointFunction.apply 原地给
+        # 缓存帧内的 new_keys 挂上 grad_fn 引发反向重算自环，同时切断上游 checkpoint 在 index_keys 上的伪梯度边。
+        if new_keys is not None:
+            index_keys: torch.Tensor | None = new_keys.detach()
+        elif carry.index_keys is not None and carry.index_keys.requires_grad:
+            index_keys = carry.index_keys.detach()
+        else:
+            index_keys = carry.index_keys
+        candidates = new_candidates if new_candidates is not None else carry.candidates
+        return carry._replace(index_keys=index_keys, topk_indices=indices, candidates=candidates)

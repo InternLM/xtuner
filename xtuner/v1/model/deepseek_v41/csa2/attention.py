@@ -184,6 +184,11 @@ class CSA2Attention(nn.Module):
                 token_valid=static_meta.token_valid if static_meta.token_valid is not None else row.token_valid,
                 seq_ids=static_meta.seq_ids if static_meta.seq_ids is not None else row.seq_ids,
                 doc_offsets=static_meta.doc_offsets if static_meta.doc_offsets is not None else row.doc_offsets,
+                doc_spans=(
+                    static_meta.doc_spans
+                    if static_meta.doc_spans is not None
+                    else (row.doc_spans if static_meta.doc_offsets is None else None)
+                ),
             )
         if carry is None:
             carry = CSA2Carry()

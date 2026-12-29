@@ -345,6 +345,13 @@ class BaseComposeModel(BaseModel):
         super().scale_and_reduce_grad()
 
     @override
+    def destroy_runtime_resources(self) -> None:
+        for spec in self.named_towers():
+            if spec.module is not None:
+                spec.module.destroy_runtime_resources()
+        super().destroy_runtime_resources()
+
+    @override
     def build_loss_ctx_batch(  # type: ignore[override]
         self,
         data_batch: list[dict],

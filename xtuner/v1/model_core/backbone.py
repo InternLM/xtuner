@@ -453,6 +453,10 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
         else:
             super().scale_and_reduce_grad()
 
+    def destroy_runtime_resources(self) -> None:
+        if self.moe_runtime is not None:
+            self.moe_runtime.destroy()
+
     def build_loss_ctx_batch(
         self, data_batch: list[dict[str, Any]], sp_mesh: DeviceMesh | None = None
     ) -> list[dict[str, Any]]:

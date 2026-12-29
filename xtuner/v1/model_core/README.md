@@ -8,16 +8,16 @@ model_core(5) < model_hf(6) < model(7)`。层契约见 [module_core/README.md](.
 
 - 任意位置（含函数体内，`TYPE_CHECKING` 除外）严禁 import `transformers`/`safetensors`/`model_hf`（`R11`）；零模型族
   import 或模型名字符串比较（`R9`）；`base.py` 禁 HF 字段/`model_hf` 导入、`model/base.py` 纯垫片（`R5`）。
-- `BaseModel`（`base.py`）零 HF 字段，只存 `_checkpoint_io`；
-  `bind_checkpoint_io(io)` 注入端口，`from_hf`/`save_hf`/`prepare_hf`/`async_save_hf` 等薄委托 `_require_checkpoint_io()`。
+- `BaseModel`（`base.py`）零 HF 字段，仅存 `_checkpoint_io`；`bind_checkpoint_io(io)` 注入端口，`from_hf`/`save_hf`/
+  `prepare_hf`/`async_save_hf` 委托 `_require_checkpoint_io()`；`destroy_runtime_resources()` 释放运行期资源（禁毁缓存 `DeviceMesh`）。
 - `ports.py` 持纯端口与冻结 `TowerExportReport`/`ExportedWeightReport`；`HeadConfig`/`HFSaveCfg` 留 `types.py`；
   `ModelForwardExtraLogInfo` 归 `utils/log_info.py`。
 
 ## 2. 主干、层栈钩子与草稿头
 
-- `TransformerBackbone`（`backbone.py`）统一 Dense/MoE 骨架；`Dense`/`MoE` 共享它；`MoE` 挂 `MoERuntime` 管理
-  EP/ETP mesh、`EPExecutionRuntime`、AuxLoss 与 router bias；`TransformerConfig.to_dense_mlp_config()/build_norm()`、
-  `MoEConfig.to_moe_ffn_config()` 走 `XXXConfig.build(...)`；`iter_moe_blocks` 按 `isinstance(m, MoEBlock)` 发现。
+- `TransformerBackbone`（`backbone.py`）统一 Dense/MoE 骨架；`MoE` 挂 `MoERuntime` 管理 EP/ETP mesh、5 阶段
+  `EPExecutionRuntime`（含默认 no-op `destroy()`）、AuxLoss 与 router bias；子配置走 `XXXConfig.build(...)`；
+  `iter_moe_blocks` 按 `MoEBlock` 发现，`destroy_runtime_resources()` 委托 `moe_runtime.destroy()`。
 - 跨层状态只经 `StackHooks`（`before_stack`/`layer_schedule`/`build_layer_ctx`/`after_layer`/`after_stack`）与
   `LayerForwardOutput`（`NamedTuple`）传递；静态元数据不进 AC pytree，Dynamic Carry 只留最小张量；禁覆写
   `_decoder_stack`/`_forward`。
@@ -27,8 +27,8 @@ model_core(5) < model_hf(6) < model(7)`。层契约见 [module_core/README.md](.
 
 ## 3. Compose、FSDP 拓扑、精度与 AC/Offload
 
-- `BaseComposeModel`（`compose.py`）纯多塔容器：`named_towers()` 声明 `TowerSpec(name, module, hf_save_prefix,
-  is_language, config_scope)`；`prefetch_chain()` 跳过 `None` 塔；`iter_weight_sync_towers` 供 RL 使用。
+- `BaseComposeModel`（`compose.py`）纯多塔容器：`named_towers()` 声明 `TowerSpec`；`prefetch_chain()` 跳过 `None` 塔；
+  `destroy_runtime_resources()` 级联各塔释放；`iter_weight_sync_towers` 供 RL 使用。
 - Compose HF 读写委托 `ComposeCheckpointIO`；`collect_merged_hf_keys()` 拒绝跨塔重复键；空图回退跑
   `attach_zero_dummy_visual`；`image_grid_thw` 留 CPU；视觉 SP 复用 `vision_sp.py` 的 `ImageFrameSharder`/
   `PatchSequenceSharder`。

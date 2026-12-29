@@ -109,6 +109,7 @@ class _DeepseekV41StaticMeta(CSA2StaticMeta):
             seq_ids=state.seq_ids,
             image_mask=state.image_mask,
             doc_offsets=state.doc_offsets,
+            doc_spans=state.doc_spans,
             engram_hash_ids=state.engram_hash_ids,
             row_token_valid=state.row_token_valid,
             row_seq_ids=state.row_seq_ids,
@@ -431,11 +432,13 @@ class DeepseekV41(MoE):
             )
             hash_ids = self.engram_hash(ids, token_mask=token_mask_full, sequence_ids=seq_ids_full)[:, stretch]
 
+        doc_spans = tuple((aligned_start, aligned_start + tokens) for _, aligned_start, tokens in maps.documents)
         return CSA2StaticMeta(
             token_valid=token_valid_full[:, stretch],
             seq_ids=seq_ids_full[:, stretch],
             image_mask=image_mask,
             doc_offsets=maps.offsets,
+            doc_spans=doc_spans,
             engram_hash_ids=hash_ids,
             row_token_valid=token_valid_full,
             row_seq_ids=seq_ids_full,

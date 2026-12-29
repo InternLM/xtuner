@@ -1,6 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 CSA² attention module: layer modes, shared state and the
-compressor."""
+compressor.
+
+- TestCSA2AttentionZeroSyncAndACStack
+  - test_attention_zero_tolist_with_aligned_and_partial_static_meta
+  - test_reentrant_ac_full_reuse_reindex_stack_matches_eager_and_runs_indexer_once
+"""
+
+from typing import cast
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -8,10 +16,14 @@ from torch.nn import functional as F
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8 import Float8Config, ScalingGranularity
+from xtuner.v1.model.deepseek_v41.csa2 import indexer as indexer_mod
 from xtuner.v1.model.deepseek_v41.csa2.attention import GroupedLinear
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.model.deepseek_v41.csa2.sequence import CSA2StaticMeta, compression_aligned_row
 from xtuner.v1.model.deepseek_v41.csa2.sparse import sparse_attention
+from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
 from xtuner.v1.module.rope import RopeParametersConfig
+from xtuner.v1.ops_core.base import OpBackendConfig
 
 
 TINY = dict(
@@ -537,3 +549,148 @@ def test_kernel_backend_matches_the_torch_backend(layer_idx, monkeypatch):
     errors = {name: relative_l2(mine_grads[name], theirs_grads[name]) for name in theirs_grads}
     for name, error in errors.items():
         assert error <= KERNEL_GRADIENT_MAX_RELATIVE_L2, (name, error)
+
+
+class TestCSA2AttentionZeroSyncAndACStack:
+    """CSA2Attention Full -> Reuse -> Reindex 跨层零 .tolist() 同步与重入 AC 梯度等价测试。"""
+
+    @staticmethod
+    def _build_l20_like_stack():
+        # 4 层调度：L0=SWA, L1=Full(候选源, 类 L20), L2=Reuse(类 L21), L3=Reindex(类 L24)
+        cfg = CSA2Config(
+            **{
+                **TINY,
+                "compress_ratios": [0, 2, 2, 2],
+                "kv_source_layer_ids": [1],
+                "index_source_layer_ids": [1, 3],
+                "candidate_source_layer_id": 1,
+            }
+        )
+        torch_op_cfg = OpBackendConfig(rms_norm="torch", sparse_mla="torch")
+        layers = [cfg.build(hidden_size=HIDDEN, layer_idx=i, op_cfg=torch_op_cfg) for i in (1, 2, 3)]
+        with torch.no_grad():
+            for layer in layers:
+                layer.attn_sink.copy_(torch.randn_like(layer.attn_sink) * 0.3)
+                if layer.indexer is not None:
+                    for param in layer.indexer.parameters():
+                        param.copy_(torch.randn_like(param) * 0.4)
+        return layers
+
+    @staticmethod
+    def _packed_ctx() -> SequenceContext:
+        cu = cast(torch.IntTensor, torch.tensor([0, 3, 11], dtype=torch.int32))
+        return SequenceContext(
+            input_ids=cast(torch.LongTensor, torch.arange(11).view(1, 11)),
+            cu_seq_lens_q=cu,
+            cu_seq_lens_k=cu,
+            cu_seq_lens_q_cpu=cu,
+            max_length_q=8,
+            max_length_k=8,
+            num_padding=3,
+            device="cpu",
+        )
+
+    def test_attention_zero_tolist_with_aligned_and_partial_static_meta(self) -> None:
+        # 验证 Full -> Reuse -> Reindex 三层消费预计算 doc_spans 时 0 次 Tensor.tolist()，且局部补全分支透传 doc_spans
+        torch.manual_seed(3)
+        full, reuse, reindex = self._build_l20_like_stack()
+        layout = compression_aligned_row(self._packed_ctx(), alignment=2)
+        assert layout is not None
+        x = torch.randn(1, 12, HIDDEN)
+
+        with patch.object(
+            torch.Tensor, "tolist", side_effect=AssertionError("CSA2Attention forward must not call Tensor.tolist()")
+        ):
+            out1 = full(x, None, layout.context, static_meta=layout.state)
+            out2 = reuse(out1["projected_output"], None, layout.context, static_meta=layout.state, carry=out1["csa2_carry"])
+            out3 = reindex(
+                out2["projected_output"], None, layout.context, static_meta=layout.state, carry=out2["csa2_carry"]
+            )
+
+        assert out3["projected_output"].shape == (1, 12, HIDDEN)
+        assert torch.equal(out3["projected_output"][0, 3], torch.zeros(HIDDEN))
+        assert torch.equal(out3["projected_output"][0, 9:], torch.zeros(3, HIDDEN))
+
+        # 局部构造 CSA2StaticMeta(token_valid=ctx.mask) 时，CSA2Attention 补全分支同步透传 doc_spans
+        plain_ctx = seq_ctx(12, padding=2)
+        partial_meta = CSA2StaticMeta(token_valid=plain_ctx.mask)
+        out_partial = full(x, None, plain_ctx, static_meta=partial_meta)
+        assert torch.equal(out_partial["projected_output"][0, 10:], torch.zeros(2, HIDDEN))
+
+    def test_reentrant_ac_full_reuse_reindex_stack_matches_eager_and_runs_indexer_once(self) -> None:
+        # 验证真实重入 AC 下单层 Full 输出/compressor 梯度逐位一致，且 Full(L20) -> Reuse(L21) -> Reindex(L24) 栈每层 indexer 仅调用 1 次
+        # 示例:
+        #   单层 Full AC: _csa2_select_indices == 1，输出与 compressor.{wkv,wgate}.grad 逐位等于无 AC (atol=0)
+        #   三层 Full->Reuse->Reindex AC: _csa2_select_indices == 2（改前 4 次），前向逐位一致且跨层回传 compressor 梯度对齐
+        torch.manual_seed(5)
+        eager_layers = self._build_l20_like_stack()
+        ckpt_raw_layers = self._build_l20_like_stack()
+        for dst, src in zip(ckpt_raw_layers, eager_layers):
+            dst.load_state_dict(src.state_dict())
+        ckpt_layers = [apply_activation_checkpointing(layer) for layer in ckpt_raw_layers]
+
+        layout = compression_aligned_row(self._packed_ctx(), alignment=2)
+        assert layout is not None
+        x_base = torch.randn(1, 12, HIDDEN)
+
+        call_count = 0
+        orig_select = indexer_mod._csa2_select_indices
+
+        def _counting_select(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return orig_select(*args, **kwargs)
+
+        # 1) 单层 Full 重入 AC：无跨层多路梯度求和重排，输出与 compressor 梯度严格逐位相等
+        x_s_eager = x_base.clone().requires_grad_(True)
+        x_s_ckpt = x_base.clone().requires_grad_(True)
+        out_s_eager = eager_layers[0](x_s_eager, None, layout.context, static_meta=layout.state)["projected_output"]
+        out_s_eager.square().sum().backward()
+        with patch.object(indexer_mod, "_csa2_select_indices", side_effect=_counting_select):
+            out_s_ckpt = ckpt_layers[0](x_s_ckpt, None, layout.context, static_meta=layout.state)["projected_output"]
+            out_s_ckpt.square().sum().backward()
+        assert call_count == 1
+        torch.testing.assert_close(out_s_ckpt, out_s_eager, atol=0, rtol=0)
+        torch.testing.assert_close(x_s_ckpt.grad, x_s_eager.grad, atol=0, rtol=0)
+        for pname in ("wkv.weight", "wgate.weight"):
+            g_e = eager_layers[0].compressor.get_parameter(pname).grad
+            g_c = ckpt_raw_layers[0].compressor.get_parameter(pname).grad
+            assert g_c is not None and g_e is not None and float(g_c.abs().sum()) > 0
+            torch.testing.assert_close(g_c, g_e, atol=0, rtol=0)
+
+        for layer in (*eager_layers, *ckpt_raw_layers):
+            layer.zero_grad(set_to_none=True)
+
+        # 2) 三层 Full(L20) -> Reuse(L21) -> Reindex(L24) 重入 AC：验证跨层 carry 梯度与零重算
+        x_eager = x_base.clone().requires_grad_(True)
+        x_ckpt = x_base.clone().requires_grad_(True)
+
+        def _run_stack(layers, inp):
+            h = inp
+            carry = None
+            for layer in layers:
+                out = layer(h, None, layout.context, static_meta=layout.state, carry=carry)
+                h = h + out["projected_output"]
+                carry = out["csa2_carry"]
+            return h
+
+        out_eager = _run_stack(eager_layers, x_eager)
+        out_eager.square().sum().backward()
+
+        call_count = 0
+        with patch.object(indexer_mod, "_csa2_select_indices", side_effect=_counting_select):
+            out_ckpt = _run_stack(ckpt_layers, x_ckpt)
+            out_ckpt.square().sum().backward()
+
+        # Full 层 1 次 + Reindex 层 1 次 = 2 次（重算阶段全部命中复用，不重复执行）
+        assert call_count == 2
+        torch.testing.assert_close(out_ckpt, out_eager, atol=0, rtol=0)
+        # 多消费者跨层梯度汇入 compressed_kv 时，AC 与 eager 的 FP32 累加括号序存在 1-ULP (~1e-6) 舍入差
+        torch.testing.assert_close(x_ckpt.grad, x_eager.grad, atol=1e-5, rtol=1e-5)
+        full_eager, full_ckpt = eager_layers[0], ckpt_raw_layers[0]
+        for pname in ("wkv.weight", "wgate.weight"):
+            g_eager = full_eager.compressor.get_parameter(pname).grad
+            g_ckpt = full_ckpt.compressor.get_parameter(pname).grad
+            assert g_ckpt is not None and g_eager is not None
+            assert float(g_ckpt.abs().sum()) > 0
+            torch.testing.assert_close(g_ckpt, g_eager, atol=1e-5, rtol=1e-5)

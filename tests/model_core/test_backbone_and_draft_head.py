@@ -8,6 +8,8 @@
   - test_aux_loss_heterogeneous_buckets_and_homogeneous_compat, test_inputs_embeds_offload_storage_safety
   - test_domino_module_dict_rope_per_micro_batch_cache, test_domino_joint_training_draft_protocol_and_full_merge
   - test_ep_execution_runtime_four_stages_and_exec_order, test_domino_legacy_mtp_zloss_attached_to_main_loss
+  - test_ep_execution_runtime_five_stages_destroy_and_four_method_compat
+  - test_destroy_runtime_resources_cascades_compose_and_preserves_device_mesh
 """
 
 from __future__ import annotations
@@ -733,3 +735,164 @@ class TestBackboneDraftHeadAndMoERuntime:
             "mtp_router_logits must receive gradient from the z-loss hook on draft activations"
         )
         assert model.mtp_block.logits_ref.grad.abs().sum() > 0
+
+    def test_ep_execution_runtime_five_stages_destroy_and_four_method_compat(self):
+        # 验证 EPExecutionRuntime 5 阶段含 destroy() 回调、DefaultEPExecutionRuntime/MoERuntime 清理及旧 4 方法子类默认 no-op 兼容
+        from xtuner.v1.model_core.moe_runtime import DefaultEPExecutionRuntime
+        from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFNConfig
+
+        class _LegacyFourMethodRt(EPExecutionRuntime):
+            def register_moe_blocks(self, blocks):
+                pass
+
+            def shard_and_attach(self, model, fsdp_config, **kwargs):
+                pass
+
+            def prepare_forward(self, seq_ctx):
+                pass
+
+            def scale_and_reduce_grad(self, model):
+                pass
+
+        class _FiveStageRt(EPExecutionRuntime):
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def register_moe_blocks(self, blocks):
+                self.calls.append("register_moe_blocks")
+
+            def shard_and_attach(self, model, fsdp_config, **kwargs):
+                self.calls.append("shard_and_attach")
+
+            def prepare_forward(self, seq_ctx):
+                self.calls.append("prepare_forward")
+
+            def scale_and_reduce_grad(self, model):
+                self.calls.append("scale_and_reduce_grad")
+
+            def destroy(self) -> None:
+                self.calls.append("destroy")
+
+        class _SingleMoEBackbone(_TinyBackbone):
+            def __init__(self, cfg):
+                super().__init__(cfg)
+                self.moe_ffn = MoEFFNConfig(
+                    hidden_size=cfg.hidden_size,
+                    moe_intermediate_size=cfg.hidden_size,
+                    n_routed_experts=4,
+                    num_experts_per_tok=2,
+                    router_config=GreedyRouterConfig(
+                        scoring_func="softmax", router_scaling_factor=1.0, norm_topk_prob=True
+                    ),
+                ).build()
+                self.moe_runtime = MoERuntime(self, ep_size=1)
+                self.moe_runtime.validate_ep_divisibility()
+
+        model = _SingleMoEBackbone(_dense_cfg(num_hidden_layers=1))
+        assert isinstance(model.moe_runtime, MoERuntime)
+        assert isinstance(model.moe_runtime.ep_runtime, DefaultEPExecutionRuntime)
+        assert len(model.moe_runtime.ep_runtime.blocks) == 1
+        assert len(model.moe_runtime.ep_runtime.exec_order) == 1
+
+        # 挂载 step 级 recv_tokens_hook 后执行 destroy_runtime_resources 应清空状态、摘除钩子且幂等
+        model.moe_runtime._ep_recv_tokens = [4, 8]
+        model.moe_runtime.set_recv_tokens_hook(model.moe_runtime._record_ep_recv_tokens)
+        assert model.moe_ffn.recv_tokens_hook is not None
+        model.destroy_runtime_resources()
+        model.destroy_runtime_resources()
+        assert model.moe_runtime._ep_recv_tokens is None
+        assert model.moe_ffn.recv_tokens_hook is None
+        assert model.moe_runtime.ep_runtime.blocks == []
+        assert model.moe_runtime.ep_runtime.exec_order == []
+
+        # 旧 4 方法子类未覆写 destroy() 时默认 no-op 不报错
+        model.moe_runtime.ep_runtime = _LegacyFourMethodRt()
+        model.destroy_runtime_resources()
+
+        # 5 阶段子类覆写 destroy() 时经 model.destroy_runtime_resources() 收到 destroy 回调
+        five_rt = _FiveStageRt()
+        model.moe_runtime.ep_runtime = five_rt
+        model.moe_runtime.validate_ep_divisibility()
+        five_rt.prepare_forward(SequenceContext.from_input_ids((torch.ones(1, 4, dtype=torch.long),), device="cpu"))
+        model.scale_and_reduce_grad()
+        model.destroy_runtime_resources()
+        assert five_rt.calls == ["register_moe_blocks", "prepare_forward", "scale_and_reduce_grad", "destroy"]
+
+    def test_destroy_runtime_resources_cascades_compose_and_preserves_device_mesh(self):
+        # 验证 BaseComposeModel.destroy_runtime_resources 级联全部非 None 塔释放，且严禁销毁 get_device_mesh 缓存通信组
+        import torch.distributed as dist
+
+        from xtuner.v1.model_core import (
+            BaseComposeConfig,
+            BaseComposeModel,
+            BaseModel,
+            TowerSpec,
+            XTunerBaseModelConfig,
+        )
+        from xtuner.v1.utils.dist_utils import get_device_mesh
+
+        events: list[str] = []
+
+        class _TrackedRt(EPExecutionRuntime):
+            def register_moe_blocks(self, blocks):
+                pass
+
+            def shard_and_attach(self, model, fsdp_config, **kwargs):
+                pass
+
+            def prepare_forward(self, seq_ctx):
+                pass
+
+            def scale_and_reduce_grad(self, model):
+                pass
+
+            def destroy(self) -> None:
+                events.append("language_ep_destroy")
+
+        class _TrackedVision(BaseModel):
+            def destroy_runtime_resources(self) -> None:
+                events.append("vision_destroy")
+
+        class _TrackedVisionCfg(XTunerBaseModelConfig):
+            def build(self) -> _TrackedVision:
+                return _TrackedVision(self)
+
+        class _TrackedLangCfg(XTunerBaseModelConfig):
+            def build(self) -> _TinyBackbone:
+                m = _TinyBackbone(_dense_cfg(num_hidden_layers=1))
+                m.moe_runtime = MoERuntime(m, ep_runtime=_TrackedRt())
+                return m
+
+        class _TrackedCompose(BaseComposeModel):
+            def __init__(self, cfg: BaseComposeConfig) -> None:
+                BaseModel.__init__(self, cfg)
+                self.language_model = cfg.text_config.build()
+                self.vision_tower = cfg.vision_config.build()
+                self.multi_modal_projector = None
+
+            def named_towers(self) -> tuple[TowerSpec, ...]:
+                return (
+                    TowerSpec("language_model", self.language_model, "model-lang", is_language=True),
+                    TowerSpec("vision_tower", self.vision_tower, "model-vision"),
+                    TowerSpec("multi_modal_projector", None, "model-proj"),
+                )
+
+        with _gloo_1rank():
+            mesh = get_device_mesh("cpu", (1,), mesh_dim_names=("test_ep_destroy_preserve",))
+            compose = _TrackedCompose(
+                BaseComposeConfig(
+                    vision_config=_TrackedVisionCfg(compile_cfg=False),
+                    projector_config=_TrackedVisionCfg(compile_cfg=False),
+                    text_config=_TrackedLangCfg(compile_cfg=False),
+                    compile_cfg=False,
+                )
+            )
+            compose.destroy_runtime_resources()
+            assert events == ["language_ep_destroy", "vision_destroy"]
+            # 硬不变量：get_device_mesh 缓存通信组保持原实例且集合通信仍可用
+            assert dist.is_initialized()
+            same_mesh = get_device_mesh("cpu", (1,), mesh_dim_names=("test_ep_destroy_preserve",))
+            assert same_mesh is mesh
+            probe = torch.tensor([1.0])
+            dist.all_reduce(probe, group=same_mesh.get_group())
+            assert probe.item() == 1.0

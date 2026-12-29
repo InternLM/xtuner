@@ -2,20 +2,41 @@
 """DeepSeek-V4.1 indexer scoring and hierarchical selection, against hand-
 written references.
 
-TestFusedIndexerScores
-    test_bf16_cutoff: Compare cancellation at the top-k boundary.
-    test_head_pair_order: Retain a small addend after cancellation across groups.
-    test_native_scores: Preserve the unmodified eager reduction.
-    test_fused_scores_match_automodel: Check a partial key tile on CUDA.
+- TestFusedIndexerScores
+  - test_bf16_cutoff: Compare cancellation at the top-k boundary.
+  - test_head_pair_order: Retain a small addend after cancellation across groups.
+  - test_native_scores: Preserve the unmodified eager reduction.
+  - test_fused_scores_match_automodel: Check a partial key tile on CUDA.
+- TestCSA2IndexerZeroSyncAndACRecompute
+  - test_forward_zero_tolist_sync_with_precomputed_doc_spans
+  - test_reentrant_ac_reuses_selection_once_and_preserves_carry_grad
 """
+
+from typing import cast
+from unittest.mock import patch
 
 import pytest
 import torch
+import torch.nn as nn
 
+from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.model.deepseek_v41.csa2 import indexer as indexer_mod
 from xtuner.v1.model.deepseek_v41.csa2.config import CSA2Config
-from xtuner.v1.model.deepseek_v41.csa2.indexer import CSA2Indexer, indexer_scores, select_candidate_blocks, select_topk
+from xtuner.v1.model.deepseek_v41.csa2.indexer import (
+    CSA2Indexer,
+    indexer_scores,
+    select_candidate_blocks,
+    select_topk,
+)
 from xtuner.v1.model.deepseek_v41.csa2.rope import rope_angles
-from xtuner.v1.model.deepseek_v41.csa2.sequence import CSA2Carry, CSA2StaticMeta
+from xtuner.v1.model.deepseek_v41.csa2.sequence import (
+    CSA2Carry,
+    CSA2StaticMeta,
+    compression_aligned_row,
+    initial_state,
+)
+from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
+from xtuner.v1.ops_core.base import OpBackendConfig
 
 
 def _naive_scores(queries, keys, weights, allowed):
@@ -321,3 +342,152 @@ class TestFusedIndexerScores:
         scores = indexer_scores(queries, keys, weights, allowed, match_fused_indexer=True)
 
         torch.testing.assert_close(scores, expected, atol=0, rtol=0)
+
+
+class TestCSA2IndexerZeroSyncAndACRecompute:
+    """CSA2Indexer 零 Tensor.tolist() 主机同步与重入 AC reuse_during_recompute 行为测试。"""
+
+    def test_forward_zero_tolist_sync_with_precomputed_doc_spans(self) -> None:
+        # 验证 CSA2Indexer.forward 直接消费预计算 doc_spans（含对齐填充、尾部 padding 与直构兜底），全程 0 次 Tensor.tolist()
+        # 示例:
+        #   packed=[3, 5] + 3 pad -> aligned len=12, doc_spans=((0, 3), (4, 9))
+        #   改前: forward 内对 row_valid cumsum + .tolist() 触发同步 -> 改后: 0 次 .tolist() 且填充槽位 topk == -1
+        torch_op_cfg = OpBackendConfig(rms_norm="torch")
+        config = _config(compress_ratios=[0, 0, 2, 2, 2, 2])
+        full = CSA2Indexer(16, config, layer_idx=4, op_cfg=torch_op_cfg)
+        reindex = CSA2Indexer(16, config, layer_idx=5, op_cfg=torch_op_cfg)
+        _randomize(full)
+        _randomize(reindex)
+
+        cu = cast(torch.IntTensor, torch.tensor([0, 3, 11], dtype=torch.int32))
+        packed_ctx = SequenceContext(
+            input_ids=cast(torch.LongTensor, torch.arange(11).view(1, 11)),
+            cu_seq_lens_q=cu,
+            cu_seq_lens_k=cu,
+            cu_seq_lens_q_cpu=cu,
+            max_length_q=8,
+            max_length_k=8,
+            num_padding=3,
+            device="cpu",
+        )
+        layout = compression_aligned_row(packed_ctx, alignment=2)
+        assert layout is not None and layout.state.doc_spans == ((0, 3), (4, 9))
+        aligned_inputs = _inputs(11, sequence=12, ratio=2)
+        aligned_inputs["offsets"] = layout.state.doc_offsets
+
+        plain_cu = cast(torch.IntTensor, torch.tensor([0, 4, 12], dtype=torch.int32))
+        aligned_plain_ctx = SequenceContext(
+            input_ids=cast(torch.LongTensor, torch.arange(12).view(1, 12)),
+            cu_seq_lens_q=plain_cu,
+            cu_seq_lens_k=plain_cu,
+            cu_seq_lens_q_cpu=plain_cu,
+            max_length_q=8,
+            max_length_k=8,
+            num_padding=2,
+            device="cpu",
+        )
+        init_meta = initial_state(aligned_plain_ctx)
+        init_inputs = _inputs(12, sequence=12, ratio=2)
+        init_inputs["offsets"] = init_meta.doc_offsets
+
+        with patch.object(
+            torch.Tensor, "tolist", side_effect=AssertionError("CSA2Indexer.forward must not call Tensor.tolist()")
+        ):
+            carry = full(static_meta=layout.state, carry=CSA2Carry(), **aligned_inputs)
+            reindexed = reindex(static_meta=layout.state, carry=carry, **aligned_inputs)
+            init_carry = full(static_meta=init_meta, carry=CSA2Carry(), **init_inputs)
+            fallback_carry = full(static_meta=_base_meta(), carry=CSA2Carry(), **_inputs(13, sequence=12, ratio=2))
+
+        # 插入 padding 位置 (3) 与尾部 padding (9..11) 不作为查询，保持 -1
+        assert bool((carry.topk_indices[0, 3] == -1).all())
+        assert bool((carry.topk_indices[0, 9:] == -1).all())
+        assert bool((reindexed.topk_indices[0, 3] == -1).all())
+        assert bool((reindexed.topk_indices[0, 9:] == -1).all())
+        assert bool((init_carry.topk_indices[0, 10:] == -1).all())
+        assert fallback_carry.topk_indices.shape == (1, 12, 3)
+
+    def test_reentrant_ac_reuses_selection_once_and_preserves_carry_grad(self) -> None:
+        # 验证重入 AC 下 CSA2Indexer 通过模块级 _csa2_select_indices 仅执行 1 次，且不破坏 carry.compressed_kv 梯度
+        # 示例:
+        #   Full 块含可训练 compressor + 冻结 CSA2Indexer -> fwd+bwd 共调用 _csa2_select_indices 1 次（非 2 次）
+        #   输出与 compressor 权重梯度与无 AC 逐位一致
+        torch.manual_seed(17)
+        torch_op_cfg = OpBackendConfig(rms_norm="torch")
+        config = _config(compress_ratios=[0, 0, 2, 2, 2, 2])
+
+        class _IndexedBlock(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.compressor = nn.Linear(16, 8, bias=False)
+                self.indexer = CSA2Indexer(16, config, layer_idx=4, op_cfg=torch_op_cfg)
+
+            def forward(
+                self,
+                x: torch.Tensor,
+                query_latent: torch.Tensor,
+                angles: torch.Tensor,
+                compressed_angles: torch.Tensor,
+                positions: torch.Tensor,
+                static_meta: CSA2StaticMeta,
+            ) -> tuple[torch.Tensor, CSA2Carry]:
+                latent = self.compressor(x[:, ::2, :])
+                carry = CSA2Carry(compressed_kv=latent)
+                carry = self.indexer(
+                    x,
+                    query_latent=query_latent,
+                    latent=latent,
+                    angles=angles,
+                    compressed_angles=compressed_angles,
+                    static_meta=static_meta,
+                    carry=carry,
+                    positions=positions,
+                    offsets=static_meta.doc_offsets,  # type: ignore[arg-type]
+                )
+                assert carry.compressed_kv is not None and carry.topk_indices is not None
+                safe = carry.topk_indices.clamp_min(0)
+                valid = (carry.topk_indices >= 0).unsqueeze(-1).to(x.dtype)
+                gathered = (carry.compressed_kv[0, safe[0]] * valid[0]).mean(dim=1).unsqueeze(0)
+                return gathered, carry
+
+        eager = _IndexedBlock()
+        _randomize(eager.indexer)
+        ckpt = _IndexedBlock()
+        ckpt.load_state_dict(eager.state_dict())
+        ckpt_wrapped = apply_activation_checkpointing(ckpt)
+
+        raw = _inputs(21, sequence=12, ratio=2)
+        meta = CSA2StaticMeta(
+            token_valid=torch.ones(1, 12, dtype=torch.bool),
+            seq_ids=torch.ones(1, 12, dtype=torch.long),
+            doc_offsets=(0, 12),
+            doc_spans=((0, 12),),
+        )
+        x_eager = raw["hidden_states"].clone().requires_grad_(True)
+        x_ckpt = raw["hidden_states"].clone().requires_grad_(True)
+
+        out_eager, carry_eager = eager(
+            x_eager, raw["query_latent"], raw["angles"], raw["compressed_angles"], raw["positions"], meta
+        )
+        out_eager.square().sum().backward()
+
+        call_count = 0
+        orig_select = indexer_mod._csa2_select_indices
+
+        def _counting_select(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return orig_select(*args, **kwargs)
+
+        with patch.object(indexer_mod, "_csa2_select_indices", side_effect=_counting_select):
+            out_ckpt, carry_ckpt = ckpt_wrapped(
+                x_ckpt, raw["query_latent"], raw["angles"], raw["compressed_angles"], raw["positions"], meta
+            )
+            out_ckpt.square().sum().backward()
+
+        assert call_count == 1
+        assert torch.equal(out_ckpt, out_eager)
+        assert torch.equal(carry_ckpt.topk_indices, carry_eager.topk_indices)
+        assert ckpt.compressor.weight.grad is not None and eager.compressor.weight.grad is not None
+        assert float(ckpt.compressor.weight.grad.abs().sum()) > 0
+        torch.testing.assert_close(ckpt.compressor.weight.grad, eager.compressor.weight.grad, atol=0, rtol=0)
+        torch.testing.assert_close(x_ckpt.grad, x_eager.grad, atol=0, rtol=0)

@@ -157,6 +157,10 @@ class BaseModel(nn.Module, Generic[ConfigT]):
     def destroy_async_hf_resources(self) -> None:
         self._require_checkpoint_io().destroy_async_hf_resources()
 
+    def destroy_runtime_resources(self) -> None:
+        """Release model-owned runtime resources (e.g. EP buffers); never destroys cached DeviceMeshes."""
+        return None
+
     def trainable_parameters(self):
         return [(name, param) for name, param in self.named_parameters() if param.requires_grad]
 
