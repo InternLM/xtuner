@@ -45,45 +45,6 @@ _MIN_DUMMY_LENGTH = 128
 _DUMMY_TOKENS_PER_SP_RANK = 8
 
 
-def _has_torch_compile_enabled(model_cfg: object) -> bool:
-    """Return whether any model component enables ``torch.compile``."""
-    if hasattr(model_cfg, "compile_cfg") and model_cfg.compile_cfg is False:
-        return False
-    sub_cfgs = [model_cfg]
-    for name in ("text_config", "vision_config", "projector_config"):
-        sub_cfg = getattr(model_cfg, name, None)
-        if sub_cfg is not None:
-            sub_cfgs.append(sub_cfg)
-    for cfg in sub_cfgs:
-        if not hasattr(cfg, "compile_cfg"):
-            continue
-        compile_cfg = cfg.compile_cfg
-        if compile_cfg is None or compile_cfg is True or (isinstance(compile_cfg, dict) and compile_cfg):
-            return True
-    return False
-
-
-def _has_float8_enabled(model_cfg: object) -> bool:
-    """Return whether the Teacher config or any sub-config enables Float8.
-
-    Args:
-        model_cfg (object): Teacher model config (possibly composed).
-
-    Returns:
-        bool: True when any ``float8_cfg.enable_float8`` is set.
-    """
-    sub_cfgs = [model_cfg]
-    for name in ("text_config", "vision_config", "projector_config"):
-        sub_cfg = getattr(model_cfg, name, None)
-        if sub_cfg is not None:
-            sub_cfgs.append(sub_cfg)
-    for cfg in sub_cfgs:
-        float8_cfg = getattr(cfg, "float8_cfg", None)
-        if float8_cfg is not None and bool(getattr(float8_cfg, "enable_float8", False)):
-            return True
-    return False
-
-
 class TrainTeacherManager:
     """Execute training-side Teachers in one TrainingWorker process.
 
@@ -161,7 +122,8 @@ class TrainTeacherManager:
         sp_mesh: DeviceMesh | None,
         pack_max_length: int | None,
     ) -> int | None:
-        model_cfg = self._teacher_configs[teacher_index].model_cfg
+        teacher_cfg = self._teacher_configs[teacher_index]
+        model_cfg = teacher_cfg.model_cfg
         text_cfg = model_cfg.text_config if hasattr(model_cfg, "text_config") else model_cfg
         sp_size = sp_mesh.size() if sp_mesh is not None and sp_mesh.size() > 1 else 1
         required_length = 1
@@ -179,12 +141,8 @@ class TrainTeacherManager:
                     f"{math.ceil(pack_max_length / sp_size)}."
                 )
             required_length = sp_size * min_local_len
-        if (
-            _has_float8_enabled(model_cfg)
-            or _has_torch_compile_enabled(model_cfg)
-            or getattr(text_cfg, "dispatcher", None) == "agrs"
-        ):
-            # Float8、torch.compile 的 per-shape 重编译与 AGRS 等长通信都要求固定 pack_max_length。
+        if not teacher_cfg.dynamic_pack_padding or getattr(text_cfg, "dispatcher", None) == "agrs":
+            # 未显式开启 dynamic_pack_padding 或 AGRS 等长通信要求固定 pack_max_length。
             return None if real_len is not None else (pack_max_length or required_length)
         base_length = (
             max(real_len, required_length)

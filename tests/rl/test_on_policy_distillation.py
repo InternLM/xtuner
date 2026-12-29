@@ -1231,10 +1231,21 @@ class TestCollectTargets(unittest.TestCase):
         mode: str = "sampled_token",
         top_k: int | None = None,
         device: str = "cpu",
+        dynamic_pack_padding: bool | list[bool] = False,
     ) -> TrainTeacherManager:
+        dyn_flags = (
+            dynamic_pack_padding
+            if isinstance(dynamic_pack_padding, list)
+            else [dynamic_pack_padding] * len(teacher_names)
+        )
         config = TrainTeacherManagerConfig(
             teachers=[
-                TrainTeacherConfig(name=name, model_path=f"/m/{index}", model_cfg=model_cfgs[index])
+                TrainTeacherConfig(
+                    name=name,
+                    model_path=f"/m/{index}",
+                    model_cfg=model_cfgs[index],
+                    dynamic_pack_padding=dyn_flags[index],
+                )
                 for index, name in enumerate(teacher_names)
             ],
             data_source_teacher_map=data_source_teacher_map,
@@ -1439,6 +1450,7 @@ class TestCollectTargets(unittest.TestCase):
             [Qwen3Dense4BConfig(compile_cfg=False)] * 3,
             [make_teacher(0), make_teacher(1), make_teacher(2)],
             data_source_teacher_map=data_source_teacher_map,
+            dynamic_pack_padding=True,
         )
 
         with patch.object(manager, "_global_max_count", side_effect=[1, 0, 1]):
@@ -1820,15 +1832,17 @@ class TestCollectTargets(unittest.TestCase):
         torch.testing.assert_close(dense_ids, expected_ids)
 
     def test_collect_targets_sp_dummy_lengths(self) -> None:
-        # 行为：dummy pack 长度按 SP 缩放并受 pack_max_length 上限约束,
-        # 经真实 LogProbConfig sp_split 后 shifted_labels 与 seq_ctx 分片长度严格一致。
-        for sp_size, pack_max_length, expected_local in (
-            (1, 262144, 128),
-            (16, 262144, 8),
-            (64, 262144, 8),
-            (16, 50, 4),
+        # 行为：dummy pack 长度在默认 dynamic_pack_padding=False 时保持固定 pack_max_length,
+        # 开启时按 SP 缩放并受 pack_max_length 上限约束,经真实 LogProbConfig sp_split 后分片长度严格一致。
+        for dynamic_pad, sp_size, pack_max_length, expected_local in (
+            (False, 1, 256, 256),
+            (False, 16, 256, 16),
+            (True, 1, 262144, 128),
+            (True, 16, 262144, 8),
+            (True, 64, 262144, 8),
+            (True, 16, 50, 4),
         ):
-            with self.subTest(sp_size=sp_size, pack_max_length=pack_max_length):
+            with self.subTest(dynamic_pack_padding=dynamic_pad, sp_size=sp_size, pack_max_length=pack_max_length):
                 sp_mesh = SimpleNamespace(size=lambda s=sp_size: s, get_local_rank=lambda: 0, get_group=lambda: None)
                 seen: list[tuple[int, int]] = []
 
@@ -1862,6 +1876,7 @@ class TestCollectTargets(unittest.TestCase):
                     [Qwen3Dense4BConfig(compile_cfg=False)] * 2,
                     [MagicMock(side_effect=record), MagicMock(side_effect=self._teacher_outputs(10.0, topk=False))],
                     data_source_teacher_map=data_source_teacher_map,
+                    dynamic_pack_padding=dynamic_pad,
                 )
 
                 def fake_all_gather(shards: list[torch.Tensor], tensor: torch.Tensor, group: Any = None) -> None:
@@ -1932,6 +1947,7 @@ class TestCollectTargets(unittest.TestCase):
             data_source_teacher_map=data_source_teacher_map,
             mode="topk",
             top_k=2,
+            dynamic_pack_padding=True,
         )
         with (
             patch("xtuner.v1.data_proto.sequence_context.split_for_sequence_parallel", side_effect=fake_split),
@@ -2015,6 +2031,7 @@ class TestCollectTargets(unittest.TestCase):
             model_cfgs,
             [MagicMock(side_effect=record(name)) for name in teacher_names],
             data_source_teacher_map=data_source_teacher_map,
+            dynamic_pack_padding=True,
         )
 
         def fake_all_gather(shards: list[torch.Tensor], tensor: torch.Tensor, group: Any = None) -> None:
@@ -2089,6 +2106,7 @@ class TestCollectTargets(unittest.TestCase):
                     [model_cfg],
                     [MagicMock(side_effect=forward)],
                     data_source_teacher_map=data_source_teacher_map,
+                    dynamic_pack_padding=(expected_length != pack_max_length),
                 )
                 manager.collect_targets(batch, device="cpu")
 
@@ -2174,6 +2192,7 @@ class TestCollectTargets(unittest.TestCase):
                     model_cfgs,
                     [MagicMock(side_effect=record("f8")), MagicMock(side_effect=record("bf16"))],
                     data_source_teacher_map=src_map,
+                    dynamic_pack_padding=[False, True],
                 )
 
                 # 1) 真实 chunk 路由到 Float8 Teacher：固定 pack_max_length。

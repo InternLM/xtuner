@@ -350,11 +350,15 @@ distillation_config = DistillationConfig(
             # When fsdp_cfg is omitted, XTuner creates a default
             # configuration with requires_grad=False.
             fsdp_cfg=None,
+            # Defaults to False (fixed pack_max_length); set True in BF16 eager setups to pad packs dynamically and shrink empty-DP dummy packs.
+            dynamic_pack_padding=False,
         )
     ],
     data_source_teacher_map={"math": "teacher"},
 )
 ```
+
+`dynamic_pack_padding` defaults to `False` per Teacher. Enabling it with Float8 or `torch.compile` raises `ValueError` at initialization. With `dispatcher="agrs"`, pack lengths stay fixed even when the flag is enabled, while compatibility checks still apply and the Teacher runs in eager mode.
 
 `model_cfg` must match the Teacher checkpoint, and it is recommended to use a configuration object separate from the Student configuration. The Teacher and Student may have different layer counts or hidden sizes, but they need compatible token-ID semantics. Current configuration validation requires them to have the same vocabulary size.
 

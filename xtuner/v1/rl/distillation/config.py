@@ -81,6 +81,42 @@ class RolloutTeacherConfig(BaseModel):
         return self
 
 
+def _has_float8_enabled(model_cfg: object) -> bool:
+    """Return whether ``model_cfg`` or any sub-config enables Float8."""
+    cfgs = (
+        (model_cfg, model_cfg.text_config, model_cfg.vision_config, model_cfg.projector_config)
+        if isinstance(model_cfg, BaseComposeConfig)
+        else (model_cfg,)
+    )
+    return any(
+        (float8_cfg := getattr(cfg, "float8_cfg", None)) is not None
+        and bool(getattr(float8_cfg, "enable_float8", False))
+        for cfg in cfgs
+    )
+
+
+def _has_torch_compile_enabled(model_cfg: object, *, fsdp_compile: bool = True) -> bool:
+    """Return whether ``model_cfg`` or any sub-config enables compile."""
+    if hasattr(model_cfg, "compile_cfg") and model_cfg.compile_cfg is False:
+        return False
+    cfgs = (
+        (model_cfg, model_cfg.text_config, model_cfg.vision_config, model_cfg.projector_config)
+        if isinstance(model_cfg, BaseComposeConfig)
+        else (model_cfg,)
+    )
+    for cfg in cfgs:
+        if not hasattr(cfg, "compile_cfg"):
+            continue
+        compile_cfg = cfg.compile_cfg
+        if (
+            (compile_cfg is None and fsdp_compile)
+            or compile_cfg is True
+            or (isinstance(compile_cfg, dict) and compile_cfg)
+        ):
+            return True
+    return False
+
+
 class TrainTeacherConfig(BaseModel):
     """Frozen Teacher loaded and executed by each training worker."""
 
@@ -91,6 +127,7 @@ class TrainTeacherConfig(BaseModel):
     model_cfg: TransformerConfig | BaseComposeConfig
     fsdp_cfg: FSDPConfig | None = None
     residency: Literal["cpu", "disk"] = "cpu"
+    dynamic_pack_padding: bool = False
 
     @model_validator(mode="after")
     def enforce_frozen_fsdp_config(self) -> TrainTeacherConfig:
@@ -101,8 +138,23 @@ class TrainTeacherConfig(BaseModel):
         fsdp_cfg = normalize_frozen_fsdp_cfg(self.fsdp_cfg)
         if self.residency == "disk" and fsdp_cfg.cpu_offload:
             fsdp_cfg = fsdp_cfg.model_copy(update={"cpu_offload": False})
+        if self.dynamic_pack_padding:
+            fsdp_cfg = self._validate_dynamic_pack_padding(fsdp_cfg)
         self.fsdp_cfg = fsdp_cfg
         return self
+
+    def _validate_dynamic_pack_padding(self, fsdp_cfg: FSDPConfig) -> FSDPConfig:
+        # TODO: support Float8 and torch.compile with dynamic_pack_padding=True.
+        if _has_float8_enabled(self.model_cfg):
+            raise ValueError(
+                f"TrainTeacherConfig {self.name!r} with dynamic_pack_padding=True does not support Float8."
+            )
+        explicit_fsdp_compile = fsdp_cfg.torch_compile and "torch_compile" in fsdp_cfg.model_fields_set
+        if explicit_fsdp_compile or _has_torch_compile_enabled(self.model_cfg, fsdp_compile=fsdp_cfg.torch_compile):
+            raise ValueError(
+                f"TrainTeacherConfig {self.name!r} with dynamic_pack_padding=True does not support torch.compile."
+            )
+        return fsdp_cfg.model_copy(update={"torch_compile": False})
 
 
 TeacherConfig = RolloutTeacherConfig | TrainTeacherConfig
