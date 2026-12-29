@@ -125,14 +125,16 @@ Check this area when the PR changes any of these paths:
 - Background tasks, replay-buffer storage, trainer batches, metrics, tests, or fake rollout
   responses that can retain routed-experts object refs.
 
-For LMDeploy rollout, `rollout_worker` obtains routed-experts object refs from the LMDeploy shared
-store. At that point, ownership moves from LMDeploy to XTuner. A review finding should call out both
-sides of the ownership boundary when relevant:
+For LMDeploy rollout, XTuner resolves routed experts through LMDeploy's public
+`resolve_routed_experts` API; it no longer caches or talks to LMDeploy's shared store directly.
+Before that call, an unconsumed response key remains in LMDeploy. After resolution, ownership of the
+returned routing data and object refs is XTuner's. A review finding should call out both sides of
+the ownership boundary when relevant:
 
 - Leak before transfer: requests whose routed experts remain in LMDeploy because XTuner never
-  obtains the object refs.
-- Leak after transfer: object refs that XTuner keeps alive too long through `RolloutState`, replay
-  buffer, trainer batches, metrics, fake tests, or background tasks.
+  calls the resolver.
+- Leak after transfer: routed arrays or object refs that XTuner keeps alive too long through
+  `RolloutState`, replay buffer, trainer batches, metrics, fake tests, or background tasks.
 
 ## Distillation & SP Memory Checklist
 

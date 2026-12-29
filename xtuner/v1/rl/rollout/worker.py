@@ -880,6 +880,7 @@ class RolloutWorker(SingleAcceleratorWorker):
                 port=self.session_server_port,
                 request_timeout=self.config.session_server_timeout,
                 client_max_size=self.config.session_http_max_body_bytes,
+                rollout_backend=self.config.rollout_backend,
                 enable_return_routed_experts=self.enable_return_routed_experts,
                 supports_routed_experts_start_len=self.supports_routed_experts_start_len,
                 cross_weight_update_rollout=self.config.cross_weight_update_rollout,

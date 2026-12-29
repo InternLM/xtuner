@@ -1117,7 +1117,6 @@ class TestRolloutTraceStoreMultimodalPrefix:
         server.enable_return_routed_experts = False
         server.supports_routed_experts_start_len = False
         server.multimodal_trace_image_token_id = 99
-        server._lmdeploy_actor = None
 
         choice = {"message": {"role": "assistant", "content": ""}, "finish_reason": "length", "output_ids": []}
         req = {"session_id": "s", "model": "test", "messages": [{"role": "user", "content": "hi"}]}
@@ -1308,7 +1307,6 @@ def _make_tito_session_server(store, tokenizer: _DriftMockTokenizer) -> SessionS
     server.enable_return_routed_experts = True
     server.supports_routed_experts_start_len = True
     server.multimodal_trace_image_token_id = tokenizer.IMAGE_TOKEN_ID
-    server._lmdeploy_actor = None
     return server
 
 
@@ -3217,7 +3215,6 @@ class TestRealModelMultimodalTito:
             server.enable_return_routed_experts = True
             server.supports_routed_experts_start_len = incremental
             server.multimodal_trace_image_token_id = image_token_id
-            server._lmdeploy_actor = None
 
             img0, img1 = image_uri("red"), image_uri("blue")
             req1 = _make_tito_turn1_request(fmt, sid, "read", img0)
@@ -3295,7 +3292,6 @@ class TestRealModelMultimodalTito:
             server.enable_return_routed_experts = True
             server.supports_routed_experts_start_len = True
             server.multimodal_trace_image_token_id = image_token_id
-            server._lmdeploy_actor = None
             assert server._reorders_parallel_tool_results is True
 
             img_a, img_b = image_uri("red"), image_uri("blue")
@@ -3473,7 +3469,6 @@ class TestRealModelMultimodalTito:
             server.enable_return_routed_experts = False
             server.supports_routed_experts_start_len = False
             server.multimodal_trace_image_token_id = tok.IMAGE_TOKEN_ID
-            server._lmdeploy_actor = None
 
             img0 = image_uri("red")
             sid = "anthropic-empty-reply"
