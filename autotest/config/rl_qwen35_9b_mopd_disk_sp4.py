@@ -18,13 +18,13 @@ from xtuner.v1.data_proto.rl_data import SampleParams
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.datasets.rl_tokenize_fn import RLQwen3VLTokenizeFnConfig
 from xtuner.v1.float8 import Float8Config, ScalingGranularity
-from xtuner.v1.model.compose.qwen3_5 import Qwen3_5_VLMoE35BA3Config
-from xtuner.v1.model.compose.qwen3_5.qwen3_5_config import (
+from xtuner.v1.model.qwen3_5 import (
     Qwen3_5_BaseConfig,
     Qwen3_5_ProjectorConfig,
     Qwen3_5_VisionConfig,
+    Qwen3_5_VLMoE35BA3Config,
+    Qwen3_5_VLTextDenseConfig,
 )
-from xtuner.v1.model.dense.qwen3_5_text import Qwen3_5_VLTextDenseConfig
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.rl.advantage import GRPOAdvantageConfig

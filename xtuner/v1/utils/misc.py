@@ -1,3 +1,4 @@
+import json
 import os
 import socket
 import sys
@@ -11,11 +12,7 @@ from types import FunctionType
 from typing import Annotated
 
 import torch
-from huggingface_hub import constants
 from mmengine import is_installed
-
-import transformers
-from transformers import AutoConfig
 
 from .enum_helper import StrEnum
 from .logger import get_logger, log_rank0
@@ -157,14 +154,31 @@ def record_git_info(staged_path: Path, unstaged_path: Path) -> Annotated[str, "C
 
 
 def is_hf_model_path(path: str | Path) -> tuple[bool, Exception | None]:
+    """Check whether ``path`` is a local HF checkpoint directory with a valid ``config.json``.
+
+    Pure local JSON validation (zero ``transformers``/``AutoConfig`` import) so custom Day-0
+    ``model_type`` values are accepted by CLI ``--load-from``.
+    """
+    model_dir = Path(path)
+    config_path = model_dir / "config.json"
+    if not model_dir.is_dir():
+        return False, FileNotFoundError(f"HF model directory does not exist: {model_dir}")
+    if not config_path.is_file():
+        return False, FileNotFoundError(f"HF config.json does not exist: {config_path}")
     try:
-        AutoConfig.from_pretrained(path, trust_remote_code=True)
-    except KeyboardInterrupt as e:
-        raise e
-    except Exception as e:
-        return False, e
-    else:
-        return True, None
+        raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, exc
+    if not isinstance(raw_cfg, dict):
+        return False, ValueError(f"HF config.json must be a JSON object, got {type(raw_cfg).__name__}")
+    model_type = raw_cfg.get("model_type")
+    if not isinstance(model_type, str) or not model_type.strip():
+        text_cfg = raw_cfg.get("text_config")
+        text_model_type = text_cfg.get("model_type") if isinstance(text_cfg, dict) else None
+        model_type = text_model_type if isinstance(text_model_type, str) and text_model_type.strip() else None
+    if model_type is None:
+        return False, ValueError("HF config.json is missing a non-empty string 'model_type'")
+    return True, None
 
 
 def monkey_patch_hf_modules_cache():
@@ -172,6 +186,10 @@ def monkey_patch_hf_modules_cache():
     # trust_remote_code=True)`, the hf_model_path will be copied to HF_MODULES_CACHE. If multiple processes read/write
     # this directory simultaneously, it will cause conflicts. Therefore, we need to set HF_MODULES_CACHE to a unique
     # temporary directory (identified w/ hostname + pid) for the current process.
+    from huggingface_hub import constants
+
+    import transformers
+
     hostname = socket.gethostname()
     pid = os.getpid()
     modules_cache = os.path.join(constants.HF_HOME, f"{HF_PATCH_MODULES_CACHE_PREFIX}_{hostname}_{pid}")

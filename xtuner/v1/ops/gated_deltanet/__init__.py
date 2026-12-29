@@ -31,20 +31,3 @@ def get_chunk_gated_delta_rule_fn():
     from ._chunk_gated_delta_rule import chunk_gated_delta_rule as _xtuner_chunk_gated_delta_rule
 
     return _xtuner_chunk_gated_delta_rule
-
-
-def _hf_causal_conv1d_adapter(x, weight, bias, activation, seq_idx):
-    from causal_conv1d import causal_conv1d_fn as _hf_causal_conv1d_fn
-
-    x_cf = x.transpose(1, 2)
-    out = _hf_causal_conv1d_fn(x=x_cf, weight=weight, bias=bias, activation=activation, seq_idx=None)
-    return out.transpose(1, 2)
-
-
-def get_causal_conv1d_fn():
-    # Temporary C2..C6 bisect bridge for legacy pre-Stage-2 attention modules.
-    if _hf_impl_enabled():
-        return _hf_causal_conv1d_adapter
-    from .causal_conv1d import causal_conv1d_fn as _xtuner_causal_conv1d_fn
-
-    return _xtuner_causal_conv1d_fn

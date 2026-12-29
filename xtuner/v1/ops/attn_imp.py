@@ -21,14 +21,6 @@ from .attn.torch_eager import TORCH_EAGER_ATTN, repeat_kv
 from .flash_attn import flash_attn_varlen_func
 
 
-# Temporary C2..C6 bisect bridge: legacy pre-Stage-2 modules still import this
-# symbol until C7 purges the legacy GptOss tree.
-try:
-    from .flash_attn.flash_sink_varlen_attn_gpt_oss import flash_sink_attn_varlen_func
-except (ImportError, ModuleNotFoundError):
-    flash_sink_attn_varlen_func = None  # type: ignore[assignment]
-
-
 def get_flex_attention_compiled():
     torch._dynamo.config.cache_size_limit = 128
     return torch.compile(torch_flex_attention, dynamic=False)

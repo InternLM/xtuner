@@ -17,11 +17,11 @@ from xtuner.v1.config import (
     FSDPConfig,
     LRConfig,
 )
-from xtuner.v1.model.moe.moe import BalancingLossConfig, ZLossConfig
+from xtuner.v1.model_core.moe import BalancingLossConfig, ZLossConfig
 from xtuner.v1.datasets.config import DatasetConfig, DataloaderConfig
 from xtuner.v1.datasets import FtdpTokenizeFunction, FTDPTokenizeFnConfig
 from xtuner.v1.loss import CELossContext
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE235BA22Config
+from xtuner.v1.model.qwen3 import Qwen3MoE235BA22Config
 from xtuner.v1.train.trainer import Trainer
 from xtuner.v1.utils.compile import maybe_compile
 from xtuner.v1.utils.device import get_device

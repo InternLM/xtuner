@@ -57,7 +57,7 @@ class HybridChatTemplate(BaseModel):
     def mm_token_maps(self) -> Dict[str, int]:
         """Return a dictionary that maps multimodal tokens to corresponding
         token indexes."""
-        return {self.image_token: self.image_token_index}
+        return {self.image_token: self.image_token_index}  # type: ignore[attr-defined]
 
     def decorate_system(self, text: str) -> str:
         """Decorate text with the `system` template."""

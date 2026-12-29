@@ -10,9 +10,10 @@ import torch
 from torch.distributed._tensor import DTensor
 
 from xtuner.v1.config.fsdp import FSDPConfig
-from xtuner.v1.model.base import BaseModel as XtunerBaseModel
-from xtuner.v1.model.base import PreparedHFParams, TransformerConfig
-from xtuner.v1.model.compose.base import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model_core.base import BaseModel as XtunerBaseModel
+from xtuner.v1.model_core.base import TransformerConfig
+from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model_hf import PreparedHFParams
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module
 
 
@@ -106,7 +107,7 @@ def prepare_frozen_model(
     load_from: str | Path,
 ) -> tuple[FrozenModel, PreparedHFParams | dict[str, PreparedHFParams]]:
     """Prepare ordinary CPU tensors for a previously built model shell."""
-    return model, model.prepare_hf(load_from)
+    return model, cast(PreparedHFParams | dict[str, PreparedHFParams], model.prepare_hf(load_from))
 
 
 def materialize_frozen_model(

@@ -192,6 +192,8 @@ class TileWiseFloat8Linear(nn.Linear):
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
+        if self.in_features % 128 != 0:
+            raise ValueError(f"TileWiseFloat8Linear requires in_features % 128 == 0, got {self.in_features}")
 
         self.ori_shape = (self.out_features, self.in_features)
         self.pad_shape: Optional[Tuple[int, int]] = None

@@ -1,8 +1,8 @@
-from .modeling_qwen3_vl import Qwen3VLForConditionalGeneration
-from .qwen3_vl_config import (
+from xtuner.v1.model.qwen3_vl import (
     Qwen3VLDense2BConfig,
     Qwen3VLDense4BConfig,
     Qwen3VLDense8BConfig,
+    Qwen3VLForConditionalGeneration,
     Qwen3VLMoE30BA3Config,
     Qwen3VLMoE235BA22Config,
 )

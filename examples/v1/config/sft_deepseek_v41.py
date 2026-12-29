@@ -15,8 +15,7 @@ sampling. Keep the settings unchanged when resuming.
 
 ``MTP_ANCHOR_MODE=dynamic`` samples each packed row from ``MTP_ANCHOR_SEED`` (default 101) plus
 its zero-based position in the training stream. Keep the seed, global batch size and input order
-on resume. ``MTP_ANCHOR_MODE=fixed`` replays the base seed on every row for alignment and is the
-default with ``REFERENCE_NUMERICS=1``.
+on resume. ``MTP_ANCHOR_MODE=fixed`` replays the base seed on every row for alignment.
 
 With length-bucket packing support, set ``PACK_LENGTH_BUCKETS=16384,32768`` to group samples
 up to 16K separately from longer samples. The largest bucket sets both length limits. Each global
@@ -67,7 +66,7 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig, MuonConfig
 from xtuner.v1.datasets import OpenaiTokenizeFunctionConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetCombine, DatasetConfig
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model import get_model_config_from_hf
+from xtuner.v1.model import DeepseekV41Config
 from xtuner.v1.train import LoadCheckpointConfig, TrainerConfig
 
 
@@ -103,7 +102,7 @@ loss_cfg = CELossConfig(
     chunk_size=int(os.environ.get("LOSS_CHUNK_SIZE", "1024")),
 )
 
-model_cfg = get_model_config_from_hf(Path(DEEPSEEK_V41_MODEL_PATH), enable_mtp=_get_bool_env("ENABLE_MTP", False))
+model_cfg = DeepseekV41Config.from_hf(Path(DEEPSEEK_V41_MODEL_PATH), enable_mtp=_get_bool_env("ENABLE_MTP", False))
 model_cfg.lm_loss_cfg = loss_cfg
 # Eight-way expert parallelism is what one node needs for the release. The Engram tables stay out of
 # training by default (see above), and the model is not compiled: compile is refused below and FP8
@@ -113,7 +112,6 @@ model_cfg.freeze_engram_tables = _get_bool_env("FREEZE_ENGRAM_TABLES", True)
 model_cfg.freeze_backbone = _get_bool_env("FREEZE_BACKBONE", False)
 if model_cfg.freeze_backbone and model_cfg.dspark is None:
     raise ValueError("FREEZE_BACKBONE=1 requires ENABLE_MTP=1 for draft-only training.")
-model_cfg.reference_numerics = _get_bool_env("REFERENCE_NUMERICS")
 if model_cfg.dspark is not None:
     if "MTP_NUM_ANCHORS" in os.environ:
         model_cfg.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
@@ -121,9 +119,7 @@ if model_cfg.dspark is not None:
         model_cfg.dspark.tokens_per_anchor = int(os.environ["MTP_TOKENS_PER_ANCHOR"])
     model_cfg.dspark.prioritize_spans = _get_bool_env("MTP_PRIORITIZE_SPANS")
     model_cfg.dspark.anchor_seed = int(os.environ.get("MTP_ANCHOR_SEED", "101"))
-    model_cfg.dspark.anchor_mode = os.environ.get(
-        "MTP_ANCHOR_MODE", "fixed" if model_cfg.reference_numerics else "dynamic"
-    )
+    model_cfg.dspark.anchor_mode = os.environ.get("MTP_ANCHOR_MODE", "dynamic")
 model_cfg.compile_cfg = False
 model_cfg.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
 

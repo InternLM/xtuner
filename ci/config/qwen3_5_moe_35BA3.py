@@ -7,14 +7,12 @@ from xtuner.v1.config import (
 )
 from xtuner.v1.datasets import FTDPTokenizeFnConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
-from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model.compose.qwen3_5.qwen3_5_config import Qwen3_5_VLMoE35BA3SplitConfig
-from xtuner.v1.model.moe.qwen3_5_text_split import Qwen3_5_VLTextMoE35BA3BSplitConfig
-from xtuner.v1.train import TrainerConfig
-from xtuner.v1.model.moe.moe import MTPConfig
-
-
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
+from xtuner.v1.loss.ce_loss import CELossConfig
+from xtuner.v1.model.qwen3_5 import Qwen3_5_VLTextMoE35BA3BSplitConfig
+from xtuner.v1.model_core.moe import MTPConfig
+from xtuner.v1.train import TrainerConfig
+
 
 float8_cfg = Float8Config(
     scaling_granularity_gemm=ScalingGranularity.TILEWISE,
@@ -29,8 +27,8 @@ ALPACA_PATH = os.environ["ALPACA_PATH"]
 # model_cfg = Qwen3_5_VLMoE35BA3SplitConfig(only_llm_forward=True)
 # model_cfg.text_config.ep_size = 2
 model_cfg = Qwen3_5_VLTextMoE35BA3BSplitConfig(
-    ep_size=1, dispatcher="deepep",
-    hf_key_mapping={r"^model\.": "model.language_model."},
+    ep_size=1,
+    dispatcher="deepep",
     float8_cfg=float8_cfg,
     mtp_config=MTPConfig(num_layers=1),
 )
@@ -61,7 +59,7 @@ trainer = TrainerConfig(
     model_cfg=model_cfg,
     optim_cfg=optim_cfg,
     fsdp_cfg=fsdp_cfg,
-    dataset_cfg=dataset_config,
+    dataset_cfg=dataset_config,  # type: ignore[arg-type]
     dataloader_cfg=dataloader_config,
     lr_cfg=lr_cfg,
     loss_cfg=loss_cfg,

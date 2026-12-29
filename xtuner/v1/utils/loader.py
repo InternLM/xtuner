@@ -4,7 +4,6 @@ import re
 from typing import Literal
 
 import torch
-from safetensors import safe_open
 
 
 def download_model_from_hub(
@@ -38,9 +37,9 @@ def download_model_from_hub(
 
         model_path = snapshot_download(repo_id=model_name_or_path, cache_dir=cache_dir)
     elif from_hub == "modelscope":
-        from modelscope import snapshot_download
+        from modelscope import snapshot_download as modelscope_snapshot_download
 
-        model_path = snapshot_download(model_id=model_name_or_path, cache_dir=cache_dir)
+        model_path = modelscope_snapshot_download(model_id=model_name_or_path, cache_dir=cache_dir)
     else:
         # TODO support openxlab
         raise NotImplementedError(
@@ -68,6 +67,8 @@ class HFCheckpointLoader:
             self.weight_map = json.load(open(index_json))["weight_map"]
             self.use_safetensors = False
         elif "model.safetensors" in os.listdir(self.model_path):
+            from safetensors import safe_open
+
             with safe_open(os.path.join(self.model_path, "model.safetensors"), framework="pt") as f:
                 self.weight_map = dict.fromkeys(f.keys(), "model.safetensors")
             self.use_safetensors = True
@@ -100,6 +101,8 @@ class HFCheckpointLoader:
         resolved = self._resolve_fused_mtp_expert(key)
         if resolved is None:
             return None
+        from safetensors import safe_open
+
         fused, expert, part = resolved
         path = os.path.join(self.model_path, self.weight_map[fused])
         if path not in self._safetensor_cache:
@@ -124,6 +127,8 @@ class HFCheckpointLoader:
         _file = self.weight_map[key]
 
         if self.use_safetensors:
+            from safetensors import safe_open
+
             fh_cache_key = os.path.join(self.model_path, _file)
             if fh_cache_key not in self._safetensor_cache:
                 self._safetensor_cache[fh_cache_key] = safe_open(fh_cache_key, framework="pt")
@@ -160,6 +165,8 @@ class HFCheckpointLoader:
             return None
         if not self.use_safetensors:
             raise ValueError(f"Rows of {key} cannot be read on their own from a .bin checkpoint")
+        from safetensors import safe_open
+
         path = os.path.join(self.model_path, self.weight_map[key])
         if path not in self._safetensor_cache:
             self._safetensor_cache[path] = safe_open(path, framework="pt")

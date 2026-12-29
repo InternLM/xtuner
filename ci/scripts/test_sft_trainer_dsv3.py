@@ -17,10 +17,10 @@ from xtuner.v1.config import (
     FSDPConfig,
     LRConfig,
 )
-from xtuner.v1.model.moe.moe import BalancingLossConfig, ZLossConfig
+from xtuner.v1.model_core.moe import BalancingLossConfig, ZLossConfig
 from xtuner.v1.datasets.config import DatasetConfig, DataloaderConfig
 
-from xtuner.v1.model.moe.deepseek_v3 import DeepSeekV3Config
+from xtuner.v1.model.deepseek_v3 import DeepSeekV3Config
 from xtuner.v1.train.trainer import Trainer
 
 from xtuner.v1.utils.device import get_device

@@ -8,8 +8,8 @@ import numpy as np
 import ray
 import torch
 
-from xtuner.v1.model.base import TransformerConfig
-from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.model_core.base import TransformerConfig
+from xtuner.v1.model_core.compose import BaseComposeConfig
 
 
 _UINT16_CAPACITY = 1 << 16

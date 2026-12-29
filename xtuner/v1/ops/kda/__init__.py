@@ -33,14 +33,3 @@ def get_chunk_kda_fn():
 
 
 __all__ = ["get_chunk_kda_fn", "get_fused_kda_gate_fn"]
-
-
-def get_causal_conv1d_fn():
-    # Temporary C2..C6 bisect bridge for legacy pre-Stage-2 attention modules.
-    if _hf_impl_enabled():
-        from fla.modules.conv.causal_conv1d import causal_conv1d as _fla_causal_conv1d
-
-        return _fla_causal_conv1d
-    from .causal_conv1d import causal_conv1d as _xtuner_causal_conv1d
-
-    return _xtuner_causal_conv1d
