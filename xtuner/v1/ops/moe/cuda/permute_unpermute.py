@@ -12,6 +12,230 @@ try:
 except ImportError:
     backend = None
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:  # pragma: no cover - triton is present on the V4 GPU path
+    _HAS_TRITON = False
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _unpermute_sum_from_map_fwd_kernel(
+        in_ptr,
+        map_ptr,
+        out_ptr,
+        num_tokens,
+        hidden,
+        topk: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        n = tl.program_id(0)
+        hb = tl.program_id(1)
+        offs = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = offs < hidden
+        acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+        for k in tl.static_range(topk):
+            r = tl.load(map_ptr + k * num_tokens + n).to(tl.int64)
+            valid = r >= 0
+            safe_r = tl.where(valid, r, 0)
+            vals = tl.load(in_ptr + safe_r * hidden + offs, mask=mask & valid, other=0.0).to(tl.float32)
+            acc += vals
+        tl.store(out_ptr + n.to(tl.int64) * hidden + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _unpermute_sum_from_map_bwd_kernel(
+        grad_ptr,
+        map_ptr,
+        grad_in_ptr,
+        num_tokens,
+        hidden,
+        topk: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        n = tl.program_id(0)
+        hb = tl.program_id(1)
+        offs = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = offs < hidden
+        g = tl.load(grad_ptr + n.to(tl.int64) * hidden + offs, mask=mask, other=0.0)
+        for k in tl.static_range(topk):
+            r = tl.load(map_ptr + k * num_tokens + n).to(tl.int64)
+            valid = r >= 0
+            safe_r = tl.where(valid, r, 0)
+            tl.store(grad_in_ptr + safe_r * hidden + offs, g, mask=mask & valid)
+
+    @triton.jit
+    def _unpermute_sum_fwd_kernel(
+        in_ptr,
+        rows_ptr,
+        out_ptr,
+        hidden,
+        topk: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        n = tl.program_id(0)
+        hb = tl.program_id(1)
+        offs = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = offs < hidden
+        acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+        row_base = n.to(tl.int64) * topk
+        for k in tl.static_range(topk):
+            r = tl.load(rows_ptr + row_base + k).to(tl.int64)
+            acc += tl.load(in_ptr + r * hidden + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(out_ptr + n.to(tl.int64) * hidden + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _unpermute_sum_bwd_kernel(
+        grad_ptr,
+        rows_ptr,
+        grad_in_ptr,
+        hidden,
+        topk: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        n = tl.program_id(0)
+        hb = tl.program_id(1)
+        offs = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = offs < hidden
+        g = tl.load(grad_ptr + n.to(tl.int64) * hidden + offs, mask=mask, other=0.0)
+        row_base = n.to(tl.int64) * topk
+        for k in tl.static_range(topk):
+            r = tl.load(rows_ptr + row_base + k).to(tl.int64)
+            tl.store(grad_in_ptr + r * hidden + offs, g, mask=mask)
+
+    _UNPERMUTE_BLOCK_H = 512
+
+    @torch.library.custom_op("xtuner::token_unpermute_sum_from_map_cuda", mutates_args=(), device_types="cuda")
+    def _unpermute_from_map_cuda(input_act: Tensor, row_ids_map: Tensor, num_tokens: int, topk: int) -> Tensor:
+        input_act = input_act.contiguous()
+        row_ids_map = row_ids_map.contiguous()
+        hidden = input_act.numel() // input_act.size(0)
+        out = torch.empty((num_tokens, *input_act.shape[1:]), dtype=input_act.dtype, device=input_act.device)
+        grid = (num_tokens, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))
+        _unpermute_sum_from_map_fwd_kernel[grid](
+            input_act.view(input_act.size(0), hidden),
+            row_ids_map,
+            out.view(num_tokens, hidden),
+            num_tokens,
+            hidden,
+            topk=topk,
+            BLOCK_H=_UNPERMUTE_BLOCK_H,
+        )
+        return out
+
+    @_unpermute_from_map_cuda.register_fake
+    def _(input_act: Tensor, row_ids_map: Tensor, num_tokens: int, topk: int) -> Tensor:
+        del row_ids_map, topk
+        return input_act.new_empty((num_tokens, *input_act.shape[1:]))
+
+    @torch.library.custom_op("xtuner::token_unpermute_sum_from_map_cuda_bwd", mutates_args=(), device_types="cuda")
+    def _unpermute_from_map_cuda_bwd(
+        grad_output: Tensor, row_ids_map: Tensor, num_rows: int, num_tokens: int, topk: int
+    ) -> Tensor:
+        grad_output = grad_output.contiguous()
+        row_ids_map = row_ids_map.contiguous()
+        hidden = grad_output.numel() // num_tokens
+        grad_in = torch.zeros((num_rows, hidden), dtype=grad_output.dtype, device=grad_output.device)
+        grid = (num_tokens, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))
+        _unpermute_sum_from_map_bwd_kernel[grid](
+            grad_output.view(num_tokens, hidden),
+            row_ids_map,
+            grad_in,
+            num_tokens,
+            hidden,
+            topk=topk,
+            BLOCK_H=_UNPERMUTE_BLOCK_H,
+        )
+        return grad_in
+
+    @_unpermute_from_map_cuda_bwd.register_fake
+    def _(grad_output: Tensor, row_ids_map: Tensor, num_rows: int, num_tokens: int, topk: int) -> Tensor:
+        del row_ids_map, topk
+        hidden = grad_output.numel() // num_tokens
+        return grad_output.new_empty((num_rows, hidden))
+
+    def _setup_unpermute_from_map_context(ctx, inputs, output) -> None:
+        input_act, row_ids_map, num_tokens, topk = inputs
+        ctx.save_for_backward(row_ids_map)
+        ctx.input_shape = tuple(input_act.shape)
+        ctx.num_tokens = num_tokens
+        ctx.topk = topk
+
+    def _unpermute_from_map_backward(ctx, grad_output: Tensor):
+        (row_ids_map,) = ctx.saved_tensors
+        grad_flat = _unpermute_from_map_cuda_bwd(
+            grad_output, row_ids_map, ctx.input_shape[0], ctx.num_tokens, ctx.topk
+        )
+        return grad_flat.reshape(ctx.input_shape), None, None, None
+
+    _unpermute_from_map_cuda.register_autograd(
+        _unpermute_from_map_backward, setup_context=_setup_unpermute_from_map_context
+    )
+
+    @torch.library.custom_op("xtuner::token_unpermute_sum_cuda", mutates_args=(), device_types="cuda")
+    def _unpermute_sum_cuda(input_act: Tensor, row_of_slot: Tensor, num_tokens: int, topk: int) -> Tensor:
+        input_act = input_act.contiguous()
+        row_of_slot = row_of_slot.contiguous()
+        hidden = input_act.numel() // input_act.size(0)
+        out = torch.empty((num_tokens, *input_act.shape[1:]), dtype=input_act.dtype, device=input_act.device)
+        grid = (num_tokens, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))
+        _unpermute_sum_fwd_kernel[grid](
+            input_act.view(input_act.size(0), hidden),
+            row_of_slot,
+            out.view(num_tokens, hidden),
+            hidden,
+            topk=topk,
+            BLOCK_H=_UNPERMUTE_BLOCK_H,
+        )
+        return out
+
+    @_unpermute_sum_cuda.register_fake
+    def _(input_act: Tensor, row_of_slot: Tensor, num_tokens: int, topk: int) -> Tensor:
+        del row_of_slot, topk
+        return input_act.new_empty((num_tokens, *input_act.shape[1:]))
+
+    @torch.library.custom_op("xtuner::token_unpermute_sum_cuda_bwd", mutates_args=(), device_types="cuda")
+    def _unpermute_sum_cuda_bwd(
+        grad_output: Tensor, row_of_slot: Tensor, num_rows: int, num_tokens: int, topk: int
+    ) -> Tensor:
+        grad_output = grad_output.contiguous()
+        row_of_slot = row_of_slot.contiguous()
+        hidden = grad_output.numel() // num_tokens
+        grad_in = torch.empty((num_rows, hidden), dtype=grad_output.dtype, device=grad_output.device)
+        grid = (num_tokens, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))
+        _unpermute_sum_bwd_kernel[grid](
+            grad_output.view(num_tokens, hidden),
+            row_of_slot,
+            grad_in,
+            hidden,
+            topk=topk,
+            BLOCK_H=_UNPERMUTE_BLOCK_H,
+        )
+        return grad_in
+
+    @_unpermute_sum_cuda_bwd.register_fake
+    def _(grad_output: Tensor, row_of_slot: Tensor, num_rows: int, num_tokens: int, topk: int) -> Tensor:
+        del row_of_slot, topk
+        hidden = grad_output.numel() // num_tokens
+        return grad_output.new_empty((num_rows, hidden))
+
+    def _setup_unpermute_sum_context(ctx, inputs, output) -> None:
+        input_act, row_of_slot, num_tokens, topk = inputs
+        ctx.save_for_backward(row_of_slot)
+        ctx.input_shape = tuple(input_act.shape)
+        ctx.num_tokens = num_tokens
+        ctx.topk = topk
+
+    def _unpermute_sum_backward(ctx, grad_output: Tensor):
+        (row_of_slot,) = ctx.saved_tensors
+        grad_flat = _unpermute_sum_cuda_bwd(grad_output, row_of_slot, ctx.input_shape[0], ctx.num_tokens, ctx.topk)
+        return grad_flat.reshape(ctx.input_shape), None, None, None
+
+    _unpermute_sum_cuda.register_autograd(_unpermute_sum_backward, setup_context=_setup_unpermute_sum_context)
+
 # TODO: (yehaochen) maybe replace inherit from `torch.autograd.Function` with `register_autograd`
 
 
@@ -276,6 +500,13 @@ def token_unpermute_sum_fp32(
     increasing global expert ID, matching a reference scatter from expert-major rows.
     """
     assert row_of_slot.dim() == 1 and row_of_slot.numel() == input_act.size(0) and row_of_slot.numel() % topk == 0
+    if input_act.size(0) == 0:
+        # An EP rank may receive zero expert rows; keep the empty shape and the autograd edge.
+        return input_act[:0].reshape(0, *input_act.shape[1:])
+    if _HAS_TRITON and input_act.is_cuda and not expert_order:
+        # One-pass register FP32 sum over k in order, then a single BF16 store; the backward
+        # scatters each token's gradient to its (bijective) permuted row without atomics.
+        return _unpermute_sum_cuda(input_act, row_of_slot, input_act.size(0) // topk, topk)
     rows = row_of_slot.long().view(-1, topk)
     if expert_order:
         # Permute orders the rows by global expert ID. After the return all-to-all they are in
@@ -299,7 +530,8 @@ def token_unpermute_sum_fp32_from_map(
     *,
     is_cuda_permute: bool,
 ) -> Tensor:
-    """FP32 top-k sum for weights already applied in activation, from ``permute``'s ``row_ids_map``.
+    """FP32 top-k sum for weights already applied in activation, from
+    ``permute``'s ``row_ids_map``.
 
     Handles ``-1`` dropped/remote slots and empty local outputs without data-dependent control flow.
     """
@@ -310,6 +542,12 @@ def token_unpermute_sum_fp32_from_map(
         return input_act.new_zeros((num_tokens, *input_act.shape[1:])) + (input_act.sum() * 0).to(input_act.dtype)
     if is_cuda_permute:
         # grouped_gemm 的 row_ids_map 按 k-major (k * num_tokens + n) 存置换行号，-1 表示丢弃槽位
+        if _HAS_TRITON and input_act.is_cuda:
+            if input_act.numel() == 0 or num_tokens == 0:
+                return input_act.new_zeros((num_tokens, *input_act.shape[1:])) + (input_act.sum() * 0).to(
+                    input_act.dtype
+                )
+            return _unpermute_from_map_cuda(input_act, row_ids_map, num_tokens, topk)
         rows = row_ids_map.reshape(topk, num_tokens).t().long()
         valid = rows >= 0
         safe_rows = rows.clamp(min=0)

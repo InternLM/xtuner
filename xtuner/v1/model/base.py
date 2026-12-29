@@ -1134,7 +1134,8 @@ class BaseModel(nn.Module):
         )
 
     def _fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
-        """Parameters inside ``module`` that ``fully_shard`` leaves to the model.
+        """Parameters inside ``module`` that ``fully_shard`` leaves to the
+        model.
 
         The FP32 parameters pinned by the precision policy are excluded by the caller. This hook
         is for a model that shards a parameter on a mesh of its own and reads the local shard
@@ -2694,12 +2695,14 @@ class BaseModel(nn.Module):
         """Packed offsets on GPU and their optional CPU source change shape in
         each fwd/bwd pass.
 
-        Mark them as dynamic explicitly to avoid recompilation.
+        Mark them as weak dynamic dimensions to avoid recompilation without
+        raising ``ConstraintViolationError`` when a single-document pack
+        specializes the leading offset dimension to ``2``.
         """
-        torch._dynamo.mark_dynamic(seq_ctx.cu_seq_lens_q, dim)
-        torch._dynamo.mark_dynamic(seq_ctx.cu_seq_lens_k, dim)
+        torch._dynamo.maybe_mark_dynamic(seq_ctx.cu_seq_lens_q, dim)
+        torch._dynamo.maybe_mark_dynamic(seq_ctx.cu_seq_lens_k, dim)
         if seq_ctx.cu_seq_lens_q_cpu is not None and seq_ctx.cu_seq_lens_q_cpu is not seq_ctx.cu_seq_lens_q:
-            torch._dynamo.mark_dynamic(seq_ctx.cu_seq_lens_q_cpu, dim)
+            torch._dynamo.maybe_mark_dynamic(seq_ctx.cu_seq_lens_q_cpu, dim)
 
     def _init_world_mesh(self):
         device = DEVICE

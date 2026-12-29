@@ -16,6 +16,7 @@ tests split in two:
 
 import json
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -276,13 +277,16 @@ def test_build_rejects_broken_configurations(_stream):
     # activation that cannot take it, as build() constructs the layers.
     with pytest.raises(ValueError, match="clamped_swiglu_fp32"):
         tiny_config(moe_act_fn_cfg=MoEActFnConfig(act_type="swiglu")).build()
-    # What is not validated for this model is refused at configuration time rather than run
-    # another way.
-    with pytest.raises(NotImplementedError, match="torch.compile"):
-        tiny_config(compile_cfg=True).build()
-    with pytest.raises(NotImplementedError, match="torch.compile"):
-        tiny_config(compile_cfg={"model": {}}).build()
-    assert tiny_config(compile_cfg=False).build() is not None
+    # The layered compile whitelist is the default compile config; eager still builds.
+    compiled_model = tiny_config(compile_cfg=False).build()
+    assert set(compiled_model.default_compile_cfg) == {
+        "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEBlock.forward",
+        "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEMLP.forward",
+        "xtuner.v1.module.decoder_layer.moe_ffn.MoEFFN._combine_epilogue",
+        "xtuner.v1.module.decoder_layer.residual_connector.hc_collapse",
+        "xtuner.v1.module.decoder_layer.deepseek_v41.engram._engram_gate",
+        "xtuner.v1.module.attention.csa2.compressor.CSA2Compressor.pool",
+    }
     with pytest.raises(NotImplementedError, match="FP8"):
         tiny_config(float8_cfg=Float8Config(scaling_granularity_gemm=ScalingGranularity.TILEWISE)).build()
     with pytest.raises(NotImplementedError, match="MTP"):
@@ -1212,3 +1216,120 @@ def test_save_and_reload_round_trip_within_the_saved_dtype(tmp_path):
             assert torch.equal(tensor.to(torch.bfloat16), other), name
             rounded += 1
     assert rounded + exact == len(model.state_dict()) and exact > 0
+
+
+def test_deepseek_v41_default_compile_cfg_and_dynamic_marks(monkeypatch):
+    from xtuner.v1.model.compose.deepseek_v41 import (
+        DeepseekV41AlignerConfig,
+        DeepseekV41BaseConfig,
+        DeepseekV41VisionConfig,
+    )
+    from xtuner.v1.model.moe.deepseek_v41 import DEEPSEEK_V41_COMPILE_CFG, DeepseekV41
+
+    captured = {}
+
+    def _capture(self, compile_cfg):
+        captured.update(compile_cfg)
+
+    monkeypatch.setattr(DeepseekV41, "_maybe_enable_compile", _capture)
+    with patch("torch.cuda.Stream"):
+        model = tiny_config(compile_cfg=True).build()
+    expected = {
+        "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEBlock.forward",
+        "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEMLP.forward",
+        "xtuner.v1.module.decoder_layer.moe_ffn.MoEFFN._combine_epilogue",
+        "xtuner.v1.module.decoder_layer.residual_connector.hc_collapse",
+        "xtuner.v1.module.decoder_layer.deepseek_v41.engram._engram_gate",
+        "xtuner.v1.module.attention.csa2.compressor.CSA2Compressor.pool",
+    }
+    assert set(DEEPSEEK_V41_COMPILE_CFG) == expected
+    assert set(model.default_compile_cfg) == expected
+    assert set(captured) == expected
+    assert all(option.get("fullgraph") is True for option in DEEPSEEK_V41_COMPILE_CFG.values())
+    for dynamic_key in (
+        "xtuner.v1.module.decoder_layer.residual_connector.hc_collapse",
+        "xtuner.v1.module.decoder_layer.deepseek_v41.engram._engram_gate",
+        "xtuner.v1.module.attention.csa2.compressor.CSA2Compressor.pool",
+    ):
+        assert DEEPSEEK_V41_COMPILE_CFG[dynamic_key].get("dynamic") is True
+
+    # VL compose inherits the language backbone's 6-region whitelist cleanly.
+    vl_cfg = DeepseekV41BaseConfig(
+        text_config=tiny_config(compile_cfg=False),
+        vision_config=DeepseekV41VisionConfig(
+            num_hidden_layers=1,
+            hidden_size=16,
+            num_attention_heads=2,
+            intermediate_size=32,
+            patch_size=7,
+            attn_impl="eager_attention",
+            fully_shard=False,
+            compile_cfg=False,
+        ),
+        projector_config=DeepseekV41AlignerConfig(
+            vision_hidden_size=16, out_hidden_size=16, fully_shard=False
+        ),
+    )
+    with patch("torch.cuda.Stream"):
+        vl_model = vl_cfg.build()
+    assert set(vl_model.default_compile_cfg) == expected
+
+    # Weak dynamic marks accept a packed offset tensor with a dynamic leading dim.
+    ctx = SimpleNamespace(
+        cu_seq_lens_q=torch.tensor([0, 4, 8], dtype=torch.int32),
+        cu_seq_lens_k=torch.tensor([0, 8], dtype=torch.int32),
+        cu_seq_lens_q_cpu=None,
+    )
+    model._mark_dynamic(ctx, dim=0)
+    assert torch.equal(ctx.cu_seq_lens_q, torch.tensor([0, 4, 8], dtype=torch.int32))
+
+
+def test_glm53_default_compile_cfg_builds_cleanly():
+    """GLM-5.3 registers the shared ``mhc.hc_pre`` as ``fullgraph=True``; the shared module
+    must keep its ``@maybe_compile`` wrapper so ``_compile_overwrite`` resolves it."""
+    from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
+    from xtuner.v1.model.moe.glm53.nope_dsa_mla import NoPEDSAMLAConfig
+    from xtuner.v1.module.decoder_layer.mhc import MHCConfig
+
+    config = Glm53TextMoEConfig(
+        compile_cfg=True,
+        vocab_size=64,
+        max_position_embeddings=128,
+        pad_token_id=0,
+        eos_token_id=1,
+        hf_eos_token_id=[1],
+        num_hidden_layers=4,
+        first_k_dense_replace=1,
+        hidden_size=64,
+        intermediate_size=64,
+        moe_intermediate_size=64,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        attention=NoPEDSAMLAConfig(
+            num_attention_heads=4,
+            head_dim=16,
+            kv_lora_rank=24,
+            q_lora_rank=16,
+            qk_rope_head_dim=0,
+            qk_nope_head_dim=8,
+            v_head_dim=8,
+            index_topk=4,
+            index_head_dim=8,
+            index_n_heads=2,
+            index_kpool=2,
+            sparse_mla_backend="torch",
+            indexer_backend="torch",
+        ),
+        router=NoAuxRouterConfig(
+            n_group=1, topk_group=1, scoring_func="sigmoid", norm_topk_prob=True, router_scaling_factor=1.0
+        ),
+        mtp_config=None,
+        balancing_loss_cfg=None,
+        z_loss_cfg=None,
+        mhc=MHCConfig(hc_mult=4, hc_eps=1e-6, hc_sinkhorn_iters=4),
+        glm53_layer_types=["deepseek_sparse_attention"] * 4,
+    )
+    with patch("torch.compile", lambda fn, **kwargs: fn), patch("torch.cuda.Stream"):
+        model = config.build()
+    assert type(model).__name__ == "Glm53TextMoE" and len(model.layers) == 4

@@ -26,7 +26,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     V41ImageMarkersExtra,
 )
 from xtuner.v1.model import TorchCompileOption
-from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41
+from xtuner.v1.model.moe.deepseek_v41 import DEEPSEEK_V41_COMPILE_CFG, DeepseekV41
 from xtuner.v1.model.moe.moe import MoELossContextDict, MoEModelOutputs
 
 from ..base import BaseComposeModel
@@ -37,7 +37,8 @@ from .vision_utils import encode_aligned_images
 
 
 def _linked(embedded: torch.Tensor, images: AlignedImages) -> torch.Tensor:
-    """Add every vision-side tensor as ``* 0.0`` so all ranks' vision/aligner params stay in backward."""
+    """Add every vision-side tensor as ``* 0.0`` so all ranks' vision/aligner
+    params stay in backward."""
     added = images.features.sum() + images.image_start.sum() + images.image_end.sum() + images.image_newline.sum()
     return embedded + added.to(embedded.dtype) * 0.0
 
@@ -53,7 +54,9 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
-        return {}
+        # Compose configs resolve their default compile config during BaseModel.__init__ before
+        # the towers are built, so return the language backbone's whitelist directly.
+        return dict(DEEPSEEK_V41_COMPILE_CFG)
 
     @override
     def _write_hf_index(self, hf_dir: Path, weight_map: Mapping[str, str]) -> None:
@@ -100,7 +103,8 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         )
 
     def get_visual_features(self, pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> torch.Tensor:
-        """Encode and merge image patches into ``[tokens, hidden_size]`` features in global order."""
+        """Encode and merge image patches into ``[tokens, hidden_size]``
+        features in global order."""
         return encode_aligned_images(
             self.vision_tower,
             self.multi_modal_projector,
@@ -110,7 +114,8 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         ).features
 
     def _merge_images(self, embedded: torch.Tensor, seq_ctx: SequenceContext, images: AlignedImages) -> torch.Tensor:
-        """Splice global aligned image features and span delimiters into this rank's token embeddings.
+        """Splice global aligned image features and span delimiters into this
+        rank's token embeddings.
 
         ``extra.markers`` holds this rank's local native ``-1..3`` span markers (``TEXT=-1``,
         ``IMAGE_START..IMAGE_END=0..3``); ``extra.unsharded_markers`` holds the whole padded row's
@@ -162,7 +167,8 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         seq_ctx: SequenceContext | list[SequenceContext],
         loss_ctx: MoELossContextDict | None = None,
     ) -> MoEModelOutputs:
-        """Encode images, write them into ``inputs_embeds``, and run the text backbone."""
+        """Encode images, write them into ``inputs_embeds``, and run the text
+        backbone."""
         if isinstance(seq_ctx, list):
             raise NotImplementedError("DeepSeek-V4.1 does not support intra-layer micro-batches")
         assert seq_ctx.input_ids is not None, "the row of DeepSeek-V4.1 needs its token IDs"
