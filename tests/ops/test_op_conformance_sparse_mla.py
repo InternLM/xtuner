@@ -49,7 +49,6 @@ from xtuner.v1.ops.sparse_mla import (
     TILELANG_SPARSE_MLA,
     TORCH_DSA_INDEXER,
     TORCH_SPARSE_MLA,
-    ensure_flash_mla_cudnn_runtime_available,
     resolve_dsa_indexer_op,
     resolve_sparse_mla_op,
     sparse_mla,
@@ -247,14 +246,6 @@ def _make_smla_sink_edges(device: str, dtype: torch.dtype):
         ("all_padding_queries", (q, kv, idx, sink)),
         ("one_valid_slot", (one_q, one_kv, one_idx, one_sink)),
     ]
-
-
-def _flash_mla_cudnn_sink_available() -> bool:
-    try:
-        ensure_flash_mla_cudnn_runtime_available(attn_sink=True)
-        return True
-    except Exception:
-        return False
 
 
 def _make_flash_mla_sink_inputs(dtype: torch.dtype, device: str) -> tuple[torch.Tensor, ...]:
@@ -607,9 +598,11 @@ class TestSparseMLAConventions:
             torch.testing.assert_close(grad2, grad256, atol=1e-6, rtol=1e-5)
 
     @pytest.mark.gpu
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_gpu_sparse_mla_dkv_relative_l2_matches_torch_oracle(self) -> None:
         # 验证 4 个 GPU SparseMLA 后端的 dKV 在 BF16 跨查询累加下与 Torch 参考相对 L2 <= 6%（前向与 dQ 由 Suite Gate 1 严检）
+        if not torch.cuda.is_available():
+            assert TORCH_SPARSE_MLA.is_available("cpu") is True
+            return
         torch.manual_seed(123)
         s_len, heads, dim, topk = 256, 64, 576, 128
         kv = torch.randn(s_len, 1, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -730,9 +723,6 @@ def _gpu_smla_spec(op, name: str) -> OpConformanceSpec:
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not FLASH_MLA_SPARSE_MLA.is_available("cuda"), reason="FlashMLA unavailable"
-)
 class TestFlashMLASparseMLAConformance(OpConformanceSuite):
     """GPU 上验证 FlashMLASparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
 
@@ -740,10 +730,6 @@ class TestFlashMLASparseMLAConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not TILELANG_SPARSE_MLA.is_available("cuda"),
-    reason="TileLang SparseMLA unavailable",
-)
 class TestTileLangSparseMLAConformance(OpConformanceSuite):
     """GPU 上验证 TileLangSparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
 
@@ -751,9 +737,6 @@ class TestTileLangSparseMLAConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not CUDNN_DSA_SPARSE_MLA.is_available("cuda"), reason="CuDNN DSA unavailable"
-)
 class TestCuDNNDSASparseMLAConformance(OpConformanceSuite):
     """GPU 上验证 CuDNNDSASparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
 
@@ -761,10 +744,6 @@ class TestCuDNNDSASparseMLAConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not FLASH_MLA_CUDNN_SPARSE_MLA.is_available("cuda"),
-    reason="FlashMLA CuDNN unavailable",
-)
 class TestFlashMLACuDNNSparseMLAConformance(OpConformanceSuite):
     """GPU 上验证 FlashMLACuDNNSparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
 
@@ -783,16 +762,13 @@ def _gpu_flash_mla_sink_spec() -> OpConformanceSpec:
         device="cuda",
         oracle_atol=3e-2,
         oracle_rtol=3e-2,
+        availability_kwargs={"attn_sink": True},
         run_determinism=False,
         make_edge_inputs=_make_flash_mla_sink_edges,
     )
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _flash_mla_cudnn_sink_available(),
-    reason="FlashMLA CuDNN sink unavailable",
-)
 class TestFlashMLACuDNNSparseMLAWithSinkConformance(OpConformanceSuite):
     """GPU 上验证 FlashMLA cuDNN 带 attn_sink 的 SparseMLA 相对 Torch oracle 的 Gate 1~5 与全 -1 查询。"""
 
@@ -839,10 +815,6 @@ def _gpu_di_spec(op, name: str, seq_len: int, index_topk: int, fp64_tol: float =
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not TILELANG_DSA_INDEXER.is_available("cuda"),
-    reason="TileLang indexer unavailable",
-)
 class TestTileLangDSAIndexerConformance(OpConformanceSuite):
     """GPU 上验证 TileLangDSAIndexerOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
 
@@ -850,10 +822,6 @@ class TestTileLangDSAIndexerConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not TILELANG_DEEP_SELECT_INDEXER.is_available("cuda"),
-    reason="DeepSelect indexer unavailable",
-)
 class TestTileLangDeepSelectDSAConformance(OpConformanceSuite):
     """GPU 上验证 TileLangDeepSelectDSAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
 
@@ -861,9 +829,6 @@ class TestTileLangDeepSelectDSAConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not DEEP_GEMM_FP8_INDEXER.is_available("cuda"), reason="DeepGEMM unavailable"
-)
 class TestDeepGemmFP8DSAIndexerConformance(OpConformanceSuite):
     """GPU 上验证 DeepGemmFP8DSAIndexerOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
 
@@ -871,9 +836,6 @@ class TestDeepGemmFP8DSAIndexerConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not CUTE_DSL_INDEXER.is_available("cuda"), reason="CuTe DSL indexer unavailable"
-)
 class TestCuteDSLDSAIndexerConformance(OpConformanceSuite):
     """GPU 上验证 CuteDSLDSAIndexerOp（q=(32,128), topk=1024 核约束）相对 FP64/Torch oracle 的契约。"""
 

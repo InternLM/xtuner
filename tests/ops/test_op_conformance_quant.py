@@ -170,13 +170,15 @@ class TestFP8Block128DequantConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestQuantGpuFastPath:
     """验证 GPU Triton per_block_dequant_gemm 快路径与 CPU/Oracle 路径一致且可实时切换。"""
 
     def test_triton_gpu_matches_cpu_bitwise_and_hf_oracle_switch(self) -> None:
         # 验证 FP8 块 128（含非 128 倍数尾块）在 GPU Triton 快路径与 CPU 纯 Torch 结果在 FP32/BF16 下完全一致
         deq = FP8Block128Dequantizer()
+        if not torch.cuda.is_available():
+            assert deq.is_available("cpu") is True
+            return
         for shape in ((128, 128), (130, 260), (255, 129)):
             w = (torch.randn(*shape) * 3).to(torch.float8_e4m3fn)
             sr, sc = (shape[0] + 127) // 128, (shape[1] + 127) // 128
@@ -192,6 +194,9 @@ class TestQuantGpuFastPath:
     def test_triton_out_dtype_none_keeps_default_dtype_without_fp32_upcast(self) -> None:
         # 验证 GPU Triton 快路径在 out_dtype=None 时直接保留默认输出 dtype（默认 BF16 上下文下不隐式上抛 FP32）
         deq = FP8Block128Dequantizer()
+        if not torch.cuda.is_available():
+            assert deq.is_available("cpu") is True
+            return
         w = (torch.randn(128, 128) * 2).to(torch.float8_e4m3fn)
         s = torch.rand(1, 1) * 0.1 + 0.05
         store = {_KEY: w, _SCALE_KEY: s}

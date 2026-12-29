@@ -10,7 +10,9 @@
   - test_rejects_empty_hf_checkpoint_env_var  hf_checkpoint_env_var 为空串或纯空白时构造即抛 ValueError
   - test_rejects_empty_waiver_rationale  waivers 含空串或纯空白理由时构造即抛 ValueError
   - test_rejects_unwaivable_unknown_and_dual_waiver_keys  waivers 拒绝 M1/DCP/FSDP2_HYGIENE、未知/拼写错误键与同时豁免 M2+M3
-  - test_locked_tolerances_and_no_loosening_knobs  M1/M2/M3 常量与 APPROVED_M2_BOUNDS 锁定为 F3 规定值且 SPEC 拒绝放宽参数与 check_values 跳过参数
+  - test_locked_tolerances_and_no_loosening_knobs  M1/M2/M3 常量与 APPROVED_M2_BOUNDS 锁定为 F3 规定值且 SPEC 拒绝放宽参数与 5 个已删逃生口
+  - test_op_conformance_spec_rejects_is_available_fn_and_bad_availability_kwargs  OpConformanceSpec 拒绝自由回调 is_available_fn 且校验 availability_kwargs 键为非空字符串
+  - test_m1_exempt_keys_enforces_approved_allowlist  m1_source_conversion_exempt_keys 仅允许 APPROVED_M1_EXEMPT_KEYS 中已登记键，未登记即抛 ValueError
   - test_m1_source_parity_is_falsifiable  翻转 1 bit、丢弃普通/豁免键、空张量、源缺键、错 shape 或豁免键 NaN/大偏差均触发 M1 源盘一致性断言
   - test_core_files_have_zero_skip_ast  F3 引擎、op_conformance、synthetic_conformance、_mounted_conformance 与 11 个 per-family 文件 AST 零 skip
 - TestVLMMediaGradientGate
@@ -50,6 +52,7 @@ from safetensors.torch import save_file
 
 from transformers import Qwen2Config, Qwen2ForCausalLM
 from xtuner._testing.model_conformance import (
+    APPROVED_M1_EXEMPT_KEYS,
     APPROVED_M2_BOUNDS,
     COMPILE_ATOL,
     COMPILE_BF16_GRAD_REL_L2_TOL,
@@ -80,9 +83,9 @@ from xtuner._testing.model_conformance import (
     _m2_twin_default_check,
     _m3_twin_default_check,
     assert_nonzero_media_grad,
-    default_dcp_roundtrip_check,
     verify_hf_checkpoint_dir,
 )
+from xtuner._testing.op_conformance import OpConformanceSpec
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model.qwen2 import Qwen2DenseConfig
@@ -214,9 +217,71 @@ class TestModelConformanceSpecContract:
         assert "check_values" not in inspect.signature(_m2_twin_default_check).parameters
         spec = ModelConformanceSpec(name="DefaultFamily", hf_checkpoint_env_var="SOME_HF_DIR")
         assert spec.family is None
-        for kwargs in ({"m2_rtol": 1.0}, {"m2_atol": 1.0}, {"rtol": 1e-2}, {"atol": 1e-2}):
+        for kwargs in (
+            {"m2_rtol": 1.0},
+            {"m2_atol": 1.0},
+            {"rtol": 1e-2},
+            {"atol": 1e-2},
+            {"m2_check_fn": lambda s: None},
+            {"m3_check_fn": lambda s: None},
+            {"dcp_check_fn": lambda s: None},
+            {"supports_hf_roundtrip": False},
+            {"supports_dcp_roundtrip": False},
+        ):
             with pytest.raises(TypeError):
                 ModelConformanceSpec(name="NoKnob", hf_checkpoint_env_var="SOME_HF_DIR", **kwargs)  # type: ignore[arg-type]
+
+    def test_op_conformance_spec_rejects_is_available_fn_and_bad_availability_kwargs(self) -> None:
+        # OpConformanceSpec 删除 is_available_fn 自由回调逃生口并强校验 availability_kwargs 键为非空字符串
+        base_kwargs: dict[str, Any] = {
+            "name": "dummy_op",
+            "op": SimpleNamespace(),
+            "make_inputs": lambda dtype, dev: (torch.zeros(1, dtype=dtype, device=dev),),
+            "call_op": lambda op, ins: ins[0],
+            "fp64_math_gold_fn": lambda x: x,
+        }
+        with pytest.raises(TypeError):
+            OpConformanceSpec(**base_kwargs, is_available_fn=lambda _: False)  # type: ignore[call-arg]
+
+        ok = OpConformanceSpec(**base_kwargs, availability_kwargs={"attn_sink": True})
+        assert ok.availability_kwargs == {"attn_sink": True}
+
+        for bad_avail in ({"": True}, {"   ": True}, {1: True}, "not_a_mapping"):
+            with pytest.raises(ValueError, match="availability_kwargs"):
+                OpConformanceSpec(**base_kwargs, availability_kwargs=bad_avail)  # type: ignore[arg-type]
+
+    def test_m1_exempt_keys_enforces_approved_allowlist(self) -> None:
+        # m1_source_conversion_exempt_keys 仅放行 APPROVED_M1_EXEMPT_KEYS 已登记键（仅 deepseek_v41 65 视觉 norm 键），未登记即报 ValueError
+        # 示例:
+        #   family="deepseek_v41", exempt={"vision.norm.weight"} -> 通过
+        #   family="qwen3", exempt={"model.embed_tokens.weight"} -> ValueError
+        expected_v41_keys = frozenset(
+            [f"vision.blocks.{i}.{norm}.weight" for i in range(32) for norm in ("norm1", "norm2")]
+            + ["vision.norm.weight"]
+        )
+        assert APPROVED_M1_EXEMPT_KEYS == {"deepseek_v41": expected_v41_keys}
+        assert len(APPROVED_M1_EXEMPT_KEYS["deepseek_v41"]) == 65
+
+        ok = ModelConformanceSpec(
+            name="DeepSeekV41",
+            family="deepseek_v41",
+            hf_checkpoint_env_var="SOME_HF_DIR",
+            m1_source_conversion_exempt_keys=frozenset({"vision.norm.weight"}),
+        )
+        assert ok.m1_source_conversion_exempt_keys == frozenset({"vision.norm.weight"})
+
+        for family, bad_keys in (
+            ("qwen3", frozenset({"model.embed_tokens.weight"})),
+            (None, frozenset({"vision.norm.weight"})),
+            ("deepseek_v41", frozenset({"vision.norm.weight", "language_model.embed_tokens.weight"})),
+        ):
+            with pytest.raises(ValueError, match="APPROVED_M1_EXEMPT_KEYS"):
+                ModelConformanceSpec(
+                    name="UnapprovedM1",
+                    family=family,
+                    hf_checkpoint_env_var="SOME_HF_DIR",
+                    m1_source_conversion_exempt_keys=bad_keys,
+                )
 
     def test_m1_source_parity_is_falsifiable(self) -> None:
         # 翻转 1 bit、丢弃普通键、丢弃豁免键或豁免键 shape 错位都必须让 M1 源盘一致性断言失败
@@ -557,7 +622,6 @@ class TestDisabledCapabilityNotApplicable:
             supports_domino=False,
             supports_compile=False,
             supports_ac_carry=False,
-            supports_hf_roundtrip=False,
             supports_rl_weight_sync=False,
         )
         inst = type("_NASuite", (ModelConformanceSuite,), {"SPEC": spec})()
@@ -568,7 +632,6 @@ class TestDisabledCapabilityNotApplicable:
             "test_domino_micro_batch_loss_and_grad_parity",
             "test_torch_compile_matches_eager",
             "test_activation_checkpointing_preserves_cross_layer_carry_grads",
-            "test_hf_save_load_byte_equal_roundtrip",
             "test_rl_weight_iterator_hf_parity",
             "test_decoder_layer_fwd_bwd_bitwise_parity_with_hf",
         ):
@@ -740,7 +803,6 @@ class TestStrictF3EndToEndLocalCheckpoint:
             build_sample_inputs=build_sample_inputs,
             build_reduced_hf_twin=twin_factory,
             device=str(dev),
-            supports_hf_roundtrip=True,
             supports_rl_weight_sync=True,
             supports_ac_carry=True,
             supports_sp=False,
@@ -748,8 +810,6 @@ class TestStrictF3EndToEndLocalCheckpoint:
             supports_dp2ep=False,
             supports_domino=False,
             supports_compile=False,
-            supports_dcp_roundtrip=True,
-            dcp_check_fn=default_dcp_roundtrip_check,
         )
         suite_cls = type("_FullF3LocalSuite", (ModelConformanceSuite,), {"SPEC": spec})
         inst = suite_cls()

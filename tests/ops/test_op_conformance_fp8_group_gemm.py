@@ -262,10 +262,6 @@ def _make_fp8_gg_gpu_inputs(dtype: torch.dtype, device: str) -> tuple[torch.Tens
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not ADAPTIVE_GEMM_FP8_GROUP_GEMM.is_available("cuda"),
-    reason="CUDA or adaptive_gemm unavailable",
-)
 class TestAdaptiveGemmFP8GroupGemmConformance(OpConformanceSuite):
     """GPU 上验证 AdaptiveGemmFloat8GroupGemmOp 的 OpConformanceSuite 门禁与双输入/兼容别名一致。"""
 
@@ -296,6 +292,8 @@ class TestAdaptiveGemmFP8GroupGemmConformance(OpConformanceSuite):
     def test_adaptive_gemm_matches_torch_fp8_oracle_fwd_and_bwd(self) -> None:
         # 验证 CUDA 上 adaptive_gemm FP8 分组 GEMM 的前向与 (dx, dw) 梯度相对 Torch FP8 Oracle 在 FP8 量化容差内
         # 同时覆盖普通 BF16 权重输入、Float8Tensor 输入与兼容别名 fp8_gmm_weight_per_block_act_per_tile
+        if self._checked_device(self.SPEC) is None:
+            return
         torch.manual_seed(909)
         x_base = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16) * 0.5
         w_base = torch.randn(3, 128, 128, device="cuda", dtype=torch.bfloat16) * 0.1

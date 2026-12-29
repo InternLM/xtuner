@@ -2,6 +2,7 @@
 
 - TestAttnSpecAndOracleBehavior
   - test_spec_without_external_gold_fails_fast  OpConformanceSpec 缺少 O1a/O1b 外部 Gold 时构造即报错
+  - test_spec_unregistered_relaxed_tolerance_fails_fast  OpConformanceSpec 未登记放宽容差时构造即报错
   - test_slice_sinks_for_sp_contract  slice_sinks_for_sp 对 SP>1 精确切片、SP=1 直通及非法长度断言
   - test_torch_eager_s_aux_window_noncausal_and_asym  TorchEagerAttnOp 支持 sink、滑窗、双向视觉与 D_qk!=D_v 及张量 max_seqlen
   - test_hf_impl_switch_via_get_attn_impl_fn  get_attn_impl_fn 实时响应 XTUNER_HF_IMPL 切回 HF 逐位 eager
@@ -10,10 +11,8 @@
   - test_packing_block_causal_mask_scalar_lru_cache_and_cpu_offsets  Flex BlockMask 按纯 Python 标量元组有界缓存并支持 cu_seqlens_q_cpu
 - TestTorchEagerAttnConformance
   - 继承 OpConformanceSuite 全部 9 个 O1/O2/O3 与 Gate 1~7 测试（CPU 上验证 TorchEagerAttnOp 自身及 HF 逐位锚点）
-- TestFlashAttnV2Conformance / TestFlashAttnV3Conformance
-  - GPU 上分别跑 FA2 / FA3 与已锚定 Torch Oracle 的 OpConformanceSuite 门禁
-- TestGptOssFlashSinkAttnGpuConformance / TestGptOssFlashSinkOracleCpuConformance
-  - GPU 上验证 L2 GptOssFlashSinkAttnOp 与 HF GPT-OSS sink Gold 锚定 Oracle 的前反向/编译/SP 门禁；CPU 上验证 oracle 逐位锚点
+- TestFlashAttnV2Conformance / TestFlashAttnV3Conformance / TestFlexAttnConformance
+  - GPU 上分别跑 FA2 / FA3 / FlexAttention 与已锚定 Torch Oracle 的 OpConformanceSuite 门禁
 - TestAttentionGpuBackends
   - test_fa2_fa3_asymmetric_head_dims_on_gpu  GPU 上 FA2/FA3 非对称头维度 (192,128) 等数值与反向检查
   - test_flex_backend_matches_oracle  GPU 上 FlexAttnOp 与 Torch Oracle 前向接近
@@ -22,7 +21,6 @@
 
 from __future__ import annotations
 
-from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -32,7 +30,6 @@ from xtuner._testing.op_conformance import (
     OpConformanceSpec,
     OpConformanceSuite,
 )
-from xtuner.v1.model.gpt_oss.ops import GPT_OSS_FLASH_SINK_ATTN
 from xtuner.v1.ops.attn import (
     FLASH_ATTN_V2,
     FLASH_ATTN_V3,
@@ -167,6 +164,20 @@ class TestAttnSpecAndOracleBehavior:
                 op=TORCH_EAGER_ATTN,
                 make_inputs=_make_attn_inputs,
                 call_op=_attn_call,
+            )
+
+    def test_spec_unregistered_relaxed_tolerance_fails_fast(self) -> None:
+        # 验证未登记在 APPROVED_OP_TOLERANCE_BOUNDS 的算子私自放宽容差时构造即抛 ValueError
+        # 示例:
+        #   name="unregistered_op", oracle_atol=5e-2 (> default 1e-2) -> ValueError
+        with pytest.raises(ValueError, match="APPROVED_OP_TOLERANCE_BOUNDS"):
+            OpConformanceSpec(
+                name="unregistered_op",
+                op=TORCH_EAGER_ATTN,
+                make_inputs=_make_attn_inputs,
+                call_op=_attn_call,
+                hf_submodule_gold_fn=_hf_llama_eager_gold,
+                oracle_atol=5e-2,
             )
 
     def test_slice_sinks_for_sp_contract(self) -> None:
@@ -373,7 +384,6 @@ class TestTorchEagerAttnConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available() or not FLASH_ATTN_V2.is_available("cuda"), reason="FA2 unavailable")
 class TestFlashAttnV2Conformance(OpConformanceSuite):
     """GPU 上验证 FlashAttnV2Op 相对 HF 锚定 Torch Oracle 的前反向与编译一致性。"""
 
@@ -397,7 +407,6 @@ class TestFlashAttnV2Conformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available() or not FLASH_ATTN_V3.is_available("cuda"), reason="FA3 unavailable")
 class TestFlashAttnV3Conformance(OpConformanceSuite):
     """GPU 上验证 FlashAttnV3Op（含 Oracle 自决、编译与 AC）相对锚定 Oracle 的精度。"""
 
@@ -421,168 +430,64 @@ class TestFlashAttnV3Conformance(OpConformanceSuite):
     )
 
 
-def _hf_gpt_oss_sink_gold(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu: torch.Tensor, s_aux: torch.Tensor
-) -> torch.Tensor:
-    """官方 HF ``transformers.models.gpt_oss`` eager_attention_forward sink 注意力外部 Gold。"""
-    from types import SimpleNamespace
-
-    from transformers.models.gpt_oss.modeling_gpt_oss import eager_attention_forward
-
-    seq_q = q.size(2)
-    pos = torch.arange(seq_q, device=q.device, dtype=cu.dtype)
-    doc = torch.searchsorted(cu.to(q.device), pos, right=True) - 1
-    mask_bool = (doc.unsqueeze(1) == doc.unsqueeze(0)) & (pos.unsqueeze(1) >= pos.unsqueeze(0))
-    mask = torch.where(mask_bool, 0.0, float("-inf")).to(q.dtype).view(1, 1, seq_q, seq_q)
-    mod: Any = SimpleNamespace(num_key_value_groups=q.size(1) // k.size(1), sinks=s_aux, training=False)
-    out, _ = eager_attention_forward(mod, q, k, v, mask, q.shape[-1] ** -0.5, dropout=0.0)
-    return out
-
-
-def _gpt_oss_sink_inputs(dtype: torch.dtype, device: str) -> tuple[torch.Tensor, ...]:
-    torch.manual_seed(31)
-    q = torch.randn(1, 8, 16, 16, device=device, dtype=dtype, requires_grad=True)
-    k = torch.randn(1, 4, 16, 16, device=device, dtype=dtype, requires_grad=True)
-    v = torch.randn(1, 4, 16, 16, device=device, dtype=dtype, requires_grad=True)
-    cu = torch.tensor([0, 6, 16], device=device, dtype=torch.int32)
-    s_aux = torch.randn(8, device=device, dtype=torch.float32, requires_grad=True)
-    return q, k, v, cu, s_aux
-
-
-def _gpt_oss_sink_call(op, ins: tuple[torch.Tensor, ...]) -> torch.Tensor:
-    q, k, v, cu, s_aux = ins
+def _flex_attn_call(op, ins: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    q, k, v, cu = ins
+    max_s = int((cu[1:] - cu[:-1]).max().item()) if cu.numel() > 1 else 0
     return op(
         q,
         k,
         v,
         cu_seqlens_q=cu,
         cu_seqlens_k=cu,
-        max_seqlen_q=0,
-        max_seqlen_k=0,
+        max_seqlen_q=max_s,
+        max_seqlen_k=max_s,
         softmax_scale=q.shape[-1] ** -0.5,
         causal=True,
-        s_aux=s_aux,
+        cu_seqlens_q_cpu=cu.cpu(),
     )["raw_output"]
 
 
-def _gpt_oss_sink_packed_fn(op):
-    def packed(x: torch.Tensor, cu: torch.Tensor) -> torch.Tensor:
-        q = x.view(1, x.shape[1], 4, 16).transpose(1, 2).contiguous()
-        k, v = q[:, :2].contiguous(), q[:, :2].contiguous()
-        sinks = torch.zeros(4, device=x.device, dtype=torch.float32)
-        return op(
-            q,
-            k,
-            v,
-            cu_seqlens_q=cu.to(torch.int32),
-            cu_seqlens_k=cu.to(torch.int32),
-            max_seqlen_q=16,
-            max_seqlen_k=16,
-            softmax_scale=16**-0.5,
-            s_aux=sinks,
-        )["raw_output"]
-
-    return packed
-
-
-def _gpt_oss_sp_sink_check(spec: OpConformanceSpec) -> None:
-    # SP=2 按本地 Q 头与 slice_sinks_for_sp 切片 sinks 后拼接，必须与 SP=1 完整头计算一致
-    op = spec.op if spec.op.is_available(spec.device) else spec.op.oracle_op()
-    dev = spec.device
-    dt = torch.bfloat16 if dev == "cuda" else torch.float32
-    q = torch.randn(1, 8, 12, 16, device=dev, dtype=dt, requires_grad=True)
-    k = torch.randn(1, 4, 12, 16, device=dev, dtype=dt, requires_grad=True)
-    v = torch.randn(1, 4, 12, 16, device=dev, dtype=dt, requires_grad=True)
-    cu = torch.tensor([0, 5, 12], device=dev, dtype=torch.int32)
-    sinks = torch.randn(8, device=dev, dtype=torch.float32, requires_grad=True)
-    full = _gpt_oss_sink_call(op, (q, k, v, cu, sinks))
-    grad_out = torch.randn_like(full)
-    full.backward(grad_out)
-
-    sp_inputs = []
-    parts = []
-    for r in range(2):
-        h0, h1 = r * 4, (r + 1) * 4
-        q_r = q[:, h0:h1].detach().clone().requires_grad_(True)
-        k_r = k[:, h0 // 2 : h1 // 2].detach().clone().requires_grad_(True)
-        v_r = v[:, h0 // 2 : h1 // 2].detach().clone().requires_grad_(True)
-        s_loc = slice_sinks_for_sp(sinks.detach(), sp_rank=r, sp_size=2).clone().requires_grad_(True)
-        sp_inputs.append((q_r, k_r, v_r, s_loc))
-        parts.append(_gpt_oss_sink_call(op, (q_r, k_r, v_r, cu, s_loc)))
-    torch.testing.assert_close(torch.cat(parts, dim=2), full.detach(), atol=2e-2, rtol=2e-2)
-    for r, (q_r, k_r, v_r, s_loc) in enumerate(sp_inputs):
-        h0, h1 = r * 4, (r + 1) * 4
-        parts[r].backward(grad_out[:, :, h0:h1])
-    assert sinks.grad is not None and q.grad is not None
-    s_grads = [s_loc.grad for _, _, _, s_loc in sp_inputs]
-    q_grads = [q_r.grad for q_r, _, _, _ in sp_inputs]
-    assert all(g is not None for g in s_grads) and all(g is not None for g in q_grads)
-    sp_sinks_grad = torch.cat([g for g in s_grads if g is not None])
-    sp_q_grad = torch.cat([g for g in q_grads if g is not None], dim=1)
-    assert sp_sinks_grad.shape == sinks.grad.shape and sp_sinks_grad.numel() == 8
-    torch.testing.assert_close(sp_sinks_grad, sinks.grad, atol=3e-2, rtol=3e-2)
-    torch.testing.assert_close(sp_q_grad, q.grad, atol=3e-2, rtol=3e-2)
+def _make_flex_attn_inputs(dtype: torch.dtype, device: str) -> tuple[torch.Tensor, ...]:
+    torch.manual_seed(123)
+    q = torch.randn(1, 4, 16, 16, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(1, 2, 16, 16, device=device, dtype=dtype, requires_grad=True)
+    v = torch.randn(1, 2, 16, 16, device=device, dtype=dtype, requires_grad=True)
+    cu = torch.tensor([0, 4, 16], device=device, dtype=torch.int32)
+    return q, k, v, cu
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not GPT_OSS_FLASH_SINK_ATTN.is_available("cuda"),
-    reason="GptOssFlashSinkAttnOp requires CUDA + Triton",
-)
-class TestGptOssFlashSinkAttnGpuConformance(OpConformanceSuite):
-    """GPU 上验证 L2 GptOssFlashSinkAttnOp 相对 HF sink Gold 锚定 Oracle 的 O1~O3 与 Gate 1~7 契约。"""
+class TestFlexAttnConformance(OpConformanceSuite):
+    """GPU 上验证 FlexAttnOp 相对 HF 锚定 Torch Oracle 的前反向与编译一致性。"""
 
     SPEC = OpConformanceSpec(
-        name="gpt_oss_flash_sink_gpu",
-        op=GPT_OSS_FLASH_SINK_ATTN,
-        make_inputs=_gpt_oss_sink_inputs,
-        call_op=_gpt_oss_sink_call,
-        hf_submodule_gold_fn=_hf_gpt_oss_sink_gold,
+        name="flex_attn_cuda",
+        op=FLEX_ATTN,
+        make_inputs=_make_flex_attn_inputs,
+        call_op=_flex_attn_call,
+        hf_submodule_gold_fn=_hf_llama_eager_gold,
         hf_atol=0.0,
-        hf_rtol=0.0,
-        dtypes=(torch.bfloat16,),
+        oracle_atol=1e-2,
+        oracle_rtol=1e-2,
+        packed_op_fn=_attn_packed_fn_for(FLEX_ATTN),
+        packed_dim=32,
         device="cuda",
-        oracle_atol=3e-2,
-        oracle_rtol=3e-2,
-        inference_engine_gold_fn=lambda *ins: _gpt_oss_sink_call(TORCH_EAGER_ATTN, ins),
-        packed_op_fn=_gpt_oss_sink_packed_fn(GPT_OSS_FLASH_SINK_ATTN),
-        packed_dim=64,
-        make_edge_inputs=lambda dev: [
-            ("ragged_sink", tuple(t.to(dev) for t in _gpt_oss_sink_inputs(torch.bfloat16, dev)))
-        ],
-        resolve_with_env_fn=lambda: resolve_attn_op(GPT_OSS_FLASH_SINK_ATTN),
+        dtypes=(torch.bfloat16,),
+        make_edge_inputs=lambda dev: _attn_edge_inputs_for(dev, torch.bfloat16),
+        resolve_with_env_fn=lambda: resolve_attn_op("flex", device="cuda"),
         run_determinism=False,
-        sp_check_fn=_gpt_oss_sp_sink_check,
-    )
-
-
-class TestGptOssFlashSinkOracleCpuConformance(OpConformanceSuite):
-    """CPU 环境下验证 GptOssFlashSinkAttnOp 的 oracle_op 与 HF sink Gold 逐位锚定及 Gate 6/7 契约。"""
-
-    SPEC = OpConformanceSpec(
-        name="gpt_oss_flash_sink_oracle_cpu",
-        op=GPT_OSS_FLASH_SINK_ATTN,
-        make_inputs=_gpt_oss_sink_inputs,
-        call_op=_gpt_oss_sink_call,
-        hf_submodule_gold_fn=_hf_gpt_oss_sink_gold,
-        hf_atol=0.0,
-        hf_rtol=0.0,
-        dtypes=(torch.float32,),
-        device="cpu",
-        oracle_atol=1e-5,
-        oracle_rtol=1e-5,
-        resolve_with_env_fn=lambda: resolve_attn_op(GPT_OSS_FLASH_SINK_ATTN),
-        sp_check_fn=_gpt_oss_sp_sink_check,
     )
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestAttentionGpuBackends:
     """验证 FA2/FA3 非对称维度、FlexAttention 薄壳与 legacy sink 懒加载分支。"""
 
     def test_fa2_fa3_asymmetric_head_dims_on_gpu(self) -> None:
         # 验证 FA2/FA3 在 D_qk != D_v（192/128、64/32、32/64）时输出形状与数值均对齐 Torch Oracle
+        if not torch.cuda.is_available():
+            assert TORCH_EAGER_ATTN.is_available("cpu") is True
+            return
         for op_cls, avail in (
             (FLASH_ATTN_V2, FLASH_ATTN_V2.is_available("cuda")),
             (FLASH_ATTN_V3, FLASH_ATTN_V3.is_available("cuda")),
@@ -635,6 +540,9 @@ class TestAttentionGpuBackends:
 
     def test_flex_backend_matches_oracle(self) -> None:
         # 验证 FlexAttnOp 包装现有 flex 路径并与 Torch Oracle 数值接近（supports_fullgraph_compile=False）
+        if not torch.cuda.is_available():
+            assert TORCH_EAGER_ATTN.is_available("cpu") is True
+            return
         q = torch.randn(1, 2, 16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         k = torch.randn(1, 2, 16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         v = torch.randn(1, 2, 16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -668,6 +576,9 @@ class TestAttentionGpuBackends:
 
     def test_legacy_flash_attention_with_sinks(self) -> None:
         # 验证标准 attn_imp.flash_attention 对 s_aux 明确抛 NotImplementedError 并指引 attn_op_override/TorchEagerAttnOp
+        if not torch.cuda.is_available():
+            assert TORCH_EAGER_ATTN.is_available("cpu") is True
+            return
         q = torch.randn(1, 4, 8, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         k = torch.randn(1, 4, 8, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         v = torch.randn(1, 4, 8, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)

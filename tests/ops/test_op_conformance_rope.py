@@ -7,10 +7,12 @@
   - test_resolve_rope_npu_guard_and_oracle_switch  NPU partial 限制与 XTUNER_HF_IMPL 下自决 Oracle 切换
   - test_ssmax_query_scale_matches_doc_local_formula  SSMaxQueryScaleOp 精确实现 scale*log(doc_local_pos+2) 且打包零泄漏
   - test_ssmax_query_scale_first_token_of_packed_docs_nonzero  每个打包文档首 token 乘 log(2) 而非归零
-- TestSplitHalfRoPEConformance
-  - CPU 上对 SplitHalfRoPEOp 跑 O1~O2 与 Gate 1~7（HF Llama RoPE 逐位锚点）
-- TestInterleavedRoPEConformance
-  - CPU 上对 InterleavedComplexRoPEOp 跑 O1b FP64 复数乘法 Gold 与 Gate 1~7
+- TestSplitHalfRoPEConformance / TestPartialSplitHalfRoPEConformance / TestFoPESepHeadRoPEConformance
+  - CPU 上对 SplitHalfRoPEOp / PartialSplitHalfRoPEOp / FoPESepHeadRoPEOp 跑 O1/O2 与 Gate 1~7
+- TestInterleavedRoPEConformance / TestInverseRoPEConformance
+  - CPU 上对 InterleavedComplexRoPEOp / InverseRoPEOp 跑 O1b FP64 复数乘法 Gold 与 Gate 1~7
+- TestSSMaxQueryScaleConformance
+  - CPU 上对 SSMaxQueryScaleOp 跑 O1b FP64 log(local_pos+2) Gold、打包零泄漏与 Gate 1~7
 """
 
 from __future__ import annotations
@@ -238,4 +240,163 @@ class TestInterleavedRoPEConformance(OpConformanceSuite):
         packed_dim=8,
         make_edge_inputs=lambda dev: [("single_token", _first_token_edge(_make_interleaved_inputs, dev))],
         resolve_with_env_fn=lambda: resolve_rope_op("interleaved", device="cpu"),
+    )
+
+
+def _make_partial_rope_inputs(dtype: torch.dtype, device: str):
+    torch.manual_seed(23)
+    q = torch.randn(1, 4, 12, 16, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(1, 4, 12, 16, device=device, dtype=dtype, requires_grad=True)
+    pos = torch.arange(12, device=device, dtype=torch.float32).unsqueeze(-1)
+    inv_freq = torch.linspace(0.5, 2.0, 4, device=device).unsqueeze(0)
+    ang = pos * inv_freq
+    cos = torch.cat([ang.cos(), ang.cos()], dim=-1).unsqueeze(0).to(dtype)
+    sin = torch.cat([ang.sin(), ang.sin()], dim=-1).unsqueeze(0).to(dtype)
+    return q, k, cos, sin
+
+
+def _partial_split_half_gold(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    rot_dim = cos.shape[-1]
+    c, s = cos.unsqueeze(1), sin.unsqueeze(1)
+
+    def _rot(t: torch.Tensor) -> torch.Tensor:
+        tr, tp = t[..., :rot_dim], t[..., rot_dim:]
+        half = rot_dim // 2
+        rot_h = torch.cat((-tr[..., half:], tr[..., :half]), dim=-1)
+        return torch.cat((tr * c + rot_h * s, tp), dim=-1)
+
+    return _rot(q) + _rot(k)
+
+
+class TestPartialSplitHalfRoPEConformance(OpConformanceSuite):
+    """CPU 上 PartialSplitHalfRoPEOp 对 FP64 部分旋转公式的一致性门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="partial_split_half_rope_cpu",
+        op=PARTIAL_SPLIT_HALF_ROPE,
+        make_inputs=_make_partial_rope_inputs,
+        call_op=_rope_call,
+        fp64_math_gold_fn=_partial_split_half_gold,
+        fp64_rel_l2_tol=2e-2,
+        oracle_atol=1e-3,
+        oracle_rtol=1e-3,
+        packed_op_fn=_rope_packed(PARTIAL_SPLIT_HALF_ROPE, False),
+        packed_dim=8,
+        make_edge_inputs=lambda dev: [("single_token", _first_token_edge(_make_partial_rope_inputs, dev))],
+        resolve_with_env_fn=lambda: resolve_rope_op("partial_split_half", device="cpu"),
+    )
+
+
+def _make_fope_inputs(dtype: torch.dtype, device: str):
+    torch.manual_seed(24)
+    q = torch.randn(1, 4, 12, 16, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(1, 2, 12, 16, device=device, dtype=dtype, requires_grad=True)
+    pos = torch.arange(12, device=device, dtype=torch.float32).view(1, 1, 12, 1)
+    freq = torch.linspace(0.4, 1.8, 8, device=device).view(1, 1, 1, 8)
+    head_shift = torch.tensor([0.0, 0.25], device=device).view(1, 2, 1, 1)
+    ang = pos * freq + head_shift
+    cos = torch.cat([ang.cos(), ang.cos()], dim=-1).to(dtype)
+    sin = torch.cat([ang.sin(), ang.sin()], dim=-1).to(dtype)
+    return q, k, cos, sin
+
+
+def _fope_call(op, ins):
+    q_out, k_out = op(ins[0], ins[1], ins[2], ins[3])
+    assert k_out is not None
+    # 汇总 Q 与 repeat 后的 K 输出，保证 Q/K 两路梯度均受检查
+    return q_out + k_out.repeat_interleave(q_out.size(1) // k_out.size(1), dim=1)
+
+
+def _fope_fp64_gold(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    n_rep = q.size(1) // k.size(1)
+    cos_q = cos.repeat_interleave(n_rep, dim=1)
+    sin_q = sin.repeat_interleave(n_rep, dim=1)
+    half = q.shape[-1] // 2
+    q_rot = q * cos_q + torch.cat((-q[..., half:], q[..., :half]), dim=-1) * sin_q
+    k_rot = k * cos + torch.cat((-k[..., half:], k[..., :half]), dim=-1) * sin
+    return q_rot + k_rot.repeat_interleave(n_rep, dim=1)
+
+
+class TestFoPESepHeadRoPEConformance(OpConformanceSuite):
+    """CPU 上 FoPESepHeadRoPEOp 对 FP64 分离头旋转公式的一致性门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="fope_sep_head_rope_cpu",
+        op=FOPE_SEP_HEAD_ROPE,
+        make_inputs=_make_fope_inputs,
+        call_op=_fope_call,
+        fp64_math_gold_fn=_fope_fp64_gold,
+        fp64_rel_l2_tol=2e-2,
+        oracle_atol=1e-3,
+        oracle_rtol=1e-3,
+        make_edge_inputs=lambda dev: [("single_token", _first_token_edge(_make_fope_inputs, dev))],
+        resolve_with_env_fn=lambda: resolve_rope_op("fope_sep_head", device="cpu"),
+    )
+
+
+class TestInverseRoPEConformance(OpConformanceSuite):
+    """CPU 上 InverseRoPEOp 对 FP64 逆复数旋转 Gold 的一致性门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="inverse_rope_cpu",
+        op=INVERSE_ROPE,
+        make_inputs=_make_interleaved_inputs,
+        call_op=_rope_call,
+        fp64_math_gold_fn=lambda q, k, cos, sin: _complex_interleaved_gold(q, k, cos, sin, sign=-1.0),
+        fp64_rel_l2_tol=2e-2,
+        oracle_atol=1e-3,
+        oracle_rtol=1e-3,
+        packed_op_fn=_rope_packed(INVERSE_ROPE, True),
+        packed_dim=8,
+        make_edge_inputs=lambda dev: [("single_token", _first_token_edge(_make_interleaved_inputs, dev))],
+        resolve_with_env_fn=lambda: resolve_rope_op("inverse", device="cpu"),
+    )
+
+
+def _make_ssmax_inputs(dtype: torch.dtype, device: str):
+    torch.manual_seed(25)
+    q = torch.randn(1, 2, 12, 8, device=device, dtype=dtype, requires_grad=True)
+    cu = torch.tensor([0, 4, 12], device=device, dtype=torch.long)
+    return q, cu
+
+
+def _ssmax_fp64_gold(q: torch.Tensor, cu: torch.Tensor) -> torch.Tensor:
+    seq_len = q.size(2)
+    pos = torch.arange(seq_len, device=q.device, dtype=torch.long)
+    doc = torch.searchsorted(cu, pos, right=True) - 1
+    local_pos = (pos - cu[doc]).to(torch.float64)
+    factor = torch.log(local_pos + 2.0).view(1, 1, seq_len, 1)
+    return q * factor
+
+
+class TestSSMaxQueryScaleConformance(OpConformanceSuite):
+    """CPU 上 SSMaxQueryScaleOp 对 FP64 文档内位置对数缩放 Gold 的一致性门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="ssmax_query_scale_cpu",
+        op=SSMAX_QUERY_SCALE,
+        make_inputs=_make_ssmax_inputs,
+        call_op=lambda op, ins: op(ins[0], ins[1]),
+        fp64_math_gold_fn=_ssmax_fp64_gold,
+        fp64_rel_l2_tol=2e-2,
+        oracle_atol=1e-3,
+        oracle_rtol=1e-3,
+        packed_op_fn=lambda x, cu: SSMAX_QUERY_SCALE(x.unsqueeze(1), cu).squeeze(1),
+        packed_dim=8,
+        make_edge_inputs=lambda dev: [
+            (
+                "single_token",
+                (
+                    torch.randn(1, 2, 1, 8, device=dev, dtype=torch.float32, requires_grad=True),
+                    torch.tensor([0, 1], device=dev, dtype=torch.long),
+                ),
+            ),
+            (
+                "ragged_docs",
+                (
+                    torch.randn(1, 2, 7, 8, device=dev, dtype=torch.float32, requires_grad=True),
+                    torch.tensor([0, 1, 3, 7], device=dev, dtype=torch.long),
+                ),
+            ),
+        ],
     )

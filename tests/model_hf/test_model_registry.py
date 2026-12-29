@@ -21,15 +21,17 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
+from tokenizers import Tokenizer, models
 
 import xtuner.v1.model as model_pkg
 import xtuner.v1.model_registry as registry_pkg
+from transformers import PreTrainedTokenizerFast
 from transformers.models.qwen2 import Qwen2Config as HFQwen2Config
 from transformers.models.qwen3 import Qwen3Config as HFQwen3Config
 from transformers.models.qwen3_moe import Qwen3MoeConfig as HFQwen3MoeConfig
-from xtuner._testing.deepseek_v41_checkpoint import released_raw
 from xtuner.v1.model.deepseek_v3 import DeepSeekV3Config
 from xtuner.v1.model.deepseek_v41 import DeepseekV41Config
 from xtuner.v1.model.glm52 import Glm52MoEConfig
@@ -57,6 +59,91 @@ from xtuner.v1.model_registry import ModelRegistry, get_model_config_from_hf, re
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _tiny_dsv41_raw(vocab_size: int = 64, *, with_engram: bool = False, with_mtp: bool = False) -> dict[str, Any]:
+    text: dict[str, Any] = {
+        "vocab_size": vocab_size,
+        "max_position_embeddings": 64,
+        "num_hidden_layers": 6,
+        "hidden_size": 16,
+        "moe_intermediate_size": 16,
+        "rms_norm_eps": 1e-20,
+        "swiglu_limit": 10.0,
+        "num_attention_heads": 2,
+        "head_dim": 8,
+        "qk_rope_head_dim": 4,
+        "q_lora_rank": 8,
+        "o_lora_rank": 8,
+        "o_groups": 1,
+        "sliding_window": 128,
+        "rope_theta": 10000.0,
+        "rope_scaling": {
+            "rope_type": "yarn",
+            "factor": 16,
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "original_max_position_embeddings": 65536,
+        },
+        "compress_ratios": [0, 0, 2, 2, 1, 1],
+        "compress_rope_theta": 160000.0,
+        "kv_source_layer_ids": [2, 4],
+        "index_source_layer_ids": [2, 4, 5],
+        "index_n_heads": 2,
+        "index_head_dim": 8,
+        "index_topk": 2,
+        "candidate_source_layer_id": 4,
+        "candidate_topk_blocks": 2,
+        "candidate_block_size": 2,
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "scoring_func": "sqrtsoftplus",
+        "norm_topk_prob": True,
+        "routed_scaling_factor": 1.5,
+        "tie_word_embeddings": False,
+        "hc_mult": 4,
+        "hc_eps": 1e-6,
+        "hc_sinkhorn_iters": 20,
+        "engram_max_ngram_size": 4,
+        "engram_vocab_size": 11,
+        "engram_n_heads": 2,
+        "engram_head_dim": 4,
+        "engram_pad_token_id": 2,
+        "engram_compressed_vocab_size": 6,
+        "initializer_range": 0.02,
+    }
+    if with_engram:
+        text.update({"engram_layer_ids": [1], "engram_num_embeddings": [113]})
+    if with_mtp:
+        text.update(
+            {
+                "compress_ratios": [*text["compress_ratios"], 0, 0, 0],
+                "num_nextn_predict_layers": 3,
+                "dspark_block_size": 5,
+                "dspark_noise_token_id": max(vocab_size - 1, 0),
+                "dspark_target_layer_ids": [3, 4, 5],
+                "dspark_markov_rank": 4,
+                "dspark_n_routed_experts": 2,
+                "dspark_num_experts_per_tok": 2,
+            }
+        )
+    return {"model_type": "deepseek_v41", "pad_token_id": 2, "eos_token_id": 1, "text_config": text}
+
+
+def _tiny_wordlevel_tokenizer() -> PreTrainedTokenizerFast:
+    vocab = {"[UNK]": 0, " The": 1, "the": 2, "THE": 3, "é": 4, "E": 5, " ": 6, "x": 7, "\ufffd": 8}
+    return PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="[UNK]")), unk_token="[UNK]")
+
+
+def _write_tiny_dsv41_dir(directory: Path, *, vocab_size: int = 64, with_engram: bool = False, with_mtp: bool = False) -> Path:
+    directory.mkdir(parents=True)
+    (directory / "config.json").write_text(
+        json.dumps(_tiny_dsv41_raw(vocab_size, with_engram=with_engram, with_mtp=with_mtp)),
+        encoding="utf-8",
+    )
+    _tiny_wordlevel_tokenizer().save_pretrained(directory)
+    return directory
 
 
 def _subprocess_env() -> dict[str, str]:
@@ -262,7 +349,7 @@ assert fla_modules == set(), f"resolving qwen3 loaded fla: {sorted(fla_modules)}
         raw_qwen3_moe["max_window_layers"] = 2
         assert isinstance(get_model_config_from_hf(raw_qwen3_moe), Qwen3MoEConfig)
 
-        raw_dsv41 = released_raw(64, with_engram=False, with_mtp=True)
+        raw_dsv41 = _tiny_dsv41_raw(64, with_engram=False, with_mtp=True)
         dsv41_dir = tmp_path / "dsv41"
         dsv41_dir.mkdir()
         (dsv41_dir / "config.json").write_text(json.dumps(raw_dsv41), encoding="utf-8")
@@ -331,7 +418,7 @@ assert fla_modules == set(), f"resolving qwen3 loaded fla: {sorted(fla_modules)}
             assert isinstance(cfg, Qwen2DenseConfig) and cfg.hidden_size == 48
 
         custom_dsv41 = tmp_path / "custom_v41.json"
-        custom_dsv41.write_text(json.dumps(released_raw(64, with_engram=False, with_mtp=True)), encoding="utf-8")
+        custom_dsv41.write_text(json.dumps(_tiny_dsv41_raw(64, with_engram=False, with_mtp=True)), encoding="utf-8")
         v41_cfg = get_model_config_from_hf(custom_dsv41, enable_mtp=True)
         assert isinstance(v41_cfg, DeepseekV41Config) and v41_cfg.dspark is not None
 
@@ -493,16 +580,14 @@ assert fla_modules == set(), f"resolving qwen3 loaded fla: {sorted(fla_modules)}
 
     def test_v41_engram_fail_fast_and_custom_json_build(self, tmp_path: Path) -> None:
         # 验证 DeepseekV4.1 带 Engram 时 raw dict 立即失败，自定义 JSON 文件按父目录解析 tokenizer 并可 build
-        from xtuner._testing.deepseek_v41_checkpoint import released_directory, tiny_tokenizer
-
-        raw = released_raw(64, with_engram=True, with_mtp=False)
+        raw = _tiny_dsv41_raw(64, with_engram=True, with_mtp=False)
         with pytest.raises(
             ValueError,
             match="DeepseekV41Config with engram_layer_ids requires a persistent checkpoint directory or explicit tokenizer_path",
         ):
             get_model_config_from_hf(raw)
 
-        directory = released_directory(tmp_path / "ckpt", vocab_size=64, with_engram=True, with_mtp=False)
+        directory = _write_tiny_dsv41_dir(tmp_path / "ckpt", vocab_size=64, with_engram=True, with_mtp=False)
         custom_json = directory / "custom_v41.json"
         custom_json.write_text(json.dumps(raw), encoding="utf-8")
         cfg = get_model_config_from_hf(custom_json)
@@ -515,7 +600,7 @@ assert fla_modules == set(), f"resolving qwen3 loaded fla: {sorted(fla_modules)}
 
         explicit = get_model_config_from_hf(raw, tokenizer_path=str(directory))
         assert explicit.engram is not None and explicit.engram.tokenizer_path == str(directory)
-        assert tiny_tokenizer() is not None
+        assert _tiny_wordlevel_tokenizer() is not None
 
     def test_every_supported_model_type_resolves_expected_class(self) -> None:
         # 验证 registry 全部支持的 model_type 均解析到预期 Config 类且 100% 覆盖原 get_model_config_from_hf 支持集合

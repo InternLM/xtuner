@@ -104,12 +104,20 @@ APPROVED_M2_BOUNDS: dict[str, tuple[float, float]] = {
     "deepseek_v3": (5e-4, 5e-4),
 }
 
+# 人工审批的 M1 源盘 dtype 转换豁免键（仅 deepseek_v41 视觉塔 65 个 FP32 norm 权重）；未登记立即失败。
+APPROVED_M1_EXEMPT_KEYS: dict[str, frozenset[str]] = {
+    "deepseek_v41": frozenset(
+        [f"vision.blocks.{i}.{norm}.weight" for i in range(32) for norm in ("norm1", "norm2")] + ["vision.norm.weight"]
+    ),
+}
+
 
 # 允许审计豁免的门禁白名单：M1（磁盘字节往返）、DCP（权重往返）与 FSDP2_HYGIENE（结构卫生）不可豁免，且禁止同时豁免 M2+M3。
 WAIVABLE_GATES = frozenset({"RL_WEIGHT_SYNC", "HF_LAYER", "DOMINO", "AC", "SP", "EP", "DP2EP", "COMPILE", "M2", "M3"})
 
 
 __all__ = [
+    "APPROVED_M1_EXEMPT_KEYS",
     "APPROVED_M2_BOUNDS",
     "M1_RTOL",
     "M1_ATOL",
@@ -196,7 +204,6 @@ class ModelConformanceSpec:
     ac_carry_check_fn: Callable[[ModelConformanceSpec], None] | None = None
     build_extra_hygiene_samples: Callable[[], Sequence[Any]] | None = None
     build_fsdp_config: Callable[[int], FSDPConfig] | None = None
-    supports_hf_roundtrip: bool = True
     supports_ep: bool = False
     supports_sp: bool = True
     supports_domino: bool = False
@@ -204,7 +211,6 @@ class ModelConformanceSpec:
     supports_compile: bool = True
     supports_rl_weight_sync: bool = True
     supports_ac_carry: bool = True
-    supports_dcp_roundtrip: bool = True
     hf_strict: bool = True
     check_runtime_param_equality: bool = True
     save_dtype: torch.dtype = torch.bfloat16
@@ -214,9 +220,6 @@ class ModelConformanceSpec:
     seed: int = 2026
     build_reduced_hf_twin: Callable[[Path], tuple[Any, Any, Callable[[], list[tuple[Any, Any]]]]] | None = None
     key_grad_probe_names: tuple[str | tuple[str, str], ...] = ()
-    m2_check_fn: Callable[[ModelConformanceSpec], None] | None = None
-    m3_check_fn: Callable[[ModelConformanceSpec], None] | None = None
-    dcp_check_fn: Callable[[ModelConformanceSpec], None] | None = None
     m1_source_conversion_exempt_keys: frozenset[str] = field(default_factory=frozenset)
     waivers: dict[str, str] = field(default_factory=dict)
 
@@ -235,6 +238,14 @@ class ModelConformanceSpec:
             object.__setattr__(self, "m1_source_conversion_exempt_keys", frozenset(exempt))
         if any(not isinstance(k, str) or not k.strip() for k in self.m1_source_conversion_exempt_keys):
             raise ValueError(f"{self.name}: m1_source_conversion_exempt_keys entries must be non-empty strings")
+        if self.m1_source_conversion_exempt_keys:
+            approved_m1 = APPROVED_M1_EXEMPT_KEYS.get(self.family or "", frozenset())
+            unapproved_keys = sorted(self.m1_source_conversion_exempt_keys - approved_m1)
+            if unapproved_keys:
+                raise ValueError(
+                    f"{self.name}: unapproved m1_source_conversion_exempt_keys {unapproved_keys[:3]} "
+                    f"for family {self.family!r}; register in APPROVED_M1_EXEMPT_KEYS via human D* review"
+                )
         if not isinstance(self.waivers, Mapping):
             raise ValueError(f"{self.name}: waivers must be a dict mapping gate id to non-empty rationale string")
         for gate, reason in self.waivers.items():
@@ -267,10 +278,6 @@ class ModelConformanceSuite:
         """M1：挂载盘真实权重加载 -> save_hf -> 独立扰动新实例 from_hf -> save_hf 字节级一致，并逐键对齐源盘。"""
         spec = self.SPEC
         hf_dir = resolve_hf_checkpoint_dir(spec)
-        if not spec.supports_hf_roundtrip:
-            # 显式不适用检查：SPEC 声明关闭 HF round-trip 时不执行 round-trip，但上方已完成挂载盘分片核验。
-            assert spec.supports_hf_roundtrip is False
-            return
 
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(spec.seed)
@@ -740,13 +747,11 @@ class ModelConformanceSuite:
                 family_key = _resolve_m2_waiver_family(spec)
                 waived_atol, waived_rtol = APPROVED_M2_BOUNDS[family_key]
                 _m2_twin_default_check(spec, hf_dir, atol_override=waived_atol, rtol_override=waived_rtol)
-            elif spec.m2_check_fn is not None:
-                spec.m2_check_fn(spec)
             elif spec.build_reduced_hf_twin is not None:
                 _m2_twin_default_check(spec, hf_dir)
             else:
                 raise AssertionError(
-                    f"{spec.name}: strict F3 M2 requires build_reduced_hf_twin or m2_check_fn (no skip)"
+                    f"{spec.name}: strict F3 M2 requires build_reduced_hf_twin (no skip)"
                 )
         finally:
             if prev is None:
@@ -760,8 +765,6 @@ class ModelConformanceSuite:
         hf_dir = resolve_hf_checkpoint_dir(spec)
         if _waived(spec, "M3"):
             return
-        if spec.m3_check_fn is not None:
-            raise AssertionError(f"{spec.name}: hardened F3 M3 forbids m3_check_fn override")
         if spec.build_reduced_hf_twin is None:
             raise AssertionError(f"{spec.name}: strict F3 M3 requires build_reduced_hf_twin (no skip)")
         prev = os.environ.get("XTUNER_HF_IMPL")
@@ -778,10 +781,7 @@ class ModelConformanceSuite:
         """I6：post-3B DCP 保存/加载逐位恢复 + pre-3B 扁平遗留目录拒绝；始终执行，零 SkipTest。"""
         spec = self.SPEC
         _ = resolve_hf_checkpoint_dir(spec)
-        if spec.supports_dcp_roundtrip and spec.dcp_check_fn is not None:
-            spec.dcp_check_fn(spec)
-        else:
-            default_dcp_roundtrip_check(spec)
+        default_dcp_roundtrip_check(spec)
 
 
 def _resolve_m2_waiver_family(spec: ModelConformanceSpec) -> str:

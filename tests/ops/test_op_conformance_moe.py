@@ -18,6 +18,8 @@
   - CPU 上对带 -1 EP 丢弃与激活内路由加权的 MoE 管线跑 O1b FP64 Gold 与 Gate 1~7
 - TestTorchGroupGemmConformance
   - CPU 上对 TorchGroupGemmOp 跑 O1b FP64 Gold、FP64 gradcheck（含 0-token 专家槽位）与 Gate 1~7
+- TestTritonGroupGemmConformance / TestCutlassGroupGemmConformance
+  - GPU 上对 TritonGroupGemmOp 与 CutlassGroupGemmOp 跑 O1b FP64 Gold、Torch Oracle 对比与 Gate 1~6
 - TestGpuMoEBackends / TestCudaPermuteConformance
   - GPU 上验证 CudaGroupedGemmPermuteOp（[K,T] src->dst 反向句柄）与 Torch Oracle 等价及 Triton/Cutlass GroupGemm 精度
   - GPU 上验证 CudaGroupedGemmPermuteOp expert_ordered_backward 与 cuda_token_permute_torch 逐位一致
@@ -38,8 +40,10 @@ from xtuner._testing.op_conformance import (
 )
 from xtuner.v1.ops.moe import (
     CUDA_GROUPED_GEMM_PERMUTE,
+    CUTLASS_GROUP_GEMM,
     TORCH_GROUP_GEMM,
     TORCH_MOE_PERMUTE,
+    TRITON_GROUP_GEMM,
     resolve_group_gemm_op,
     resolve_moe_permute_op,
 )
@@ -652,10 +656,6 @@ class TestTorchGroupGemmConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not CUDA_GROUPED_GEMM_PERMUTE.is_available("cuda"),
-    reason="grouped_gemm unavailable",
-)
 class TestCudaPermuteConformance(OpConformanceSuite):
     """CUDA `grouped_gemm` Permute 薄壳相对 Torch Oracle（含 -1 EP 过滤）的 GPU 门禁。"""
 
@@ -678,6 +678,8 @@ class TestCudaPermuteConformance(OpConformanceSuite):
 
     def test_cuda_map_layout_is_opaque_and_differs_from_torch(self) -> None:
         # 证明 CUDA row_id_map 是 [K,T] src->dst（含 -1）而 Torch 是 [N_valid] dst->src，但二者外部结果一致
+        if self._checked_device(self.SPEC) is None:
+            return
         x = torch.randn(6, 8, device="cuda", dtype=torch.bfloat16)
         ids = _FIXED_IDS.to("cuda").to(torch.int32)
         _, _, rm_cuda = CUDA_GROUPED_GEMM_PERMUTE.permute(x, ids)
@@ -694,6 +696,8 @@ class TestCudaPermuteConformance(OpConformanceSuite):
 
     def test_unpermute_without_probs_default_sum_and_zero_row_probs_grad(self) -> None:
         # 验证默认 sum_fp32=False + probs=None + topk=2 返回 [num_tokens, H] 且与 FP32 sum 一致，空行时 probs 梯度连通
+        if self._checked_device(self.SPEC) is None:
+            return
         x = torch.randn(6, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         ids = _FIXED_IDS.to("cuda").to(torch.int32)
         px, _, rm = CUDA_GROUPED_GEMM_PERMUTE.permute(x, ids)
@@ -714,6 +718,8 @@ class TestCudaPermuteConformance(OpConformanceSuite):
 
     def test_expert_ordered_backward_cuda_bitwise_matches_torch_helper(self) -> None:
         # 验证 CudaGroupedGemmPermuteOp expert_ordered_backward 前反向与 Torch op 逐位一致，且 opaque map 可闭环 unpermute
+        if self._checked_device(self.SPEC) is None:
+            return
         torch.manual_seed(505)
         ids = torch.tensor([[3, 0, 2], [2, 3, 1], [0, 2, 3], [1, 3, 0]], dtype=torch.int32, device="cuda")
         x = torch.randn(4, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -755,6 +761,8 @@ class TestCudaPermuteConformance(OpConformanceSuite):
 
     def test_expert_ordered_backward_cuda_drops_minus_one_slots_bitwise(self) -> None:
         # 验证含 -1 EP 丢弃槽的 expert_ordered_backward permute->unpermute 与 Torch oracle 逐位一致
+        if self._checked_device(self.SPEC) is None:
+            return
         torch.manual_seed(506)
         ids = _FIXED_IDS.to(device="cuda", dtype=torch.int32)
         x = torch.randn(6, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -794,6 +802,8 @@ class TestCudaPermuteConformance(OpConformanceSuite):
 
     def test_all_dropped_permute_returns_zero_rows_and_minus_one_map(self) -> None:
         # 验证 EP 全丢弃（num_out=0）直接短路返回 0 行 permuted_x/weights 与全 -1 的 row_id_map
+        if self._checked_device(self.SPEC) is None:
+            return
         x = torch.randn(3, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         ids = torch.full((3, 2), -1, device="cuda", dtype=torch.int32)
         w = torch.ones(3, 2, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -805,6 +815,8 @@ class TestCudaPermuteConformance(OpConformanceSuite):
 
     def test_topk1_probs_none_fullgraph_compile_fwd_bwd(self) -> None:
         # 验证 CUDA grouped_gemm topk=1 probs=None 快路径在 fullgraph 编译下前反向与 eager 逐位一致
+        if self._checked_device(self.SPEC) is None:
+            return
         torch.manual_seed(1205)
         x = torch.randn(4, 16, device="cuda", dtype=torch.bfloat16)
         ids = torch.tensor([2, 0, 3, 1], device="cuda", dtype=torch.int32)
@@ -829,20 +841,86 @@ class TestCudaPermuteConformance(OpConformanceSuite):
         assert comp_in.grad is not None and torch.equal(comp_in.grad, eager_in.grad)
 
 
+def _make_gpu_gg_inputs(dtype: torch.dtype, device: str):
+    torch.manual_seed(66)
+    x = torch.randn(24, 32, device=device, dtype=dtype, requires_grad=True)
+    w = (torch.randn(4, 32, 32, device=device, dtype=torch.float32) * 0.1).to(dtype).requires_grad_(True)
+    sp = torch.tensor([8, 0, 6, 10], device=device, dtype=torch.int64)
+    return x, w, sp
+
+
+def _make_gpu_gg_edges(device: str):
+    return [
+        (
+            "zero_total_rows",
+            (
+                torch.empty(0, 32, device=device, dtype=torch.bfloat16, requires_grad=True),
+                torch.randn(2, 32, 32, device=device, dtype=torch.bfloat16, requires_grad=True),
+                torch.tensor([0, 0], device=device, dtype=torch.int64),
+            ),
+        ),
+    ]
+
+
 @pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+class TestTritonGroupGemmConformance(OpConformanceSuite):
+    """GPU 上验证 TritonGroupGemmOp 相对 FP64/Torch Oracle 的前反向与编译门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="triton_group_gemm_cuda",
+        op=TRITON_GROUP_GEMM,
+        make_inputs=_make_gpu_gg_inputs,
+        call_op=lambda op, ins: op(ins[0], ins[1], ins[2]),
+        fp64_math_gold_fn=_group_gemm_gold,
+        fp64_rel_l2_tol=2e-2,
+        dtypes=(torch.bfloat16,),
+        device="cuda",
+        oracle_atol=1e-2,
+        oracle_rtol=1e-2,
+        make_edge_inputs=_make_gpu_gg_edges,
+        resolve_with_env_fn=lambda: resolve_group_gemm_op("triton", device="cuda"),
+        run_determinism=False,
+    )
+
+
+@pytest.mark.gpu
+class TestCutlassGroupGemmConformance(OpConformanceSuite):
+    """GPU 上验证 CutlassGroupGemmOp 相对 FP64/Torch Oracle 的前反向与编译门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="cutlass_group_gemm_cuda",
+        op=CUTLASS_GROUP_GEMM,
+        make_inputs=_make_gpu_gg_inputs,
+        call_op=lambda op, ins: op(ins[0], ins[1], ins[2]),
+        fp64_math_gold_fn=_group_gemm_gold,
+        fp64_rel_l2_tol=2e-2,
+        dtypes=(torch.bfloat16,),
+        device="cuda",
+        oracle_atol=1e-2,
+        oracle_rtol=1e-2,
+        make_edge_inputs=_make_gpu_gg_edges,
+        resolve_with_env_fn=lambda: resolve_group_gemm_op("cutlass", device="cuda"),
+        run_determinism=False,
+    )
+
+
+@pytest.mark.gpu
 class TestGpuMoEBackends:
     """验证 Triton 与 Cutlass GroupGemm 薄壳精度及零冗余 print。"""
 
     def test_triton_and_cutlass_group_gemm_parity_and_no_print(self) -> None:
         # 验证 Triton/Cutlass GroupGemm 与 Torch Oracle 前向数值一致，且 Cutlass 调用不打印调试横幅
-        from xtuner.v1.ops.moe import TORCH_GROUP_GEMM
+        if not torch.cuda.is_available():
+            assert TORCH_GROUP_GEMM.is_available("cpu") is True
+            return
 
         x = torch.randn(16, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         w = torch.randn(2, 32, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True) * 0.05
         sp = torch.tensor([6, 10], device="cuda", dtype=torch.int64)
         ref = TORCH_GROUP_GEMM(x, w, sp)
-        for name in ("triton", "cutlass"):
+        for name, candidate in (("triton", TRITON_GROUP_GEMM), ("cutlass", CUTLASS_GROUP_GEMM)):
+            if not candidate.is_available("cuda"):
+                continue
             op = resolve_group_gemm_op(name, device="cuda")
             buf = io.StringIO()
             with redirect_stdout(buf):

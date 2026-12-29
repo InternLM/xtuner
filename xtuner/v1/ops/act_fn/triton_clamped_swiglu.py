@@ -20,6 +20,7 @@ _routed_clamped_swiglu_impl: Callable[[torch.Tensor, torch.Tensor, float], torch
 def resolve_routed_clamped_swiglu() -> Callable[[torch.Tensor, torch.Tensor, float], torch.Tensor]:
     """Pre-warm and cache the Triton clamped-SwiGLU custom_op outside ``torch.compile``."""
     global _routed_clamped_swiglu_impl
+    _TRITON_DEP.require()
     if _routed_clamped_swiglu_impl is not None:
         return _routed_clamped_swiglu_impl
     if torch.compiler.is_compiling():
@@ -28,7 +29,6 @@ def resolve_routed_clamped_swiglu() -> Callable[[torch.Tensor, torch.Tensor, flo
             "Resolve the op (e.g. `resolve_act_op('clamped_swiglu_fp32')` or `op.require_available('cuda')`) "
             "outside compiled forward."
         )
-    _TRITON_DEP.require()
     from . import _clamped_swiglu_triton
 
     _routed_clamped_swiglu_impl = _clamped_swiglu_triton.routed_clamped_swiglu

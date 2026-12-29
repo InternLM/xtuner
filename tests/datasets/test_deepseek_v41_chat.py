@@ -21,8 +21,8 @@ import torch
 from tokenizers import Tokenizer, models
 from tokenizers.pre_tokenizers import Whitespace
 
+from tests.model.deepseek_v41._helpers.deepseek_v41_vision import WORDS, tiny_tokenizer
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
-from xtuner._testing.deepseek_v41_vision import WORDS, tiny_tokenizer
 from xtuner.v1.data_proto.messages import DeepseekV41ChatMessages
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     ASSISTANT,

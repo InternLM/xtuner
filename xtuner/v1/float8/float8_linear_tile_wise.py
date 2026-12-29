@@ -13,7 +13,12 @@ from xtuner.v1.float8.distributed_utils import tensor_already_casted_to_fp8
 from xtuner.v1.float8.float8_tensor import Float8Tensor, ScalingGranularity
 from xtuner.v1.float8.float8_utils import EPS, to_fp8_saturated
 from xtuner.v1.float8.fsdp_utils import WeightWithDynamicTilewiseFloat8CastTensor
-from xtuner.v1.float8.triton_kernels import per_tile_quant, trans_per_block_quant_gemm, trans_per_tile_quant_gemm
+from xtuner.v1.float8.triton_kernels import (
+    per_tile_quant,
+    trans_per_block_quant_gemm,
+    trans_per_tile_quant_gemm,
+    warmup_triton_kernels,
+)
 from xtuner.v1.ops.moe import ADAPTIVE_GEMM_DEP
 
 
@@ -200,6 +205,8 @@ class TileWiseFloat8Linear(nn.Linear):
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
+        if not torch.compiler.is_compiling():
+            warmup_triton_kernels()
         if self.in_features % 128 != 0:
             raise ValueError(f"TileWiseFloat8Linear requires in_features % 128 == 0, got {self.in_features}")
 

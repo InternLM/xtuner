@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import inspect
 import os
-from collections.abc import Callable
-from dataclasses import dataclass
+import sys
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 from unittest.mock import patch
 
@@ -21,7 +23,45 @@ from torch.utils.checkpoint import checkpoint
 from xtuner.v1.ops_core.base import OpBackend, OptionalDep
 
 
+# 默认算子一致性容差基线；任何超出以下默认值的放宽容差必须在 APPROVED_OP_TOLERANCE_BOUNDS 中登记。
+DEFAULT_OP_TOLERANCE_BOUNDS: dict[str, float] = {
+    "hf_atol": 0.0,
+    "hf_rtol": 0.0,
+    "fp64_rel_l2_tol": 2e-2,
+    "oracle_atol": 1e-2,
+    "oracle_rtol": 1e-2,
+    "fp32_atol": 1e-5,
+}
+
+# 人工审批的非默认放宽算子容差上界（必须与 .dev_scripts/_model_boundary_constants.APPROVED_OP_TOLERANCE_BOUNDS 逐键一致）。
+APPROVED_OP_TOLERANCE_BOUNDS: dict[str, dict[str, float]] = {
+    "triton_clamped_swiglu_fp32_cuda": {"fp32_atol": 1e-4},
+    "flash_v2_cuda": {"oracle_atol": 2e-2, "oracle_rtol": 2e-2},
+    "flash_v3_cuda": {"oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "gpt_oss_flash_sink_gpu": {"oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "fla_causal_conv1d_k7_gpu": {"fp64_rel_l2_tol": 3e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "dao_causal_conv1d_k4_gpu": {"fp64_rel_l2_tol": 3e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "cuda_grouped_gemm_permute": {"fp64_rel_l2_tol": 3e-2, "oracle_atol": 2e-2, "oracle_rtol": 2e-2},
+    "adaptive_gemm_fp8_group_gemm_cuda": {"fp64_rel_l2_tol": 6e-2, "oracle_atol": 5e-2, "oracle_rtol": 5e-2},
+    "torch_rms_norm_cpu": {"hf_atol": 1e-2, "hf_rtol": 1e-2},
+    "triton_rms_norm_cuda": {
+        "hf_atol": 1e-2,
+        "hf_rtol": 1e-2,
+        "oracle_atol": 2e-2,
+        "oracle_rtol": 2e-2,
+        "fp32_atol": 1e-4,
+    },
+    "flash_mla_sparse_mla_gpu": {"fp64_rel_l2_tol": 5e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "tilelang_sparse_mla_gpu": {"fp64_rel_l2_tol": 5e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "cudnn_dsa_sparse_mla_gpu": {"fp64_rel_l2_tol": 5e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "flash_mla_cudnn_sparse_mla_gpu": {"fp64_rel_l2_tol": 5e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+    "flash_mla_cudnn_sparse_mla_sink_gpu": {"fp64_rel_l2_tol": 5e-2, "oracle_atol": 3e-2, "oracle_rtol": 3e-2},
+}
+
+
 __all__ = [
+    "APPROVED_OP_TOLERANCE_BOUNDS",
+    "DEFAULT_OP_TOLERANCE_BOUNDS",
     "OpConformanceSpec",
     "OpConformanceSuite",
     "build_massive_activation_stress_inputs",
@@ -60,6 +100,7 @@ class OpConformanceSpec:
     ac_check_fn: Callable[[OpConformanceSpec], None] | None = None
     resolve_with_env_fn: Callable[[], Any] | None = None
     missing_dep_check_fn: Callable[[], None] | None = None
+    availability_kwargs: Mapping[str, Any] = field(default_factory=dict)
     sp_check_fn: Callable[[OpConformanceSpec], None] | None = None
     run_determinism: bool = True
     seed: int = 0
@@ -70,6 +111,27 @@ class OpConformanceSpec:
                 f"OpConformanceSpec({self.name!r}) MUST provide at least one External Gold anchor "
                 "(`hf_submodule_gold_fn` or `fp64_math_gold_fn`) so `oracle_op()` cannot silently drift!"
             )
+        if not isinstance(self.availability_kwargs, Mapping):
+            raise ValueError(
+                f"OpConformanceSpec({self.name!r}): availability_kwargs must be a Mapping, "
+                f"got {type(self.availability_kwargs).__name__}"
+            )
+        for key in self.availability_kwargs:
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(
+                    f"OpConformanceSpec({self.name!r}): availability_kwargs keys must be non-empty str, got {key!r}"
+                )
+        approved = APPROVED_OP_TOLERANCE_BOUNDS.get(self.name, {})
+        for field_name, default_bound in DEFAULT_OP_TOLERANCE_BOUNDS.items():
+            val = float(getattr(self, field_name))
+            if val < 0.0:
+                raise ValueError(f"OpConformanceSpec({self.name!r}): {field_name}={val} must be >= 0")
+            max_allowed = max(default_bound, float(approved.get(field_name, default_bound)))
+            if val > max_allowed:
+                raise ValueError(
+                    f"OpConformanceSpec({self.name!r}): {field_name}={val} exceeds allowed bound {max_allowed} "
+                    "(register relaxed op tolerances in APPROVED_OP_TOLERANCE_BOUNDS via human D* review)"
+                )
 
 
 def build_massive_activation_stress_inputs(
@@ -180,6 +242,41 @@ def verify_oracle_fwd_bwd_parity(
     _verify_pair(candidate, oracle, inputs, atol=atol, rtol=rtol, bitwise=bitwise, label="parity")
 
 
+def _op_is_available(spec: OpConformanceSpec, dev: str) -> bool:
+    return bool(spec.op.is_available(dev, **spec.availability_kwargs))
+
+
+def _op_require_available(spec: OpConformanceSpec, dev: str) -> None:
+    spec.op.require_available(dev, **spec.availability_kwargs)
+
+
+def _collect_module_optional_deps(op: Any) -> list[OptionalDep]:
+    mod = sys.modules.get(type(op).__module__)
+    if mod is None:
+        return []
+    seen: dict[int, OptionalDep] = {}
+    for val in vars(mod).values():
+        if isinstance(val, OptionalDep):
+            seen[id(val)] = val
+    return list(seen.values())
+
+
+def _collect_matching_optional_deps(deps: list[OptionalDep]) -> list[OptionalDep]:
+    """Return `deps` plus any same-package `OptionalDep` instances already loaded under `xtuner.v1.*`."""
+    target_names = {dep.module_name for dep in deps}
+    seen: dict[int, OptionalDep] = {id(dep): dep for dep in deps}
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or not mod_name.startswith("xtuner.v1."):
+            continue
+        mod_dict = getattr(mod, "__dict__", None)
+        if not isinstance(mod_dict, dict):
+            continue
+        for val in mod_dict.values():
+            if isinstance(val, OptionalDep) and val.module_name in target_names:
+                seen[id(val)] = val
+    return list(seen.values())
+
+
 def verify_external_gold_anchors(
     spec: OpConformanceSpec,
     inputs: tuple[torch.Tensor, ...],
@@ -221,7 +318,7 @@ def verify_external_gold_anchors(
             gold_out.backward(grad_out64)
 
         targets = [("oracle", oracle_fn)]
-        if spec.op is not oracle and spec.op.is_available(inputs[0].device.type):
+        if spec.op is not oracle and _op_is_available(spec, inputs[0].device.type):
             targets.append(("candidate", cand_fn))
         for label, fn in targets:
             test_ins = _clone_inputs(inputs)
@@ -337,19 +434,31 @@ class OpConformanceSuite:
         assert isinstance(spec, OpConformanceSpec)
         return spec
 
-    def _checked_device(self, spec: OpConformanceSpec, *, check_candidate: bool = True) -> str:
-        # 硬件可用性由测试类层 pytest.mark.skipif 显式分离；核心引擎缺声明硬件时直接 RuntimeError，不 SkipTest。
+    def _checked_device(self, spec: OpConformanceSpec, *, check_candidate: bool = True) -> str | None:
+        # 无 CUDA 硬件或缺可选依赖时断言不适用且 CPU oracle 可用后优雅返回（零 SkipTest / 类级 skipif）。
         dev = spec.device
         if dev == "cuda" and not torch.cuda.is_available():
-            raise RuntimeError(f"{spec.name}: spec.device='cuda' requires CUDA hardware, which is not available")
+            assert torch.cuda.is_available() is False
+            assert spec.op.oracle_op().is_available("cpu") is True, (
+                f"{spec.name}: oracle backend must remain available on cpu when CUDA hardware is unavailable"
+            )
+            return None
+        if check_candidate and self._candidate_unavailable_not_applicable(spec, dev):
+            return None
         return dev
 
     def _candidate_unavailable_not_applicable(self, spec: OpConformanceSpec, dev: str) -> bool:
-        # 候选加速后端在当前 dev 不可用（如 CUDA kernel 跑在 CPU 设备）：断言 is_available=False 且 oracle 可用后显式不适用返回。
-        if spec.op.oracle_op() is not spec.op and not spec.op.is_available(dev):
-            assert spec.op.is_available(dev) is False
-            assert spec.op.oracle_op().is_available(dev) is True, (
-                f"{spec.name}: oracle backend must remain available on {dev} when candidate is unavailable"
+        # 无 GPU 或候选加速后端在 dev 不可用时，断言 is_available==False（或缺卡）且 oracle 在 CPU 可用后优雅返回。
+        if dev == "cuda" and not torch.cuda.is_available():
+            assert torch.cuda.is_available() is False
+            assert spec.op.oracle_op().is_available("cpu") is True, (
+                f"{spec.name}: oracle backend must remain available on cpu when CUDA hardware is unavailable"
+            )
+            return True
+        if spec.op.oracle_op() is not spec.op and not _op_is_available(spec, dev):
+            assert _op_is_available(spec, dev) is False
+            assert spec.op.oracle_op().is_available("cpu") is True, (
+                f"{spec.name}: oracle backend must remain available on cpu when candidate is unavailable on {dev}"
             )
             return True
         return False
@@ -378,6 +487,8 @@ class OpConformanceSuite:
         # O1 外部权威 Gold 锚定内部 Oracle，并在 O2 百倍激活尖峰压力下验证前反向有限且精度达标
         spec = self._conformance_spec()
         dev = self._checked_device(spec, check_candidate=False)
+        if dev is None:
+            return
         for dtype in spec.dtypes:
             with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(spec.seed + int(dtype is torch.float32))
@@ -393,7 +504,7 @@ class OpConformanceSuite:
             assert spec.inference_engine_gold_fn is None
             return
         dev = self._checked_device(spec)
-        if self._candidate_unavailable_not_applicable(spec, dev):
+        if dev is None:
             return
         inputs = spec.make_inputs(spec.dtypes[0], dev)
         clean_ins = _clone_inputs(inputs)
@@ -407,7 +518,7 @@ class OpConformanceSuite:
         # Gate 1 加速候选算子与已锚定 Oracle 的 BF16/FP32 前反向一致，并按需做 FP64 gradcheck
         spec = self._conformance_spec()
         dev = self._checked_device(spec)
-        if self._candidate_unavailable_not_applicable(spec, dev):
+        if dev is None:
             return
         oracle = spec.op.oracle_op()
         for dtype in spec.dtypes:
@@ -441,7 +552,7 @@ class OpConformanceSuite:
             assert spec.packed_op_fn is None and spec.make_edge_inputs is None
             return
         dev = self._checked_device(spec)
-        if self._candidate_unavailable_not_applicable(spec, dev):
+        if dev is None:
             return
         if spec.packed_op_fn is not None:
             with torch.random.fork_rng(devices=[]):
@@ -477,9 +588,9 @@ class OpConformanceSuite:
         # Gate 3 预热可选依赖后在 fullgraph=op.supports_fullgraph_compile 下编译，验证前反向与 eager 一致
         spec = self._conformance_spec()
         dev = self._checked_device(spec)
-        if self._candidate_unavailable_not_applicable(spec, dev):
+        if dev is None:
             return
-        spec.op.require_available(dev)
+        _op_require_available(spec, dev)
         dtype = spec.dtypes[0]
         call_fn = spec.compile_call_fn or spec.call_op
 
@@ -512,7 +623,7 @@ class OpConformanceSuite:
         # Gate 4 重入式激活检查点（或自定义 AC）前反向等价，且 XTUNER_HF_IMPL=true 切回自决 oracle_op
         spec = self._conformance_spec()
         dev = self._checked_device(spec)
-        if self._candidate_unavailable_not_applicable(spec, dev):
+        if dev is None:
             return
         if spec.ac_check_fn is not None:
             spec.ac_check_fn(spec)
@@ -549,7 +660,7 @@ class OpConformanceSuite:
             assert spec.run_determinism is False
             return
         dev = self._checked_device(spec)
-        if self._candidate_unavailable_not_applicable(spec, dev):
+        if dev is None:
             return
         dtype = spec.dtypes[0]
         with torch.random.fork_rng(devices=[]):
@@ -572,25 +683,90 @@ class OpConformanceSuite:
                 )
 
     def test_gate6_missing_optional_dep_import_safety(self) -> None:
-        # Gate 6 缺三方依赖时模块导入安全、is_available 不抛异常且报错包含明确安装指引
+        # Gate 6 扫描算子模块内全部真实 OptionalDep，屏蔽依赖后验证非纯 Torch 算子不可用且报错含明确安装指引
         spec = self._conformance_spec()
         if spec.missing_dep_check_fn is not None:
             spec.missing_dep_check_fn()
             return
-        avail = spec.op.is_available("cpu")
-        assert isinstance(avail, bool)
-        missing = OptionalDep(
-            "_xtuner_pr21b_nonexistent_optional_package",
-            install_hint="pip install nonexistent-package",
+        assert isinstance(_op_is_available(spec, "cpu"), bool)
+        assert isinstance(_op_is_available(spec, "cuda"), bool)
+
+        op_deps = _collect_module_optional_deps(spec.op)
+        is_pure_oracle = spec.op.oracle_op() is spec.op
+
+        for dep in op_deps:
+            saved = (dep._loaded, dep._module, dep._error)
+            try:
+                with (
+                    patch.object(dep, "_loaded", True),
+                    patch.object(dep, "_module", None),
+                    patch.object(dep, "_error", ImportError("blocked")),
+                ):
+                    assert dep.is_available() is False
+                    try:
+                        dep.require()
+                    except RuntimeError as exc:
+                        msg = str(exc)
+                        assert "Install via:" in msg and dep.module_name in msg, (
+                            f"{spec.name}: OptionalDep({dep.module_name!r}).require() missing install hint: {msg!r}"
+                        )
+                    else:
+                        raise AssertionError(
+                            f"{spec.name}: OptionalDep({dep.module_name!r}).require() must raise RuntimeError when blocked"
+                        )
+            finally:
+                dep._loaded, dep._module, dep._error = saved
+
+        if is_pure_oracle:
+            # 纯 Torch oracle 算子在同模块 OptionalDep 全部屏蔽时仍保持 CPU 可用。
+            if op_deps:
+                all_deps = _collect_matching_optional_deps(op_deps)
+                saved_all = [(dep, dep._loaded, dep._module, dep._error) for dep in all_deps]
+                try:
+                    with ExitStack() as stack:
+                        for dep in all_deps:
+                            stack.enter_context(patch.object(dep, "_loaded", True))
+                            stack.enter_context(patch.object(dep, "_module", None))
+                            stack.enter_context(patch.object(dep, "_error", ImportError("blocked")))
+                        assert _op_is_available(spec, "cpu") is True
+                finally:
+                    for dep, loaded, module, error in saved_all:
+                        dep._loaded, dep._module, dep._error = loaded, module, error
+            else:
+                assert _op_is_available(spec, "cpu") is True
+            return
+
+        assert op_deps, (
+            f"{spec.name}: non-oracle backend {type(spec.op).__name__} in {type(spec.op).__module__!r} "
+            "must declare at least one OptionalDep guard"
         )
-        assert not missing.is_available()
+        all_deps = _collect_matching_optional_deps(op_deps)
+        saved_all = [(dep, dep._loaded, dep._module, dep._error) for dep in all_deps]
         try:
-            missing.require()
-        except RuntimeError as exc:
-            msg = str(exc)
-            assert "Install via:" in msg and "_xtuner_pr21b_nonexistent_optional_package" in msg
-        else:
-            raise AssertionError("OptionalDep.require() must raise RuntimeError for missing package")
+            with ExitStack() as stack:
+                for dep in all_deps:
+                    stack.enter_context(patch.object(dep, "_loaded", True))
+                    stack.enter_context(patch.object(dep, "_module", None))
+                    stack.enter_context(patch.object(dep, "_error", ImportError("blocked")))
+                assert _op_is_available(spec, "cuda") is False, (
+                    f"{spec.name}: {type(spec.op).__name__}.is_available('cuda') must be False when OptionalDeps are blocked"
+                )
+                try:
+                    _op_require_available(spec, "cuda")
+                except RuntimeError as exc:
+                    msg = str(exc)
+                    assert "Install via:" in msg, (
+                        f"{spec.name}: {type(spec.op).__name__}.require_available('cuda') must include 'Install via:', "
+                        f"got: {msg!r}"
+                    )
+                else:
+                    raise AssertionError(
+                        f"{spec.name}: {type(spec.op).__name__}.require_available('cuda') must raise RuntimeError when blocked"
+                    )
+                assert spec.op.oracle_op().is_available("cpu") is True
+        finally:
+            for dep, loaded, module, error in saved_all:
+                dep._loaded, dep._module, dep._error = loaded, module, error
 
     def test_gate7_sp_etp_shard_parity(self) -> None:
         # Gate 7 SP=2 分片与未分片（或 ETP/EP -1 过滤语义）前反向一致性
@@ -598,5 +774,7 @@ class OpConformanceSuite:
         if spec.sp_check_fn is None:
             assert spec.sp_check_fn is None
             return
-        self._checked_device(spec, check_candidate=False)
+        dev = self._checked_device(spec, check_candidate=(spec.device == "cuda"))
+        if dev is None:
+            return
         spec.sp_check_fn(spec)

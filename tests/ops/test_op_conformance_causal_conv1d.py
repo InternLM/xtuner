@@ -314,9 +314,6 @@ class TestTorchCausalConv1dConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not FLA_CAUSAL_CONV1D.is_available("cuda"), reason="FLA triton conv unavailable"
-)
 class TestFLACausalConv1dConformance(OpConformanceSuite):
     """FLACausalConv1dOp(k=7) 的 GPU 候选核 vs Torch Oracle 一致性门禁。"""
 
@@ -338,6 +335,8 @@ class TestFLACausalConv1dConformance(OpConformanceSuite):
 
     def test_fp32_master_param_gradients_preserved(self) -> None:
         # 验证 FLA 薄壳在 BF16 前向下仍向 FP32 master weight/bias 回传 FP32 精度梯度
+        if self._checked_device(self.SPEC) is None:
+            return
         x = torch.randn(1, 32, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         w = (torch.randn(32, 7, device="cuda") * 0.1).requires_grad_(True)
         b = (torch.randn(32, device="cuda") * 0.1).requires_grad_(True)
@@ -349,9 +348,6 @@ class TestFLACausalConv1dConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not DAO_CAUSAL_CONV1D.is_available("cuda"), reason="dao causal_conv1d unavailable"
-)
 class TestDaoCausalConv1dConformance(OpConformanceSuite):
     """DaoCausalConv1dOp(k=4) 的 GPU 候选核 vs Torch Oracle 一致性门禁（含 halo_prefix 零内核拼接）。"""
 

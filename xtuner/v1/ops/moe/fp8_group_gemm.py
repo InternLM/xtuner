@@ -353,6 +353,13 @@ class AdaptiveGemmFloat8GroupGemmOp(Float8GroupGemmOp):
         if str(device).split(":", 1)[0] != "cuda":
             raise RuntimeError(f"AdaptiveGemmFloat8GroupGemmOp requires cuda, got {device!r}")
         ADAPTIVE_GEMM_DEP.require()
+        self.warmup()
+
+    def warmup(self) -> None:
+        if not torch.compiler.is_compiling():
+            from xtuner.v1.float8.triton_kernels import warmup_triton_kernels
+
+            warmup_triton_kernels()
 
     def oracle_op(self) -> TorchFloat8BlockGroupGemmOp:
         return TORCH_FP8_GROUP_GEMM
@@ -434,6 +441,7 @@ def resolve_fp8_group_gemm_op(
             return DEEP_GEMM_FP8_GROUP_GEMM
         case "auto":
             if ADAPTIVE_GEMM_FP8_GROUP_GEMM.is_available(dev):
+                ADAPTIVE_GEMM_FP8_GROUP_GEMM.warmup()
                 return ADAPTIVE_GEMM_FP8_GROUP_GEMM
             if not _LOGGED_AUTO_FALLBACK:
                 _LOGGED_AUTO_FALLBACK = True

@@ -15,6 +15,7 @@ from xtuner.v1.float8.distributed_utils import tensor_already_casted_to_fp8
 from xtuner.v1.float8.float8_tensor import Float8Tensor, ScalingGranularity
 from xtuner.v1.float8.float8_utils import EPS, to_fp8_saturated
 from xtuner.v1.float8.fsdp_utils import WeightWithDynamicTilewiseFloat8CastTensor
+from xtuner.v1.float8.triton_kernels import warmup_triton_kernels
 from xtuner.v1.ops.moe import (
     Float8GroupGemmOp,
     resolve_fp8_group_gemm_op,
@@ -178,6 +179,8 @@ class TileWiseFloat8GroupedLinear(torch.nn.Module):
             group_gemm_backend,
             respect_hf_oracle=False,
         )
+        if self.fp8_group_gemm_op.name == "adaptive_gemm" and not torch.compiler.is_compiling():
+            warmup_triton_kernels()
 
         self.in_features = in_features
         self.out_features = out_features

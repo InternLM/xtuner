@@ -117,6 +117,9 @@ class TestRMSNormBehavior:
         self, device: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # 验证 oracle 下 TorchRMSNormOp 对 BF16 显式 FP32 归一化并单次舍入，cast_before_affine=True 保持先 cast 再乘
+        if device == "cuda" and not torch.cuda.is_available():
+            assert TORCH_RMS_NORM.is_available("cpu") is True
+            return
         monkeypatch.setenv("XTUNER_HF_IMPL", "true")
         x, w = _make_norm_inputs(torch.bfloat16, device)
         xf = x.float()
@@ -202,9 +205,6 @@ class TestZeroCenteredRMSNormConformance(OpConformanceSuite):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not TRITON_RMS_NORM.is_available("cuda"), reason="triton rms_norm unavailable"
-)
 class TestTritonRMSNormConformance(OpConformanceSuite):
     """TritonRMSNormOp 的 GPU 一致性门禁（候选核 vs 锚定 TorchRMSNormOp）。"""
 

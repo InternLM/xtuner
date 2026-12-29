@@ -18,6 +18,16 @@ class FP8Block128Dequantizer(OpBackend, WeightDequantizer):
     def oracle_op(self) -> FP8Block128Dequantizer:
         return self
 
+    def warmup(self) -> None:
+        if not torch.compiler.is_compiling() and _TRITON_EXT.is_available():
+            from xtuner.v1.float8.triton_kernels import warmup_triton_kernels
+
+            warmup_triton_kernels()
+
+    def require_available(self, device: str = "cuda") -> None:
+        if str(device).split(":", 1)[0] == "cuda":
+            self.warmup()
+
     def companion_keys(self, hf_key: str, present_keys: AbstractSet[str]) -> frozenset[str]:
         scale_key = f"{hf_key}_scale_inv"
         return frozenset({scale_key}) if scale_key in present_keys else frozenset()

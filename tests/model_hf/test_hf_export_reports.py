@@ -52,6 +52,59 @@ from xtuner.v1.module.mtp import MTPConfig
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _tiny_dsv41_raw(vocab_size: int = 64) -> dict[str, Any]:
+    return {
+        "model_type": "deepseek_v41",
+        "pad_token_id": 2,
+        "eos_token_id": 1,
+        "text_config": {
+            "vocab_size": vocab_size,
+            "max_position_embeddings": 64,
+            "num_hidden_layers": 6,
+            "hidden_size": 16,
+            "moe_intermediate_size": 16,
+            "rms_norm_eps": 1e-20,
+            "swiglu_limit": 10.0,
+            "num_attention_heads": 2,
+            "head_dim": 8,
+            "qk_rope_head_dim": 4,
+            "q_lora_rank": 8,
+            "o_lora_rank": 8,
+            "o_groups": 1,
+            "sliding_window": 128,
+            "rope_theta": 10000.0,
+            "rope_scaling": {
+                "rope_type": "yarn",
+                "factor": 16,
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "original_max_position_embeddings": 65536,
+            },
+            "compress_ratios": [0, 0, 2, 2, 1, 1],
+            "compress_rope_theta": 160000.0,
+            "kv_source_layer_ids": [2, 4],
+            "index_source_layer_ids": [2, 4, 5],
+            "index_n_heads": 2,
+            "index_head_dim": 8,
+            "index_topk": 2,
+            "candidate_source_layer_id": 4,
+            "candidate_topk_blocks": 2,
+            "candidate_block_size": 2,
+            "n_routed_experts": 4,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 2,
+            "scoring_func": "sqrtsoftplus",
+            "norm_topk_prob": True,
+            "routed_scaling_factor": 1.5,
+            "tie_word_embeddings": False,
+            "hc_mult": 4,
+            "hc_eps": 1e-6,
+            "hc_sinkhorn_iters": 20,
+            "initializer_range": 0.02,
+        },
+    }
+
+
 class _ConfigHookTower(CoreBaseModel):
     """带真实家族 Config 的最小单参数塔，用于验证 CheckpointIO 导出配置钩子。"""
 
@@ -298,7 +351,6 @@ class TestD6ConfigExportHooksAndRawHF:
     def test_patch_hf_config_for_export_family_hooks(self) -> None:
         # 验证 Glm52/Glm53/V41 配置钩子在有/无草稿权重时准确更新 num_nextn_predict_layers 并清理 dspark_* 字段
         from transformers.models.glm_moe_dsa import GlmMoeDsaConfig
-        from xtuner._testing.deepseek_v41_checkpoint import released_raw
         from xtuner.v1.model.deepseek_v41 import DeepseekV41BaseConfig, DeepseekV41Config
         from xtuner.v1.model.glm52 import Glm52MoEConfig
         from xtuner.v1.model.glm53 import Glm53BaseConfig, Glm53TextMoEConfig
@@ -354,7 +406,7 @@ class TestD6ConfigExportHooksAndRawHF:
         )
         assert glm53_base_raw == {"text_config": {"num_nextn_predict_layers": 0}, "vision_config": {"keep": 1}}
 
-        v41_cfg = DeepseekV41Config.from_hf(released_raw(64, with_engram=False))
+        v41_cfg = DeepseekV41Config.from_hf(_tiny_dsv41_raw(64))
         v41_raw = {
             "model_type": "deepseek_v41",
             "text_config": {
@@ -408,7 +460,6 @@ class TestD6ConfigExportHooksAndRawHF:
     ) -> None:
         # 验证 standalone CheckpointIO 与 ComposeCheckpointIO 的 export_hf_config_dict/save_hf 均在写 config.json 前内存调用真实家族钩子
         from transformers.models.glm_moe_dsa import GlmMoeDsaConfig
-        from xtuner._testing.deepseek_v41_checkpoint import released_raw
         from xtuner.v1.model.deepseek_v41 import DeepseekV41BaseConfig, DeepseekV41Config
         from xtuner.v1.model.glm52 import Glm52MoEConfig
         from xtuner.v1.model.glm53 import Glm53BaseConfig, Glm53TextMoEConfig
@@ -472,7 +523,7 @@ class TestD6ConfigExportHooksAndRawHF:
             {"num_nextn_predict_layers": 0, "keep": 5},
             None,
         )
-        v41_cfg = DeepseekV41Config.from_hf(released_raw(64, with_engram=False))
+        v41_cfg = DeepseekV41Config.from_hf(_tiny_dsv41_raw(64))
         save_and_check_standalone(
             DeepseekV41Config,
             v41_cfg,

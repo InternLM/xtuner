@@ -27,7 +27,6 @@ from typing import Any
 import pytest
 
 import xtuner.v1.model as model_pkg
-from xtuner._testing.deepseek_v41_checkpoint import released_raw
 from xtuner.v1.model import model_mapping
 from xtuner.v1.model.deepseek_v41 import DeepseekV41BaseConfig, DeepseekV41Config
 from xtuner.v1.model.glm53 import Glm53BaseConfig, Glm53TextMoEConfig
@@ -73,6 +72,59 @@ from xtuner.v1.utils.misc import is_hf_model_path
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _tiny_dsv41_raw(vocab_size: int = 64) -> dict[str, Any]:
+    return {
+        "model_type": "deepseek_v41",
+        "pad_token_id": 2,
+        "eos_token_id": 1,
+        "text_config": {
+            "vocab_size": vocab_size,
+            "max_position_embeddings": 64,
+            "num_hidden_layers": 6,
+            "hidden_size": 16,
+            "moe_intermediate_size": 16,
+            "rms_norm_eps": 1e-20,
+            "swiglu_limit": 10.0,
+            "num_attention_heads": 2,
+            "head_dim": 8,
+            "qk_rope_head_dim": 4,
+            "q_lora_rank": 8,
+            "o_lora_rank": 8,
+            "o_groups": 1,
+            "sliding_window": 128,
+            "rope_theta": 10000.0,
+            "rope_scaling": {
+                "rope_type": "yarn",
+                "factor": 16,
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "original_max_position_embeddings": 65536,
+            },
+            "compress_ratios": [0, 0, 2, 2, 1, 1],
+            "compress_rope_theta": 160000.0,
+            "kv_source_layer_ids": [2, 4],
+            "index_source_layer_ids": [2, 4, 5],
+            "index_n_heads": 2,
+            "index_head_dim": 8,
+            "index_topk": 2,
+            "candidate_source_layer_id": 4,
+            "candidate_topk_blocks": 2,
+            "candidate_block_size": 2,
+            "n_routed_experts": 4,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 2,
+            "scoring_func": "sqrtsoftplus",
+            "norm_topk_prob": True,
+            "routed_scaling_factor": 1.5,
+            "tie_word_embeddings": False,
+            "hc_mult": 4,
+            "hc_eps": 1e-6,
+            "hc_sinkhorn_iters": 20,
+            "initializer_range": 0.02,
+        },
+    }
 
 
 def _tiny_qwen3_vl_raw(model_type: str = "qwen3_vl") -> dict[str, Any]:
@@ -316,8 +368,8 @@ class TestF2F3CoreVerificationVlmRoutingAndInternVLCritic:
         assert resolve_model_config_cls("glm5_next_text") is Glm53TextMoEConfig
         assert resolve_model_config_cls("deepseek_v41_text") is DeepseekV41Config
 
-        dsv41_text_raw = released_raw(64, with_engram=False)
-        dsv41_vl_raw = released_raw(64, with_engram=False)
+        dsv41_text_raw = _tiny_dsv41_raw(64)
+        dsv41_vl_raw = _tiny_dsv41_raw(64)
         dsv41_vl_raw["vision_config"] = {
             "hidden_size": 16,
             "num_hidden_layers": 1,

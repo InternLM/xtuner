@@ -42,10 +42,10 @@ def _require_cuda_device(op_name: str, device: str) -> None:
 
 def _require_tilelang_runtime() -> None:
     # 进程内 OptionalDep 缓存校验，零 subprocess.run 探测开销
+    _TILELANG_EXT.require()
     from .tilelang import ensure_tilelang_runtime_available as _ensure
 
     _ensure()
-    _TILELANG_EXT.require()
 
 
 class TorchSparseMLAOp(SparseMLAOp):
@@ -122,11 +122,11 @@ class CuDNNDSASparseMLAOp(SparseMLAOp):
                 "CuDNNDSASparseMLAOp ('cudnn_dsa') does not support attn_sink; use 'flash_mla_cudnn' or 'torch'."
             )
         _require_cuda_device("CuDNNDSASparseMLAOp", device)
+        _CUDNN_DSA_EXT.require()
+        _FLASH_MLA_EXT.require()
         from .cudnn_dsa import ensure_cudnn_dsa_runtime_available as _ensure
 
         _ensure()
-        _CUDNN_DSA_EXT.require()
-        _FLASH_MLA_EXT.require()
 
     def oracle_op(self) -> TorchSparseMLAOp:
         return TORCH_SPARSE_MLA
@@ -163,10 +163,10 @@ class FlashMLASparseMLAOp(SparseMLAOp):
                 "FlashMLASparseMLAOp ('flash_mla') does not support attn_sink; use 'flash_mla_cudnn' or 'torch'."
             )
         _require_cuda_device("FlashMLASparseMLAOp", device)
+        _FLASH_MLA_EXT.require()
         from .flash_mla import ensure_flash_mla_runtime_available as _ensure
 
         _ensure()
-        _FLASH_MLA_EXT.require()
 
     def oracle_op(self) -> TorchSparseMLAOp:
         return TORCH_SPARSE_MLA
@@ -203,11 +203,11 @@ class FlashMLACuDNNSparseMLAOp(SparseMLAOp):
 
     def require_available(self, device: str = "cuda", *, attn_sink: bool = False) -> None:
         _require_cuda_device("FlashMLACuDNNSparseMLAOp", device)
+        _FLASH_MLA_EXT.require()
+        _CUDNN_DSA_EXT.require()
         from .flash_mla_cudnn import ensure_flash_mla_cudnn_runtime_available as _ensure
 
         _ensure(attn_sink=attn_sink)
-        _FLASH_MLA_EXT.require()
-        _CUDNN_DSA_EXT.require()
 
     def oracle_op(self) -> TorchSparseMLAOp:
         return TORCH_SPARSE_MLA
@@ -386,8 +386,7 @@ class CuteDSLDSAIndexerOp(DSAIndexerOp):
 
     def require_available(self, device: str = "cuda") -> None:
         _require_cuda_device("CuteDSLDSAIndexerOp", device)
-        if not _CUTLASS_DSL_EXT.is_available():
-            raise RuntimeError("CuTe DSL DSA indexer requires nvidia-cutlass-dsl==4.5.2.")
+        _CUTLASS_DSL_EXT.require()
         from ._cute_dsl_indexer_topk import ensure_cute_dsl_runtime_available as _ensure
 
         _ensure()

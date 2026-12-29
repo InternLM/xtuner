@@ -8,14 +8,14 @@
   - test_activation_keywords_expose_partial_parameters  带参激活 keywords 暴露 limit/alpha
   - test_clamped_fp32_resolver_and_triton_availability  clamped_swiglu_fp32 解析器按 oracle/device 选路且 Triton 后端 CPU 不可用
   - test_legacy_maps_and_resolve_act_params  legacy 映射表可调用及 resolve_act_op 参数化实例正确
-- TestSwiGLUActConformance
-  - CPU 上对 SwiGLUOp 跑 O1b FP64 数学 Gold + FP64 gradcheck + Gate 1~7
-- TestClampedFP32ActConformance
-  - CPU 上对带 router_weights 的 ClampedSwiGLUFP32Op 跑 O1b FP64 Gold（含 O2 百倍尖峰）+ Gate 1~7
-- TestSiTUActConformance
-  - CPU 上对 SiTUOp 跑 O1b FP64 Gold（含 80x 激活尖峰）+ Gate 1~7
+- TestSwiGLUActConformance / TestClippedSwiGLUActConformance / TestClampedSwiGLUActConformance
+  - CPU 上对 SwiGLUOp / ClippedSwiGLUOp / ClampedSwiGLUOp 跑 O1b FP64 数学 Gold 与 Gate 1~7
+- TestClampedFP32ActConformance / TestSiTUActConformance / TestReLU2ActConformance
+  - CPU 上对 ClampedSwiGLUFP32Op / SiTUOp / ReLU2Op 跑 O1b FP64 Gold（含 O2 百倍尖峰）+ Gate 1~7
+- TestSiLUActConformance / TestGELUActConformance / TestGELUTanhActConformance
+  - CPU 上对 SiLUOp / GELUOp / GELUTanhOp 跑 O1a HF ACT2CLS 逐位锚点 + Gate 1~7
 - TestTritonClampedFP32ActConformance
-  - GPU 上对 TritonClampedSwiGLUFP32Op 跑 O1b/O2、Gate 1~5（含 fullgraph 编译与 oracle 切换）及 CPU 不可用边界
+  - GPU 上对 TritonClampedSwiGLUFP32Op 跑 O1b/O2、Gate 1~6（含 fullgraph 编译与 oracle 切换）及 CPU 不可用边界
 """
 
 from __future__ import annotations
@@ -263,11 +263,112 @@ def _triton_clamped_fp64_gold(fused_x: torch.Tensor, router_weights: torch.Tenso
     return F.silu(gate.clamp(max=10.0)) * up.clamp(min=-10.0, max=10.0) * router_weights.unsqueeze(-1)
 
 
+class TestClippedSwiGLUActConformance(OpConformanceSuite):
+    """ClippedSwiGLUOp 的 CPU O1b FP64 锚点与 Gate 1~7 门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="clipped_swiglu_cpu",
+        op=CLIPPED_SWIGLU_ACT,
+        make_inputs=_make_act_inputs,
+        call_op=lambda op, ins: op(ins[0]),
+        fp64_math_gold_fn=lambda x: (
+            (x.chunk(2, dim=-1)[1].clamp(min=-7.0, max=7.0) + 1.0)
+            * x.chunk(2, dim=-1)[0].clamp(max=7.0)
+            * torch.sigmoid(x.chunk(2, dim=-1)[0].clamp(max=7.0) * 1.702)
+        ),
+        oracle_atol=1e-2,
+        oracle_rtol=1e-2,
+        make_edge_inputs=lambda dev: _make_act_edge_inputs(dev, torch.bfloat16),
+        resolve_with_env_fn=lambda: resolve_act_op("clipped_swiglu", device="cpu"),
+    )
+
+
+class TestClampedSwiGLUActConformance(OpConformanceSuite):
+    """ClampedSwiGLUOp 的 CPU O1b FP64 锚点与 Gate 1~7 门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="clamped_swiglu_cpu",
+        op=CLAMPED_SWIGLU_ACT,
+        make_inputs=_make_act_inputs,
+        call_op=lambda op, ins: op(ins[0]),
+        fp64_math_gold_fn=lambda x: (
+            F.silu(x.chunk(2, dim=-1)[0].clamp(max=10.0)) * x.chunk(2, dim=-1)[1].clamp(min=-10.0, max=10.0)
+        ),
+        oracle_atol=1e-2,
+        oracle_rtol=1e-2,
+        make_edge_inputs=lambda dev: _make_act_edge_inputs(dev, torch.bfloat16),
+        resolve_with_env_fn=lambda: resolve_act_op("clamped_swiglu", device="cpu"),
+    )
+
+
+class TestReLU2ActConformance(OpConformanceSuite):
+    """ReLU2Op 的 CPU O1b FP64 锚点与 Gate 1~7 门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="relu2_cpu",
+        op=RELU2_ACT,
+        make_inputs=_make_act_inputs,
+        call_op=lambda op, ins: op(ins[0]),
+        fp64_math_gold_fn=lambda x: F.relu(x).square(),
+        oracle_atol=1e-2,
+        oracle_rtol=1e-2,
+        make_edge_inputs=lambda dev: _make_act_edge_inputs(dev, torch.bfloat16),
+        resolve_with_env_fn=lambda: resolve_act_op("relu2", device="cpu"),
+    )
+
+
+class TestSiLUActConformance(OpConformanceSuite):
+    """SiLUOp 的 CPU O1a HF ACT2CLS 逐位锚点与 Gate 1~7 门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="silu_cpu",
+        op=SILU_ACT,
+        make_inputs=_make_act_inputs,
+        call_op=lambda op, ins: op(ins[0]),
+        hf_submodule_gold_fn=lambda x: cast(Any, ACT2CLS["silu"])()(x),
+        hf_atol=0.0,
+        oracle_atol=1e-2,
+        oracle_rtol=1e-2,
+        make_edge_inputs=lambda dev: _make_act_edge_inputs(dev, torch.bfloat16),
+        resolve_with_env_fn=lambda: resolve_act_op("silu", device="cpu"),
+    )
+
+
+class TestGELUActConformance(OpConformanceSuite):
+    """GELUOp 的 CPU O1a HF ACT2CLS 逐位锚点与 Gate 1~7 门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="gelu_cpu",
+        op=GELU_ACT,
+        make_inputs=_make_act_inputs,
+        call_op=lambda op, ins: op(ins[0]),
+        hf_submodule_gold_fn=lambda x: cast(Any, ACT2CLS["gelu"])()(x),
+        hf_atol=0.0,
+        oracle_atol=1e-2,
+        oracle_rtol=1e-2,
+        make_edge_inputs=lambda dev: _make_act_edge_inputs(dev, torch.bfloat16),
+        resolve_with_env_fn=lambda: resolve_act_op("gelu", device="cpu"),
+    )
+
+
+class TestGELUTanhActConformance(OpConformanceSuite):
+    """GELUTanhOp 的 CPU O1a HF ACT2CLS 逐位锚点与 Gate 1~7 门禁。"""
+
+    SPEC = OpConformanceSpec(
+        name="gelu_tanh_cpu",
+        op=GELU_TANH_ACT,
+        make_inputs=_make_act_inputs,
+        call_op=lambda op, ins: op(ins[0]),
+        hf_submodule_gold_fn=lambda x: cast(Any, ACT2CLS["gelu_pytorch_tanh"])()(x),
+        hf_atol=0.0,
+        oracle_atol=1e-2,
+        oracle_rtol=1e-2,
+        make_edge_inputs=lambda dev: _make_act_edge_inputs(dev, torch.bfloat16),
+        resolve_with_env_fn=lambda: resolve_act_op("gelu_pytorch_tanh", device="cpu"),
+    )
+
+
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not TRITON_CLAMPED_SWIGLU_FP32_ACT.is_available("cuda"),
-    reason="triton clamped swiglu unavailable",
-)
 class TestTritonClampedFP32ActConformance(OpConformanceSuite):
     """TritonClampedSwiGLUFP32Op 的 GPU 外部 FP64 Gold、编译与 oracle 切换门禁。"""
 
@@ -289,6 +390,8 @@ class TestTritonClampedFP32ActConformance(OpConformanceSuite):
 
     def test_production_resolver_prewarms_triton_backend(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证生产模式下 clamped_swiglu_fp32 解析器预热并返回 TritonClampedSwiGLUFP32Op
+        if self._checked_device(self.SPEC) is None:
+            return
         import xtuner.v1.ops.act_fn.triton_clamped_swiglu as triton_mod
 
         monkeypatch.setenv("XTUNER_HF_IMPL", "false")

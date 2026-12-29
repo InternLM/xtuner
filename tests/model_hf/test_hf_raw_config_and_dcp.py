@@ -65,6 +65,7 @@ from xtuner.v1.module_core.decoder_layer import (
     StandardDecoderLayer,
 )
 from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.ops_core import OpBackendConfig
 from xtuner.v1.utils.load_spec import LoadSpec
 from xtuner.v1.utils.loader import HFCheckpointLoader
 
@@ -134,7 +135,11 @@ def _make_moe_ffn(
             topk_group=1,
         ),
     )
-    mlp = MoEFFN(config=cfg, layer_idx=layer_idx).to(device="cpu", dtype=torch.float32)
+    mlp = MoEFFN(
+        config=cfg,
+        layer_idx=layer_idx,
+        op_cfg=OpBackendConfig(group_gemm="torch", moe_permute="torch"),
+    ).to(device="cpu", dtype=torch.float32)
     for p in mlp.parameters():
         nn.init.normal_(p, std=0.05)
     for b in mlp.buffers():

@@ -9,11 +9,13 @@ E4M3 with power-of-two block scales, indexer queries and keys are MXFP4, and the
 the same rounding (quantization-aware training) and passes the activation gradient through unchanged.
 """
 
-from typing import Literal
+from typing import ClassVar, Literal
 
 import torch
 from torch.autograd.function import FunctionCtx
 from torch.nn import functional as F
+
+from xtuner.v1.ops_core.base import OpBackend
 
 
 CacheQuantFormat = Literal["fp8", "mxfp4", "nvfp4"]
@@ -97,12 +99,12 @@ def quantize_cache(values: torch.Tensor, *, format: CacheQuantFormat, block_size
     return _CacheQuantization.apply(values, block_size, format)
 
 
-class CacheQuantOp:
-    """Static ``OpBackend``-compatible entry point over :func:`quantize_cache`."""
+class CacheQuantOp(OpBackend):
+    """Static ``OpBackend`` entry point over :func:`quantize_cache`."""
 
     name = "kv_cache_quant"
-    supports_fullgraph_compile = False
-    is_non_differentiable_selection = False
+    supports_fullgraph_compile: ClassVar[bool] = False
+    is_non_differentiable_selection: ClassVar[bool] = False
 
     def __call__(
         self, values: torch.Tensor, *, format: CacheQuantFormat = "fp8", block_size: int = 32
