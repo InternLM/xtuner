@@ -327,7 +327,7 @@ for bad in (float("nan"), float("inf")):
     out_m = torch.empty((2, hidden), dtype=torch.bfloat16)
     grid_m = (2, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))
     _unpermute_sum_from_map_fwd_kernel[grid_m](
-        inp_m, row_ids_map, out_m, 2, hidden, topk=5, BLOCK_H=_UNPERMUTE_BLOCK_H
+        inp_m, row_ids_map, out_m, inp_m.size(0), 2, hidden, topk=5, BLOCK_H=_UNPERMUTE_BLOCK_H
     )
     assert torch.equal(out_m.view(torch.int16), ref_m_out.detach().view(torch.int16))
     assert out_m[0, 0].item() == 130.0 and bool((out_m[1] == 0).all())
@@ -336,10 +336,31 @@ for bad in (float("nan"), float("inf")):
     ref_m_out.backward(up_m)
     grad_m = torch.zeros_like(inp_m)
     _unpermute_sum_from_map_bwd_kernel[grid_m](
-        up_m, row_ids_map, grad_m, 2, hidden, topk=5, BLOCK_H=_UNPERMUTE_BLOCK_H
+        up_m, row_ids_map, grad_m, inp_m.size(0), 2, hidden, topk=5, BLOCK_H=_UNPERMUTE_BLOCK_H
     )
     assert torch.equal(grad_m.view(torch.int16), ref_m_in.grad.view(torch.int16))
     assert bool((grad_m[0] == 0).all())
+
+# 3) 越界行索引 (r >= num_rows) 必须被安全掩掉，不得越界读写
+oob_map = torch.tensor([1, 99, -1, 6], dtype=torch.int32)
+inp_oob = torch.ones((4, hidden), dtype=torch.float32) * 3.0
+out_oob = torch.empty((2, hidden), dtype=torch.float32)
+_unpermute_sum_from_map_fwd_kernel[(2, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))](
+    inp_oob, oob_map, out_oob, inp_oob.size(0), 2, hidden, topk=2, BLOCK_H=_UNPERMUTE_BLOCK_H
+)
+assert bool((out_oob[0] == 3.0).all()) and bool((out_oob[1] == 0.0).all())
+grad_oob = torch.zeros_like(inp_oob)
+_unpermute_sum_from_map_bwd_kernel[(2, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))](
+    torch.ones((2, hidden), dtype=torch.float32),
+    oob_map,
+    grad_oob,
+    inp_oob.size(0),
+    2,
+    hidden,
+    topk=2,
+    BLOCK_H=_UNPERMUTE_BLOCK_H,
+)
+assert bool((grad_oob[1] == 1.0).all()) and bool((grad_oob[0] == 0.0).all()) and bool((grad_oob[2:] == 0.0).all())
 print("OK")
 """
         env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
@@ -349,3 +370,18 @@ print("OK")
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert "OK" in result.stdout
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+    def test_cuda_short_map_raises_and_oob_index_is_masked(self):
+        inp = torch.ones((4, 8), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        with pytest.raises(ValueError, match="row_ids_map.numel"):
+            token_unpermute_sum_fp32_from_map(
+                inp, torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32), 2, 2, is_cuda_permute=True
+            )
+        oob_map = torch.tensor([1, 99, -1, 6], device="cuda", dtype=torch.int32)
+        out = token_unpermute_sum_fp32_from_map(inp, oob_map, 2, 2, is_cuda_permute=True)
+        torch.testing.assert_close(out[0].float(), torch.ones(8, device="cuda"), atol=0, rtol=0)
+        torch.testing.assert_close(out[1].float(), torch.zeros(8, device="cuda"), atol=0, rtol=0)
+        out.sum().backward()
+        assert inp.grad is not None
+        assert bool((inp.grad[1] == 1).all()) and bool((inp.grad[0] == 0).all()) and bool((inp.grad[2:] == 0).all())

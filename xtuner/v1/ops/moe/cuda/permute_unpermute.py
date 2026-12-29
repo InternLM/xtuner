@@ -28,6 +28,7 @@ if _HAS_TRITON:
         in_ptr,
         map_ptr,
         out_ptr,
+        num_rows,
         num_tokens,
         hidden,
         topk: tl.constexpr,
@@ -40,7 +41,7 @@ if _HAS_TRITON:
         acc = tl.zeros([BLOCK_H], dtype=tl.float32)
         for k in tl.static_range(topk):
             r = tl.load(map_ptr + k * num_tokens + n).to(tl.int64)
-            valid = r >= 0
+            valid = (r >= 0) & (r < num_rows)
             safe_r = tl.where(valid, r, 0)
             vals = tl.load(in_ptr + safe_r * hidden + offs, mask=mask & valid, other=0.0).to(tl.float32)
             acc += vals
@@ -51,6 +52,7 @@ if _HAS_TRITON:
         grad_ptr,
         map_ptr,
         grad_in_ptr,
+        num_rows,
         num_tokens,
         hidden,
         topk: tl.constexpr,
@@ -63,7 +65,7 @@ if _HAS_TRITON:
         g = tl.load(grad_ptr + n.to(tl.int64) * hidden + offs, mask=mask, other=0.0)
         for k in tl.static_range(topk):
             r = tl.load(map_ptr + k * num_tokens + n).to(tl.int64)
-            valid = r >= 0
+            valid = (r >= 0) & (r < num_rows)
             safe_r = tl.where(valid, r, 0)
             tl.store(grad_in_ptr + safe_r * hidden + offs, g, mask=mask & valid)
 
@@ -110,15 +112,21 @@ if _HAS_TRITON:
 
     @torch.library.custom_op("xtuner::token_unpermute_sum_from_map_cuda", mutates_args=(), device_types="cuda")
     def _unpermute_from_map_cuda(input_act: Tensor, row_ids_map: Tensor, num_tokens: int, topk: int) -> Tensor:
+        if row_ids_map.numel() != num_tokens * topk:
+            raise ValueError(
+                f"row_ids_map.numel() ({row_ids_map.numel()}) must equal num_tokens * topk ({num_tokens * topk})"
+            )
         input_act = input_act.contiguous()
         row_ids_map = row_ids_map.contiguous()
-        hidden = input_act.numel() // input_act.size(0)
+        num_rows = input_act.size(0)
+        hidden = input_act.numel() // num_rows
         out = torch.empty((num_tokens, *input_act.shape[1:]), dtype=input_act.dtype, device=input_act.device)
         grid = (num_tokens, triton.cdiv(hidden, _UNPERMUTE_BLOCK_H))
         _unpermute_sum_from_map_fwd_kernel[grid](
-            input_act.view(input_act.size(0), hidden),
+            input_act.view(num_rows, hidden),
             row_ids_map,
             out.view(num_tokens, hidden),
+            num_rows,
             num_tokens,
             hidden,
             topk=topk,
@@ -135,6 +143,10 @@ if _HAS_TRITON:
     def _unpermute_from_map_cuda_bwd(
         grad_output: Tensor, row_ids_map: Tensor, num_rows: int, num_tokens: int, topk: int
     ) -> Tensor:
+        if row_ids_map.numel() != num_tokens * topk:
+            raise ValueError(
+                f"row_ids_map.numel() ({row_ids_map.numel()}) must equal num_tokens * topk ({num_tokens * topk})"
+            )
         grad_output = grad_output.contiguous()
         row_ids_map = row_ids_map.contiguous()
         hidden = grad_output.numel() // num_tokens
@@ -144,6 +156,7 @@ if _HAS_TRITON:
             grad_output.view(num_tokens, hidden),
             row_ids_map,
             grad_in,
+            num_rows,
             num_tokens,
             hidden,
             topk=topk,
@@ -543,7 +556,7 @@ def token_unpermute_sum_fp32_from_map(
     if is_cuda_permute:
         # grouped_gemm 的 row_ids_map 按 k-major (k * num_tokens + n) 存置换行号，-1 表示丢弃槽位
         if _HAS_TRITON and input_act.is_cuda:
-            if input_act.numel() == 0 or num_tokens == 0:
+            if input_act.numel() == 0:
                 return input_act.new_zeros((num_tokens, *input_act.shape[1:])) + (input_act.sum() * 0).to(
                     input_act.dtype
                 )

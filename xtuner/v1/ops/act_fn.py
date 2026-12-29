@@ -44,8 +44,12 @@ if _HAS_TRITON:
         u = tl.load(up_ptr + row[:, None] * stride_u_row + col[None, :] + up_col_offset, mask=mask, other=0.0).to(
             tl.float32
         )
-        g_c = tl.minimum(g, bound)
-        u_c = tl.minimum(tl.maximum(u, -bound), bound)
+        g_c = tl.minimum(g, bound, propagate_nan=tl.PropagateNan.ALL)
+        u_c = tl.minimum(
+            tl.maximum(u, -bound, propagate_nan=tl.PropagateNan.ALL),
+            bound,
+            propagate_nan=tl.PropagateNan.ALL,
+        )
         act = (g_c * tl.sigmoid(g_c)) * u_c
         if HAS_WEIGHTS:
             w = tl.load(weights_ptr + row, mask=valid_row, other=0.0).to(tl.float32)
@@ -96,8 +100,12 @@ if _HAS_TRITON:
             g_raw = tl.load(gate_ptr + g_off, mask=mask, other=0.0).to(tl.float32)
             u_raw = tl.load(up_ptr + u_off, mask=mask, other=0.0).to(tl.float32)
             dy = tl.load(grad_out_ptr + o_off, mask=mask, other=0.0).to(tl.float32)
-            g_c = tl.minimum(g_raw, bound)
-            u_c = tl.minimum(tl.maximum(u_raw, -bound), bound)
+            g_c = tl.minimum(g_raw, bound, propagate_nan=tl.PropagateNan.ALL)
+            u_c = tl.minimum(
+                tl.maximum(u_raw, -bound, propagate_nan=tl.PropagateNan.ALL),
+                bound,
+                propagate_nan=tl.PropagateNan.ALL,
+            )
             sig = tl.sigmoid(g_c)
             silu_g = g_c * sig
             if WRITE_W_GRAD:
@@ -139,8 +147,8 @@ if _HAS_TRITON:
             half_d,
             half_d,
             rows,
+            half_d,
             float(limit),
-            width=half_d,
             HAS_WEIGHTS=has_weights,
             ROWS=_CLAMPED_SWIGLU_ROWS,
             COLS=_CLAMPED_SWIGLU_COLS,
@@ -219,9 +227,13 @@ if _HAS_TRITON:
         need_w_grad: bool,
     ) -> tuple[Tensor, Tensor]:
         del grad_output, limit
-        grad_x = torch.empty_like(fused_x) if need_x_grad else fused_x.new_empty((0,))
+        grad_x = (
+            torch.empty(fused_x.shape, dtype=fused_x.dtype, device=fused_x.device)
+            if need_x_grad
+            else fused_x.new_empty((0,))
+        )
         if need_w_grad and router_weights is not None:
-            grad_w = torch.empty_like(router_weights)
+            grad_w = torch.empty(router_weights.shape, dtype=router_weights.dtype, device=router_weights.device)
         else:
             grad_w = fused_x.new_empty((0,))
         return grad_x, grad_w
@@ -268,8 +280,8 @@ if _HAS_TRITON:
             width,
             0,
             rows,
+            width,
             float(limit),
-            width=width,
             HAS_WEIGHTS=False,
             ROWS=_CLAMPED_SWIGLU_ROWS,
             COLS=_CLAMPED_SWIGLU_COLS,
@@ -280,7 +292,7 @@ if _HAS_TRITON:
     @_clamped_swiglu_fp32_unfused_cuda.register_fake
     def _(gate: Tensor, up: Tensor, limit: float) -> Tensor:
         del up, limit
-        return torch.empty_like(gate)
+        return torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
 
     @torch.library.custom_op("xtuner::clamped_swiglu_fp32_unfused_cuda_bwd", mutates_args=(), device_types="cuda")
     def _clamped_swiglu_fp32_unfused_cuda_bwd(
@@ -340,8 +352,10 @@ if _HAS_TRITON:
         need_up_grad: bool,
     ) -> tuple[Tensor, Tensor]:
         del grad_output, limit
-        grad_gate = torch.empty_like(gate) if need_gate_grad else gate.new_empty((0,))
-        grad_up = torch.empty_like(up) if need_up_grad else up.new_empty((0,))
+        grad_gate = (
+            torch.empty(gate.shape, dtype=gate.dtype, device=gate.device) if need_gate_grad else gate.new_empty((0,))
+        )
+        grad_up = torch.empty(up.shape, dtype=up.dtype, device=up.device) if need_up_grad else up.new_empty((0,))
         return grad_gate, grad_up
 
     def _setup_clamped_swiglu_fp32_unfused_context(ctx, inputs, output) -> None:

@@ -1253,26 +1253,36 @@ def test_deepseek_v41_default_compile_cfg_and_dynamic_marks(monkeypatch):
     ):
         assert DEEPSEEK_V41_COMPILE_CFG[dynamic_key].get("dynamic") is True
 
-    # VL compose inherits the language backbone's 6-region whitelist cleanly.
-    vl_cfg = DeepseekV41BaseConfig(
+    # VL compose merges the language tower's compile_cfg cleanly and honors text_config.compile_cfg=False.
+    vision_off = DeepseekV41VisionConfig(
+        num_hidden_layers=1,
+        hidden_size=16,
+        num_attention_heads=2,
+        intermediate_size=32,
+        patch_size=7,
+        attn_impl="eager_attention",
+        fully_shard=False,
+        compile_cfg=False,
+    )
+    proj_cfg = DeepseekV41AlignerConfig(vision_hidden_size=16, out_hidden_size=16, fully_shard=False)
+    vl_cfg_off = DeepseekV41BaseConfig(
         text_config=tiny_config(compile_cfg=False),
-        vision_config=DeepseekV41VisionConfig(
-            num_hidden_layers=1,
-            hidden_size=16,
-            num_attention_heads=2,
-            intermediate_size=32,
-            patch_size=7,
-            attn_impl="eager_attention",
-            fully_shard=False,
-            compile_cfg=False,
-        ),
-        projector_config=DeepseekV41AlignerConfig(
-            vision_hidden_size=16, out_hidden_size=16, fully_shard=False
-        ),
+        vision_config=vision_off,
+        projector_config=proj_cfg,
     )
     with patch("torch.cuda.Stream"):
-        vl_model = vl_cfg.build()
-    assert set(vl_model.default_compile_cfg) == expected
+        vl_model_off = vl_cfg_off.build()
+    assert vl_model_off.default_compile_cfg == {}
+    assert vl_model_off.compile_cfg == {}
+
+    vl_cfg_on = DeepseekV41BaseConfig(
+        text_config=tiny_config(compile_cfg=True),
+        vision_config=vision_off,
+        projector_config=proj_cfg,
+    )
+    with patch("torch.cuda.Stream"):
+        vl_model_on = vl_cfg_on.build()
+    assert set(vl_model_on.compile_cfg) == expected
 
     # Weak dynamic marks accept a packed offset tensor with a dynamic leading dim.
     ctx = SimpleNamespace(

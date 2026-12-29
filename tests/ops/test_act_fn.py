@@ -9,6 +9,7 @@ TestClampedSwigluFP32
     test_without_router_weights_nothing_changes                      不给路由权重时结果不变
     test_triton_clamped_swiglu_fp32_kernels_on_cpu_interpreter       Triton CPU 解释器校验融合/非融合前后向核
     test_triton_custom_ops_fake_and_compile_contracts                校验 custom_op register_fake、0 行与 fullgraph 编译
+    test_triton_cuda_public_entrypoints_eager_and_compile            真 GPU 校验融合/非融合公开入口的前反向对齐与 fullgraph 编译
 
 TestActFnSelection
     test_gated_act_fn_in_fp32_matches_the_fused_function             分开的两路投影与拼接版本逐位相同
@@ -322,6 +323,149 @@ print("OK")
             out_cu, get_gated_act_fn("silu", LIMIT, act_in_fp32=True)(cg, cu), rtol=1e-6, atol=1e-6
         )
         out_cu.sum().backward()
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+    def test_triton_cuda_public_entrypoints_eager_and_compile(self):
+        # 通过真实公开入口在 CUDA 上实跑融合/非融合前反向、0 行空输入、非连续张量、限幅边界
+        # 及 torch.compile(fullgraph=True, dynamic=True)，防止包装层传参或编译契约回归。
+        if not getattr(act_fn_ops, "_HAS_TRITON", False):
+            pytest.skip("triton clamped_swiglu_fp32 custom ops are unavailable")
+
+        torch.manual_seed(41)
+        rows, width = 7, 520  # 跨行/列 Triton 瓦片边界
+
+        # 1) 融合入口 native_clamped_swiglu_fp32（BF16 + FP32 router_weights + 限幅边界）
+        x_cpu = (torch.randn(rows, 2 * width, dtype=torch.float32) * 8.0).to(torch.bfloat16)
+        x_cpu[0, 0] = LIMIT
+        x_cpu[0, 1] = LIMIT + 5.0
+        x_cpu[0, width + 2] = LIMIT + 4.0
+        x_cpu[0, width + 3] = -LIMIT - 4.0
+        w_cpu = torch.rand(rows, dtype=torch.float32) * 1.5
+        grad_cpu = torch.randn(rows, width, dtype=torch.bfloat16)
+
+        ref_x = x_cpu.clone().requires_grad_(True)
+        ref_w = w_cpu.clone().requires_grad_(True)
+        ref_out = native_clamped_swiglu_fp32(ref_x, limit=LIMIT, router_weights=ref_w)
+        ref_out.backward(grad_cpu)
+
+        x_cuda = x_cpu.cuda().requires_grad_(True)
+        w_cuda = w_cpu.cuda().requires_grad_(True)
+        out_cuda = native_clamped_swiglu_fp32(x_cuda, limit=LIMIT, router_weights=w_cuda)
+        out_cuda.backward(grad_cpu.cuda())
+
+        torch.testing.assert_close(out_cuda.cpu(), ref_out.detach(), rtol=2**-7, atol=1e-2)
+        torch.testing.assert_close(x_cuda.grad.cpu(), ref_x.grad, rtol=2**-7, atol=1e-2)
+        torch.testing.assert_close(w_cuda.grad.cpu(), ref_w.grad, rtol=1e-4, atol=1e-3)
+        assert x_cuda.grad[0, 1].item() == 0.0
+        assert x_cuda.grad[0, width + 2].item() == 0.0
+        assert x_cuda.grad[0, width + 3].item() == 0.0
+
+        # 1b) 无 router_weights + 3D 非连续输入 + 0 行空输入
+        x3_cpu = torch.randn(2, 5, 2 * width, dtype=torch.bfloat16).transpose(0, 1)
+        assert not x3_cpu.is_contiguous()
+        x3_ref = x3_cpu.clone().requires_grad_(True)
+        out3_ref = native_clamped_swiglu_fp32(x3_ref, limit=LIMIT)
+        out3_ref.sum().backward()
+        x3_cuda = x3_cpu.cuda().requires_grad_(True)
+        out3_cuda = native_clamped_swiglu_fp32(x3_cuda, limit=LIMIT)
+        out3_cuda.sum().backward()
+        torch.testing.assert_close(out3_cuda.cpu(), out3_ref.detach(), rtol=2**-7, atol=1e-2)
+        torch.testing.assert_close(x3_cuda.grad.cpu(), x3_ref.grad, rtol=2**-7, atol=1e-2)
+
+        x0 = torch.empty((0, 2 * width), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        w0 = torch.empty((0,), device="cuda", dtype=torch.float32, requires_grad=True)
+        out0 = native_clamped_swiglu_fp32(x0, limit=LIMIT, router_weights=w0)
+        assert out0.shape == (0, width)
+        out0.sum().backward()
+        assert x0.grad is not None and x0.grad.shape == (0, 2 * width)
+        assert w0.grad is not None and w0.grad.shape == (0,)
+
+        # 2) 非融合入口 get_gated_act_fn("silu", LIMIT, act_in_fp32=True)（shared experts）
+        unfused_fn = get_gated_act_fn("silu", LIMIT, act_in_fp32=True)
+        g_cpu = x_cpu[:, :width].contiguous()
+        u_cpu = x_cpu[:, width:].contiguous()
+        ref_g = g_cpu.clone().requires_grad_(True)
+        ref_u = u_cpu.clone().requires_grad_(True)
+        ref_unfused = unfused_fn(ref_g, ref_u)
+        ref_unfused.backward(grad_cpu)
+
+        g_cuda = g_cpu.cuda().requires_grad_(True)
+        u_cuda = u_cpu.cuda().requires_grad_(True)
+        out_unfused = unfused_fn(g_cuda, u_cuda)
+        out_unfused.backward(grad_cpu.cuda())
+        torch.testing.assert_close(out_unfused.cpu(), ref_unfused.detach(), rtol=2**-7, atol=1e-2)
+        torch.testing.assert_close(g_cuda.grad.cpu(), ref_g.grad, rtol=2**-7, atol=1e-2)
+        torch.testing.assert_close(u_cuda.grad.cpu(), ref_u.grad, rtol=2**-7, atol=1e-2)
+
+        # 3) 真 CUDA 上 torch.compile(fullgraph=True, dynamic=True) 无断图且与 Eager 一致
+        compiled_fused = torch.compile(native_clamped_swiglu_fp32, fullgraph=True, dynamic=True)
+        cx = x_cpu.cuda().requires_grad_(True)
+        cw = w_cpu.cuda().requires_grad_(True)
+        out_cf = compiled_fused(cx, limit=LIMIT, router_weights=cw)
+        out_cf.backward(grad_cpu.cuda())
+        torch.testing.assert_close(out_cf.detach(), out_cuda.detach(), rtol=0, atol=0)
+        torch.testing.assert_close(cx.grad, x_cuda.grad, rtol=0, atol=0)
+        torch.testing.assert_close(cw.grad, w_cuda.grad, rtol=0, atol=0)
+
+        compiled_unfused = torch.compile(unfused_fn, fullgraph=True, dynamic=True)
+        cg = g_cpu.cuda().requires_grad_(True)
+        cu = u_cpu.cuda().requires_grad_(True)
+        out_cu = compiled_unfused(cg, cu)
+        out_cu.backward(grad_cpu.cuda())
+        torch.testing.assert_close(out_cu.detach(), out_unfused.detach(), rtol=0, atol=0)
+        torch.testing.assert_close(cg.grad, g_cuda.grad, rtol=0, atol=0)
+        torch.testing.assert_close(cu.grad, u_cuda.grad, rtol=0, atol=0)
+
+        # 4) 非连续转置输入在 torch.compile(fullgraph=True) 下与 fake 步长一致（前反向无 stride 冲突且与 Eager 0-bit 一致）
+        tx_cpu = torch.randn(3, 5, 2 * width, dtype=torch.bfloat16).transpose(0, 1)
+        tw_cpu = torch.rand(3, 5, dtype=torch.float32).transpose(0, 1)
+        assert not tx_cpu.is_contiguous() and not tw_cpu.is_contiguous()
+        tx_eag = tx_cpu.cuda().requires_grad_(True)
+        tw_eag = tw_cpu.cuda().requires_grad_(True)
+        out_te = native_clamped_swiglu_fp32(tx_eag, limit=LIMIT, router_weights=tw_eag)
+        out_te.sum().backward()
+
+        tx = tx_cpu.cuda().requires_grad_(True)
+        tw = tw_cpu.cuda().requires_grad_(True)
+        out_tc = compiled_fused(tx, limit=LIMIT, router_weights=tw)
+        assert out_tc.is_contiguous()
+        out_tc.sum().backward()
+        torch.testing.assert_close(out_tc.detach(), out_te.detach(), rtol=0, atol=0)
+        torch.testing.assert_close(tx.grad, tx_eag.grad, rtol=0, atol=0)
+        torch.testing.assert_close(tw.grad, tw_eag.grad, rtol=0, atol=0)
+
+        tg_eag = tx_cpu[..., :width].cuda().requires_grad_(True)
+        tu_eag = tx_cpu[..., width:].cuda().requires_grad_(True)
+        out_tue = unfused_fn(tg_eag, tu_eag)
+        out_tue.sum().backward()
+
+        tg = tx_cpu[..., :width].cuda().requires_grad_(True)
+        tu = tx_cpu[..., width:].cuda().requires_grad_(True)
+        out_tu = compiled_unfused(tg, tu)
+        assert out_tu.is_contiguous()
+        out_tu.sum().backward()
+        torch.testing.assert_close(out_tu.detach(), out_tue.detach(), rtol=0, atol=0)
+        torch.testing.assert_close(tg.grad, tg_eag.grad, rtol=0, atol=0)
+        torch.testing.assert_close(tu.grad, tu_eag.grad, rtol=0, atol=0)
+
+        # 5) NaN 传播契约：有效 gate/up 为 NaN 时不得被 tl.minimum/maximum 静默吞为有限值
+        nan_x_cpu = torch.tensor(
+            [[float("nan"), 10.0, 1.0, float("nan")], [1.0, 2.0, 3.0, 4.0]], dtype=torch.float32
+        )
+        nan_w_cpu = torch.tensor([0.5, 0.5], dtype=torch.float32)
+        ref_nx = nan_x_cpu.clone().requires_grad_(True)
+        ref_nw = nan_w_cpu.clone().requires_grad_(True)
+        ref_nout = native_clamped_swiglu_fp32(ref_nx, limit=LIMIT, router_weights=ref_nw)
+        ref_nout.sum().backward()
+
+        nx = nan_x_cpu.cuda().requires_grad_(True)
+        nw = nan_w_cpu.cuda().requires_grad_(True)
+        nout = native_clamped_swiglu_fp32(nx, limit=LIMIT, router_weights=nw)
+        nout.sum().backward()
+        assert torch.isnan(nout[0, 0]) and torch.isnan(nout[0, 1])
+        assert torch.equal(torch.isnan(nx.grad.cpu()), torch.isnan(ref_nx.grad))
+        assert torch.equal(torch.isnan(nw.grad.cpu()), torch.isnan(ref_nw.grad))
+        assert nx.grad[0, 0].item() == 0.0 and nx.grad[0, 3].item() == 0.0
 
 
 class TestActFnSelection:
