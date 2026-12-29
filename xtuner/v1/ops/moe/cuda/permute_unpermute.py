@@ -264,19 +264,15 @@ def routing_weights_by_row(topk_ids: Tensor, topk_weights: Tensor) -> tuple[Tens
     return topk_weights.reshape(-1)[rows_in_order], rows_in_order.argsort()
 
 
-def token_unpermute_sum_fp32(
-    input_act: Tensor, row_of_slot: Tensor, topk: int, *, expert_order: bool = False
-) -> Tensor:
-    """The experts' outputs of every token added in float32 and rounded once.
+# Tokens per chunk for the float32 top-k sums. One chunk of `[tokens, hidden]` float32 tokens is
+# small enough to stay in cache; working on all tokens at once materializes `[tokens, topk, hidden]`
+# float32 (DeepEP combine: ~215k tokens, ~24 GiB) or a per-chunk copy of it.
+UNPERMUTE_SUM_FP32_CHUNK_TOKENS = 8192
 
-    ``row_of_slot`` is flat, ``[tokens * topk]``: ``input_act[row_of_slot[token * topk + k]]`` is
-    expert ``k``'s output for the token. The sum is taken in float32 whatever the dtype of
-    ``input_act``, as a reference implementation does; ``cuda_token_unpermute`` adds in the input's
-    dtype, which in bfloat16 rounds after every expert. With ``expert_order`` accumulate in
-    increasing global expert ID, matching a reference scatter from expert-major rows.
-    """
-    assert row_of_slot.dim() == 1 and row_of_slot.numel() == input_act.size(0) and row_of_slot.numel() % topk == 0
-    rows = row_of_slot.long().view(-1, topk)
+
+def _token_unpermute_sum_fp32_rows(input_act: Tensor, rows: Tensor, topk: int, *, expert_order: bool) -> Tensor:
+    """Sum ``rows`` (``[tokens, topk]``) of ``input_act`` in float32, rounding
+    once."""
     if expert_order:
         # Permute orders the rows by global expert ID. After the return all-to-all they are in
         # that order again. A parallel reduction over router slots can round differently even
@@ -291,6 +287,49 @@ def token_unpermute_sum_fp32(
     return input_act[rows].float().sum(dim=1).to(input_act.dtype)
 
 
+def token_unpermute_sum_fp32(
+    input_act: Tensor, row_of_slot: Tensor, topk: int, *, expert_order: bool = False
+) -> Tensor:
+    """The experts' outputs of every token added in float32 and rounded once.
+
+    ``row_of_slot`` is flat, ``[tokens * topk]``: ``input_act[row_of_slot[token * topk + k]]`` is
+    expert ``k``'s output for the token. The sum is taken in float32 whatever the dtype of
+    ``input_act``, as a reference implementation does; ``cuda_token_unpermute`` adds in the input's
+    dtype, which in bfloat16 rounds after every expert. With ``expert_order`` accumulate in
+    increasing global expert ID, matching a reference scatter from expert-major rows. Large inputs
+    are summed in :data:`UNPERMUTE_SUM_FP32_CHUNK_TOKENS`-token chunks; every token's arithmetic is
+    unchanged.
+    """
+    assert row_of_slot.dim() == 1 and row_of_slot.numel() == input_act.size(0) and row_of_slot.numel() % topk == 0
+    rows = row_of_slot.long().view(-1, topk)
+    if torch.compiler.is_compiling() or rows.shape[0] <= UNPERMUTE_SUM_FP32_CHUNK_TOKENS:
+        return _token_unpermute_sum_fp32_rows(input_act, rows, topk, expert_order=expert_order)
+    outputs = [
+        _token_unpermute_sum_fp32_rows(
+            input_act, rows[start : start + UNPERMUTE_SUM_FP32_CHUNK_TOKENS], topk, expert_order=expert_order
+        )
+        for start in range(0, rows.shape[0], UNPERMUTE_SUM_FP32_CHUNK_TOKENS)
+    ]
+    return torch.cat(outputs, dim=0)
+
+
+def _token_unpermute_sum_fp32_from_map_rows(input_act: Tensor, rows: Tensor, topk: int) -> Tensor:
+    """FP32 top-k sum for one token chunk of the k-major ``row_ids_map``,
+    masking ``-1`` slots."""
+    valid = rows >= 0
+    safe_rows = rows.clamp(min=0)
+    # torch.where 掩码避免 -1 槽位 clamp 到第 0 行后产生 0*inf=nan 或向第 0 行回传 nan 梯度；
+    # 按 top-k 逐项在 FP32 里累加，不一次造 [tokens, topk, hidden] 的 FP32 临时张量（DeepEP
+    # combine 的 ~215k token 下要 ~24 GiB）。
+    total = input_act[safe_rows[:, 0]].float()
+    total = torch.where(valid[:, 0].unsqueeze(-1), total, 0.0)
+    for k in range(1, topk):
+        term = input_act[safe_rows[:, k]].float()
+        term = torch.where(valid[:, k].unsqueeze(-1), term, 0.0)
+        total = total + term
+    return total.to(input_act.dtype)
+
+
 def token_unpermute_sum_fp32_from_map(
     input_act: Tensor,
     row_ids_map: Tensor | None,
@@ -299,9 +338,12 @@ def token_unpermute_sum_fp32_from_map(
     *,
     is_cuda_permute: bool,
 ) -> Tensor:
-    """FP32 top-k sum for weights already applied in activation, from ``permute``'s ``row_ids_map``.
+    """FP32 top-k sum for weights already applied in activation, from
+    ``permute``'s ``row_ids_map``.
 
     Handles ``-1`` dropped/remote slots and empty local outputs without data-dependent control flow.
+    The k-major map's tokens are reduced in :data:`UNPERMUTE_SUM_FP32_CHUNK_TOKENS`-token chunks so
+    the float32 temporaries stay bounded; each token's arithmetic is unchanged.
     """
     if num_tokens == 0:
         return input_act[:0]
@@ -311,10 +353,15 @@ def token_unpermute_sum_fp32_from_map(
     if is_cuda_permute:
         # grouped_gemm 的 row_ids_map 按 k-major (k * num_tokens + n) 存置换行号，-1 表示丢弃槽位
         rows = row_ids_map.reshape(topk, num_tokens).t().long()
-        valid = rows >= 0
-        safe_rows = rows.clamp(min=0)
-        # torch.where 掩码避免 -1 槽位 clamp 到第 0 行后产生 0*inf=nan 或向第 0 行回传 nan 梯度
-        return torch.where(valid.unsqueeze(-1), input_act[safe_rows].float(), 0.0).sum(dim=1).to(input_act.dtype)
+        if torch.compiler.is_compiling() or num_tokens <= UNPERMUTE_SUM_FP32_CHUNK_TOKENS:
+            return _token_unpermute_sum_fp32_from_map_rows(input_act, rows, topk)
+        outputs = [
+            _token_unpermute_sum_fp32_from_map_rows(
+                input_act, rows[start : start + UNPERMUTE_SUM_FP32_CHUNK_TOKENS], topk
+            )
+            for start in range(0, num_tokens, UNPERMUTE_SUM_FP32_CHUNK_TOKENS)
+        ]
+        return torch.cat(outputs, dim=0)
     row_of_slot = row_ids_map.argsort()
     return token_unpermute_sum_fp32(input_act, row_of_slot, topk)
 

@@ -5,6 +5,7 @@ TestTokenUnpermuteSumFP32:
   - test_expert_order_rounds_after_each_fp32_add: expert_order=True 按全局专家顺序累加且梯度回行
   - test_gradient_goes_back_to_the_experts_rows: 梯度精确回到每个置换行
   - test_permutation_repeats_input_gradients_in_expert_order: expert_ordered_backward 按专家序聚合重复索引梯度
+  - test_chunked_sum_matches_the_whole_tensor: 超过分块行数时两个分支前向与梯度同整张量一致
 
 TestTokenUnpermuteSumFp32FromMap:
   - test_kmajor_minus_one_dropped_slots: k-major row_ids_map 中 -1 丢弃槽位被跳过
@@ -12,6 +13,7 @@ TestTokenUnpermuteSumFp32FromMap:
   - test_bf16_fp32_accumulation_witness: [128, 0.5, 0.5, 0.5, 0.5] BF16 得 130.0 而非 128.0
   - test_nan_inf_dropped_slots_do_not_leak_forward_or_backward: -1 槽位不向有效输出或第 0 行泄漏 NaN/Inf
   - test_backward_gradients_to_valid_rows_only: 梯度仅回传到有效行，-1 与未引用行梯度为 0
+  - test_chunked_from_map_matches_the_whole_tensor: 超过分块行数时 -1 掩码、前向与梯度同整张量一致
   - test_torch_fallback_matches_reference: is_cuda_permute=False 走 argsort 反演并与参考一致
   - test_compile_fullgraph: fullgraph=True 编译各分支无 graph break
 """
@@ -19,6 +21,7 @@ TestTokenUnpermuteSumFp32FromMap:
 import torch
 
 from xtuner.v1.ops.moe.cuda.permute_unpermute import (
+    UNPERMUTE_SUM_FP32_CHUNK_TOKENS,
     cuda_token_permute_torch,
     token_unpermute_sum_fp32,
     token_unpermute_sum_fp32_from_map,
@@ -81,6 +84,32 @@ class TestTokenUnpermuteSumFP32:
         dy = torch.arange(24, dtype=torch.float32).reshape(6, 4)
         sorted_rows.backward(dy)
         torch.testing.assert_close(x.grad, dy.view(3, 2, 4).sum(0), atol=0, rtol=0)
+
+    def test_chunked_sum_matches_the_whole_tensor(self):
+        # 超过分块行数时默认分支和 expert_order 分支的前向与梯度都与整张量计算一致
+        torch.manual_seed(13)
+        num_tokens, topk, hidden = UNPERMUTE_SUM_FP32_CHUNK_TOKENS + 9, 3, 4
+        # 四分之一格的整数让不同累加次序在 float32 里也是精确的。
+        input_act = (torch.randint(-8, 9, (num_tokens * topk, hidden)).float() / 4).to(torch.bfloat16)
+        row_of_slot = torch.randperm(num_tokens * topk).to(torch.int32)
+        for expert_order in (False, True):
+            chunk_in = input_act.clone().requires_grad_(True)
+            ref_in = input_act.clone().requires_grad_(True)
+            out = token_unpermute_sum_fp32(chunk_in, row_of_slot, topk, expert_order=expert_order)
+            rows = row_of_slot.long().view(-1, topk)
+            if expert_order:
+                first, *others = ref_in[rows.sort(dim=-1).values].float().unbind(1)
+                ref = first
+                for term in others:
+                    ref = ref + term
+                ref = ref.to(input_act.dtype)
+            else:
+                ref = ref_in[rows].float().sum(dim=1).to(input_act.dtype)
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            grad = torch.randint(-4, 5, out.shape).to(torch.bfloat16)
+            (grad_chunk,) = torch.autograd.grad(out, chunk_in, grad)
+            (grad_ref,) = torch.autograd.grad(ref, ref_in, grad)
+            torch.testing.assert_close(grad_chunk, grad_ref, rtol=0, atol=0)
 
 
 class TestTokenUnpermuteSumFp32FromMap:
@@ -214,3 +243,23 @@ class TestTokenUnpermuteSumFp32FromMap:
         out_torch = compiled(inp[:3], tmap, 1, 3, is_cuda_permute=False)
         out_torch_ref = token_unpermute_sum_fp32_from_map(inp[:3], tmap, 1, 3, is_cuda_permute=False)
         torch.testing.assert_close(out_torch, out_torch_ref, atol=0, rtol=0)
+
+    def test_chunked_from_map_matches_the_whole_tensor(self):
+        # 超过分块行数时 k-major 映射的 -1 掩码、前向与梯度都与整张量表达式一致
+        torch.manual_seed(17)
+        num_tokens, topk, hidden = UNPERMUTE_SUM_FP32_CHUNK_TOKENS + 9, 4, 4
+        input_act = (torch.randint(-8, 9, (num_tokens * topk, hidden)).float() / 4).to(torch.bfloat16)
+        row_ids_map = torch.arange(num_tokens * topk, dtype=torch.int32)
+        row_ids_map[::5] = -1
+        chunk_in = input_act.clone().requires_grad_(True)
+        ref_in = input_act.clone().requires_grad_(True)
+        out = token_unpermute_sum_fp32_from_map(chunk_in, row_ids_map, num_tokens, topk, is_cuda_permute=True)
+        rows = row_ids_map.reshape(topk, num_tokens).t().long()
+        valid = rows >= 0
+        safe_rows = rows.clamp(min=0)
+        ref = torch.where(valid.unsqueeze(-1), ref_in[safe_rows].float(), 0.0).sum(dim=1).to(input_act.dtype)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+        grad = torch.randint(-4, 5, out.shape).to(torch.bfloat16)
+        (grad_chunk,) = torch.autograd.grad(out, chunk_in, grad)
+        (grad_ref,) = torch.autograd.grad(ref, ref_in, grad)
+        torch.testing.assert_close(grad_chunk, grad_ref, rtol=0, atol=0)
