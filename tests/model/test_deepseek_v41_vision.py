@@ -763,10 +763,9 @@ class TestTheTowerOnGpu:
     @pytest.mark.gpu
     @needs_gpu
     def test_the_largest_image_is_named_to_the_attention_from_the_host(self):
-        """The flash attention reads the largest image with ``.item()`` in
-        every block: the tensor is built on the host, where the grids are
-        known, so that no block makes the host wait for the device."""
-        # max_seqlen 在 CPU 构建避免每层 .item() 同步，cu_seqlens 在 GPU 供 flash attention 读取。
+        """Pass the largest image length as a plain Python int computed on the host
+        so no block triggers a device->host `.item()` sync."""
+        # max_seqlen 在主机侧作为纯 Python int 传入避免每层 .item() 同步，cu_seqlens 在 GPU 供 flash attention 读取。
         torch.manual_seed(0)
         tower = initialized(vision_config(compile_cfg=False).build()).to("cuda")
         seen = {}
@@ -780,8 +779,8 @@ class TestTheTowerOnGpu:
         attention.forward = record
         pack = torch.cat([patches(*GRIDS[0], seed=1), patches(*GRIDS[1], seed=2)]).to("cuda")
         tower(pack, grid_thw(*GRIDS).to("cuda"))
-        assert seen["max_seqlen"].device.type == "cpu"
-        assert seen["max_seqlen"].shape == () and int(seen["max_seqlen"]) == max(h * w for h, w in GRIDS)
+        assert isinstance(seen["max_seqlen"], int) and not isinstance(seen["max_seqlen"], bool)
+        assert seen["max_seqlen"] == max(h * w for h, w in GRIDS)
         assert seen["cu_seqlens"].device.type == "cuda"
         assert seen["cu_seqlens"].tolist() == [0, GRIDS[0][0] * GRIDS[0][1], 35 + 16]
 

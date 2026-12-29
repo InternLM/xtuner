@@ -24,8 +24,15 @@ from xtuner.v1.model_core import (
 )
 from xtuner.v1.model_hf import bind_hf_checkpoint_io
 from xtuner.v1.module import AttnOutputs
-from xtuner.v1.ops import get_act_fn, get_attn_impl_fn, ulysses_all_to_all, use_hf_oracle
-from xtuner.v1.ops.attn_imp import AttnOpOutputs
+from xtuner.v1.ops import (
+    AttnBackendName,
+    AttnOp,
+    AttnOpOutputs,
+    get_act_fn,
+    resolve_attn_op,
+    ulysses_all_to_all,
+    use_hf_oracle,
+)
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_device, get_torch_device_module, init_params
 from xtuner.v1.utils.activation_offload import async_save_on_cpu
 from xtuner.v1.utils.dist_utils import get_device_mesh
@@ -139,6 +146,13 @@ def apply_rotary_pos_emb_vision(
     return q_embed, k_embed
 
 
+_LEGACY_ATTN_BACKEND_MAP: dict[str, AttnBackendName] = {
+    "flash_attention": "auto",
+    "flex_attention": "flex",
+    "eager_attention": "torch",
+}
+
+
 class Qwen3VLVisionAttention(nn.Module):
     def __init__(self, config: Qwen3VLVisionConfig) -> None:
         super().__init__()
@@ -151,7 +165,10 @@ class Qwen3VLVisionAttention(nn.Module):
         self.scale = self.head_dim**-0.5
         self.config = config
         self.attention_dropout = 0.0
-        self.attn_impl_func: Callable[..., AttnOpOutputs] = get_attn_impl_fn(config.attn_impl)  # type: ignore[assignment]
+        # 构造期预热并缓存生产注意力算子（忽略瞬时 XTUNER_HF_IMPL），前向再实时决定是否切 oracle_op()
+        mapped_backend = _LEGACY_ATTN_BACKEND_MAP[config.attn_impl]
+        self.attn_op: AttnOp = resolve_attn_op(mapped_backend, respect_hf_oracle=False)
+        self.attn_impl_func: Callable[..., AttnOpOutputs] = self.attn_op  # type: ignore[assignment]
 
     def get_muon_split_sizes(self) -> dict[nn.Parameter, tuple[int, ...]]:
         """Return the logical Q, K, and V row blocks for MuonSplit."""
@@ -203,7 +220,8 @@ class Qwen3VLVisionAttention(nn.Module):
                 mesh=sequence_parallel_mesh,
             )
 
-        attn_op_outputs = self.attn_impl_func(
+        active_attn = self.attn_op.oracle_op() if use_hf_oracle() else self.attn_op
+        attn_op_outputs = active_attn(
             query_states,  # [b, n_head, seq, head_dim]
             key_states,
             value_states,

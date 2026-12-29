@@ -123,6 +123,8 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
         self.create_pg(device)
         self._patch_fast_pos_embed_interpolate()
         from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
+        from xtuner.v1.ops.attn import TORCH_EAGER_ATTN
+        from xtuner.v1.ops_core.base import use_hf_oracle
         from xtuner.v1.utils import HFCheckpointLoader
 
         raw_data = {
@@ -173,7 +175,8 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
             xt_projector = xt_compose.multi_modal_projector
             self.materialize_submodule(xt_compose, xt_vision, loader)
             self.materialize_submodule(xt_compose, xt_projector, loader)
-            self.assertEqual(xt_vision.blocks[0].attn.attn_impl_func.__name__, "eager_attention")
+            self.assertTrue(use_hf_oracle())
+            self.assertIs(xt_vision.blocks[0].attn.attn_op.oracle_op(), TORCH_EAGER_ATTN)
             xt_pv = pixel_values.clone().requires_grad_(True)
             xt_merged, xt_deepstack = xt_vision(xt_pv, image_grid_thw)
             xt_merged, _ = xt_projector(xt_merged, xt_deepstack)

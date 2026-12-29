@@ -21,7 +21,7 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.model_core import BaseModel, TorchCompileOption
 from xtuner.v1.model_core.compose import init_world_mesh, shard_vision_tower
 from xtuner.v1.model_hf import bind_hf_checkpoint_io
-from xtuner.v1.ops.attn_imp import AttnOpOutputs, get_attn_impl_fn
+from xtuner.v1.ops import AttnBackendName, AttnOp, AttnOpOutputs, resolve_attn_op, use_hf_oracle
 from xtuner.v1.utils import XTUNER_DETERMINISTIC
 
 from .config import DeepseekV41VisionConfig
@@ -128,6 +128,13 @@ def _sdpa_per_image(
     return {"raw_output": torch.cat(outputs).unsqueeze(0), "softmax_lse": None, "attn_logits": None}
 
 
+_LEGACY_ATTN_BACKEND_MAP: dict[str, AttnBackendName] = {
+    "flash_attention": "auto",
+    "flex_attention": "flex",
+    "eager_attention": "torch",
+}
+
+
 class DeepseekV41VisionAttention(nn.Module):
     def __init__(self, config: DeepseekV41VisionConfig) -> None:
         super().__init__()
@@ -137,8 +144,15 @@ class DeepseekV41VisionAttention(nn.Module):
         self.wqkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=True)
         self.wo = nn.Linear(config.hidden_size, config.hidden_size, bias=True)
         self.scale = self.head_dim**-0.5
-        attn_impl_func = _sdpa_per_image if config.attn_impl == "sdpa" else get_attn_impl_fn(config.attn_impl)
-        self.attn_impl_func: Callable[..., AttnOpOutputs] = attn_impl_func  # type: ignore[assignment]
+        # 构造期预热并缓存生产注意力算子（忽略瞬时 XTUNER_HF_IMPL），前向再实时决定是否切 oracle_op()
+        self._use_sdpa = config.attn_impl == "sdpa"
+        if self._use_sdpa:
+            self.attn_op: AttnOp = resolve_attn_op("torch", respect_hf_oracle=False)
+            self.attn_impl_func: Callable[..., AttnOpOutputs] = _sdpa_per_image
+        else:
+            mapped_backend = _LEGACY_ATTN_BACKEND_MAP[config.attn_impl]
+            self.attn_op = resolve_attn_op(mapped_backend, respect_hf_oracle=False)
+            self.attn_impl_func = self.attn_op  # type: ignore[assignment]
 
     def get_muon_split_sizes(self) -> dict[nn.Parameter, tuple[int, ...]]:
         """The row blocks Muon is to treat as separate matrices.
@@ -157,7 +171,7 @@ class DeepseekV41VisionAttention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int | torch.Tensor,
     ) -> torch.Tensor:
         n_patches = hidden_states.size(0)
         q, k, v = (t.view(n_patches, self.n_heads, self.head_dim) for t in self.wqkv(hidden_states).chunk(3, dim=-1))
@@ -166,7 +180,13 @@ class DeepseekV41VisionAttention(nn.Module):
         # `[patches, heads, head_dim]` -> `[1, heads, patches, head_dim]`, the layout of the attention ops.
         q, k, v = (t.transpose(0, 1).unsqueeze(0) for t in (q, k, v))
         # `cu_seqlens` keeps the attention of every image inside that image.
-        attn_op_outputs = self.attn_impl_func(
+        if use_hf_oracle():
+            active_attn: Callable[..., AttnOpOutputs] = self.attn_op.oracle_op()
+        elif self._use_sdpa:
+            active_attn = _sdpa_per_image
+        else:
+            active_attn = self.attn_op
+        attn_op_outputs = active_attn(
             q,
             k,
             v,
@@ -219,7 +239,7 @@ class DeepseekV41VisionBlock(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int | torch.Tensor,
     ) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(self.norm1(hidden_states), cos, sin, cu_seqlens, max_seqlen)
         return hidden_states + self.mlp(self.norm2(hidden_states))
@@ -279,10 +299,9 @@ class DeepseekV41VisionModel(BaseModel):
         lengths_device = "cpu" if self.config.attn_impl == "sdpa" else device
         lengths = torch.tensor([height * width for height, width in grids], device=lengths_device)
         cu_seqlens = F.pad(lengths.cumsum(dim=0).to(torch.int32), (1, 0))
-        # The grids are integers of the host, so the largest image is known there. The flash attention
-        # takes the maximum as a tensor and turns it into an int with `.item()` in every block: on an
-        # accelerator a tensor there would make the host wait for it each time.
-        max_seqlen = torch.tensor(max(height * width for height, width in grids))
+        # The grids are integers on the host, so pass the largest image length as a plain Python int
+        # to avoid device->host `.item()` syncs in FA2/FA3 attention ops.
+        max_seqlen = max(height * width for height, width in grids)
 
         hidden_states = self.patch_embed(pixel_values)
         # The rotary table restarts at the corner of every image.

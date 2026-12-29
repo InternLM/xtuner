@@ -22,9 +22,8 @@ from xtuner.v1.data_proto.utils import pad_to_max_length, split_for_sequence_par
 from xtuner.v1.model_core import BaseModel, CompileResolver, TorchCompileOption, apply_activation_checkpointing
 from xtuner.v1.model_hf import bind_hf_checkpoint_io
 from xtuner.v1.module.attention.attn_outputs import AttnOutputs
+from xtuner.v1.ops import AttnBackendName, AttnOp, AttnOpOutputs, resolve_attn_op, use_hf_oracle
 from xtuner.v1.ops.act_fn import get_act_fn
-from xtuner.v1.ops.attn_imp import AttnOpOutputs, get_attn_impl_fn
-from xtuner.v1.ops_core.base import use_hf_oracle
 from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_device, get_torch_device_module
 from xtuner.v1.utils.dist_utils import get_device_mesh
@@ -235,6 +234,13 @@ class Glm53VisionMLP(nn.Module):
         return self.down_proj(self.act_fn(gate) * up)
 
 
+_LEGACY_ATTN_BACKEND_MAP: dict[str, AttnBackendName] = {
+    "flash_attention": "auto",
+    "flex_attention": "flex",
+    "eager_attention": "torch",
+}
+
+
 class Glm53VisionAttention(nn.Module):
     def __init__(self, config: Glm53VisionConfig) -> None:
         super().__init__()
@@ -247,7 +253,10 @@ class Glm53VisionAttention(nn.Module):
         self.attention_dropout = config.attention_dropout
         self.q_norm = Glm53VisionRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = Glm53VisionRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.attn_impl_func: Callable[..., AttnOpOutputs] = get_attn_impl_fn(config.attn_impl)  # type: ignore[assignment]
+        # 构造期预热并缓存生产注意力算子（忽略瞬时 XTUNER_HF_IMPL），前向再实时决定是否切 oracle_op()
+        mapped_backend = _LEGACY_ATTN_BACKEND_MAP[config.attn_impl]
+        self.attn_op: AttnOp = resolve_attn_op(mapped_backend, respect_hf_oracle=False)
+        self.attn_impl_func: Callable[..., AttnOpOutputs] = self.attn_op  # type: ignore[assignment]
 
     def get_muon_split_sizes(self) -> dict[nn.Parameter, tuple[int, ...]]:
         return {cast(nn.Parameter, self.qkv.weight): (self.dim, self.dim, self.dim)}
@@ -292,7 +301,8 @@ class Glm53VisionAttention(nn.Module):
                 for states in (query_states, key_states, value_states)
             )
 
-        attn_op_outputs = self.attn_impl_func(
+        active_attn = self.attn_op.oracle_op() if use_hf_oracle() else self.attn_op
+        attn_op_outputs = active_attn(
             query_states,
             key_states,
             value_states,

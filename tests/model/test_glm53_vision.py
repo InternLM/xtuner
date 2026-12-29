@@ -350,9 +350,10 @@ class TestGlm53VisionProductionAttention:
         if not torch.cuda.is_available():
             pytest.skip("needs a GPU")
         monkeypatch.delenv("XTUNER_HF_IMPL", raising=False)
-        import xtuner.v1.ops.attn_imp as attn_imp_mod
 
         flash_vision = _build_xt_vision(attn_impl="flash_attention").to("cuda", torch.bfloat16)
+        attn_op = flash_vision.blocks[0].attn.attn_op
+        assert attn_op.name in ("flash_v2", "flash_v3")
         torch.manual_seed(0)
         patch_dim = IN_CHANNELS * TEMPORAL_PATCH_SIZE * PATCH_SIZE * PATCH_SIZE
         pixel_values = torch.randn(20, patch_dim, device="cuda", dtype=torch.bfloat16)
@@ -360,13 +361,14 @@ class TestGlm53VisionProductionAttention:
         cuda_grid = cpu_grid.cuda()
         expected_cu = torch.tensor([0, 4, 20], dtype=torch.int32, device=pixel_values.device)
 
-        seen = False
-        orig_fn = attn_imp_mod.flash_attn_varlen_func
+        calls = 0
+        orig_call = type(attn_op).__call__
 
-        def _spy(*args, **kwargs):
-            nonlocal seen
-            seen = True
+        def _spy(op_self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
             for max_len in (kwargs["max_seqlen_q"], kwargs["max_seqlen_k"]):
+                assert isinstance(max_len, torch.Tensor)
                 assert max_len.device.type == "cpu"
                 assert max_len.dtype == torch.int32
                 assert max_len.ndim == 0
@@ -375,17 +377,17 @@ class TestGlm53VisionProductionAttention:
                 assert cu.device == pixel_values.device
                 assert cu.dtype == torch.int32
                 torch.testing.assert_close(cu, expected_cu)
-            return orig_fn(*args, **kwargs)
+            return orig_call(op_self, *args, **kwargs)
 
-        monkeypatch.setattr(attn_imp_mod, "flash_attn_varlen_func", _spy)
+        monkeypatch.setattr(type(attn_op), "__call__", _spy)
 
         def forward_backward(grid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            nonlocal seen
-            seen = False
+            nonlocal calls
+            calls = 0
             flash_vision.zero_grad()
             out = flash_vision(pixel_values, grid)
             out.sum().backward()
-            assert seen
+            assert calls == DEPTH
             assert flash_vision.patch_embed.proj.weight.grad is not None
             return out, flash_vision.patch_embed.proj.weight.grad.detach().clone()
 
