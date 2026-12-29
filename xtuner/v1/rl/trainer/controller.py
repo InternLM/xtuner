@@ -449,6 +449,8 @@ class TrainingController:
             pack_strategy=worker_cfg.pack_strategy,
             pack_seed=worker_cfg.pack_seed,
             pack_extra_buffer_size=worker_cfg.pack_extra_buffer_size,
+            pack_align=worker_cfg.pack_align,
+            pack_order=worker_cfg.pack_order,
         )
         # Bypass balanced LPT for multi-step sample reduction to avoid introducing new
         # Trial-splitting regressions relative to baseline LPT.

@@ -21,7 +21,7 @@ from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 from .compact_teacher_targets import CompactTeacherTargets
-from .pack import RankPlan, TokenBatchProto
+from .pack import RankPlan, TokenBatchProto, check_pack_align, pack_capacity
 from .routed_experts import (
     _build_routed_experts_shard,
     _RoutedExpertsPadding,
@@ -165,7 +165,14 @@ class ReadyPack:
 
 class TrainBatch:
     """Own one local batch and expose only fully materialized ``ReadyPack``
-    objects."""
+    objects.
+
+    Args:
+        pack_max_length (int): Token capacity of one pack.
+        pack_align (int | None): Tail alignment of one pack; a pack without an explicit
+            ``pad_to`` is padded to :func:`~xtuner.v1.rl.trainer.pack.pack_capacity`.
+            Defaults to None, which pads every pack to ``pack_max_length``.
+    """
 
     def __init__(
         self,
@@ -175,6 +182,7 @@ class TrainBatch:
         teacher_adapter: DistillationTrainerAdapter,
         *,
         pack_max_length: int,
+        pack_align: int | None = None,
         model_cfg: TransformerConfig | BaseComposeConfig,
         teacher_loss_keys: list[str],
         distillation_config: DistillationConfig | None,
@@ -182,6 +190,8 @@ class TrainBatch:
         self.plan = rank_plan
         self.attrs = attrs
         self.pack_max_length = pack_max_length
+        check_pack_align(pack_align, pack_max_length)
+        self.pack_align = pack_align
         self.model_cfg = model_cfg
         self.teacher_loss_keys = teacher_loss_keys
         self.distillation_config = distillation_config
@@ -202,7 +212,10 @@ class TrainBatch:
                     raise ValueError(f"Invalid trial_supervised_tokens[{index}]={count!r}")
 
     def _validate_pad_to(self, *, total_tokens: int, pad_to: int | None, is_empty: bool) -> int:
-        target_length = self.pack_max_length if pad_to is None else pad_to
+        if pad_to is None:
+            target_length = pack_capacity(total_tokens, self.pack_max_length, self.pack_align)
+        else:
+            target_length = pad_to
         if type(target_length) is not int:
             raise ValueError(f"pad_to must be an int, got {type(target_length).__name__} ({target_length!r})")
         if target_length < total_tokens or target_length > self.pack_max_length:
@@ -228,8 +241,9 @@ class TrainBatch:
                 present with ``None`` so every rank keeps the same dict shape, while
                 unrequested Teacher target keys are omitted and never expanded.
             pad_to (int | None): Optional packed length target within
-                ``[sum(lengths), pack_max_length]``. Defaults to ``self.pack_max_length``.
-                For an empty pack, ``pad_to=0`` is clamped to ``1``.
+                ``[sum(lengths), pack_max_length]``, used as given. Defaults to the pack capacity:
+                ``self.pack_max_length``, or with ``self.pack_align`` the smallest multiple of it
+                that holds the pack. For an empty pack, ``pad_to=0`` is clamped to ``1``.
 
         Returns:
             FullPack: The packed CPU sequence context and loss fields.
@@ -352,7 +366,7 @@ class TrainBatch:
             pack_indices (Sequence[Sequence[int]]): Local sample indices of each pack.
             spec (PackSpec): The consumer's pack requirements.
             pad_to (Sequence[int | None] | None): Optional per-pack packed length targets
-                aligned with ``pack_indices``; ``None`` keeps ``pack_max_length``.
+                aligned with ``pack_indices``; ``None`` uses the pack capacity.
 
         Yields:
             ReadyPack: Resolved, device-placed and SP-split packs.

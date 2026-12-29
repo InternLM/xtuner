@@ -89,6 +89,12 @@ class WorkerConfig(BaseModel):
             zero disables gap filling. Defaults to 1000.
         pack_seed (int | None): Random seed for length-grouped packing strategies such
             as "balance". Defaults to None.
+        pack_align (int | None): Tail alignment of one pack: ``None`` pads every pack to
+            ``pack_max_length``; an integer pads it to the smallest multiple that holds its
+            samples. Must divide ``pack_max_length``. Defaults to None.
+        pack_order (Literal["plan", "longest_first"]): Order of the packs inside one DP
+            rank's optimizer step; ``longest_first`` lines the ranks' padded-longest packs
+            up in the same FSDP-synchronized slots. Defaults to "plan".
         offload_rollout_routed_experts (bool): Keep rollout routed experts on
             CPU and move each layer's slice to device during forward. Defaults to False.
         critic_cfg (CriticWorkerConfig | None): Attached critic configuration.
@@ -133,6 +139,8 @@ class WorkerConfig(BaseModel):
     pack_strategy: Literal["legacy", "greedy", "balance", "native", "lpt"] = "legacy"
     pack_extra_buffer_size: int = Field(default=1000, ge=0)
     pack_seed: int | None = None
+    pack_align: int | None = Field(default=None, gt=0)
+    pack_order: Literal["plan", "longest_first"] = "plan"
     distillation_config: DistillationConfig | None = None
     profile_step: list[int] | int | None = None  # 1-based global RL train_step ids to profile.
     profile_time: bool = True
@@ -357,6 +365,7 @@ class TrainingWorker(SingleAcceleratorWorker):
             batch_attr,
             self._distillation,
             pack_max_length=self.config.pack_max_length,
+            pack_align=self.config.pack_align,
             model_cfg=self.config.model_cfg,
             teacher_loss_keys=self.actor.teacher_loss_keys(),
             distillation_config=self.config.distillation_config,

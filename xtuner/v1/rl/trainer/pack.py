@@ -127,6 +127,41 @@ class TokenBatchProto(NamedTuple):
         return list(self.data.split(tuple(int(length) for length in self.lengths)))
 
 
+def check_pack_align(pack_align: int | None, pack_max_length: int) -> None:
+    """Validate a pack alignment against the pack budget.
+
+    Args:
+        pack_align (int | None): Tail alignment of one pack; ``None`` pads every pack to
+            ``pack_max_length``.
+        pack_max_length (int): Maximum token budget of one pack. ``pack_align`` must divide it so
+            that no aligned pack exceeds the budget.
+    """
+    if pack_align is None:
+        return
+    if pack_align <= 0:
+        raise ValueError(f"pack_align must be positive, got {pack_align}")
+    if pack_max_length % pack_align:
+        raise ValueError(f"pack_align {pack_align} must divide pack_max_length {pack_max_length}")
+
+
+def pack_capacity(real_tokens: int, pack_max_length: int, pack_align: int | None) -> int:
+    """Token capacity of one pack holding ``real_tokens`` tokens.
+
+    Args:
+        real_tokens (int): Sum of the sample lengths in the pack; zero for an empty pack.
+        pack_max_length (int): Maximum token budget of one pack.
+        pack_align (int | None): Tail alignment of one pack. ``None`` gives every pack
+            ``pack_max_length``; otherwise a pack takes the smallest multiple of ``pack_align``
+            that holds its tokens, and an empty pack takes one multiple.
+
+    Returns:
+        int: The pack's padded token count.
+    """
+    if pack_align is None:
+        return pack_max_length
+    return max(pack_align, -(-real_tokens // pack_align) * pack_align)
+
+
 def get_greedy_pack_infos(data_indices: Sequence[int], num_tokens: Sequence[int], target: int) -> list[PackIndices]:
     """Group sample indices into sequential greedy packs without touching
     sample data.
@@ -235,7 +270,7 @@ class RLDataPacker:
     The packer owns scheduling decisions only. It never creates padding tensors,
     concatenates ``SequenceContext`` objects, or otherwise materializes a pack. Empty
     packs (``[]``) are scheduling-only padding slots: the training worker materializes
-    them as all-padding packs of ``pack_max_length`` tokens.
+    them as all-padding packs of :func:`pack_capacity` tokens.
 
     Args:
         pack_max_length (int): Maximum token budget of one pack.
@@ -252,6 +287,16 @@ class RLDataPacker:
             Zero disables gap filling. Defaults to 1000.
         pack_seed (int | None): Seed for randomized strategies such as ``balance``.
             Defaults to None.
+        pack_align (int | None): Tail alignment of one pack. ``None`` pads every pack to
+            ``pack_max_length``; an integer pads it to the smallest multiple that holds its
+            samples, so the model runs on the padding that is left. Must divide
+            ``pack_max_length``. Defaults to None.
+        pack_order (Literal["plan", "longest_first"]): Order of the packs inside one DP
+            rank's optimizer step. FSDP synchronizes every rank per pack, so
+            ``longest_first`` runs the ranks' padded-longest packs in the same slots and
+            keeps the slowest pack of each slot small; it sorts by padded length, then by
+            the samples' squared lengths (the attention cost). ``plan`` keeps the
+            strategy's order. Defaults to "plan".
 
     Ordering is a per-strategy decision: ``legacy`` and ``greedy`` shuffle the visit
     order before packing unless ``XTUNER_DETERMINISTIC`` is set, ``balance`` performs
@@ -269,6 +314,8 @@ class RLDataPacker:
         pack_strategy: Literal["legacy", "greedy", "balance", "native", "lpt"] = "legacy",
         pack_seed: int | None = None,
         pack_extra_buffer_size: int = 1000,
+        pack_align: int | None = None,
+        pack_order: Literal["plan", "longest_first"] = "plan",
     ):
         self.pack_max_length = pack_max_length
         self.world_size = world_size
@@ -279,6 +326,11 @@ class RLDataPacker:
             raise ValueError("pack_extra_buffer_size must be non-negative")
         self.pack_extra_buffer_size = pack_extra_buffer_size
         self.pack_seed = pack_seed
+        check_pack_align(pack_align, pack_max_length)
+        self.pack_align = pack_align
+        if pack_order not in ("plan", "longest_first"):
+            raise ValueError(f"Unknown pack order: {pack_order}")
+        self.pack_order = pack_order
         self.split_size = 1024
         strategy_map: dict[str, Callable[[list[int], Sequence[int]], PackedDataIndices]] = {
             "legacy": self._legacy_pack,
@@ -350,6 +402,7 @@ class RLDataPacker:
             )
         else:
             packed_data_indices = self._impl(data_indices, data_lengths)
+        self._order_packs(packed_data_indices, data_lengths)
         padding_tokens = self._count_padding_tokens(packed_data_indices, data_lengths)
         return packed_data_indices, padding_tokens
 
@@ -758,6 +811,19 @@ class RLDataPacker:
                 missing_packs = max_packs - len(packed_data_indices[dp_rank][step_idx])
                 packed_data_indices[dp_rank][step_idx].extend([[] for _ in range(missing_packs)])
 
+    def _order_packs(self, packed_data_indices: PackedDataIndices, data_lengths: Sequence[int]) -> None:
+        if self.pack_order == "plan":
+            return
+        for dp_plan in packed_data_indices:
+            for step in dp_plan:
+                step.sort(
+                    key=lambda pack: (
+                        pack_capacity(sum(data_lengths[i] for i in pack), self.pack_max_length, self.pack_align),
+                        sum(data_lengths[i] ** 2 for i in pack),
+                    ),
+                    reverse=True,
+                )
+
     def _count_padding_tokens(
         self,
         packed_data_indices: PackedDataIndices,
@@ -768,8 +834,7 @@ class RLDataPacker:
                 f"Packing plan DP rank count {len(packed_data_indices)} does not match dp_size {self.dp_size}"
             )
         expected_step_pack_counts = [len(step_indices) for step_indices in packed_data_indices[0]]
-        total_packs = 0
-        scheduled_tokens = 0
+        padded_tokens = 0
         seen_indices: list[int] = []
         for dp_rank, dp_rank_indices in enumerate(packed_data_indices):
             step_pack_counts = [len(step_indices) for step_indices in dp_rank_indices]
@@ -779,14 +844,13 @@ class RLDataPacker:
                     f"rank 0 has {expected_step_pack_counts}, rank {dp_rank} has {step_pack_counts}"
                 )
             for step_indices in dp_rank_indices:
-                total_packs += len(step_indices)
                 for pack_indices in step_indices:
                     seen_indices.extend(pack_indices)
                     pack_tokens = sum(data_lengths[data_index] for data_index in pack_indices)
                     if pack_tokens > self.pack_max_length:
                         raise RuntimeError(f"Pack tokens {pack_tokens} exceed pack_max_length {self.pack_max_length}")
-                    scheduled_tokens += pack_tokens
+                    padded_tokens += pack_capacity(pack_tokens, self.pack_max_length, self.pack_align)
 
         if sorted(seen_indices) != list(range(len(data_lengths))):
             raise RuntimeError("Packing plan must contain every data index exactly once")
-        return total_packs * self.pack_max_length - scheduled_tokens
+        return padded_tokens - sum(data_lengths)
