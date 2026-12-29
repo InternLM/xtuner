@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Save a sharded Engram table in one safetensors file."""
+"""Save a 1D or 2D/padded sharded Engram table in one standard safetensors file."""
+
+from __future__ import annotations
 
 import json
 import struct
@@ -11,26 +13,37 @@ from uuid import uuid4
 
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import DTensor
 
-from .engram import shard_row_range
+from xtuner.v1.utils.dtensor import is_sharded_placement
+from xtuner.v1.utils.interleaved_shard import RuntimeLayout
 
 
 _MAX_CHUNK_BYTES = 32 * 1024**2
 
 
-def save_engram_rows(path: Path, key: str, weight: torch.Tensor, dtype: torch.dtype, bucket_size: int) -> None:
+def save_engram_rows(
+    path: Path,
+    key: str,
+    weight: torch.Tensor,
+    dtype: torch.dtype,
+    bucket_size: int,
+    *,
+    logical_rows: int | None = None,
+) -> None:
     """Write a world-sharded Engram table collectively on a shared filesystem.
 
-    Rank zero creates the header. Each rank writes its own contiguous range to a separate file offset.
-    Only the temporary name and the success or failure of each stage travel between ranks.
+    Supports both 1D ``Shard(0)`` and 2D ``(_StridedShard, Shard)`` dim-0 sharded tables with optional
+    alignment padding: writes only ``[0, logical_rows)`` under header shape ``[logical_rows, width]``.
 
     Args:
         path (Path): Destination for the single-key safetensors file.
         key (str): Name of the table in the Hugging Face checkpoint.
-        weight (torch.Tensor): Two-dimensional DTensor sharded by row over the world.
+        weight (torch.Tensor): Two-dimensional DTensor sharded on dim 0 across the world.
         dtype (torch.dtype): Checkpoint precision selected by the model.
         bucket_size (int): Maximum bytes per copy, subject to a one-row minimum.
+        logical_rows (int | None): Logical row count excluding alignment padding; defaults to
+            ``weight.shape[0]``.
     """
     rank = dist.get_rank()
     nonce = [uuid4().hex if rank == 0 else ""]
@@ -38,24 +51,45 @@ def save_engram_rows(path: Path, key: str, weight: torch.Tensor, dtype: torch.dt
     tmp = path.with_name(f".{path.name}.{nonce[0]}.tmp")
     try:
         with _check_ranks(key, "create"):
-            if not isinstance(weight, DTensor) or weight.placements != (Shard(0),):
-                raise ValueError("Expected an Engram DTensor with a single Shard(0)")
+            if not isinstance(weight, DTensor) or weight.ndim != 2:
+                raise ValueError("Expected a 2D sharded Engram DTensor")
+            if not weight.placements or not all(
+                is_sharded_placement(p) and p.dim == 0 for p in weight.placements
+            ):
+                raise ValueError(f"Expected dim-0 sharded Engram DTensor placements, got {weight.placements}")
             mesh = weight.device_mesh
             if mesh.size() != dist.get_world_size():
                 raise ValueError("The Engram mesh must span the world")
-            rows, width = weight.shape
-            start, end = shard_row_range(mesh.get_local_rank(), rows, mesh.size())
+            storage_rows, width = weight.shape
+            target_rows = storage_rows if logical_rows is None else logical_rows
+            if not 0 < target_rows <= storage_rows:
+                raise ValueError(f"Expected 0 < logical_rows ({target_rows}) <= storage_rows ({storage_rows})")
+
+            # 通过 RuntimeLayout.owned_runs 统一提取 1D/2D 有效行段并裁剪至 [0, target_rows)，跳过 padding 行。
+            runs = RuntimeLayout.from_dtensor(weight).owned_runs()
             local = weight.to_local().detach()
-            if local.shape != (end - start, width):
-                raise ValueError(f"Expected rows [{start}, {end}) of width {width}, got {local.shape}")
-            header = _safetensors_header(key, rows, width, dtype)
-            size = len(header) + weight.numel() * dtype.itemsize
+            expected_local_rows = sum(run.local_size for run in runs)
+            if local.shape != (expected_local_rows, width):
+                raise ValueError(f"Expected local shape ({expected_local_rows}, {width}), got {tuple(local.shape)}")
+
+            valid_slices: list[tuple[int, torch.Tensor]] = []
+            for run in runs:
+                g_start = run.global_offset[0]
+                if g_start >= target_rows:
+                    continue
+                valid_len = min(run.local_size, target_rows - g_start)
+                if valid_len > 0:
+                    valid_slices.append((g_start, local.narrow(0, run.local_start, valid_len)))
+
+            header = _safetensors_header(key, target_rows, width, dtype)
+            size = len(header) + target_rows * width * dtype.itemsize
             if rank == 0:
                 with tmp.open("xb") as file:
                     file.write(header)
                     file.truncate(size)
         with _check_ranks(key, "write"):
-            _write_rows(tmp, header, start, local, dtype, bucket_size)
+            for g_start, slice_tensor in valid_slices:
+                _write_rows(tmp, header, g_start, slice_tensor, dtype, bucket_size)
         with _check_ranks(key, "publish"):
             if rank == 0:
                 if tmp.stat().st_size != size:

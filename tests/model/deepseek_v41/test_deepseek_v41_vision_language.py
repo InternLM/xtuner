@@ -128,12 +128,16 @@ def _vision_router(text: DeepseekV41Config) -> DeepseekV41Config:
 
 
 def vision_language_config(
-    text: DeepseekV41Config | None = None, *, fully_shard: bool = False, **vision: Any
+    text: DeepseekV41Config | None = None,
+    *,
+    fully_shard: bool = False,
+    compile_cfg: Any = None,
+    **vision: Any,
 ) -> DeepseekV41BaseConfig:
     """The small vision tower and aligner of the vision tests on a tiny text backbone."""
     text = tiny_xtuner_config() if text is None else text
     return DeepseekV41BaseConfig(
-        vision_config=vision_config(fully_shard=fully_shard, **vision),
+        vision_config=vision_config(fully_shard=fully_shard, compile_cfg=compile_cfg, **vision),
         projector_config=DeepseekV41AlignerConfig(
             vision_hidden_size=VISION["hidden_size"],
             downsample_ratio=VISION["downsample_ratio"],
@@ -141,6 +145,7 @@ def vision_language_config(
             fully_shard=fully_shard,
         ),
         text_config=text,
+        compile_cfg=compile_cfg,
     )
 
 

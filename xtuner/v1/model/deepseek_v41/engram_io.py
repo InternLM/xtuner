@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Streaming row-wise Engram checkpoint IO of DeepSeek-V4.1."""
+"""Streaming row-wise Engram checkpoint IO of DeepSeek-V4.1 (1D and 2D/padded safe)."""
+
+from __future__ import annotations
 
 import re
 from pathlib import Path
@@ -9,11 +11,13 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
+from xtuner.v1.model_core import unwrap_checkpoint
 from xtuner.v1.model_hf import CheckpointExtension, CheckpointIO, HeadLoadPlan, MTPKeyRule, StandardHFWeightAdapter
+from xtuner.v1.utils.interleaved_shard import RuntimeLayout
 from xtuner.v1.utils.load_spec import LoadSpec
 from xtuner.v1.utils.loader import HFCheckpointLoader
 
-from .engram import shard_row_range
+from .engram import DeepseekV41Engram, EngramTable
 from .engram_save import save_engram_rows
 from .weight_dequant import dequantize_released_weight
 
@@ -43,6 +47,16 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
     def __init__(self, model: "DeepseekV41") -> None:
         self.model = model
 
+    def _find_engram_table(self, param_name: str) -> EngramTable | None:
+        match = re.search(r"layers\.(\d+)\.engram\.embed\.weight$", param_name)
+        if match is None:
+            return None
+        layer_key = match.group(1)
+        if layer_key not in self.model.layers:
+            return None
+        engram = getattr(unwrap_checkpoint(self.model.layers[layer_key]), "engram", None)
+        return engram.embed if isinstance(engram, DeepseekV41Engram) else None
+
     def prepare_hf_save_params(
         self, hf_dir: Path, safetensors_prefix: str
     ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str]]:
@@ -54,11 +68,16 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
                 raise RuntimeError("Finish splitting the Engram tables before exporting the model")
             return params, weight_map
 
-        # A released table is ~183 GiB in BF16 and cannot be gathered whole. Write its row shards
-        # straight into one single-key safetensors file before the ordinary snapshot is staged.
+        # A released table is ~183 GiB in BF16 and cannot be gathered whole. Write its logical row
+        # shards straight into one single-key safetensors file before the ordinary snapshot is staged.
         remaining = []
         for param, spec in params:
             if not spec.name.endswith(".engram.embed.weight"):
+                remaining.append((param, spec))
+                continue
+            table = self._find_engram_table(spec.name)
+            assert table is not None, f"Unexpected Engram weight name: {spec.name}"
+            if not table.is_sharded:
                 remaining.append((param, spec))
                 continue
             (key,) = spec.global_hf_keys
@@ -66,7 +85,14 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
             assert match is not None, f"Unexpected Engram weight name: {spec.name}"
             filename = f"{safetensors_prefix}-engram-{match.group(1)}.safetensors"
             dtype = self.model.precision.save_dtype(spec.name, param.dtype, is_buffer=False)
-            save_engram_rows(hf_dir / filename, key, param, dtype, self.model.config.hf_save_cfg.bucket_size)
+            save_engram_rows(
+                hf_dir / filename,
+                key,
+                param,
+                dtype,
+                self.model.config.hf_save_cfg.bucket_size,
+                logical_rows=table.num_embeddings,
+            )
             if dist.get_rank() == 0:
                 weight_map[key] = filename
         return remaining, weight_map
@@ -109,19 +135,31 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
     def load_hf_param(
         self, param: torch.Tensor, load_spec: LoadSpec, checkpoint_loader: HFCheckpointLoader
     ) -> list[str]:
-        """Extension hook: load only this rank's row range of a split Engram table."""
-        mesh = self.model.engram_mesh
-        if mesh is None or not load_spec.name.endswith(".engram.embed.weight"):
+        """Extension hook: load only this rank's owned logical runs of a split Engram table."""
+        table = self._find_engram_table(load_spec.name)
+        if table is None or not table.is_sharded or not isinstance(param, DTensor):
             cio = cast(CheckpointIO, self.model._require_checkpoint_io())
             return cio._load_hf_param(param, load_spec, checkpoint_loader)
-        # The table is split by rows: this rank reads its own rows only instead of the whole table.
-        start, end = shard_row_range(mesh.get_local_rank(), param.shape[0], mesh.size())
+
         (hf_key,) = load_spec.global_hf_keys
-        loaded = self.read_hf_tensor(hf_key, checkpoint_loader, (start, end))
-        if loaded is None:
+        if not checkpoint_loader.is_key_exist(hf_key):
             return [hf_key]
+        # 通过 RuntimeLayout.owned_runs 统一支持 1D Shard(0) 与 2D (_StridedShard, Shard)，裁剪至逻辑行数并清零尾部 padding。
+        runs = RuntimeLayout.from_dtensor(param).owned_runs()
+        local = param.to_local()
         with torch.no_grad():
-            cast(DTensor, param).to_local().copy_(loaded)
+            for run in runs:
+                g_start = run.global_offset[0]
+                valid_end = min(g_start + run.local_size, table.num_embeddings)
+                valid_rows = max(0, valid_end - g_start)
+                if valid_rows > 0:
+                    loaded = self.read_hf_tensor(hf_key, checkpoint_loader, (g_start, valid_end))
+                    if loaded is None:
+                        return [hf_key]
+                    local.narrow(0, run.local_start, valid_rows).copy_(loaded)
+                pad_rows = run.local_size - valid_rows
+                if pad_rows > 0:
+                    local.narrow(0, run.local_start + valid_rows, pad_rows).zero_()
         return []
 
     def read_hf_tensor(

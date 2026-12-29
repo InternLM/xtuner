@@ -251,10 +251,10 @@ def test_a_split_table_initializes_its_rows_without_gathering_them(tmp_path, mon
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
 
-    from xtuner.v1.model.deepseek_v41 import engram
+    from xtuner.v1.model.deepseek_v41 import engram_table
 
     # 块比表小：这张表跨四块，最后一块不满。
-    monkeypatch.setattr(engram, "_ROWS_PER_BLOCK", 16, raising=False)
+    monkeypatch.setattr(engram_table, "_ROWS_PER_BLOCK", 16, raising=False)
     torch.manual_seed(11)
     whole = EngramTable(64, 4, initializer_range=0.5)
     whole.init_weights()
@@ -262,7 +262,7 @@ def test_a_split_table_initializes_its_rows_without_gathering_them(tmp_path, mon
     dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1)
     try:
         table = EngramTable(64, 4, initializer_range=0.5)
-        table.shard_rows(init_device_mesh("cpu", (1,), mesh_dim_names=("ep",)))
+        table.apply_routing_policy("direct_all2all", world_mesh=init_device_mesh("cpu", (1,), mesh_dim_names=("ep",)))
         assert table.is_sharded
 
         def gathered_anyway(self, *args, **kwargs):
@@ -294,19 +294,80 @@ def test_a_table_split_again_keeps_its_rows_and_a_failed_split_leaves_no_trace(t
         table = EngramTable(64, 4, initializer_range=0.5)
         table.init_weights()  # finite rows to compare: the table is uninitialized memory before
         with pytest.raises(ValueError, match="one-dimensional"):
-            table.shard_rows(init_device_mesh("cpu", (1, 1), mesh_dim_names=("dp", "ep")))
+            table.apply_routing_policy(
+                "direct_all2all", world_mesh=init_device_mesh("cpu", (1, 1), mesh_dim_names=("dp", "ep"))
+            )
         assert not table.split_by_rows and table.rows_per_rank == 64
 
         mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("ep",))
-        table.shard_rows(mesh)
+        table.apply_routing_policy("direct_all2all", world_mesh=mesh)
         assert isinstance(table.weight, DTensor)
         rows, rows_ptr = table.weight.to_local(), table.weight.to_local().data_ptr()
-        table.shard_rows(mesh)
+        table.apply_routing_policy("direct_all2all", world_mesh=mesh)
         # The same storage, not a copy: nothing was cut again.
         assert table.weight.to_local().data_ptr() == rows_ptr and torch.equal(table.weight.to_local(), rows)
         assert table.split_by_rows
     finally:
         dist.destroy_process_group()
+
+
+def test_engram_config_resolve_policy_splits_small_and_giant_tables():
+    # 验证 EngramConfig.resolve_policy 对单卡、小集群、小表（<=2GiB owner 分片）与巨表（>2GiB）的自适应选路及非法组校验。
+    dsv41_giant = tiny_engram_config(
+        layer_ids=[1, 14],
+        num_embeddings=[384_006_168, 384_016_682],
+        head_dim=256,
+    )
+    qwen_small = tiny_engram_config(
+        layer_ids=[1],
+        num_embeddings=[24_000_000],
+        head_dim=256,
+    )
+    assert dsv41_giant.auto_fsdp_max_owner_bytes == 2 * 1024**3
+    assert dsv41_giant.grad_accum_dtype == "fp32"
+    assert dsv41_giant.resolve_policy(world_size=1) == "replicated"
+    assert dsv41_giant.resolve_policy(world_size=8) == "direct_all2all"
+    assert dsv41_giant.resolve_policy(world_size=16) == "direct_all2all"
+    assert dsv41_giant.resolve_policy(world_size=24, param_dtype=torch.bfloat16) == "hierarchical_all2all"
+    assert dsv41_giant.resolve_policy(world_size=256, param_dtype=torch.bfloat16) == "hierarchical_all2all"
+    assert qwen_small.resolve_policy(world_size=256, param_dtype=torch.bfloat16) == "intra_group_fsdp"
+    assert qwen_small.resolve_policy(world_size=20) == "direct_all2all"  # 20 % 8 != 0
+    assert tiny_engram_config(intra_group_size=1).resolve_policy(world_size=32) == "direct_all2all"
+    assert (
+        tiny_engram_config(
+            layer_ids=[1], num_embeddings=[384_006_168], head_dim=256, intra_group_size=1
+        ).resolve_policy(world_size=32)
+        == "direct_all2all"
+    )
+
+    with pytest.raises(ValueError, match="intra_group_size"):
+        tiny_engram_config(routing_policy="hierarchical_all2all", intra_group_size=8).resolve_policy(world_size=8)
+    with pytest.raises(ValueError, match="intra_group_size"):
+        tiny_engram_config(routing_policy="intra_group_fsdp", intra_group_size=3).resolve_policy(world_size=8)
+    assert (
+        tiny_engram_config(routing_policy="intra_group_fsdp", intra_group_size=2).resolve_policy(world_size=4)
+        == "intra_group_fsdp"
+    )
+    assert tiny_engram_config(routing_policy="replicated").resolve_policy(world_size=64) == "replicated"
+
+
+def test_engram_module_accepts_precomputed_embeddings():
+    # 验证 DeepseekV41Engram 传入 precomputed_embeddings 时跳过 self.embed 且输出/梯度与直接查表一致。
+    torch.manual_seed(0)
+    module = DeepseekV41Engram(8, 2, layer_idx=1, config=tiny_engram_config(), rms_norm_eps=1e-20)
+    module.init_weights()
+    default_init_weights(module)
+    hidden = torch.randn(1, 5, 2, 8)
+    hashes = torch.randint(0, 113, (1, 5, 6))
+    expected = module(hidden, hashes)
+    module.embed.reset_diagnostics()
+    precomputed = module.embed(hashes, dtype=hidden.dtype)
+    assert module.embed.lookup_count == 1
+    actual = module(hidden, hashes, precomputed_embeddings=precomputed)
+    assert module.embed.lookup_count == 1  # 未再次触发查表
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="precomputed_embeddings"):
+        module(hidden, hashes, precomputed_embeddings=precomputed[..., :2])
 
 
 class TestEngramMuonRouting:

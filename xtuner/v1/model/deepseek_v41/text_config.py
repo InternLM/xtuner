@@ -306,6 +306,22 @@ class DeepseekV41Config(MoEConfig):
             initializer_range=text["initializer_range"],
         )
 
+    @override
+    def validate_resume_compatibility(self, saved_model_cfg: Mapping[str, Any]) -> None:
+        """Fail fast before DCP load when Engram hash-addressing invariants drifted across resume."""
+        if "engram" not in saved_model_cfg:
+            return
+        saved_engram = saved_model_cfg.get("engram")
+        if self.engram is None and saved_engram is None:
+            return
+        if self.engram is None or not isinstance(saved_engram, Mapping):
+            raise ValueError(
+                "Incompatible Engram configuration on DCP resume: "
+                f"saved engram is {'enabled' if saved_engram is not None else 'disabled'}, "
+                f"but current engram is {'enabled' if self.engram is not None else 'disabled'}"
+            )
+        self.engram.validate_resume_compatibility(saved_engram)
+
     def patch_hf_config_for_export(self, raw_cfg: dict[str, Any], report: Any) -> None:
         """Align exported draft metadata with the exported ``mtp.*`` weight keys."""
         text = raw_cfg.get("text_config", raw_cfg)

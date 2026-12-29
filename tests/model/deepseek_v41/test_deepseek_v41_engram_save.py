@@ -6,6 +6,7 @@ TestEngramSave
     test_two_ranks_assemble_rows_and_failed_rank_preserves_old_file      两卡拼接完整表且单卡失败时各卡报错、旧文件不被破坏
 """
 
+import os
 import subprocess
 import sys
 from datetime import timedelta
@@ -64,9 +65,16 @@ class TestEngramSave:
         # 两个独立解释器各写一段不整除的行区间（37 行切 19 + 18），标准读取器拼回完整表；
         # 随后 rank 1 传入非法权重触发失败，两个 rank 都收到含 rank 1 的 RuntimeError，旧文件与目录保持干净。
         script = Path(__file__).resolve()
+        repo_root = str(script.parents[3])
+        worker_env = {
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": "",
+            "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":"),
+        }
         procs = [
             subprocess.Popen(
                 [sys.executable, str(script), str(tmp_path), str(rank)],
+                env=worker_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

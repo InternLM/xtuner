@@ -54,8 +54,8 @@ from xtuner.v1.model.deepseek_v41 import (
     DeepseekV41AlignerConfig,
     DeepseekV41BaseConfig,
     DeepseekV41VisionConfig,
-    engram,
     engram_save,
+    engram_table,
 )
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.model.deepseek_v41.engram import (
@@ -89,7 +89,7 @@ def _tiny_engram_config(**overrides):
     return EngramConfig(**values)
 
 
-def _tiny_config(shard_rows=True):
+def _tiny_config(routing_policy="auto"):
     return DeepseekV41Config(
         vocab_size=64,
         max_position_embeddings=64,
@@ -126,7 +126,7 @@ def _tiny_config(shard_rows=True):
         n_routed_experts=8,
         n_shared_experts=1,
         num_experts_per_tok=2,
-        engram=_tiny_engram_config(shard_rows=shard_rows),
+        engram=_tiny_engram_config(routing_policy=routing_policy),
     )
 
 
@@ -341,7 +341,7 @@ def _check_split_table(mesh: DeviceMesh):
     table = EngramTable(37, 5)
     with torch.no_grad():
         table.weight.copy_(whole)
-    table.shard_rows(mesh)
+    table.apply_routing_policy("direct_all2all", world_mesh=mesh)
     weight = table.weight
     start, end = shard_row_range(rank, 37, world_size)
     assert isinstance(weight, DTensor) and weight.placements == (Shard(0),)
@@ -371,7 +371,7 @@ def _check_split_table(mesh: DeviceMesh):
 
     frozen = EngramTable(37, 5)
     frozen.requires_grad_(False)
-    frozen.shard_rows(mesh, dtype=torch.bfloat16)
+    frozen.apply_routing_policy("direct_all2all", world_mesh=mesh, frozen_dtype=torch.bfloat16)
     assert frozen.weight.dtype == torch.bfloat16 and frozen(rows).dtype == torch.bfloat16
     assert not frozen(rows).requires_grad
 
@@ -449,7 +449,7 @@ def _check_released_table_is_loaded_by_rows(mesh: DeviceMesh, checkpoint: Path):
 
 def _check_a_table_split_by_something_else_is_refused(mesh: DeviceMesh):
     """A table whose weight was split over the ranks by something else than
-    ``shard_rows``, as FSDP splits a parameter, is refused at its lookup
+    ``apply_routing_policy``, as FSDP splits a parameter, is refused at its lookup
     instead of read wrong."""
     rank, world_size = mesh.get_local_rank(), mesh.size()
     torch.manual_seed(0)
@@ -470,14 +470,14 @@ def _check_a_table_split_by_something_else_is_refused(mesh: DeviceMesh):
     try:
         table(rows)
     except RuntimeError as error:
-        assert "`shard_rows`" in str(error), str(error)
+        assert "`apply_routing_policy`" in str(error), str(error)
     else:
-        raise AssertionError("a table split by something else than `shard_rows` was read")
-    # Split by `shard_rows`, the same rows are read.
+        raise AssertionError("a table split by something else than `apply_routing_policy` was read")
+    # Split by `apply_routing_policy`, the same rows are read.
     table = EngramTable(12, 4)
     with torch.no_grad():
         table.weight.copy_(whole)
-    table.shard_rows(mesh)
+    table.apply_routing_policy("direct_all2all", world_mesh=mesh)
     assert torch.equal(cast(DTensor, table.weight).to_local(), whole[start:end])
     torch.testing.assert_close(table(rows), whole[rows], rtol=0, atol=0)
 
@@ -487,13 +487,13 @@ def _check_a_table_initialized_after_its_split(mesh: DeviceMesh):
     # 表的内容不随切分变化。块取得比表小，让一个 rank 的行从一块的中间开始。
     rank, world_size = mesh.get_local_rank(), mesh.size()
     assert rank is not None
-    with patch.object(engram, "_ROWS_PER_BLOCK", 16, create=True):
+    with patch.object(engram_table, "_ROWS_PER_BLOCK", 16, create=True):
         torch.manual_seed(7)
         whole = EngramTable(113, 4, initializer_range=0.5)
         whole.init_weights()
         torch.manual_seed(7)
         table = EngramTable(113, 4, initializer_range=0.5)
-        table.shard_rows(mesh)
+        table.apply_routing_policy("direct_all2all", world_mesh=mesh)
         table.init_weights()
     start, end = shard_row_range(rank, 113, world_size)
     assert torch.equal(cast(DTensor, table.weight).to_local(), whole.weight[start:end])
@@ -508,7 +508,7 @@ def _check_a_failed_split_is_retried(mesh: DeviceMesh):
     def failing(*args, **kwargs):
         raise RuntimeError("cut short")
 
-    with patch.object(table, "shard_rows", failing):
+    with patch.object(table, "apply_routing_policy", failing):
         with pytest.raises(RuntimeError, match="cut short"):
             model._shard_engram_tables("cpu")
     assert not model.engram_tables_split and not table.is_sharded
@@ -782,7 +782,7 @@ def _loss_and_table_gradient(split, ep_size, hooks):
     table was asked."""
     rank, world_size = dist.get_rank(), dist.get_world_size()
     torch.manual_seed(0)
-    config = _tiny_config(shard_rows=split)
+    config = _tiny_config(routing_policy="auto" if split else "replicated")
     config.ep_size = ep_size
     with torch.device("meta"):
         model = config.build()
@@ -792,7 +792,7 @@ def _loss_and_table_gradient(split, ep_size, hooks):
         )
     )
     # 块取得比表小：从零填出来的切分表跨了好几块，下面拿它的损失和整表的比。
-    with patch.object(engram, "_ROWS_PER_BLOCK", 16, create=True):
+    with patch.object(engram_table, "_ROWS_PER_BLOCK", 16, create=True):
         model.init_weights()
     table = model.layers["1"].engram.embed
     weight = table.weight

@@ -42,11 +42,11 @@ Rank 7 自包含家族包：文本 MoE + 视觉 Compose、CSA² + `SinglePassHC`
 
 ## 4. Engram、量化与 HF 保存（F2 / D16）
 
-- Engram（`engram.py`）：N-gram 哈希残差记忆查表，仅挂 `config.layer_ids` 指定层；`shard_rows=True` 时按 `Shard(0)`
-  跨 world `DTensor` 分片；`DeepseekV41CheckpointExtension.prepare_hf_save_params` 拦截 `.engram.embed.weight`
-  写单键文件并写入 `weight_map`。
-- 量化清理与 MTP/草稿配置对齐统一在写 `config.json` 前内存执行（`patch_hf_config_for_export`）；`default_compile_cfg()`
-  返回 `{}`。
+- Engram v2（`engram*.py`）：N-gram 哈希残差记忆查表，按 `routing_policy`（`auto` 以 2 GiB 分流 `intra_group_fsdp` /
+  `hierarchical_all2all`）+ 跳前去重 + AC 零重算查表 + 跨层预取 + SP halo 运行；`HasLogicalRows` 支持跨拓扑 DCP，
+  `prepare_hf_save_params` 流式写单键 safetensors。
+- 量化清理与草稿配置对齐在写 `config.json` 前内存执行（`patch_hf_config_for_export`）；默认 6 区域编译见
+  `DEEPSEEK_V41_COMPILE_CFG`。
 
 ## 5. 外部只读 `dsv41-alignment-handoff` 兼容（D15）
 

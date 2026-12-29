@@ -24,14 +24,20 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from typing_extensions import override
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import ModalityId, SequenceContext
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT, V41ImageMarkersExtra
 from xtuner.v1.model_core import (
+    BatchForwardInfo,
     CompileResolver,
+    DataBatchInfo,
     DecoderLayerDict,
+    ModelItem,
+    ModelOutputs,
     StackHooks,
     TorchCompileOption,
     unwrap_checkpoint,
@@ -44,7 +50,6 @@ from xtuner.v1.module_core.decoder_layer.moe_components import MoEMLP
 from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput, MoEFFN
 from xtuner.v1.module_core.grouped_linear.moe_block import MoEBlock
 from xtuner.v1.utils.device import get_device
-from xtuner.v1.utils.dist_utils import get_device_mesh
 
 from .csa2.compressor import CSA2Compressor
 from .csa2.sequence import (
@@ -76,6 +81,7 @@ from .dspark import (
 )
 from .engram import DeepseekV41Engram, EngramNgramHash, EngramTable, _engram_gate, load_token_map
 from .engram_io import DeepseekV41CheckpointExtension, build_hf_weight_adapter
+from .engram_table import LookupPrefetchHandle, _TableStreamManager
 from .text_config import FLASH_ATTENTION, FLASH_ENGRAM, DeepseekV41Config
 
 
@@ -89,12 +95,18 @@ DEVICE = get_device()
 class _DeepseekV41StaticMeta(CSA2StaticMeta):
     """Plain ``__slots__`` per-forward metadata: never ``@dataclass`` nor a PyTree node.
 
-    Extends :class:`CSA2StaticMeta` with the row plan the router restores to the caller's layout.
+    Extends :class:`CSA2StaticMeta` with the row plan and per-microbatch Engram prefetch handles.
     """
 
-    __slots__ = ("plan",)
+    __slots__ = ("plan", "embed_dtype", "engram_handles")
 
-    def __init__(self, state: CSA2StaticMeta, plan: AlignedRow | ShardAlignedRow | None) -> None:
+    def __init__(
+        self,
+        state: CSA2StaticMeta,
+        plan: AlignedRow | ShardAlignedRow | None,
+        *,
+        embed_dtype: torch.dtype,
+    ) -> None:
         super().__init__(
             token_valid=state.token_valid,
             seq_ids=state.seq_ids,
@@ -109,6 +121,8 @@ class _DeepseekV41StaticMeta(CSA2StaticMeta):
             position_ids=state.position_ids,
         )
         self.plan = plan
+        self.embed_dtype = embed_dtype
+        self.engram_handles: dict[int, LookupPrefetchHandle] = {}
 
 
 class _DeepseekV41Carry(NamedTuple):
@@ -120,12 +134,13 @@ class _DeepseekV41Carry(NamedTuple):
 
 
 class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry]):
-    """Drive CSA² row layout, Engram hashing, ``pre_mix`` handoff and ``CSA2Carry`` on ``MoE``'s stack loops.
+    """Drive CSA² row layout, Engram hashing/prefetch/AC-bypass, ``pre_mix`` handoff and ``CSA2Carry``.
 
     ``carry`` is a tensor-only ``NamedTuple`` so reentrant activation checkpointing keeps autograd
-    edges for ``pre_mix`` and the shared CSA² KV/index tensors across layers. ``build_layer_ctx`` passes
-    the read-only ``static_meta`` and tensor ``csa2`` carry straight into the layer without rebuilding
-    a dataclass state.
+    edges for ``pre_mix`` and the shared CSA² KV/index tensors across layers. When
+    ``bypass_lookup_on_recompute`` is enabled, Engram table lookups run outside each layer's
+    ``CheckpointWrapper`` and enter via ``DeepseekV41LayerCtx.engram_embeddings`` so AC recomputation
+    performs zero extra table lookups.
     """
 
     def __init__(
@@ -138,6 +153,14 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
         dspark_target_layer_ids: Sequence[int] = (),
         detach_dspark_target: bool = True,
         router_vision_bias: bool = False,
+        engram_layer_ids: Sequence[int] = (),
+        engram_hash_index: dict[int, int] | None = None,
+        get_engram_table: Callable[[int], EngramTable] | None = None,
+        is_outer_fsdp_layer: Callable[[int], bool] | None = None,
+        engram_streams: _TableStreamManager | None = None,
+        bypass_lookup_on_recompute: bool = True,
+        prefetch_across_layers: bool = True,
+        before_forward_step: Callable[[], None] | None = None,
     ) -> None:
         self.hc_mult = hc_mult
         self._dspark_target_layer_ids = tuple(dspark_target_layer_ids)
@@ -148,10 +171,48 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
         self.alignment = alignment
         self._row_state_fn = row_state
         self._shard_state_fn = shard_state
+        self._engram_layer_ids = tuple(sorted(engram_layer_ids))
+        self._engram_hash_index = dict(engram_hash_index) if engram_hash_index is not None else {}
+        self._next_engram_layer = dict(zip(self._engram_layer_ids[:-1], self._engram_layer_ids[1:]))
+        self._get_engram_table = get_engram_table
+        self._is_outer_fsdp_layer = is_outer_fsdp_layer
+        self._engram_streams = engram_streams
+        self._bypass_lookup_on_recompute = bool(bypass_lookup_on_recompute and self._engram_layer_ids)
+        self._prefetch_across_layers = bool(prefetch_across_layers and self._bypass_lookup_on_recompute)
+        self._before_forward_step = before_forward_step
+
+    def _can_hoist_engram_lookup(self, layer_idx: int) -> bool:
+        if self._get_engram_table is None:
+            return False
+        table = self._get_engram_table(layer_idx)
+        if table.split_by_rows:
+            return True
+        # 外层 FSDP 托管的 replicated 表（未 split_by_rows 且已被包为 DTensor 或所属层已挂 FSDPModule）
+        # 必须留在 DecoderLayer 内等外层 unshard 与 post-backward 钩子配对，不能越界提前查表。
+        if isinstance(table.weight, DTensor):
+            return False
+        if self._is_outer_fsdp_layer is not None and self._is_outer_fsdp_layer(layer_idx):
+            return False
+        return True
+
+    def _launch_engram_prefetch(
+        self, layer_idx: int, static_meta: _DeepseekV41StaticMeta
+    ) -> LookupPrefetchHandle:
+        assert self._get_engram_table is not None and static_meta.engram_hash_ids is not None
+        table = self._get_engram_table(layer_idx)
+        rows = static_meta.engram_hash_ids[:, :, self._engram_hash_index[layer_idx]]
+        return table.launch_lookup(
+            rows,
+            layer_idx=layer_idx,
+            dtype=static_meta.embed_dtype,
+            stream_manager=self._engram_streams,
+        )
 
     def before_stack(
         self, hidden_states: torch.Tensor, seq_ctx: SequenceContext
     ) -> tuple[torch.Tensor, _DeepseekV41StaticMeta, _DeepseekV41Carry]:
+        if self._before_forward_step is not None:
+            self._before_forward_step()
         types = seq_ctx.mm_token_type_ids
         if self._router_vision_bias and seq_ctx.inputs_embeds is None and types is not None:
             # 图像路由偏置开启时，图像 span 只能填视觉侧产出的 embeddings，不能退化成纯文本词嵌入。
@@ -180,7 +241,12 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
             if row is not None:
                 streams = row.gather(streams)
             plan = row
-        static_meta = _DeepseekV41StaticMeta(state, plan)
+        static_meta = _DeepseekV41StaticMeta(state, plan, embed_dtype=streams.dtype)
+        # 首个可提升的 Engram 层在入栈前预取（与前置层计算重叠），且位于 CheckpointWrapper 之外。
+        if self._prefetch_across_layers and static_meta.engram_hash_ids is not None:
+            first_engram = next((lid for lid in self._engram_layer_ids if self._can_hoist_engram_lookup(lid)), None)
+            if first_engram is not None:
+                static_meta.engram_handles[first_engram] = self._launch_engram_prefetch(first_engram, static_meta)
         # Packed row count varies per forward; mark the sequence axis weakly dynamic so a
         # single-document / multi-document switch reuses one compiled graph.
         if not torch.compiler.is_compiling():
@@ -191,12 +257,28 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
         self, layer_idx: int, static_meta: _DeepseekV41StaticMeta | None, carry: _DeepseekV41Carry | None
     ) -> DeepseekV41LayerCtx:
         assert static_meta is not None and carry is not None
+        engram_embeddings: torch.Tensor | None = None
+        if (
+            self._bypass_lookup_on_recompute
+            and layer_idx in self._engram_hash_index
+            and static_meta.engram_hash_ids is not None
+            and self._can_hoist_engram_lookup(layer_idx)
+        ):
+            handle = static_meta.engram_handles.pop(layer_idx, None)
+            if handle is not None:
+                engram_embeddings = handle.wait_and_consume()
+            else:
+                assert self._get_engram_table is not None
+                table = self._get_engram_table(layer_idx)
+                rows = static_meta.engram_hash_ids[:, :, self._engram_hash_index[layer_idx]]
+                engram_embeddings = table(rows, dtype=static_meta.embed_dtype)
         return DeepseekV41LayerCtx(
             pre_mix=carry.pre_mix,
             static_meta=static_meta,
             carry=carry.csa2,
             capture_dspark_feature=layer_idx in self._dspark_target_layer_set,
             detach_dspark_feature=self._detach_dspark_target,
+            engram_embeddings=engram_embeddings,
         )
 
     def after_layer(
@@ -218,6 +300,17 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
             slots = list(features)
             slots[self._target_slot_index[layer_idx]] = feature
             features = tuple(slots)
+        # 离开当前 Engram 层后立刻启动下一可提升 Engram 层预取，单在途 handle 严守 NCCL PG 流隔离不变量。
+        if (
+            self._prefetch_across_layers
+            and static_meta is not None
+            and static_meta.engram_hash_ids is not None
+        ):
+            next_engram = self._next_engram_layer.get(layer_idx)
+            while next_engram is not None and not self._can_hoist_engram_lookup(next_engram):
+                next_engram = self._next_engram_layer.get(next_engram)
+            if next_engram is not None and next_engram not in static_meta.engram_handles:
+                static_meta.engram_handles[next_engram] = self._launch_engram_prefetch(next_engram, static_meta)
         next_carry = _DeepseekV41Carry(
             pre_mix=extra.pre_mix,
             csa2=extra.csa2_carry,
@@ -228,6 +321,8 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
     def after_stack(
         self, hidden_states: torch.Tensor, static_meta: _DeepseekV41StaticMeta | None, carry: _DeepseekV41Carry | None
     ) -> torch.Tensor:
+        if static_meta is not None:
+            static_meta.engram_handles.clear()
         # final norm 与 mtp_block 只读单流：先用最后一站 pre 折叠，再映射回调用方的行/分片布局。
         assert carry is not None and carry.pre_mix is not None
         collapsed = hc_collapse(hidden_states, carry.pre_mix)
@@ -305,6 +400,9 @@ class DeepseekV41(MoE):
     def _configure_model_specific_layers(self) -> None:
         self.engram_mesh = None
         self.engram_tables_split = False
+        self._engram_streams = _TableStreamManager()
+        self._engram_mb_total: int | None = None
+        self._engram_mb_seen: int = 0
         self._router_vision_bias = bool(getattr(self.config.router, "vision_bias", False))
         engram = self.config.engram
         self.engram_hash = None
@@ -322,9 +420,28 @@ class DeepseekV41(MoE):
     def _dspark_training_enabled(self) -> bool:
         return self.mtp is not None and self.mtp.training_enabled
 
+    def _get_engram_table(self, layer_idx: int) -> EngramTable:
+        engram = getattr(unwrap_checkpoint(self.layers[str(layer_idx)]), "engram", None)
+        assert isinstance(engram, DeepseekV41Engram), f"Layer {layer_idx} does not own an Engram module"
+        return engram.embed
+
+    def _is_outer_fsdp_layer(self, layer_idx: int) -> bool:
+        return isinstance(self.layers[str(layer_idx)], FSDPModule) or isinstance(self, FSDPModule)
+
     @override
     def _build_stack_hooks(self) -> StackHooks[Any, Any]:
         dspark = self.config.dspark
+        engram = self.config.engram
+        engram_layer_ids: list[int] = []
+        engram_hash_index: dict[int, int] = {}
+        if engram is not None:
+            for layer_idx in engram.layer_ids:
+                layer_key = str(layer_idx)
+                if layer_key in self.layers and isinstance(
+                    getattr(unwrap_checkpoint(self.layers[layer_key]), "engram", None), DeepseekV41Engram
+                ):
+                    engram_layer_ids.append(layer_idx)
+                    engram_hash_index[layer_idx] = engram.layer_ids.index(layer_idx)
         return DeepseekV41StackHooks(
             hc_mult=self.config.hc.hc_mult,
             alignment=self._compression_alignment(),
@@ -335,6 +452,14 @@ class DeepseekV41(MoE):
             else (),
             detach_dspark_target=dspark.detach_target_features if dspark is not None else True,
             router_vision_bias=self._router_vision_bias,
+            engram_layer_ids=engram_layer_ids,
+            engram_hash_index=engram_hash_index,
+            get_engram_table=self._get_engram_table,
+            is_outer_fsdp_layer=self._is_outer_fsdp_layer,
+            engram_streams=self._engram_streams,
+            bypass_lookup_on_recompute=engram.bypass_lookup_on_recompute if engram is not None else False,
+            prefetch_across_layers=engram.prefetch_across_layers if engram is not None else False,
+            before_forward_step=self._prepare_engram_microbatch,
         )
 
     @override
@@ -433,14 +558,29 @@ class DeepseekV41(MoE):
         hash_ids = None
         if self.engram_hash is not None:
             assert raw_input_ids is not None
-            ids = torch.where(kept, raw_input_ids[0, source], 0)
-            # 与 _row_state 一致屏蔽图像 token 及其回溯；image_mask 是本 rank 的 stretch，先 all-gather 回整行。
-            token_mask_full = (
-                token_valid_full
-                if image_mask is None
-                else token_valid_full & ~all_gather_stretch(image_mask.to(torch.uint8), shard).bool()
-            )
-            hash_ids = self.engram_hash(ids, token_mask=token_mask_full, sequence_ids=seq_ids_full)[:, stretch]
+            # SP 局部 n-1 前驱 halo 窗口哈希：仅计算 [max(0, start - halo), start + length)，与整行哈希 0-bit 一致。
+            halo = self.engram_hash.max_ngram_size - 1
+            left = max(0, shard.start - halo)
+            right = shard.start + shard.length
+            win = slice(left, right)
+            drop = shard.start - left
+            kept_win = kept[:, win]
+            source_win = source[:, win]
+            ids_win = torch.where(kept_win, raw_input_ids[0, source_win], 0)
+            token_valid_win = token_valid_full[:, win]
+            seq_ids_win = seq_ids_full[:, win]
+            if image_mask is None:
+                token_mask_win = token_valid_win
+            else:
+                # 优先消费 V41ImageMarkersExtra.unsharded_markers 做到零 SP AllGather；仅缺 extra 时安全回退。
+                extra = seq_ctx.get_extra("v41_image_markers", V41ImageMarkersExtra)
+                if extra is not None and extra.unsharded_markers.numel() == caller_length:
+                    unsharded_img = extra.unsharded_markers.reshape(-1).to(device=source_win.device) != TEXT
+                    image_mask_win = torch.where(kept_win, unsharded_img[source_win], False)
+                else:
+                    image_mask_win = all_gather_stretch(image_mask.to(torch.uint8), shard).bool()[:, win]
+                token_mask_win = token_valid_win & ~image_mask_win
+            hash_ids = self.engram_hash(ids_win, token_mask=token_mask_win, sequence_ids=seq_ids_win)[:, drop:]
 
         doc_spans = tuple((aligned_start, aligned_start + tokens) for _, aligned_start, tokens in maps.documents)
         return CSA2StaticMeta(
@@ -567,34 +707,143 @@ class DeepseekV41(MoE):
             global_row_index=global_row_index,
         )
 
-    def _engram_tables(self) -> list[EngramTable]:
-        """The Engram tables of the built layers."""
-        tables = []
+    def _engram_table_entries(self) -> list[tuple[int, EngramTable]]:
+        """Built Engram ``(layer_hash_index, EngramTable)`` entries in layer order."""
+        entries: list[tuple[int, EngramTable]] = []
         for module in self.layers.values():
             layer = unwrap_checkpoint(module)
             engram = getattr(layer, "engram", None)
             if isinstance(engram, DeepseekV41Engram):
-                tables.append(engram.embed)
-        return tables
+                entries.append((engram.layer_hash_index, engram.embed))
+        return entries
+
+    def _engram_tables(self) -> list[EngramTable]:
+        """The Engram tables of the built layers."""
+        return [table for _, table in self._engram_table_entries()]
+
+    def _fsdp_engram_tables(self) -> list[EngramTable]:
+        """Engram tables wrapped by ``intra_group_fsdp`` (FSDP2 modules)."""
+        return [
+            table
+            for table in self._engram_tables()
+            if table.routing_policy == "intra_group_fsdp" and isinstance(table, FSDPModule)
+        ]
 
     def _shard_engram_tables(self, device: str = DEVICE) -> None:
-        """Split every Engram table by rows over the ranks, once, outside FSDP."""
+        """Apply Engram v2 routing policies across every built Engram table, once, outside outer FSDP."""
         if self.engram_tables_split:
             return
         config = self.config.engram
-        tables = self._engram_tables() if config is not None and config.shard_rows else []
+        entries = self._engram_table_entries() if config is not None else []
         world_size = dist.get_world_size() if dist.is_initialized() else 1
-        if not tables or world_size == 1:
+        if not entries or config is None or world_size <= 1:
             return
-        self.engram_mesh = get_device_mesh(
-            device, (world_size,), mesh_dim_names=(f"{self.config.mesh_prefix}.engram",)
-        )
+
+        param_dtype = self.fsdp_config.param_dtype if self.fsdp_config is not None else torch.bfloat16
         frozen_dtype = self.fsdp_config.param_dtype if self.fsdp_config is not None else None
-        for table in tables:
-            table.shard_rows(self.engram_mesh, dtype=frozen_dtype)
-        # Keep the mesh actually attached to the weights: repeated names reuse the existing mesh.
-        self.engram_mesh = cast(DTensor, tables[0].weight).device_mesh
-        self.engram_tables_split = True
+        for table_idx, table in entries:
+            policy = config.resolve_policy(world_size=world_size, table_idx=table_idx, param_dtype=param_dtype)
+            table.apply_routing_policy(
+                policy,
+                device=device,
+                mesh_prefix=self.config.mesh_prefix,
+                intra_group_size=config.intra_group_size,
+                fsdp_config=self.fsdp_config,
+                frozen_dtype=frozen_dtype,
+            )
+        sharded_tables = [table for _, table in entries if table.is_sharded]
+        if sharded_tables:
+            # Keep the mesh actually attached to the weights: repeated names reuse the cached mesh.
+            self.engram_mesh = cast(DTensor, sharded_tables[0].weight).device_mesh
+            self.engram_tables_split = True
+
+    def _prepare_engram_microbatch(self) -> None:
+        """Update FSDP2 reshard/grad-sync flags on ``intra_group_fsdp`` tables for the current micro-batch."""
+        fsdp_tables = self._fsdp_engram_tables()
+        if not fsdp_tables:
+            return
+        self._engram_mb_seen += 1
+        caching_active = self._engram_mb_total is not None and self._engram_mb_total > 1
+        is_last = self._engram_mb_total is None or self._engram_mb_seen >= self._engram_mb_total
+        for table in fsdp_tables:
+            fsdp_table = cast(FSDPModule, table)
+            if table.weight.requires_grad and torch.is_grad_enabled():
+                fsdp_table.set_reshard_after_forward(False)
+                fsdp_table.set_reshard_after_backward(is_last)
+                fsdp_table.set_requires_gradient_sync(is_last)
+                fsdp_table.set_is_last_backward(is_last)
+            else:
+                # 冻结或 no_grad 前向无 backward 钩子，仅在非末微批期间保持 unsharded，末微批/单批前向后立刻 reshard。
+                fsdp_table.set_reshard_after_forward(is_last or not caching_active)
+
+    def _reset_engram_fsdp_cache(self) -> None:
+        """Safely reshard any cached ``intra_group_fsdp`` tables and restore default single-batch flags."""
+        self._engram_mb_total = None
+        self._engram_mb_seen = 0
+        for table in self._fsdp_engram_tables():
+            fsdp_table = cast(FSDPModule, table)
+            fsdp_table.reshard()
+            fsdp_table.set_reshard_after_forward(not table.weight.requires_grad)
+            fsdp_table.set_reshard_after_backward(True)
+            fsdp_table.set_requires_gradient_sync(True)
+            fsdp_table.set_is_last_backward(True)
+
+    @override
+    def forward(
+        self,
+        seq_ctx: SequenceContext | list[SequenceContext],
+        loss_ctx: Any = None,
+        return_router_logits: bool = False,
+    ) -> MoEModelOutputs:
+        try:
+            return cast(
+                MoEModelOutputs,
+                super().forward(seq_ctx, loss_ctx=loss_ctx, return_router_logits=return_router_logits),
+            )
+        except BaseException:
+            self._reset_engram_fsdp_cache()
+            raise
+
+    @override
+    def pre_micro_batch_forward(self, data_batches: Sequence[ModelItem]) -> DataBatchInfo:
+        info = super().pre_micro_batch_forward(data_batches)
+        engram = self.config.engram
+        fsdp_tables = self._fsdp_engram_tables()
+        if engram is not None and engram.cache_unsharded_across_microbatches and fsdp_tables:
+            self._engram_mb_total = len(data_batches)
+            self._engram_mb_seen = 0
+            if self._engram_mb_total > 1:
+                for table in fsdp_tables:
+                    fsdp_table = cast(FSDPModule, table)
+                    fsdp_table.set_reshard_after_forward(False)
+                    fsdp_table.set_reshard_after_backward(False)
+                    fsdp_table.set_requires_gradient_sync(False)
+                    fsdp_table.set_is_last_backward(False)
+        else:
+            self._engram_mb_total = None
+            self._engram_mb_seen = 0
+        return info
+
+    @override
+    def post_micro_batch_forward(self, batch_outputs: Sequence[ModelOutputs]) -> BatchForwardInfo:
+        try:
+            return super().post_micro_batch_forward(batch_outputs)
+        finally:
+            self._reset_engram_fsdp_cache()
+
+    @override
+    @torch.no_grad()
+    def scale_and_reduce_grad(self) -> None:
+        # 汇合异步表梯度流并收尾任何未释放的 FSDP2 unshard 缓存，保证 cal_total_norm 看到完整梯度。
+        self._engram_streams.wait_grad_stream()
+        self._reset_engram_fsdp_cache()
+        super().scale_and_reduce_grad()
+
+    @override
+    def destroy_runtime_resources(self) -> None:
+        self._engram_streams.destroy()
+        self._reset_engram_fsdp_cache()
+        super().destroy_runtime_resources()
 
     @override
     def _before_fsdp_shard(self, fsdp_config: FSDPConfig) -> None:

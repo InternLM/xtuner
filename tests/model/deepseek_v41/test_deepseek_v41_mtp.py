@@ -883,8 +883,11 @@ class TestDSparkTraining:
 
         with cpu_runtime_devices():
             # 1. Joint training with default detach_target_features=True: mtp_loss alone does not touch backbone.
+            # PyTorch 2.9 AOTAutograd 的 donated_buffer 与 backward(retain_graph=True) 梯度探针冲突，此处显式关编译。
             torch.manual_seed(0)
-            joint_model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(detach_target_features=True)))
+            joint_model = build_model(
+                tiny_mtp_config(dspark=tiny_dspark_cfg(detach_target_features=True), compile_cfg=False)
+            )
             loss_ctx_list = joint_model.build_loss_ctx_batch(batch)
             with torch_moe_path():
                 outputs = joint_model(seq_ctx, loss_ctx_list[0])

@@ -300,6 +300,7 @@ class TestDeepseekV41DecoderLayerStructure:
             "carry",
             "capture_dspark_feature",
             "detach_dspark_feature",
+            "engram_embeddings",
         )
         assert DeepseekV41LayerExtra._fields == ("pre_mix", "csa2_carry", "dspark_feature")
         assert LayerForwardOutput._fields == ("hidden_states", "router_results", "layer_extra")

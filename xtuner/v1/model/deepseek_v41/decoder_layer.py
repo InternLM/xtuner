@@ -53,6 +53,7 @@ class DeepseekV41LayerCtx(NamedTuple):
     carry: CSA2Carry | None = None
     capture_dspark_feature: bool = False
     detach_dspark_feature: bool = True
+    engram_embeddings: torch.Tensor | None = None
 
 
 class DeepseekV41LayerExtra(NamedTuple):
@@ -434,6 +435,7 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
                 streams,
                 static_meta.engram_hash_ids[:, :, self.engram.layer_hash_index],
                 token_mask=token_mask,
+                precomputed_embeddings=l_ctx.engram_embeddings,
             )
 
         dspark_feature = None

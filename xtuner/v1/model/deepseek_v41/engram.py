@@ -1,57 +1,47 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DeepSeek-V4.1 Engram: compressed-token N-gram hashing and the residual
-memory lookup."""
+"""DeepSeek-V4.1 Engram: compressed-token N-gram hashing, adaptive routing config, and gated memory."""
+
+from __future__ import annotations
 
 import math
-from typing import Any, cast
+from collections.abc import Mapping
+from typing import Any, ClassVar, Literal, cast
 
 import numpy as np
 import torch
-import torch.distributed as dist
 import torch.nn as nn
-from pydantic import BaseModel, ConfigDict
-from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor, Shard
-from torch.nn import functional as F
+from pydantic import BaseModel, ConfigDict, Field
 
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.utils.compile import maybe_compile
-from xtuner.v1.utils.dtensor import is_sharded_placement, materialize_full
+from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
+
+from .engram_table import (
+    _ROWS_PER_BLOCK,
+    ConcreteRoutingPolicy,
+    EngramTable,
+    LookupPrefetchHandle,
+    TableRoutingPolicy,
+    shard_row_range,
+)
+
+
+def _normalize_seq(value: Any) -> Any:
+    return tuple(value) if isinstance(value, list) else value
 
 
 class EngramConfig(BaseModel):
-    """Engram conditional memory of DeepSeek-V4.1.
+    """Engram conditional memory configuration of DeepSeek-V4.1 (Engram v2).
 
-    Args:
-        layer_ids (list[int]): Decoder layers that own an Engram module.
-        num_embeddings (list[int]): Rows of each layer's table; a row count per entry of
-            ``layer_ids``.
-        max_ngram_size (int): Largest N-gram order hashed; the orders 2 .. ``max_ngram_size``
-            are used.
-        vocab_size (int): Lower bound of the prime that sizes each hash bucket.
-        n_heads (int): Hash buckets per N-gram order.
-        head_dim (int): Width of one table row.
-        pad_token_id (int): Token ID whose compressed form replaces blocked lookback.
-        compressed_vocab_size (int): Number of distinct keys of the compressed vocabulary; the
-            hash multipliers depend on it.
-        initializer_range (float): Carried over from the released configuration, which also hands it to
-            ``from_hf``; it is the standard deviation of a from-scratch table's rows, while the
-            projection ``wkv`` takes the model's default initialization instead.
-        tokenizer_path (str | None): Fast tokenizer whose normalized vocabulary builds the
-            compressed token map. Required when ``token_map`` is not given.
-        token_map (list[int] | None): Compressed ID of every tokenizer ID, when it is supplied
-            directly instead of being derived from ``tokenizer_path``.
-        shard_rows (bool): Split each table by rows over the ranks when the model is sharded, and
-            route every lookup to the rank that owns the row. The release has two tables of 384
-            million rows each, 98 GB as stored in FP8 and 197 GB in BF16, more than any rank holds
-            next to the model. ``False`` keeps a whole copy of each table wherever the parameters of
-            the model are kept whole: where FSDP splits them, the first lookup of such a table is
-            refused.
+    Retains the authoritative HF ``engram_*`` addressing fields and adds orthogonal v2 routing
+    and execution controls (adaptive small/giant table routing, hop coalescing, FP32 duplicate-row
+    gradient accumulation, FSDP2 micro-batch unshard caching, AC lookup bypass, and async prefetch).
     """
 
     model_config = ConfigDict(extra="forbid")
 
+    # 决定 N-gram 哈希寻址的不变字段（DCP 续训必须一致）
     layer_ids: list[int]
     num_embeddings: list[int]
     max_ngram_size: int = 4
@@ -63,20 +53,81 @@ class EngramConfig(BaseModel):
     initializer_range: float = 0.02
     tokenizer_path: str | None = None
     token_map: list[int] | None = None
-    shard_rows: bool = True
+
+    # 正交拓扑与运行期执行策略字段（允许跨 DCP 续训自由调整）
+    routing_policy: TableRoutingPolicy = "auto"
+    intra_group_size: int = Field(default=8, ge=1)
+    auto_fsdp_max_owner_bytes: int = Field(default=2 * 1024**3, ge=1)
+    coalesce_requests: bool = True
+    grad_accum_dtype: Literal["fp32", "table"] = "fp32"
+    cache_unsharded_across_microbatches: bool = True
+    bypass_lookup_on_recompute: bool = True
+    prefetch_across_layers: bool = True
+
+    _ADDRESSING_INVARIANT_FIELDS: ClassVar[tuple[str, ...]] = (
+        "layer_ids",
+        "num_embeddings",
+        "max_ngram_size",
+        "vocab_size",
+        "n_heads",
+        "head_dim",
+        "pad_token_id",
+        "compressed_vocab_size",
+    )
+
+    def resolve_policy(
+        self,
+        *,
+        world_size: int,
+        table_idx: int = 0,
+        param_dtype: torch.dtype = torch.bfloat16,
+    ) -> ConcreteRoutingPolicy:
+        """Resolve ``routing_policy`` statically for ``world_size`` and table ``table_idx``."""
+        if world_size <= 1:
+            return "replicated"
+        if self.routing_policy != "auto":
+            if self.routing_policy in ("hierarchical_all2all", "intra_group_fsdp"):
+                if not (1 < self.intra_group_size < world_size and world_size % self.intra_group_size == 0):
+                    raise ValueError(
+                        f"routing_policy={self.routing_policy!r} requires 1 < intra_group_size "
+                        f"({self.intra_group_size}) < world_size ({world_size}) dividing world_size evenly"
+                    )
+            return self.routing_policy
+
+        # 单机/双机、intra_group_size <= 1 或无法整除机内组时优先 1 跳直达，避免二跳代理重排开销或非法分组。
+        if (
+            self.intra_group_size <= 1
+            or world_size <= 16
+            or world_size <= self.intra_group_size
+            or world_size % self.intra_group_size != 0
+        ):
+            return "direct_all2all"
+
+        # 大小表物理分水岭：机内 intra_group_size 卡分摊整表时，单卡 unshard 瞬态占 owner_shard_bytes；
+        # <= auto_fsdp_max_owner_bytes（小表，如 Qwen 3.2B/9B）走 intra_group_fsdp 用跨机稠密 FSDP 通信，
+        # > auto_fsdp_max_owner_bytes（巨表，如 DeepSeek-V4.1 183 GiB）走 hierarchical_all2all 防显存暴涨。
+        owner_shard_bytes = math.ceil(
+            self.num_embeddings[table_idx] * self.head_dim * param_dtype.itemsize / self.intra_group_size
+        )
+        if owner_shard_bytes <= self.auto_fsdp_max_owner_bytes:
+            return "intra_group_fsdp"
+        return "hierarchical_all2all"
+
+    def validate_resume_compatibility(self, saved_engram: Mapping[str, Any]) -> None:
+        """Fail fast before DCP load if any Engram hash-addressing invariant drifted."""
+        current = self.model_dump()
+        mismatched: list[str] = []
+        for field in self._ADDRESSING_INVARIANT_FIELDS:
+            if field in saved_engram and _normalize_seq(saved_engram[field]) != _normalize_seq(current[field]):
+                mismatched.append(f"{field}: saved={saved_engram[field]!r} != current={current[field]!r}")
+        if mismatched:
+            raise ValueError(
+                "Incompatible Engram addressing configuration on DCP resume:\n  " + "\n  ".join(mismatched)
+            )
 
 
 def compressed_token_map(tokenizer: Any) -> tuple[tuple[int, ...], int]:
-    """Normalize a fast tokenizer's vocabulary into the released compressed
-    vocabulary.
-
-    Args:
-        tokenizer (Any): A ``PreTrainedTokenizerFast`` tokenizer.
-
-    Returns:
-        tuple[tuple[int, ...], int]: The compressed ID of every tokenizer ID, and the number of
-        distinct compressed keys.
-    """
+    """Normalize a fast tokenizer's vocabulary into the released compressed vocabulary."""
     import tokenizers
 
     sentinel = "\ue000"
@@ -110,16 +161,7 @@ def compressed_token_map(tokenizer: Any) -> tuple[tuple[int, ...], int]:
 
 
 def load_token_map(config: EngramConfig) -> tuple[tuple[int, ...], int]:
-    """Return the compressed token map an Engram configuration describes.
-
-    Args:
-        config (EngramConfig): Engram configuration with ``token_map`` or ``tokenizer_path``.
-
-    Returns:
-        tuple[tuple[int, ...], int]: The compressed ID of every tokenizer ID, and the number of
-        distinct compressed keys. Neither a token map nor a tokenizer path configured raises
-        ``ValueError``; a tokenizer path that resolves to a slow tokenizer, ``TypeError``.
-    """
+    """Return the compressed token map an Engram configuration describes."""
     if config.token_map is not None:
         return tuple(config.token_map), len(set(config.token_map))
     if config.tokenizer_path is None:
@@ -146,17 +188,11 @@ def _next_prime(start: int, seen: set[int]) -> int:
 
 
 class EngramNgramHash(nn.Module):
-    """Hash the N-grams ending at every token into logical rows of each Engram
-    table.
+    """Hash the N-grams ending at every token into logical rows of each Engram table.
 
-    Lookback never crosses a document, image or padding boundary.
-
-    Args:
-        config (EngramConfig): Engram configuration.
-        token_map (tuple[int, ...]): Compressed ID of every tokenizer ID.
+    Lookback never crosses a document, image, or padding boundary.
     """
 
-    # Derived integer buffers, registered in ``__init__`` and rebuilt by ``init_weights``.
     token_map: torch.Tensor
     primes: torch.Tensor
     offsets: torch.Tensor
@@ -212,10 +248,7 @@ class EngramNgramHash(nn.Module):
         self._register_buffers(torch.device("cpu"))
 
     def _register_buffers(self, device: torch.device) -> None:
-        """Register the derived integer buffers on ``device``.
-
-        The buffers are rebuilt from the tokenizer and never loaded from a checkpoint, so they are not persistent.
-        """
+        """Register derived integer buffers on ``device`` (non-persistent, rebuilt from tokenizer)."""
         values = {
             "token_map": self._token_map_values,
             "primes": self._prime_values,
@@ -226,8 +259,7 @@ class EngramNgramHash(nn.Module):
             self.register_buffer(name, torch.tensor(raw, dtype=torch.long, device=device), persistent=False)
 
     def init_weights(self) -> None:
-        """Restore the derived integer buffers after a meta-device
-        materialization."""
+        """Restore derived integer buffers after meta-device materialization."""
         self._register_buffers(self.token_map.device)
 
     @torch.no_grad()
@@ -238,28 +270,13 @@ class EngramNgramHash(nn.Module):
         token_mask: torch.Tensor | None = None,
         sequence_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Hash the N-grams of a complete input sequence.
-
-        Args:
-            input_ids (torch.Tensor): Token IDs of shape ``[batch, sequence]``.
-            token_mask (torch.Tensor | None): Bool tensor of shape ``[batch, sequence]``; ``False``
-                marks image or padding tokens and blocks all lookback through them.
-            sequence_ids (torch.Tensor | None): Document IDs of shape ``[batch, sequence]``, zero
-                for padding.
-
-        Returns:
-            torch.Tensor: Logical table rows of shape ``[batch, sequence, engram_layers,
-            hash_heads]``, where ``hash_heads`` orders the N-gram sizes from two up.
-        """
+        """Hash N-grams of an input sequence or SP halo window into logical table row IDs."""
         if input_ids.ndim != 2 or input_ids.dtype not in (torch.int32, torch.int64):
             raise ValueError("Engram input_ids must be an int32/int64 tensor of shape [batch, sequence]")
         if self.token_map.device != input_ids.device:
-            # Built on the meta device and left there while the parameters moved: the buffers follow the input.
             self._register_buffers(input_ids.device)
         if token_mask is not None and (token_mask.shape != input_ids.shape or token_mask.dtype != torch.bool):
             raise ValueError("Engram token_mask must be bool with the same [batch, sequence] shape as input_ids")
-        # A masked-out position may carry any id, one outside the table included: read the table
-        # with a kept id there, then block the position as one without a compression.
         safe_ids = torch.where(token_mask, input_ids.long(), 0) if token_mask is not None else input_ids.long()
         compressed = self.token_map[safe_ids]
         if token_mask is not None:
@@ -287,252 +304,6 @@ class EngramNgramHash(nn.Module):
         return torch.cat(hashes, dim=-1) + self.offsets
 
 
-def shard_row_range(rank: int, num_embeddings: int, world_size: int) -> tuple[int, int]:
-    """Rows of an embedding table that one rank owns once the table is split by
-    rows.
-
-    The split is the one ``Shard(0)`` applies, which is ``torch.chunk``: the ranks take ``ceil`` of
-    the rows over the ranks each, and the last rank takes what is left.
-
-    Args:
-        rank (int): Rank inside the group that splits the table.
-        num_embeddings (int): Rows of the whole table.
-        world_size (int): Size of the group that splits the table.
-
-    Returns:
-        tuple[int, int]: The half-open range of the rows the rank owns. A rank outside the group,
-        or rows that do not reach every rank (with four rows over three ranks the last rank would
-        be left without a row), raises ``ValueError``.
-    """
-    if not 0 <= rank < world_size:
-        raise ValueError(f"Rank {rank} lies outside a group of {world_size} ranks")
-    rows_per_rank = -(-num_embeddings // world_size)
-    if (world_size - 1) * rows_per_rank >= num_embeddings:
-        raise ValueError(
-            f"An embedding table of {num_embeddings} rows cannot give a row to each of {world_size} ranks"
-        )
-    start = rank * rows_per_rank
-    return start, min(start + rows_per_rank, num_embeddings)
-
-
-class _OwnerShardedEmbedding(torch.autograd.Function):
-    """Look up rows of an embedding table that a group of ranks has split by
-    rows.
-
-    Every rank asks for the rows its own tokens need. The forward sends the row numbers to the owners, each owner
-    gathers the rows it was asked for, and the rows travel back. The backward routes the row gradients the same way and
-    leaves every owner the mean over the ranks, which is the reduction FSDP gives to the parameters it shards.
-    """
-
-    @staticmethod
-    @torch.compiler.disable
-    def forward(
-        ctx,
-        weight: torch.Tensor,
-        rows: torch.Tensor,
-        rows_per_rank: int,
-        dtype: torch.dtype,
-        group: dist.ProcessGroup,
-    ) -> torch.Tensor:
-        world_size, rank = dist.get_world_size(group), dist.get_rank(group)
-        requests = rows.reshape(-1).long()
-        owner = torch.div(requests, rows_per_rank, rounding_mode="floor").clamp_(max=world_size - 1)
-        # Rows grouped by owner; `order` puts the request of this rank's token at its place.
-        order = torch.argsort(owner, stable=True)
-        asked = torch.bincount(owner, minlength=world_size)
-        incoming = torch.empty_like(asked)
-        dist.all_to_all_single(incoming, asked, group=group)
-        asked_sizes, incoming_sizes = asked.tolist(), incoming.tolist()
-        incoming_rows = torch.empty(sum(incoming_sizes), dtype=torch.int64, device=rows.device)
-        dist.all_to_all_single(incoming_rows, requests[order], incoming_sizes, asked_sizes, group=group)
-        values = F.embedding(incoming_rows - rank * rows_per_rank, weight).to(dtype)
-        outgoing = torch.empty((requests.numel(), values.shape[1]), dtype=values.dtype, device=values.device)
-        dist.all_to_all_single(outgoing, values, asked_sizes, incoming_sizes, group=group)
-        looked_up = torch.empty_like(outgoing)
-        looked_up[order] = outgoing
-        ctx.save_for_backward(order, incoming_rows)
-        ctx.group = group
-        ctx.asked_sizes = asked_sizes
-        ctx.incoming_sizes = incoming_sizes
-        ctx.local_rows = rank * rows_per_rank
-        ctx.weight_shape = tuple(weight.shape)
-        ctx.weight_dtype = weight.dtype
-        return looked_up.reshape(*rows.shape, -1)
-
-    @staticmethod
-    def backward(ctx, gradient: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:
-        order, incoming_rows = ctx.saved_tensors
-        # Back to the asking rank, in the order it asked in: this rank sends `asked_sizes` rows to
-        # each rank and receives the gradients of the `incoming_sizes` rows each rank asked of it.
-        row_gradients = gradient.reshape(-1, gradient.shape[-1]).index_select(0, order)
-        row_gradients = row_gradients.to(ctx.weight_dtype)
-        owned = torch.empty(
-            (incoming_rows.numel(), row_gradients.shape[1]), dtype=ctx.weight_dtype, device=row_gradients.device
-        )
-        dist.all_to_all_single(owned, row_gradients, ctx.incoming_sizes, ctx.asked_sizes, group=ctx.group)
-        weight_gradient = torch.zeros(ctx.weight_shape, dtype=ctx.weight_dtype, device=gradient.device).index_add_(
-            0, incoming_rows - ctx.local_rows, owned
-        )
-        weight_gradient.div_(dist.get_world_size(ctx.group))
-        return weight_gradient, None, None, None, None
-
-
-# Rows a table draws at a time when it initializes itself: a block is what a rank materializes instead of the table.
-_ROWS_PER_BLOCK = 1 << 16
-
-
-def _first_row(weight: torch.Tensor) -> int:
-    """First of the rows of a table that the shard on this rank holds.
-
-    Args:
-        weight (torch.Tensor): The parameter of the table, whole or a ``DTensor`` split as
-            :func:`shard_row_range` splits, which is what ``Shard(0)`` applies.
-
-    Returns:
-        int: The first row. A parameter that is not split by rows starts at the first row of the table.
-    """
-    if isinstance(weight, DTensor):
-        mesh = weight.device_mesh
-        for dim, placement in enumerate(weight.placements):
-            if is_sharded_placement(placement) and placement.dim == 0:
-                rank, world_size = mesh.get_local_rank(dim), mesh.size(dim)
-                assert rank is not None
-                return shard_row_range(rank, weight.shape[0], world_size)[0]
-    return 0
-
-
-class EngramTable(nn.Module):
-    """One Engram embedding table.
-
-    Whole on every rank until :meth:`shard_rows` splits it by rows over a group of ranks.
-
-    Args:
-        num_embeddings (int): Logical rows of the table.
-        embedding_dim (int): Width of one row.
-        initializer_range (float): Standard deviation of the from-scratch initialization of one
-            row; the released configuration carries the field.
-    """
-
-    def __init__(self, num_embeddings: int, embedding_dim: int, initializer_range: float = 0.02) -> None:
-        super().__init__()
-        self.num_embeddings = num_embeddings
-        self.embedding_dim = embedding_dim
-        self.initializer_range = initializer_range
-        self.weight = nn.Parameter(torch.empty((num_embeddings, embedding_dim)))
-        # Rows each rank of the group that splits the table takes; the whole table until then.
-        self.rows_per_rank = num_embeddings
-        # Whether :meth:`shard_rows` split the table. A sharded weight that it did not split was
-        # split by something else, FSDP, which the lookup cannot serve.
-        self.split_by_rows = False
-
-    def init_weights(self) -> None:
-        """Fill the rows this rank owns with the rows a whole fill leaves,
-        without gathering the table.
-
-        The generic initializer materializes a sharded parameter's full logical shape before filling it, which for the
-        largest released table is 732 GiB per rank that tries. The table draws its rows in blocks instead, every block
-        from a generator of its own seeded with the seed of the run and the first row of the block, and a rank draws
-        the blocks its rows lie in, whole, and keeps its rows of them. A row is the same whichever rank holds it; drawn
-        from the generator of the run alone, every rank's rows would be the rows at the head of its stream.
-        """
-        weight = self.weight
-        local = weight.to_local() if isinstance(weight, DTensor) else weight
-        first_row = _first_row(weight)
-        row, stop = first_row, first_row + local.shape[0]
-        generator = torch.Generator(device=local.device)
-        seed = torch.initial_seed()
-        with torch.no_grad():
-            while row < stop:
-                first = row - row % _ROWS_PER_BLOCK
-                last = min(stop, first + _ROWS_PER_BLOCK)
-                generator.manual_seed((seed + first) % 2**64)
-                # A whole block every time: its values depend on its shape too, on the host.
-                block = torch.empty((_ROWS_PER_BLOCK, self.embedding_dim), device=local.device, dtype=local.dtype)
-                block.normal_(mean=0.0, std=self.initializer_range, generator=generator)
-                local[row - first_row : last - first_row].copy_(block[row - first : last - first])
-                row = last
-
-    @property
-    def is_sharded(self) -> bool:
-        """Whether the rows of the table are split over the ranks."""
-        weight = self.weight
-        return isinstance(weight, DTensor) and any(is_sharded_placement(p) for p in weight.placements)
-
-    def shard_rows(self, device_mesh: DeviceMesh, *, dtype: torch.dtype | None = None) -> None:
-        """Split the table by rows over ``device_mesh`` and keep the rows of
-        this rank.
-
-        The parameter becomes a ``Shard(0)`` DTensor on ``device_mesh``, split as :func:`shard_row_range`
-        splits. Whatever shards the model after that has to leave the parameter alone: nothing casts
-        it for the forward and nothing reduces its gradient.
-
-        Splitting a table that is split already over the same mesh does nothing. A table whose split
-        failed halfway is not marked as split: the next call splits what is left.
-
-        Args:
-            device_mesh (DeviceMesh): One-dimensional mesh of the ranks that split the table.
-            dtype (torch.dtype | None): Storage dtype of a table that is not trained, which has no
-                master weights. A table that is trained keeps the dtype it has. Rows of the table
-                that do not reach every rank of the mesh raise ``ValueError``.
-        """
-        if device_mesh.ndim != 1:
-            raise ValueError(f"shard_rows takes a one-dimensional mesh, got one of {device_mesh.ndim} dimensions")
-        if self.split_by_rows:
-            # The weight holds this rank's rows only now: cutting it again would take them for the table.
-            if not torch.equal(device_mesh.mesh, cast(DTensor, self.weight).device_mesh.mesh):
-                raise RuntimeError("This Engram table is split by rows over another mesh already.")
-            return
-        world_size = device_mesh.size()
-        start, end = shard_row_range(device_mesh.get_local_rank(), self.num_embeddings, world_size)
-        full = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
-        if dtype is not None and not self.weight.requires_grad:
-            full = full.to(dtype)
-        self.register_parameter(
-            "weight",
-            nn.Parameter(
-                DTensor.from_local(
-                    # A copy, not a view: the parameter owns its rows and nothing of the rest.
-                    full[start:end].detach().clone(),
-                    device_mesh=device_mesh,
-                    placements=(Shard(0),),
-                    run_check=False,
-                    shape=torch.Size((self.num_embeddings, self.embedding_dim)),
-                    stride=(self.embedding_dim, 1),
-                ),
-                requires_grad=self.weight.requires_grad,
-            ),
-        )
-        self.rows_per_rank = -(-self.num_embeddings // world_size)
-        self.split_by_rows = True
-
-    def forward(self, rows: torch.Tensor, *, dtype: torch.dtype | None = None) -> torch.Tensor:
-        """Look up table rows.
-
-        Args:
-            rows (torch.Tensor): Logical row IDs of shape ``[...]``.
-            dtype (torch.dtype | None): Dtype of the activations the rows feed. A table that is
-                trained is stored in its master dtype and its rows are cast on the way out, as the
-                parameters FSDP manages are cast.
-
-        Returns:
-            torch.Tensor: Rows of shape ``[..., embedding_dim]``.
-        """
-        weight = self.weight
-        if isinstance(weight, DTensor) and any(is_sharded_placement(p) for p in weight.placements):
-            if not self.split_by_rows and weight.device_mesh.size() > 1:
-                raise RuntimeError(
-                    "The rows of this Engram table are split over the ranks, but not by `shard_rows`: "
-                    "`shard_rows` is off in the Engram configuration, and what sharded the parameters of the "
-                    "model split the table, which the lookup cannot serve. A whole table on every rank is for "
-                    "the ranks where those parameters stay whole, as with the expert parallelism over every "
-                    "rank; turn `shard_rows` on otherwise."
-                )
-            return _OwnerShardedEmbedding.apply(
-                weight.to_local(), rows, self.rows_per_rank, dtype or weight.dtype, weight.device_mesh.get_group()
-            )
-        return F.embedding(rows, materialize_full(weight, name="engram.embed")).to(dtype=dtype)
-
-
 @maybe_compile
 def _engram_gate(
     hidden_states: torch.Tensor,
@@ -543,8 +314,7 @@ def _engram_gate(
     eps: float,
     token_mask: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Inject the normalized, signed-square-root-gated memory value into the
-    FP32 streams."""
+    """Inject the normalized, signed-square-root-gated memory value into the FP32 streams."""
     hc_mult, hidden_size = q_weight.shape
     key = key.float().unflatten(-1, (hc_mult, hidden_size))
     hidden = hidden_states.float()
@@ -558,16 +328,7 @@ def _engram_gate(
 
 
 class DeepseekV41Engram(nn.Module):
-    """Engram module of one decoder layer: a table read gated into every residual stream.
-
-    Args:
-        hidden_size (int): Model hidden size.
-        hc_mult (int): Number of residual streams the module writes into.
-        layer_idx (int): Decoder layer that owns the module; it must be listed in
-            ``config.layer_ids``.
-        config (EngramConfig): Engram configuration.
-        rms_norm_eps (float): Epsilon of the two RMS rescales of the gate.
-    """
+    """Engram module of one decoder layer: a table read gated into every residual stream."""
 
     def __init__(
         self, hidden_size: int, hc_mult: int, *, layer_idx: int, config: EngramConfig, rms_norm_eps: float
@@ -579,7 +340,11 @@ class DeepseekV41Engram(nn.Module):
         self.hash_heads = (config.max_ngram_size - 1) * config.n_heads
         self.eps = rms_norm_eps
         self.embed = EngramTable(
-            config.num_embeddings[self.layer_hash_index], config.head_dim, initializer_range=config.initializer_range
+            config.num_embeddings[self.layer_hash_index],
+            config.head_dim,
+            initializer_range=config.initializer_range,
+            coalesce_requests=config.coalesce_requests,
+            grad_accum_dtype=config.grad_accum_dtype,
         )
         self.wkv = build_linear(self.hash_heads * config.head_dim, hidden_size * (hc_mult + 1), bias=False)
         self.q_weight = nn.Parameter(torch.empty((hc_mult, hidden_size)))
@@ -591,25 +356,11 @@ class DeepseekV41Engram(nn.Module):
         init_params(self.k_weight, nn.init.ones_)
 
     def get_muon_split_sizes(self) -> dict[nn.Parameter, tuple[int, ...]]:
-        """The row blocks Muon is to treat as separate matrices.
-
-        ``wkv`` reads the same concatenated hash-head rows into a key for every stream and one
-        value; taken whole, Muon would orthogonalize the streams' keys against one another.
-
-        Returns:
-            dict[nn.Parameter, tuple[int, ...]]: ``wkv`` with one block of ``hidden_size`` rows
-            per stream key and one for the value.
-        """
+        """Row blocks Muon orthogonalizes independently: one per stream key plus one value."""
         return {cast(nn.Parameter, self.wkv.weight): (self.hidden_size,) * (self.hc_mult + 1)}
 
     def get_muon_excluded_params(self) -> tuple[nn.Parameter, ...]:
-        """The parameters that take AdamW although they are stored in two
-        dimensions.
-
-        Returns:
-            tuple[nn.Parameter, ...]: The table, which is a lookup like the embeddings, and the
-            two gains, which scale the streams channel by channel.
-        """
+        """Parameters routed to AdamW rather than Muon: the embedding table and two stream gains."""
         return self.embed.weight, self.q_weight, self.k_weight
 
     def forward(
@@ -618,28 +369,44 @@ class DeepseekV41Engram(nn.Module):
         hash_ids: torch.Tensor,
         *,
         token_mask: torch.Tensor | None = None,
+        precomputed_embeddings: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Add the gated memory residual to every stream.
 
-        Args:
-            hidden_states (torch.Tensor): Residual streams of shape ``[batch, sequence, hc_mult,
-                hidden_size]``.
-            hash_ids (torch.Tensor): Logical rows of this layer's table, shape ``[batch, sequence,
-                hash_heads]``.
-            token_mask (torch.Tensor | None): Bool tensor of shape ``[batch, sequence]``;
-                ``False`` for positions that must stay unchanged.
-
-        Returns:
-            torch.Tensor: Tensor of shape ``[batch, sequence, hc_mult, hidden_size]`` in the input
-            dtype. A shape that does not match the module raises ``ValueError``.
+        When ``precomputed_embeddings`` is provided (hoisted outside AC by ``StackHooks``), skips
+        ``self.embed(...)`` directly and recomputes only ``wkv`` and ``_engram_gate``.
         """
         if hidden_states.ndim != 4 or hidden_states.shape[-2:] != (self.hc_mult, self.hidden_size):
             raise ValueError("Engram hidden_states must have shape [batch, sequence, hc_mult, hidden_size]")
         if hash_ids.shape != (*hidden_states.shape[:2], self.hash_heads):
             raise ValueError("Engram hash_ids must have shape [batch, sequence, hash_heads] matching hidden_states")
-        embeddings = self.embed(hash_ids, dtype=hidden_states.dtype).flatten(-2)
+        if precomputed_embeddings is not None:
+            expected_shape = (*hidden_states.shape[:2], self.hash_heads, self.embed.embedding_dim)
+            if precomputed_embeddings.shape != expected_shape:
+                raise ValueError(
+                    f"Engram precomputed_embeddings must have shape {expected_shape}, "
+                    f"got {tuple(precomputed_embeddings.shape)}"
+                )
+            embeddings = precomputed_embeddings.to(dtype=hidden_states.dtype).flatten(-2)
+        else:
+            embeddings = self.embed(hash_ids, dtype=hidden_states.dtype).flatten(-2)
         key, value = self.wkv(embeddings).split((self.hc_mult * self.hidden_size, self.hidden_size), dim=-1)
-        # Expert parallelism replicates the parameters on its mesh; the activations stay plain.
         q_weight = materialize_full(self.q_weight, name="engram.q_weight")
         k_weight = materialize_full(self.k_weight, name="engram.k_weight")
         return _engram_gate(hidden_states, key, value, q_weight, k_weight, self.eps, token_mask)
+
+
+__all__ = [
+    "ConcreteRoutingPolicy",
+    "DeepseekV41Engram",
+    "EngramConfig",
+    "EngramNgramHash",
+    "EngramTable",
+    "LookupPrefetchHandle",
+    "TableRoutingPolicy",
+    "_ROWS_PER_BLOCK",
+    "_engram_gate",
+    "compressed_token_map",
+    "load_token_map",
+    "shard_row_range",
+]
