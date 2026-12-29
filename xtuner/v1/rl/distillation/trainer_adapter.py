@@ -46,6 +46,20 @@ class DistillationTrainerAdapter:
             return 1.0
         return self._config.loss_config.task_adv_weight
 
+    def _train_teacher_index(self, state: RolloutState) -> int:
+        assert self._config is not None
+        data_source = state.extra_fields.get("origin_data_source")
+        if not isinstance(data_source, str):
+            raise ValueError(f"Missing origin_data_source for rollout_id={state.rollout_id}")
+        return self._config.teacher_index_by_data_source[data_source]
+
+    def train_teacher_indices(self, states: Sequence[RolloutState]) -> list[int] | None:
+        """Return per-sample training Teacher indices for packing, or ``None``
+        when train-time Teachers are disabled."""
+        if self._config is None or not self._config.train_teachers:
+            return None
+        return [self._train_teacher_index(state) for state in states]
+
     def rollout_teacher_targets(
         self,
         state: RolloutState,
@@ -84,10 +98,7 @@ class DistillationTrainerAdapter:
                 fields["target_token_ids"] = target_token_ids
 
         if self._config.train_teachers:
-            data_source = state.extra_fields.get("origin_data_source")
-            if not isinstance(data_source, str):
-                raise ValueError(f"Missing origin_data_source for rollout_id={state.rollout_id}")
-            teacher_index = self._config.teacher_index_by_data_source[data_source]
+            teacher_index = self._train_teacher_index(state)
             fields["teacher_indices"] = torch.full((1, len(shifted_labels)), teacher_index, dtype=torch.long)
         return fields
 

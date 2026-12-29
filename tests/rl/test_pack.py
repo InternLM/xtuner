@@ -274,6 +274,52 @@ class TestRLDataPacker(unittest.TestCase):
         self.assertEqual(sorted(seen), list(range(7)))
         self.assertGreaterEqual(padding, 4 * self.PACK_MAX_LENGTH - sum(lengths))
 
+    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
+    def test_lpt_balances_multi_teacher_packs_across_dp(self):
+        # 多 Teacher 样本按 Teacher 均衡分配到各 DP rank，消除单 DP 扎堆导致的 Teacher dummy forward。
+        lengths = [20, 20, 20, 20, 12, 12, 12, 12, 16, 16, 16, 16]
+        teacher_ids = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
+        packer = self._make_packer(world_size=4, optimizer_steps=2, pack_strategy="lpt")
+
+        plan, padding = packer.pack(lengths, teacher_ids=teacher_ids)
+
+        self._assert_plan_invariants(plan, lengths, optimizer_steps=2)
+        total_packs = sum(len(packs) for rank in plan for packs in rank)
+        self.assertEqual(padding, total_packs * self.PACK_MAX_LENGTH - sum(lengths))
+        for dp_plan in plan:
+            dp_indices = [index for step in dp_plan for pack in step for index in pack]
+            t0_tokens = sum(lengths[i] for i in dp_indices if teacher_ids[i] == 0)
+            t1_tokens = sum(lengths[i] for i in dp_indices if teacher_ids[i] == 1)
+            self.assertEqual(t0_tokens, 32)
+            self.assertEqual(t1_tokens, 16)
+
+    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
+    def test_lpt_balances_mm_patches_across_dp_and_aligns_steps(self):
+        # 多模态样本按视觉 patch 在各 DP rank 均衡分配，且在同一 optimizer step 内对齐，减少 FSDP 等待。
+        lengths = [10, 10, 10, 10, 10, 10, 10, 10]
+        teacher_ids = [0, 0, 0, 0, 1, 1, 1, 1]
+        mm_patches = [100, 100, 100, 100, 0, 0, 0, 0]
+        packer = self._make_packer(world_size=4, optimizer_steps=2, pack_strategy="lpt")
+
+        plan, _ = packer.pack(lengths, teacher_ids=teacher_ids, mm_patches=mm_patches)
+
+        self._assert_plan_invariants(plan, lengths, optimizer_steps=2)
+        for step_idx in range(2):
+            step_patches = [
+                sum(mm_patches[i] for pack in dp_plan[step_idx] for i in pack) for dp_plan in plan
+            ]
+            # 同一 step 内所有 DP rank 拥有相同视觉负载（全部为 100 或全部为 0）。
+            self.assertEqual(len(set(step_patches)), 1)
+
+    def test_auxiliary_length_mismatch_raises(self):
+        # teacher_ids 或 mm_patches 长度与 data_lengths 不一致时必须报错。
+        packer = self._make_packer(world_size=2, optimizer_steps=1, pack_strategy="lpt")
+
+        with self.assertRaisesRegex(ValueError, "teacher_ids"):
+            packer.pack([8, 8], teacher_ids=[0])
+        with self.assertRaisesRegex(ValueError, "mm_patches"):
+            packer.pack([8, 8], mm_patches=[10])
+
 
 if __name__ == "__main__":
     unittest.main()
