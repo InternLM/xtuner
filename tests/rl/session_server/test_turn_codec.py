@@ -29,6 +29,7 @@
   - test_reorders_parallel_tool_results_probe_and_normalization
   - test_reorder_probe_is_cached
   - test_build_multimodal_tito_collapses_prefix_spans_and_validates_count
+  - test_build_multimodal_tito_preserves_expanded_prefix_when_no_new_images
   - test_build_multimodal_tito_returns_text_and_ids
   - test_build_multimodal_tito_returns_none_on_template_failure
   - test_build_multimodal_tito_returns_none_when_image_construction_is_unsafe
@@ -1057,13 +1058,34 @@ class TestToolReorderAndMultimodalTito:
         built = codec.build_multimodal_tito(**_tito_kwargs(tokenizer))
 
         assert built is not None
-        result = built[0]
+        result, _, _, image_tokens_expanded = built
+        assert image_tokens_expanded is False
         assert result[:3] == [100, image_id, 101]
         assert result.count(image_id) == 2
         assert tokenizer.decode(result[3:]) == "\n<|user|>more<|image|>\n<|assistant|>"
 
+    def test_build_multimodal_tito_preserves_expanded_prefix_when_no_new_images(self):
+        # 行为：本轮无新增图片时直接保留展开后的前缀图像 span 并返回 image_tokens_expanded=True。
+        tokenizer = _FakeTokenizer()
+        image_id = tokenizer._tokens["<|image|>"]
+        codec = TurnCodec(tokenizer, stop_words=STOP_WORDS, multimodal_trace_image_token_id=image_id)
+
+        built = codec.build_multimodal_tito(
+            **_tito_kwargs(
+                tokenizer,
+                delta_messages=[{"role": "user", "content": "follow up"}],
+                total_images=1,
+            )
+        )
+
+        assert built is not None
+        input_ids, delta_text, delta_ids, image_tokens_expanded = built
+        assert image_tokens_expanded is True
+        assert delta_text == "\n<|user|>follow up\n<|assistant|>"
+        assert input_ids == [100, image_id, image_id, 101, *delta_ids]
+
     def test_build_multimodal_tito_returns_text_and_ids(self):
-        # 行为：build_multimodal_tito 以存储父消息渲染增量并返回 (input_ids, delta_text, delta_ids)。
+        # 行为：build_multimodal_tito 以存储父消息渲染增量并返回 (input_ids, delta_text, delta_ids, image_tokens_expanded)。
         tokenizer = _FakeTokenizer()
         image_id = tokenizer._tokens["<|image|>"]
         codec = TurnCodec(tokenizer, stop_words=STOP_WORDS, multimodal_trace_image_token_id=image_id)
@@ -1071,7 +1093,8 @@ class TestToolReorderAndMultimodalTito:
         built = codec.build_multimodal_tito(**_tito_kwargs(tokenizer))
 
         assert built is not None
-        input_ids, delta_text, delta_ids = built
+        input_ids, delta_text, delta_ids, image_tokens_expanded = built
+        assert image_tokens_expanded is False
         assert delta_text == "\n<|user|>more<|image|>\n<|assistant|>"
         assert delta_ids == tokenizer.encode(delta_text)
         assert input_ids == [100, image_id, 101, *delta_ids]

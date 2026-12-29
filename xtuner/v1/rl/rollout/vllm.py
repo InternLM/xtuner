@@ -228,8 +228,8 @@ class vLLMWorker(RolloutWorker):
         # replay passes the request prefix via rollout_state.tokens.
         if rollout_state.tokens is not None:
             payload["input_ids"] = rollout_state.tokens
-        elif "train_prompt_ids" in rollout_state.extra_fields:
-            payload["input_ids"] = rollout_state.extra_fields["train_prompt_ids"]
+        elif rollout_state.prompt_ids is not None:
+            payload["input_ids"] = rollout_state.prompt_ids
 
         if "image_data" in rollout_state.extra_fields:
             image_data = rollout_state.extra_fields["image_data"]
@@ -308,8 +308,8 @@ class vLLMWorker(RolloutWorker):
             "messages": prompt,
             "stream": stream,
         }
-        if "train_prompt_ids" in extra_info:
-            payload["input_ids"] = extra_info["train_prompt_ids"]
+        if input_ids is not None:
+            payload["input_ids"] = input_ids
 
         vllm_sample_params = self._transform_sample_params(sample_params, extra_params)
         vllm_sample_params["return_routed_experts"] = self.enable_return_routed_experts and sample_params.get(

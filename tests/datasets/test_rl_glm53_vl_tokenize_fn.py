@@ -85,7 +85,7 @@ class TestRLGlm53VLTokenize:
         fn.set_state("runtime")
         state = fn(item, media_root=str(tmp_path))
         assert item == original
-        prompt = state.extra_fields["train_prompt_ids"]
+        prompt = state.prompt_ids
         assert state.num_tokens == cached["num_tokens"] == len(prompt)
         mm_ids = state.mm_info["mm_token_type_ids"]
         assert mm_ids.shape == (1, len(prompt))
@@ -160,10 +160,13 @@ class TestRLGlm53VLTokenize:
         np.testing.assert_array_equal(packed.seq_ctx.mm_token_type_ids[0, : len(prompt)], mm_ids[0])
         assert packed.seq_ctx.mm_token_type_ids[0, -5:].tolist() == [0] * 5
         if media == "image":
-            assert state.prompt_ids.count(fn.processor.image_token_id) == 1
+            grid = state.mm_info["image_grid_thw"]
+            assert state.prompt_ids.count(fn.processor.image_token_id) == np.prod(grid, axis=1).sum() // fn.merge_unit
             assert state.extra_fields["image_data"] == [str(image_path)]
+            assert state.extra_fields["image_token_id"] == fn.processor.image_token_id
         if media == "video":
-            assert state.prompt_ids.count(fn.processor.video_token_id) == 1
+            grid = state.mm_info["video_grid_thw"]
+            assert state.prompt_ids.count(fn.processor.image_token_id) == np.prod(grid, axis=1).sum() // fn.merge_unit
             assert state.extra_fields["video_data"] == [str(tmp_path / "frames") + "/"]
 
     def test_cache_filters_full_prompt_instead_of_truncating(self, tokenizer) -> None:
@@ -307,8 +310,8 @@ class TestRLGlm53VLTokenize:
             expected_sft = baseline(copy.deepcopy(sft_item), media_root=str(tmp_path))
 
             assert state.extra_fields["raw_prompt"] == expected_raw
-            assert state.prompt_ids == tokenizer.encode(expected_raw, add_special_tokens=False)
-            assert state.extra_fields["train_prompt_ids"] == expected_sft["input_ids"]
+            assert state.prompt_ids == expected_sft["input_ids"]
+            assert "train_prompt_ids" not in state.extra_fields
             assert state.num_tokens == cached["num_tokens"] == expected_sft["num_tokens"]
             seen_raw_prompts.append(state.extra_fields["raw_prompt"])
 
@@ -366,23 +369,20 @@ class TestRLGlm53VLTokenize:
         item = {"prompt": [{"role": "user", "content": content}], "data_source": "literal_test"}
         state = fn(item, media_root=str(tmp_path))
         prompt_ids = state.prompt_ids
-        train_prompt_ids = state.extra_fields["train_prompt_ids"]
 
         think_id = tokenizer.convert_tokens_to_ids("<think>")
         end_think_id = tokenizer.convert_tokens_to_ids("</think>")
         user_id = tokenizer.convert_tokens_to_ids("<|user|>")
         image_id = tokenizer.convert_tokens_to_ids("<|image|>")
 
-        assert prompt_ids.count(think_id) == train_prompt_ids.count(think_id) == 1
-        assert prompt_ids.count(end_think_id) == train_prompt_ids.count(end_think_id) == 0
-        assert prompt_ids.count(user_id) == train_prompt_ids.count(user_id) == 1
-        if media == "text":
-            assert prompt_ids == train_prompt_ids
-        else:
-            assert prompt_ids.count(image_id) == 1
+        assert prompt_ids.count(think_id) == 1
+        assert prompt_ids.count(end_think_id) == 0
+        assert prompt_ids.count(user_id) == 1
+        assert "train_prompt_ids" not in state.extra_fields
+        if media == "image":
             grid = state.mm_info["image_grid_thw"]
             expanded_img_tokens = int(np.prod(grid, axis=1).sum() // fn.merge_unit)
-            assert len(train_prompt_ids) - len(prompt_ids) == expanded_img_tokens - 1
+            assert prompt_ids.count(image_id) == expanded_img_tokens
 
     def test_rl_hash_matches_sft_across_options_and_explicit_override(self, tokenizer) -> None:
         # 覆盖所有影响 cache 的参数组合、显式 hash 以及状态切换下的 hash 幂等性。
@@ -471,7 +471,7 @@ class TestRLGlm53VLTokenize:
                 assert f"concurrent sample-{index}" in state.extra_fields["raw_prompt"]
                 assert state.extra_fields["image_data"] == [str(tmp_path / f"img-{index}.png")]
                 assert state.prompt_ids == reference.prompt_ids
-                assert state.extra_fields["train_prompt_ids"] == reference.extra_fields["train_prompt_ids"]
+                assert "train_prompt_ids" not in state.extra_fields
                 np.testing.assert_array_equal(state.mm_info["pixel_values"], reference.mm_info["pixel_values"])
 
     def test_enable_thinking_false_rejected(self, tokenizer) -> None:

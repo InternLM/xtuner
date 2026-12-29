@@ -125,21 +125,20 @@ class RLQwen3VLTokenizeFunction(Qwen3VLTokenizeFunction):
             image_data, _ = replace_image_context_and_collect_media_data(messages, media_root, True)
             if image_data:
                 extra_info["image_data"] = image_data
+                extra_info["image_token_id"] = self.img_context_token_id
                 # Qwen 训练实际从 size 读取像素预算，不能照搬 GLM 的视觉 token 单位。
                 extra_info["image_processor_kwargs"] = {
                     "min_pixels": self.image_processor.size["shortest_edge"],
                     "max_pixels": self.image_processor.size["longest_edge"],
                 }
 
-            # 因为 sft tokenizer fn 可能并没有完全和 apply_chat_template 中的 jinja 模块对齐，特别是 system prompt
-            # 为了确保一致，必须要通过 tokenizer_fn 得到 prompt_token_ids
-            # raw_prompt = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-            # prompt_token_ids = self.tokenizer(raw_prompt, add_special_tokens=False)["input_ids"]
-            prompt_token_ids = remove_consecutive_img_context_tokens(data["input_ids"], self.img_context_token_id)
-            raw_prompt = self.tokenizer.decode(prompt_token_ids)  # Just for logging
+            # 统一使用展开后的 token IDs 作为唯一 prompt_ids（LMDeploy 直接支持 image_tokens_expanded=True；
+            # SGLang 仅在发送出口处按需局部折叠）。
+            prompt_token_ids = list(data["input_ids"])
+            raw_prompt = self.tokenizer.decode(
+                remove_consecutive_img_context_tokens(prompt_token_ids, self.img_context_token_id)
+            )  # Just for logging
             extra_info["raw_prompt"] = raw_prompt
-            # 训练时的 prompt token ids，包含连续的 img_context_token_id
-            extra_info["train_prompt_ids"] = data["input_ids"]
 
             mm_info = None
             if not self.ignore_multimodal_info:

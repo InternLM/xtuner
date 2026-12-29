@@ -134,10 +134,10 @@ class TestAgentLoopCanonicalizeTrainFields(unittest.TestCase):
         self.assertEqual(state.response_ids, [20, 21, 22])
         self.assertEqual(state.input_ids, [10, 11, 12, 20, 21, 22])
 
-    def test_vlm_uses_train_prompt_ids(self):
-        # VLM 分支用 extra_fields["train_prompt_ids"] 作为训练 prompt 构造全序列。
+    def test_vlm_uses_expanded_prompt_ids(self):
+        # VLM 分支直接使用统一展开后的 prompt_ids 构造全序列。
         loop = self._make_loop()
-        state = self._state(prompt_ids=[1], response_ids=[102, 103], extra_fields={"train_prompt_ids": [100, 101]})
+        state = self._state(prompt_ids=[100, 101], response_ids=[102, 103])
 
         loop.canonicalize_train_fields([state])
 
@@ -198,13 +198,12 @@ class TestAgentLoopCanonicalizeTrainFields(unittest.TestCase):
         self.assertEqual(state.train_meta.supervised_tokens, 3)
         self.assertEqual(state.train_meta.position_layout, "1d")
 
-    def test_train_meta_uses_train_prompt_ids_and_mrope_layout(self):
-        # VLM 分支 prompt 长度取 train_prompt_ids；3D position_ids 标记 mrope_3d 布局。
+    def test_train_meta_uses_expanded_prompt_ids_and_mrope_layout(self):
+        # VLM 分支 prompt 长度直接取展开后的 prompt_ids；3D position_ids 标记 mrope_3d 布局。
         loop = self._make_loop()
         state = self._state(
-            prompt_ids=[1],
+            prompt_ids=[100, 101],
             response_ids=[102, 103],
-            extra_fields={"train_prompt_ids": [100, 101]},
             position_ids=np.array([[[0, 1, 2]], [[0, 1, 2]], [[0, 1, 2]]], dtype=np.int64),
         )
 

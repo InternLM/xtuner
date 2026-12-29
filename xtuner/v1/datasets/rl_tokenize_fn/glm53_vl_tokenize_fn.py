@@ -224,7 +224,6 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
                 tools=tools,
                 max_length=None,
                 data_id=item.get("id", ""),
-                include_raw_prompt_ids=True,
             )
         except (FileNotFoundError, UnidentifiedImageError, ValueError) as error:
             return failed_image_rollout(
@@ -255,16 +254,15 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
         media_root: str,
         sample: Glm53VLRenderedSample,
     ) -> RolloutState:
-        # 4. rollout 使用未展开的媒体占位符，训练使用 HF 展开后的 token，两套 prompt 不能互换。
-        # prompt_ids 由 codec 在展开前快照 literal spans 后无状态产出，字面特殊 token 不会被误编码。
+        # 4. 统一使用 HF 展开后的训练 token 作为唯一 prompt_ids（LMDeploy 直接支持 image_tokens_expanded=True）。
         raw_prompt = sample.raw_prompt
-        prompt_ids = cast(list[int], sample.raw_prompt_ids)
+        prompt_ids = list(sample.input_ids)
         # 与 TaskMetadataTokenizeFn / RLTextTokenizeFn 对齐：null extra_info 允许，非 dict 是配置错误。
         raw_extra = item.get("extra_info")
         extra = copy.deepcopy(raw_extra) if raw_extra is not None else {}
         if not isinstance(extra, dict):
             raise TypeError(f"RLGlm53VLTokenizeFunction expects dict extra_info, got {type(raw_extra).__name__}")
-        extra.update(raw_prompt=raw_prompt, train_prompt_ids=sample.input_ids)
+        extra["raw_prompt"] = raw_prompt
         # 5. 补齐相对路径供 rollout 加载，图片 data URI 保持原样。
         if media.image_paths:
             # 导出实际生效的 HF 图片预算（含默认值）；GLM 的旧配置名 pixels 实际以视觉 token 为单位。
@@ -276,6 +274,7 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
             extra["image_data"] = [
                 path if is_data_uri(path) else get_image_path(path, media_root) for path in media.image_paths
             ]
+            extra["image_token_id"] = self.processor.image_token_id
         if media.video_paths:
             # video_data 供在线入口识别并拒绝视频；训练回放使用 mm_info 中的像素、grid 和模态标记。
             extra["video_data"] = [get_image_path(path, media_root) for path in media.video_paths]

@@ -18,7 +18,7 @@ from jinja2 import TemplateError
 from xtuner.v1.data_proto.messages.glm53_chat import sort_tool_messages
 
 from .chat_template import canonicalize_messages_for_chat_template
-from .multimodal import collapse_image_token_spans
+from .multimodal import collapse_image_token_spans, image_token_spans
 
 
 _MAX_STOP_PROBE_CACHE = 256
@@ -365,13 +365,18 @@ class TurnCodec:
         tools: Any,
         template_args: dict[str, Any],
         total_images: int,
-    ) -> tuple[list[int], str, list[int]] | None:
-        """折叠前缀图像占位 span 并拼接增量文本，校验图像占位总数；无法安全构造返回 None。"""
+    ) -> tuple[list[int], str, list[int], bool] | None:
+        """构造多模态 TITO 输入：无新图时直接透传展开前缀，新增图片时折叠前缀回退常规展开。"""
         image_token_id = self.multimodal_trace_image_token_id
         if image_token_id is None:
             return None
+        images_unchanged = total_images > 0 and matched_images == total_images
         try:
-            collapsed = collapse_image_token_spans(list(prefix_ids), image_token_id, matched_images)
+            if images_unchanged:
+                prefix_wire_ids = list(prefix_ids)
+                image_token_spans(prefix_wire_ids, image_token_id, matched_images)
+            else:
+                prefix_wire_ids = collapse_image_token_spans(list(prefix_ids), image_token_id, matched_images)
             delta_text = self._render_delta_text(
                 parent_messages,
                 parent_finish_reason,
@@ -381,12 +386,14 @@ class TurnCodec:
                 template_args,
             )
             delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
-            input_ids = [*collapsed, *delta_ids]
+            if images_unchanged and image_token_id in delta_ids:
+                return None
+            input_ids = [*prefix_wire_ids, *delta_ids]
         except (TemplateError, TypeError, ValueError):
             return None
-        if input_ids.count(image_token_id) != total_images:
+        if not images_unchanged and input_ids.count(image_token_id) != total_images:
             return None
-        return input_ids, delta_text, delta_ids
+        return input_ids, delta_text, delta_ids, images_unchanged
 
     def _render_delta_text(
         self,

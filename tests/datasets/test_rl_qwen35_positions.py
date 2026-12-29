@@ -31,7 +31,7 @@ def test_rl_prompt_positions_match_hf(tmp_path, with_image):
         Image.new("RGB", (32, 32), color="red").save(image)
         content.insert(0, {"type": "image", "image": {"url": str(image), "image_wh": [32, 32]}})
     state = fn({"prompt": [{"role": "user", "content": content}], "data_source": "test"})
-    ids = torch.tensor([state.extra_fields["train_prompt_ids"]])
+    ids = torch.tensor([state.prompt_ids])
     grid = state.mm_info.get("image_grid_thw") if state.mm_info else None
     stub = SimpleNamespace(config=SimpleNamespace(vision_config=SimpleNamespace(spatial_merge_size=2)))
     stub.get_vision_position_ids = MethodType(Qwen3_5MoeModel.get_vision_position_ids, stub)

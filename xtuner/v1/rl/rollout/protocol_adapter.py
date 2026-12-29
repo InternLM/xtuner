@@ -37,7 +37,7 @@ COMPLETE_TURN_FINISH_REASONS = frozenset(OPENAI_FINISH_MAP)
 
 SESSION_SERVER_ONLY_KEYS = frozenset({"session_id", "_xt_request_id", "_xt_model_step"})
 _WORKER_REQUEST_DROP_KEYS = SESSION_SERVER_ONLY_KEYS | frozenset(
-    {"input_ids", "logprobs", "top_logprobs", "routed_experts_start_len", "image_data"}
+    {"input_ids", "logprobs", "top_logprobs", "routed_experts_start_len", "image_data", "image_tokens_expanded"}
 )
 
 logger = logging.getLogger(__name__)

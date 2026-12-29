@@ -39,9 +39,8 @@ class TestMultimodalTrainingInputs:
             labels[-2] = -100  # A response mask hole must not extend the prompt metadata.
         state = RolloutState(
             message=[],
-            prompt_ids=[10, 99, 11],
+            prompt_ids=prompt,
             response_ids=response,
-            extra_fields={"train_prompt_ids": prompt},
             mm_info={"mm_token_type_ids": np.array([[0, 1, 1, 0]])},
         )
         state.set_training_fields(input_ids=prompt + response, labels=labels, logprobs=None)
@@ -68,9 +67,8 @@ class TestMultimodalTrainingInputs:
         # 末尾哨兵只用于 next-token shift，不会进入训练 pack；response_length=0 也走同一公开入口。
         state = RolloutState(
             message=[],
-            prompt_ids=[10, 99, 11],
+            prompt_ids=[10, 99, 99, 11],
             response_ids=[*response, 999],
-            extra_fields={"train_prompt_ids": [10, 99, 99, 11]},
             mm_info=info,
         )
         state.set_training_fields(

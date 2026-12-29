@@ -434,7 +434,7 @@ class SessionServer:
         if image_token_id is not None and prepared.parent_seq is not None and prepared.prefix_multimodal_eligible:
             delta_messages = list(ctx.messages)[match.matched_message_count :]
 
-            def _build_tito() -> tuple[list[int], str, list[int]] | None:
+            def _build_tito() -> tuple[list[int], str, list[int], bool] | None:
                 return self._turn_codec.build_multimodal_tito(
                     prefix_ids=prepared.prefix_token_ids,
                     matched_images=prepared.matched_media_count,
@@ -449,7 +449,7 @@ class SessionServer:
 
             built = await asyncio.to_thread(_build_tito)
             if built is not None:
-                input_ids, delta_text, delta_ids = built
+                input_ids, delta_text, delta_ids, image_tokens_expanded = built
                 prepared = replace(prepared, delta_text=delta_text, delta_token_ids=tuple(delta_ids))
                 prefix_len = prepared.prefix_token_count if prepared.prefix_routed else 0
                 return prepared, self._build_worker_request(
@@ -459,6 +459,7 @@ class SessionServer:
                     input_ids=input_ids,
                     image_data=list(ctx.images),
                     messages=[],
+                    **({"image_tokens_expanded": True} if image_tokens_expanded else {}),
                 )
         return prepared, self._build_worker_request(req_body)
 

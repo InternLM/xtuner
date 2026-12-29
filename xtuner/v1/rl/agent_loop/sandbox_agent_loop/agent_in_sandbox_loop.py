@@ -521,10 +521,8 @@ class AgentInSandboxLoop(AgentLoop):
             self._fill_eval_rollout_state(rollout_state, item)
             return [rollout_state]
 
-        # agentic trace 只保存模型实际消费的纯文本 token；train_prompt_ids（VLM 扩充版
-        # prompt）一旦存在，trace input_ids 无法与多模态 prompt 对齐，宁可快速失败也不
-        # 静默产出错位训练字段。
-        assert "train_prompt_ids" not in rollout_state.extra_fields, (
+        # agentic trace 只保存模型实际消费的纯文本 token；存在多模态 image_data 时快速失败，避免静默产出错位训练字段。
+        assert not rollout_state.extra_fields.get("image_data"), (
             f"Agentic trace rollout does not support multimodal samples, rollout_id={rollout_state.rollout_id}"
         )
 

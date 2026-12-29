@@ -119,7 +119,7 @@ class TestRLQwen3VLTokenize:
             max_length=None,
         ).build(tokenizer)
         unbounded.set_state("runtime")
-        full_len = len(unbounded(item).extra_fields["train_prompt_ids"])
+        full_len = len(unbounded(item).prompt_ids)
 
         bounded = RLQwen3VLTokenizeFnConfig(
             processor_path=proc_dir,
@@ -152,9 +152,9 @@ class TestRLQwen3VLTokenize:
         cached_full = unbounded(item)
         unbounded.set_state("runtime")
         state_full = unbounded(item)
-        full_len = len(state_full.extra_fields["train_prompt_ids"])
+        full_len = len(state_full.prompt_ids)
         assert cached_full["num_tokens"] == state_full.num_tokens == full_len
-        assert state_full.extra_fields["train_prompt_ids"].count(unbounded.img_context_token_id) == 4 * image_count
+        assert state_full.prompt_ids.count(unbounded.img_context_token_id) == 4 * image_count
 
         bounded = RLQwen3VLTokenizeFnConfig(
             processor_path=proc_dir,
@@ -180,7 +180,7 @@ class TestRLQwen3VLTokenize:
                 max_length=None,
             ).build(tokenizer)
             unbounded.set_state("runtime")
-            exact_len = len(unbounded(item).extra_fields["train_prompt_ids"])
+            exact_len = len(unbounded(item).prompt_ids)
 
             exact_fn = RLQwen3VLTokenizeFnConfig(
                 processor_path=proc_dir,
@@ -192,7 +192,7 @@ class TestRLQwen3VLTokenize:
             assert exact_fn(item)["num_tokens"] == exact_len
             exact_fn.set_state("runtime")
             state = exact_fn(item)
-            assert state.num_tokens == len(state.extra_fields["train_prompt_ids"]) == exact_len
+            assert state.num_tokens == len(state.prompt_ids) == exact_len
 
 
 class TestRLQwen3VLTokenizeHash:

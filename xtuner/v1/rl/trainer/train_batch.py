@@ -820,8 +820,9 @@ class TrainBatch:
             # positions on every axis so text samples have the same rank as the VLM
             # samples when their sequence contexts are packed together.
             position_ids = np.broadcast_to(text_position_ids, (3, 1, seq_len)).copy()
-        prompt_ids = state.extra_fields.get("train_prompt_ids") or state.prompt_ids
-        prompt_length = state.train_meta.prompt_length if state.train_meta is not None else len(prompt_ids or [])
+        prompt_length = (
+            state.train_meta.prompt_length if state.train_meta is not None else len(state.prompt_ids or [])
+        )
         seq_ctx = get_train_seq_ctx(
             input_ids_t, position_ids, cast(dict | None, state.mm_info), prompt_length=prompt_length
         )
