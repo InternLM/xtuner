@@ -1383,14 +1383,16 @@ class DeepseekV41DSparkLossContext(BaseLossContext):
         draft_head_weight = head_weight.detach() if dspark.detach_embed_and_head else head_weight
 
         with torch.autocast(device_type=head_inputs.normalized_hidden_states.device.type, enabled=False):
-            base_logits = F.linear(head_inputs.normalized_hidden_states.float(), draft_head_weight.float())
+            # Share the FP32 projection across both heads, keeping the teacher out of autograd.
+            draft_head_weight = draft_head_weight.float()
+            base_logits = F.linear(head_inputs.normalized_hidden_states.float(), draft_head_weight)
             draft_logits = base_logits + head_inputs.transition_logits.float()
             aligned_target_logits: torch.Tensor | None = None
             if head_inputs.aligned_target_hidden_states is not None:
                 with torch.no_grad():
                     aligned_target_logits = F.linear(
                         head_inputs.aligned_target_hidden_states.detach().float(),
-                        head_weight.detach().float(),
+                        draft_head_weight.detach(),
                     )
 
         forward_outputs = DeepseekV41DSparkForwardOutput(

@@ -22,6 +22,7 @@ TestDSparkTraining:
     test_standalone_anchor_budget  独立前向与 SFT 使用相同的有效锚点和监督范围
     test_anchor_span_coverage  同一预算先覆盖文档，再尽量覆盖不同的连续监督片段
     test_anchor_sampling_replays_global_rows  每行单独采样，恢复和显式锚点不依赖采样调用顺序
+    test_head_projection_gradients  对照独立投影核对教师停梯度和草稿输出头的梯度开关
     test_uneven_rows_preserve_loss_arithmetic  有效位置数不同时核对全局均值与参考回放的逐行加权梯度
     test_joint_detached_attached_and_frozen_backbone_training  检查目标特征的梯度开关与仅训练草稿时的更新
     test_captured_targets_cleared_after_forward_and_errors  正常与异常前向后 StackHooks 均不残留捕获的目标特征
@@ -86,9 +87,11 @@ from xtuner.v1.module import RMSNorm
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.module.decoder_layer.deepseek_v41 import dequantize_released_weight, reference
 from xtuner.v1.module.decoder_layer.deepseek_v41.dspark import (
+    DeepseekV41DSparkForwardOutput,
     DeepseekV41DSparkHeadInputs,
     build_dspark_attention_mask,
     build_dspark_position_ids,
+    compute_dspark_loss_terms,
     derive_packing_and_loss_mask,
     sample_anchor_positions,
 )
@@ -769,6 +772,42 @@ class TestDSparkTraining:
 
             model.config.dspark.anchor_mode = "fixed"
             assert torch.equal(sample(8, 9), anchors[:1].expand(2, -1))
+
+    @pytest.mark.parametrize("detach", [False, True])
+    def test_head_projection_gradients(self, detach: bool) -> None:
+        # 用两次独立的 FP32 投影作参考，教师不回传，只有未冻结的草稿头更新共享权重。
+        with cpu_runtime_devices():
+            model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(detach_embed_and_head=detach)))
+            ctx = model.build_loss_ctx_batch(_packed_sft_batch())[0]["dspark"]
+            data = ctx.loss_kwargs
+            shape = data.target_ids.shape
+            x = torch.randn(*shape, 8, requires_grad=True)
+            teacher = torch.randn_like(x, requires_grad=True)
+            head = torch.randn(VOCAB, 8, dtype=torch.bfloat16, requires_grad=True)
+            delta = torch.randn(*shape, VOCAB, requires_grad=True)
+            confidence = torch.randn(*shape, requires_grad=True)
+            inputs = DeepseekV41DSparkHeadInputs(x, delta, confidence, teacher)
+            loss, (_, info) = ctx.forward(inputs, head)
+            expected, metrics = compute_dspark_loss_terms(
+                outputs=DeepseekV41DSparkForwardOutput(
+                    draft_logits=torch.nn.functional.linear(x, (head.detach() if detach else head).float()) + delta,
+                    aligned_target_logits=torch.nn.functional.linear(teacher.detach(), head.detach().float()),
+                    confidence_pred=confidence,
+                    target_ids=data.target_ids,
+                    eval_mask=data.eval_mask,
+                    block_keep_mask=data.block_keep_mask,
+                ),
+                loss_weight_mask=data.loss_weight_mask,
+                global_denominator=data.global_denominator,
+                ce_loss_alpha=1,
+                l1_loss_alpha=1,
+                confidence_head_alpha=1,
+            )
+            variables = (x, delta, confidence, teacher, head)
+            grads = torch.autograd.grad(loss, variables, allow_unused=True)
+            reference = torch.autograd.grad(expected, variables, allow_unused=True)
+            assert grads[3] is None and (grads[4] is None) == detach
+            torch.testing.assert_close((loss, info, grads), (expected, metrics, reference), rtol=0, atol=0)
 
     @pytest.mark.parametrize("reference", [False, True])
     def test_uneven_rows_preserve_loss_arithmetic(self, reference: bool) -> None:
