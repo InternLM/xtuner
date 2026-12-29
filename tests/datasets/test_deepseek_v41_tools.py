@@ -6,7 +6,7 @@ TestThinkingAndTools:
     test_reject_invalid_budget  拒绝类型错误或越界的推理预算
     test_thinking_history_and_mode  区分历史推理、当前推理和普通对话
     test_sft_supervises_reasoning_calls_answer_and_eos  只监督助手的推理、工具调用、回答和结束符
-    test_text_tokenizer_checks_the_message_list  文本入口验证消息列表
+    test_text_tokenizer_checks_the_message_list  统一入口拒绝空消息列表、非对象行与旧 dialogs 字段
     test_parallel_calls_result_order_and_typed_parameters  按并行调用顺序还原工具结果并保留参数类型
     test_parallel_image_replies_follow_the_assistant_call_order  并行工具返回的图片按调用顺序编码
     test_rejects_ambiguous_or_unsafe_content  拒绝含歧义的工具参数和保留标记
@@ -58,7 +58,6 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
 )
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
 from xtuner.v1.datasets.mllm_tokenize_fn import DeepseekV41VLTokenizeFnConfig
-from xtuner.v1.datasets.sft_tokenize_fn.openai import OpenaiTokenizeFunctionConfig
 from xtuner.v1.utils import IGNORE_INDEX
 
 
@@ -127,16 +126,19 @@ class TestThinkingAndTools:
         with pytest.raises(ValueError, match="thinking.*reasoning_content"):
             DeepseekV41ChatMessages(messages=[{**messages[1], "thinking": "old"}]).get_prompt()
 
-    def test_sft_supervises_reasoning_calls_answer_and_eos(self) -> None:
+    def test_sft_supervises_reasoning_calls_answer_and_eos(self, tmp_path: Path) -> None:
         # 只监督助手的推理、工具调用、回答和结束符。
         tokenizer = tiny_tokenizer()
+        model_path = write_checkpoint_config(
+            tmp_path / "checkpoint", tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
+        )
         sample = {"messages": _conversation(), "tools": TOOLS, "reasoning_effort": 32}
         original = copy.deepcopy(sample)
         chat = DeepseekV41ChatMessages(**sample)
         prompt = chat.get_prompt()
         assert "Reasoning Effort: 32 " in prompt
         assert f"world</think>Sure{DSML}{EOS}{USER}<tool_result>result</tool_result>" in prompt
-        fn = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer)
+        fn = DeepseekV41VLTokenizeFnConfig(model_path=str(model_path)).build(tokenizer, anno_name="a.jsonl")
         tokenized = fn(sample)
         assert tokenized["input_ids"] == tokenizer.encode(prompt, add_special_tokens=False)
         expected = f"world</think>Sure{DSML}{EOS}thanks</think>好的{EOS}"
@@ -152,14 +154,25 @@ class TestThinkingAndTools:
         messages[2]["loss"] = False
         assert fn({**sample, "messages": messages})["labels"] == last["labels"]
 
-    def test_text_tokenizer_checks_the_message_list(self) -> None:
-        # 文本入口验证消息列表。
-        fn = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tiny_tokenizer())
+    def test_text_tokenizer_checks_the_message_list(self, tmp_path: Path) -> None:
+        # 统一入口要求非空 {"messages": [...]} 对象列表，空列表、非列表、dialogs 与裸数组均在缓存过滤、运行时报错。
+        tokenizer = tiny_tokenizer()
+        model_path = write_checkpoint_config(
+            tmp_path / "checkpoint", tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
+        )
+        fn = DeepseekV41VLTokenizeFnConfig(model_path=str(model_path)).build(tokenizer, anno_name="a.jsonl")
         messages = _conversation()
-        assert fn(messages)["labels"] == fn({"dialogs": messages})["labels"]
-        assert fn({"messages": []})["num_tokens"] == 0
-        with pytest.raises(ValueError, match="a list of messages"):
-            fn({"messages": {"role": "user", "content": "Hello"}})
+        for bad in (
+            {"messages": []},
+            {"messages": {"role": "user", "content": "Hello"}},
+            {"dialogs": messages},
+            messages,
+        ):
+            fn.set_state("cache")
+            assert fn(bad)["num_tokens"] == 0
+            fn.set_state("runtime")
+            with pytest.raises(RuntimeError, match="TypeError|KeyError"):
+                fn(bad)
 
     @pytest.mark.parametrize("include_first_id", [True, False])
     def test_parallel_calls_result_order_and_typed_parameters(self, include_first_id: bool) -> None:
@@ -303,19 +316,23 @@ class TestStructuredSFT:
         assert fn(row)["num_img_tokens"] == result["num_img_tokens"]
 
     @pytest.mark.parametrize("wo_eos", [False, True])
-    def test_keeps_only_whole_supervised_replies(self, wo_eos: bool) -> None:
+    def test_keeps_only_whole_supervised_replies(self, wo_eos: bool, tmp_path: Path) -> None:
         # 长度上限内只保留完整的监督回复。
         tokenizer = tiny_tokenizer()
+        model_path = write_checkpoint_config(
+            tmp_path / "checkpoint", tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
+        )
+        config = DeepseekV41VLTokenizeFnConfig(model_path=str(model_path))
         messages = _conversation()
         messages[2]["wo_eos"] = wo_eos
         messages[2]["reasoning_content"] = f"hello {EOS} world"
         row = {"messages": messages, "tools": TOOLS}
-        full = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer)
+        full = config.build(tokenizer, anno_name="a.jsonl")
         first = full({**row, "messages": messages[:3]})
         cut = first["num_tokens"]
         length = full(row)["num_tokens"]
         for limit, expected in ((1, 0), (cut - 1, 0), (cut, cut), (cut + 1, cut), (length - 1, cut), (length, length)):
-            fn = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=limit).build(tokenizer)
+            fn = config.model_copy(update={"max_length": limit}).build(tokenizer, anno_name="a.jsonl")
             result = fn(row)
             assert result["num_tokens"] == expected
             for key in ("input_ids", "labels"):
@@ -340,24 +357,37 @@ class TestStructuredSFT:
         assert limited(row)["num_tokens"] == 0
 
     @pytest.mark.parametrize("only_last", [True, False])
-    def test_cut_does_not_unmask_old_responses(self, only_last: bool) -> None:
+    def test_cut_does_not_unmask_old_responses(
+        self, only_last: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # 截断不能恢复被屏蔽的历史监督。
         row = {"messages": _conversation(), "tools": TOOLS}
         tokenizer = tiny_tokenizer()
-        size = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer)(row)["num_tokens"]
-        fn = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=size - 1).build(tokenizer)
+        model_path = write_checkpoint_config(
+            tmp_path / "checkpoint", tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
+        )
+        config = DeepseekV41VLTokenizeFnConfig(model_path=str(model_path))
+        size = config.build(tokenizer, anno_name="a.jsonl")(row)["num_tokens"]
         if only_last:
-            fn.chat_template = fn.chat_template.model_copy(update={"only_last_assistant_loss": True})
+            monkeypatch.setitem(
+                CHAT_TEMPLATE_MAP,
+                "deepseek-v4.1",
+                CHAT_TEMPLATE_MAP["deepseek-v4.1"].model_copy(update={"only_last_assistant_loss": True}),
+            )
         else:
             row["messages"][2]["loss"] = False
+        fn = config.model_copy(update={"max_length": size - 1}).build(tokenizer, anno_name="a.jsonl")
         assert fn(row)["num_tokens"] == 0
 
-    def test_length_budget_is_part_of_the_cache_key(self) -> None:
+    def test_length_budget_is_part_of_the_cache_key(self, tmp_path: Path) -> None:
         # 不同长度上限使用不同缓存。
         tokenizer = tiny_tokenizer()
+        model_path = write_checkpoint_config(
+            tmp_path / "checkpoint", tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
+        )
         keys = [
-            OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=n)
-            .build(tokenizer, tokenizer_hash="toy")
+            DeepseekV41VLTokenizeFnConfig(model_path=str(model_path), max_length=n)
+            .build(tokenizer, anno_name="a.jsonl", tokenizer_hash="toy")
             .hash()
             for n in (None, 10, 20)
         ]
@@ -502,22 +532,17 @@ class TestReleasedEncoding:
             sample["thinking_mode"] = "thinking"
         expected = encoder.encode_messages(messages, thinking_mode="thinking", reasoning_effort="max")
         assert DeepseekV41ChatMessages(**sample).get_prompt() == expected
-        if with_image:
-            fn = DeepseekV41VLTokenizeFnConfig(model_path=str(directory.parents[1]), min_pixels=1).build(
-                tokenizer, anno_name="vl.jsonl"
-            )
-            fn.set_state("cache")
-            cached = fn(sample)
-            fn.set_state("runtime")
-            actual = fn(sample, media_root=str(tmp_path))
-            maximum = fn({**sample, "reasoning_effort": "max"}, media_root=str(tmp_path))
-            high = fn({**sample, "reasoning_effort": "high"}, media_root=str(tmp_path))
-            assert cached["num_tokens"] == actual["num_tokens"] > 0
-        else:
-            text = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer)
-            actual = text(sample)
-            maximum = text({**sample, "reasoning_effort": "max"})
-            high = text({**sample, "reasoning_effort": "high"})
+        fn = DeepseekV41VLTokenizeFnConfig(model_path=str(directory.parents[1]), min_pixels=1).build(
+            tokenizer, anno_name="vl.jsonl"
+        )
+        fn.set_state("cache")
+        cached = fn(sample)
+        fn.set_state("runtime")
+        actual = fn(sample, media_root=str(tmp_path))
+        maximum = fn({**sample, "reasoning_effort": "max"}, media_root=str(tmp_path))
+        high = fn({**sample, "reasoning_effort": "high"}, media_root=str(tmp_path))
+        assert cached["num_tokens"] == actual["num_tokens"] > 0
+        if not with_image:
             assert actual["input_ids"] == tokenizer.encode(expected, add_special_tokens=False)
         assert actual["input_ids"] == maximum["input_ids"] != high["input_ids"]
         assert actual["labels"] == maximum["labels"]

@@ -191,9 +191,14 @@ width. A row that is aligned already takes the old path.
 
 ### 3.8 Chat template
 
-Use `OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1")` for text
-and `DeepseekV41VLTokenizeFnConfig` for rows with images. Both read OpenAI
-`messages` and share the same renderer. A minimal reasoning row is
+Use `DeepseekV41VLTokenizeFnConfig(model_path=...)` for both pure-text and
+multimodal rows (`OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1")`
+has been removed and raises `ValidationError`, a `ValueError` subclass, so text
+and VL SFT share a single entry point; multimodal corpora with images must also
+set `DatasetConfig(class_name="VLMJsonlDataset", ...)` and
+`collator="deepseek_v41_vl_sft_collator"`). Both modes read OpenAI
+`{"messages": [...]}` objects and share the same renderer. A minimal reasoning
+row is
 
 ```json
 {"messages":[{"role":"user","content":"What is 12 + 8?"},{"role":"assistant","reasoning_content":"Adding 8 completes the second ten.","content":"20"}]}
@@ -210,9 +215,10 @@ the budget. Automatic cache keys include the renderer revision.
 
 The effort prefix and opening `<think>` belong to the prompt. Supervision
 covers the assistant's reasoning, closing `</think>`, answer, DSML calls and
-EOS, subject to the message loss mask. `drop_thinking` defaults to true and
-removes earlier reasoning in conversations without tool schemas. Set it to
-false to retain that history.
+EOS, subject to the message loss mask. `DeepseekV41VLTokenizeFnConfig` defaults
+to `drop_thinking=False` so multi-turn SFT retains full reasoning chains (set
+`drop_thinking=True` to strip earlier reasoning in conversations without tool
+schemas, which remains the default on low-level `DeepseekV41ChatMessages`).
 
 Pass `tools` with the sample or its system prompt. Put `tool_calls` on the
 assistant and reply with one `role="tool"` message per `tool_call_id`, or
@@ -323,9 +329,8 @@ not render: they are rejected, also as fields of a message (`thinking`,
 `reasoning_content`, `tool_calls`), rather than dropped silently. So are images
 and every role but system, user and assistant.
 
-Registered as `deepseek-v4.1` in four places: the messages module, its package
-`__init__`, `CHAT_TEMPLATE_MAP`, and the dispatch of
-`datasets/sft_tokenize_fn/openai.py`.
+Registered as `deepseek-v4.1` in three places: the messages module, its package
+`__init__`, and `CHAT_TEMPLATE_MAP`.
 
 ### 3.9 Attention kernels and expert parallelism
 
