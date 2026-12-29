@@ -391,8 +391,8 @@ def test_attention_stack_matches_reference(reference, backend, layout):
         )
         theirs_state = out.state
         mine_out = mine(x, None, ctx, carry=mine_carry)
-        mine_carry = mine_out["csa2_carry"]
-        torch.testing.assert_close(mine_out["projected_output"], out.hidden_states, rtol=1e-5, atol=2e-6)
+        mine_carry = mine_out.layer_extra
+        torch.testing.assert_close(mine_out.projected_output, out.hidden_states, rtol=1e-5, atol=2e-6)
         if theirs_state.compressed_kv is not None:
             assert torch.equal(mine_carry.compressed_kv, theirs_state.compressed_kv)
             assert torch.equal(mine_carry.index_keys, theirs_state.index_keys)

@@ -23,6 +23,7 @@ from xtuner.v1.model.deepseek_v41.csa2.sequence import CSA2StaticMeta, compressi
 from xtuner.v1.model.deepseek_v41.csa2.sparse import sparse_attention
 from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
 from xtuner.v1.module.rope import RopeParametersConfig
+from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
 from xtuner.v1.ops_core.base import OpBackendConfig
 
 
@@ -100,8 +101,9 @@ def test_full_layer_returns_the_projection_and_the_shared_state():
     attention = build(2)
     ctx = seq_ctx(12)
     out = attention(torch.randn(1, 12, HIDDEN), None, ctx)
-    assert out["projected_output"].shape == (1, 12, HIDDEN)
-    carry = out["csa2_carry"]
+    assert isinstance(out, AttentionOutput)
+    assert out.projected_output.shape == (1, 12, HIDDEN)
+    carry = out.layer_extra
     assert carry.compressed_kv.shape == (1, 6, 8)
     assert carry.index_keys.shape == (1, 6, 8)
     assert carry.topk_indices.shape == (1, 12, 2)
@@ -120,12 +122,12 @@ def test_reuse_layer_consumes_the_same_main_kv_and_selection():
     full, reuse = build(2), build(3)
     x = torch.randn(1, 12, HIDDEN)
     ctx = seq_ctx(12)
-    shared = full(x, None, ctx)["csa2_carry"]
+    shared = full(x, None, ctx).layer_extra
     out = reuse(x, None, ctx, carry=shared)
-    assert out["csa2_carry"].compressed_kv is shared.compressed_kv
-    assert out["csa2_carry"].topk_indices is shared.topk_indices
-    assert out["csa2_carry"].index_keys is shared.index_keys
-    assert out["projected_output"].shape == (1, 12, HIDDEN)
+    assert out.layer_extra.compressed_kv is shared.compressed_kv
+    assert out.layer_extra.topk_indices is shared.topk_indices
+    assert out.layer_extra.index_keys is shared.index_keys
+    assert out.projected_output.shape == (1, 12, HIDDEN)
 
 
 def test_new_full_layer_replaces_the_main_kv_and_the_selection():
@@ -133,8 +135,8 @@ def test_new_full_layer_replaces_the_main_kv_and_the_selection():
     first, second = build(2), build(4)
     x = torch.randn(1, 12, HIDDEN)
     ctx = seq_ctx(12)
-    shared = first(x, None, ctx)["csa2_carry"]
-    replaced = second(x, None, ctx, carry=shared)["csa2_carry"]
+    shared = first(x, None, ctx).layer_extra
+    replaced = second(x, None, ctx, carry=shared).layer_extra
     assert replaced.compressed_kv is not shared.compressed_kv
     assert replaced.compressed_kv.shape == (1, 12, 8)
 
@@ -152,15 +154,15 @@ def test_an_incomplete_trailing_group_gets_no_main_kv_slot():
     attention = build(2)
     x = torch.randn(1, 11, HIDDEN)
     out = attention(x, None, seq_ctx(11))
-    carry = out["csa2_carry"]
+    carry = out.layer_extra
     assert carry.compressed_kv.shape == (1, 5, 8)
     assert carry.compressed_valid.tolist() == [[True] * 5]
     assert carry.topk_indices.shape == (1, 11, 2)
     assert bool((carry.topk_indices[0, 10] >= 0).all())
     # The complete groups are unaffected by the incomplete one.
     shorter = attention(x[:, :10], None, seq_ctx(10))
-    torch.testing.assert_close(out["projected_output"][0, :10], shorter["projected_output"][0], rtol=1e-5, atol=1e-6)
-    torch.testing.assert_close(carry.compressed_kv, shorter["csa2_carry"].compressed_kv, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(out.projected_output[0, :10], shorter.projected_output[0], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(carry.compressed_kv, shorter.layer_extra.compressed_kv, rtol=1e-5, atol=1e-6)
 
 
 def test_a_window_only_layer_after_a_full_layer_reads_no_main_kv():
@@ -170,11 +172,11 @@ def test_a_window_only_layer_after_a_full_layer_reads_no_main_kv():
     full = schedule.build(hidden_size=HIDDEN, layer_idx=2)
     window = schedule.build(hidden_size=HIDDEN, layer_idx=3)
     x, ctx = torch.randn(1, 12, HIDDEN), seq_ctx(12)
-    carry = full(x, None, ctx)["csa2_carry"]
+    carry = full(x, None, ctx).layer_extra
     assert carry.topk_indices is not None
     torch.testing.assert_close(
-        window(x, None, ctx, carry=carry)["projected_output"],
-        window(x, None, ctx)["projected_output"],
+        window(x, None, ctx, carry=carry).projected_output,
+        window(x, None, ctx).projected_output,
         rtol=0,
         atol=0,
     )
@@ -185,9 +187,9 @@ def test_padding_queries_return_zeros_and_no_slots():
     attention = build(2)
     ctx = seq_ctx(12, padding=3)
     out = attention(torch.randn(1, 12, HIDDEN), None, ctx)
-    assert torch.equal(out["projected_output"][0, 9:], torch.zeros(3, HIDDEN))
-    assert bool((out["csa2_carry"].topk_indices[0, 9:] == -1).all())
-    assert out["csa2_carry"].compressed_valid.tolist() == [[True] * 4 + [False] * 2]
+    assert torch.equal(out.projected_output[0, 9:], torch.zeros(3, HIDDEN))
+    assert bool((out.layer_extra.topk_indices[0, 9:] == -1).all())
+    assert out.layer_extra.compressed_valid.tolist() == [[True] * 4 + [False] * 2]
 
 
 def test_gradient_reaches_the_full_layer_compressor_through_a_reuse_layer():
@@ -195,8 +197,8 @@ def test_gradient_reaches_the_full_layer_compressor_through_a_reuse_layer():
     full, reuse = build(2), build(3)
     x = torch.randn(1, 12, HIDDEN, requires_grad=True)
     ctx = seq_ctx(12)
-    shared = full(x, None, ctx)["csa2_carry"]
-    reuse(x, None, ctx, carry=shared)["projected_output"].square().sum().backward()
+    shared = full(x, None, ctx).layer_extra
+    reuse(x, None, ctx, carry=shared).projected_output.square().sum().backward()
     assert full.compressor.wkv.weight.grad is not None
     assert float(full.compressor.wkv.weight.grad.abs().sum()) > 0
     assert full.compressor.wgate.weight.grad is not None
@@ -208,7 +210,7 @@ def test_sink_and_output_groups_receive_gradients():
     torch.manual_seed(0)
     attention = build(4, o_groups=2)
     out = attention(torch.randn(1, 12, HIDDEN), None, seq_ctx(12))
-    out["projected_output"].sum().backward()
+    out.projected_output.sum().backward()
     assert attention.attn_sink.grad is not None
     assert float(attention.attn_sink.grad.abs().sum()) > 0
     assert attention.wo_a.weight.grad is not None
@@ -529,18 +531,18 @@ def test_kernel_backend_matches_the_torch_backend(layer_idx, monkeypatch):
     mine = kernel(mine_input, None, ctx)
 
     torch.testing.assert_close(
-        mine["raw_output"][valid], theirs["raw_output"][valid], atol=KERNEL_OUTPUT_ATOL, rtol=KERNEL_OUTPUT_RTOL
+        mine.raw_output[valid], theirs.raw_output[valid], atol=KERNEL_OUTPUT_ATOL, rtol=KERNEL_OUTPUT_RTOL
     )
     torch.testing.assert_close(
-        mine["softmax_lse"][valid], theirs["softmax_lse"][valid], atol=KERNEL_OUTPUT_ATOL, rtol=KERNEL_OUTPUT_RTOL
+        mine.softmax_lse[valid], theirs.softmax_lse[valid], atol=KERNEL_OUTPUT_ATOL, rtol=KERNEL_OUTPUT_RTOL
     )
-    projected = relative_l2(mine["projected_output"][valid], theirs["projected_output"][valid])
+    projected = relative_l2(mine.projected_output[valid], theirs.projected_output[valid])
     assert projected <= KERNEL_MAX_RELATIVE_L2, projected
-    assert torch.equal(mine["projected_output"][~valid], torch.zeros_like(mine["projected_output"][~valid]))
+    assert torch.equal(mine.projected_output[~valid], torch.zeros_like(mine.projected_output[~valid]))
 
-    weights = torch.randn_like(theirs["projected_output"])
-    (theirs["projected_output"] * weights).sum().backward()
-    (mine["projected_output"] * weights).sum().backward()
+    weights = torch.randn_like(theirs.projected_output)
+    (theirs.projected_output * weights).sum().backward()
+    (mine.projected_output * weights).sum().backward()
     parameters = ["wq_a.weight", "wq_b.weight", "wkv.weight", "wo_a.weight", "wo_b.weight", "attn_sink"]
     if layer_idx == 2:
         parameters += ["compressor.wkv.weight", "compressor.wgate.weight"]
@@ -602,20 +604,20 @@ class TestCSA2AttentionZeroSyncAndACStack:
             torch.Tensor, "tolist", side_effect=AssertionError("CSA2Attention forward must not call Tensor.tolist()")
         ):
             out1 = full(x, None, layout.context, static_meta=layout.state)
-            out2 = reuse(out1["projected_output"], None, layout.context, static_meta=layout.state, carry=out1["csa2_carry"])
+            out2 = reuse(out1.projected_output, None, layout.context, static_meta=layout.state, carry=out1.layer_extra)
             out3 = reindex(
-                out2["projected_output"], None, layout.context, static_meta=layout.state, carry=out2["csa2_carry"]
+                out2.projected_output, None, layout.context, static_meta=layout.state, carry=out2.layer_extra
             )
 
-        assert out3["projected_output"].shape == (1, 12, HIDDEN)
-        assert torch.equal(out3["projected_output"][0, 3], torch.zeros(HIDDEN))
-        assert torch.equal(out3["projected_output"][0, 9:], torch.zeros(3, HIDDEN))
+        assert out3.projected_output.shape == (1, 12, HIDDEN)
+        assert torch.equal(out3.projected_output[0, 3], torch.zeros(HIDDEN))
+        assert torch.equal(out3.projected_output[0, 9:], torch.zeros(3, HIDDEN))
 
         # 局部构造 CSA2StaticMeta(token_valid=ctx.mask) 时，CSA2Attention 补全分支同步透传 doc_spans
         plain_ctx = seq_ctx(12, padding=2)
         partial_meta = CSA2StaticMeta(token_valid=plain_ctx.mask)
         out_partial = full(x, None, plain_ctx, static_meta=partial_meta)
-        assert torch.equal(out_partial["projected_output"][0, 10:], torch.zeros(2, HIDDEN))
+        assert torch.equal(out_partial.projected_output[0, 10:], torch.zeros(2, HIDDEN))
 
     def test_reentrant_ac_full_reuse_reindex_stack_matches_eager_and_runs_indexer_once(self) -> None:
         # 验证真实重入 AC 下单层 Full 输出/compressor 梯度逐位一致，且 Full(L20) -> Reuse(L21) -> Reindex(L24) 栈每层 indexer 仅调用 1 次
@@ -644,10 +646,10 @@ class TestCSA2AttentionZeroSyncAndACStack:
         # 1) 单层 Full 重入 AC：无跨层多路梯度求和重排，输出与 compressor 梯度严格逐位相等
         x_s_eager = x_base.clone().requires_grad_(True)
         x_s_ckpt = x_base.clone().requires_grad_(True)
-        out_s_eager = eager_layers[0](x_s_eager, None, layout.context, static_meta=layout.state)["projected_output"]
+        out_s_eager = eager_layers[0](x_s_eager, None, layout.context, static_meta=layout.state).projected_output
         out_s_eager.square().sum().backward()
         with patch.object(indexer_mod, "_csa2_select_indices", side_effect=_counting_select):
-            out_s_ckpt = ckpt_layers[0](x_s_ckpt, None, layout.context, static_meta=layout.state)["projected_output"]
+            out_s_ckpt = ckpt_layers[0](x_s_ckpt, None, layout.context, static_meta=layout.state).projected_output
             out_s_ckpt.square().sum().backward()
         assert call_count == 1
         torch.testing.assert_close(out_s_ckpt, out_s_eager, atol=0, rtol=0)
@@ -670,8 +672,8 @@ class TestCSA2AttentionZeroSyncAndACStack:
             carry = None
             for layer in layers:
                 out = layer(h, None, layout.context, static_meta=layout.state, carry=carry)
-                h = h + out["projected_output"]
-                carry = out["csa2_carry"]
+                h = h + out.projected_output
+                carry = out.layer_extra
             return h
 
         out_eager = _run_stack(eager_layers, x_eager)

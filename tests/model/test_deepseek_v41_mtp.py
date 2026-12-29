@@ -195,6 +195,7 @@ def cpu_runtime_devices():
         "xtuner.v1.model_core.types.DEVICE",
         "xtuner.v1.model.deepseek_v41.text.DEVICE",
         "xtuner.v1.model.deepseek_v41.dspark.DEVICE",
+        "xtuner.v1.model.deepseek_v41.dspark_loss.DEVICE",
     )
     with ExitStack() as stack:
         for target in targets:

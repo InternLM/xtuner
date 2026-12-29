@@ -10,6 +10,7 @@ Single-pass mHC 围绕 CSA² 注意力和 MoEFFN 组织：每个子层站点从�
 继承 ``DecoderLayerContract`` 并组合 MoE/HC 子模块，不依赖类级 attach 参数注入。
 """
 
+from collections.abc import Callable
 from typing import Any, NamedTuple, cast
 
 import torch
@@ -20,7 +21,7 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module.residual import SinglePassHC, SinglePassHCConfig
 from xtuner.v1.module.residual.hyper_connection import _SinglePassHCState
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer.contract import DecoderLayerContract, RouterResults
+from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput, DecoderLayerContract, RouterResults
 from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig, MoEBlock, MoEMLP
 from xtuner.v1.module_core.decoder_layer.moe_ffn import (
     LayerForwardOutput,
@@ -364,6 +365,52 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
         )
         return self._after_mlp(mlp_out, router_res, step)
 
+    def _default_pre_mix(self, streams: torch.Tensor) -> torch.Tensor:
+        """默认第 0 流独热折叠权重（主干首层与草稿首段共用）。"""
+        incoming = torch.zeros(*streams.shape[:2], self.hc_cfg.hc_mult, dtype=torch.float32, device=streams.device)
+        incoming[..., 0] = 1.0
+        return incoming
+
+    def _run_attn_and_ffn_pre(
+        self,
+        streams: torch.Tensor,
+        *,
+        incoming_pre: torch.Tensor | None,
+        projection_rows: int | None,
+        run_attn: Callable[[torch.Tensor], tuple[torch.Tensor, Any]],
+    ) -> tuple[torch.Tensor, _SinglePassHCState, Any]:
+        """执行 attn_hc.pre → input_layernorm → 注意力 → attn_hc.post → ffn_hc.pre → post_attention_layernorm。"""
+        pre = self._default_pre_mix(streams) if incoming_pre is None else incoming_pre
+        attn_in, attn_state = self.attn_hc.pre(streams, incoming_pre=pre, projection_block_size=projection_rows)
+        attn_out, attn_extra = run_attn(self.input_layernorm(attn_in))
+        streams_mid = self.attn_hc.post(attn_out, attn_state)
+        ffn_in, ffn_state = self.ffn_hc.pre(
+            streams_mid, incoming_pre=attn_state.next_pre, projection_block_size=projection_rows
+        )
+        return self.post_attention_layernorm(ffn_in), ffn_state, attn_extra
+
+    def _run_single_mhc_moe(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        incoming_pre: torch.Tensor | None,
+        projection_rows: int | None,
+        run_attn: Callable[[torch.Tensor], tuple[torch.Tensor, Any]],
+        seq_ctx: SequenceContext | None = None,
+        router_kwargs: dict[str, Any] | None = None,
+    ) -> tuple[torch.Tensor, _SinglePassHCState, RouterResults, Any]:
+        """单批 mHC + 注意力 + MoE + 写回残差流（主干与 DSpark 草稿段共用）。"""
+        streams_in, l_state = self.mlp.prepare_single_input(hidden_states)
+        moe_input, ffn_state, attn_extra = self._run_attn_and_ffn_pre(
+            streams_in,
+            incoming_pre=incoming_pre,
+            projection_rows=projection_rows,
+            run_attn=run_attn,
+        )
+        mlp_kwargs = {"projection_block_size": projection_rows, **(router_kwargs or {})}
+        mlp_out, router_results = self.mlp(moe_input, seq_ctx, layer_state=l_state, **mlp_kwargs)
+        return self.ffn_hc.post(mlp_out, ffn_state), ffn_state, router_results, attn_extra
+
     def _before_mlp(
         self,
         streams_in: torch.Tensor,
@@ -399,35 +446,30 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
         # Oracle 模式下对齐未切分全行宽 GEMM（若配置了固定 projection_block_size，在 Oracle 下自动让位于全行宽或 0）
         projection_rows = shard.maps.length if (oracle and shard is not None) else (0 if oracle else None)
 
-        incoming = l_ctx.pre_mix
-        if incoming is None:
-            incoming = torch.zeros(*streams.shape[:2], self.hc_cfg.hc_mult, dtype=torch.float32, device=streams.device)
-            incoming[..., 0] = 1.0
-        attn_in, attn_state = self.attn_hc.pre(streams, incoming_pre=incoming, projection_block_size=projection_rows)
-        attn_outputs: dict[str, Any] = cast(
-            Any,
-            self.self_attn(
-                hidden_states=self.input_layernorm(attn_in),
-                position_embeddings=pos_emb,
-                seq_ctx=seq_ctx,
-                static_meta=static_meta,
-                carry=l_ctx.carry,
-            ),
-        )
-        attn_out = attn_outputs["projected_output"]
-        streams_mid = self.attn_hc.post(attn_out, attn_state)
+        def _run_csa2(normed: torch.Tensor) -> tuple[torch.Tensor, CSA2Carry]:
+            attn_outputs = cast(
+                AttentionOutput,
+                self.self_attn(
+                    hidden_states=normed,
+                    position_embeddings=pos_emb,
+                    seq_ctx=seq_ctx,
+                    static_meta=static_meta,
+                    carry=l_ctx.carry,
+                ),
+            )
+            return attn_outputs.projected_output, cast(CSA2Carry, attn_outputs.layer_extra)
 
-        ffn_in, ffn_state = self.ffn_hc.pre(
-            streams_mid, incoming_pre=attn_state.next_pre, projection_block_size=projection_rows
+        moe_input, ffn_state, csa2_carry = self._run_attn_and_ffn_pre(
+            streams,
+            incoming_pre=l_ctx.pre_mix,
+            projection_rows=projection_rows,
+            run_attn=_run_csa2,
         )
-        moe_input = self.post_attention_layernorm(ffn_in)
         # 布局信息挂在普通 __slots__ static_meta 上，重入 AC tree_flatten 不会展开 plan 静态索引字段。
         router_layout = getattr(static_meta, "plan", None) if static_meta is not None else None
         return PreMLPStep(
             ffn_input=moe_input,
-            state=_V41LayerState(
-                ffn_state, cast(CSA2Carry, attn_outputs["csa2_carry"]), dspark_feature, router_layout
-            ),
+            state=_V41LayerState(ffn_state, csa2_carry, dspark_feature, router_layout),
             router_kwargs={
                 "image_mask": None if static_meta is None else static_meta.image_mask,
                 "projection_block_size": projection_rows,

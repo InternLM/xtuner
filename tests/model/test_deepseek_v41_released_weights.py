@@ -440,7 +440,8 @@ class _Audit:
                 module.config.sparse_attn_backend = backend
                 replay = module(hidden_states, **call)
                 values[backend] = {
-                    key: _plain(replay[key]).detach().float() for key in ("projected_output", "raw_output")
+                    "projected_output": _plain(replay.projected_output).detach().float(),
+                    "raw_output": _plain(replay.raw_output).detach().float(),
                 }
             module.config.sparse_attn_backend = TORCH
             reference = values[TORCH]
@@ -451,7 +452,7 @@ class _Audit:
             )
             raw = float((moved["raw_output"] - reference["raw_output"]).norm() / reference["raw_output"].norm())
             # With the torch backend the forward itself runs the reference: the replay has to repeat it.
-            same = torch.equal(values[TORCH]["projected_output"], _plain(output["projected_output"]).float())
+            same = torch.equal(values[TORCH]["projected_output"], _plain(output.projected_output).float())
             self.attention.append((projected, raw, same))
         finally:
             self._inside = False

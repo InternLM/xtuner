@@ -323,6 +323,13 @@ class TestDeepseekV41DecoderLayerStructure:
             assert model.precision.keeps_buffer(full)
             assert model.precision.save_dtype(full, torch.bfloat16, is_buffer=True) == torch.float32
         assert layer.mlp.gate.router.e_score_correction_bias.abs().sum().item() == 0
+        assert layer.mlp.gate.router.e_score_correction_bias_vl.abs().sum().item() == 0
+        with torch.no_grad():
+            layer.mlp.gate.router.e_score_correction_bias.fill_(1.0)
+            layer.mlp.gate.router.e_score_correction_bias_vl.fill_(2.0)
+        layer.mlp.gate.router.reset_router_buffers()
+        assert layer.mlp.gate.router.e_score_correction_bias.abs().sum().item() == 0
+        assert layer.mlp.gate.router.e_score_correction_bias_vl.abs().sum().item() == 0
 
     def test_child_init_weights_run_exactly_once(self):
         # 验证层不自带 init_weights，default_init_weights 与 BaseModel.init_weights 下每个直接子模块 init_weights 各执行一次
@@ -651,7 +658,7 @@ class TestDeepseekV41DecoderLayerForward:
             collapsed = (pre0.unsqueeze(-1) * streams0.float()).sum(2).to(streams0.dtype)
             q_in = _oracle_rms_norm(collapsed, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon)
             attn_res = layer.self_attn(q_in, position_embeddings=pos, seq_ctx=ctx, static_meta=state, carry=None)
-            streams1 = _oracle_hc_post(attn_res["projected_output"], streams0, attn_mix.post, attn_mix.comb)
+            streams1 = _oracle_hc_post(attn_res.projected_output, streams0, attn_mix.post, attn_mix.comb)
             ffn_mix = hc_coefficients(
                 streams1,
                 layer.ffn_hc.fn,

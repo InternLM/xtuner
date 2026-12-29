@@ -97,7 +97,7 @@ class DeepseekV41NoAuxRouter(NoAuxRouter):
     @override
     def reset_router_buffers(self) -> None:
         # 文本与图像两套纠正偏置都要在从零初始化时清零，供 Backbone.init_weights 直接调用。
-        self.e_score_correction_bias.zero_()
+        super().reset_router_buffers()
         if self.vision_bias:
             self.e_score_correction_bias_vl.zero_()
 

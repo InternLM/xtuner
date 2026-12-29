@@ -351,7 +351,7 @@ class TestRank7SparseModelsOpCfgAndLiveOracle:
         assert layer1_attn.compressor is not None and layer1_attn.compressor.norm.rms_norm_op is TORCH_RMS_NORM
         assert layer1_attn.indexer is not None and layer1_attn.indexer.k_norm.rms_norm_op is TORCH_RMS_NORM
         layer1_out = layer1_attn(x, pos, seq_ctx)
-        assert torch.isfinite(layer1_out["projected_output"]).all()
+        assert torch.isfinite(layer1_out.projected_output).all()
 
     def test_glm52_dsa_mla_op_cfg_and_live_oracle(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证 DSAMLAConfig 经 op_cfg 覆盖 sparse_mla_backend、透传 rms_norm 且构造后实时切换 XTUNER_HF_IMPL

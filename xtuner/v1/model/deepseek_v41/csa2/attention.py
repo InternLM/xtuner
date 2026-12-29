@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.module_core.rms_norm import RMSNorm
 from xtuner.v1.ops.sparse_mla import SparseMLAOp
@@ -150,7 +151,7 @@ class CSA2Attention(nn.Module):
         static_meta: CSA2StaticMeta | None = None,
         carry: CSA2Carry | None = None,
         **kwargs: Any,
-    ) -> dict[str, Any]:
+    ) -> AttentionOutput:
         """Attend and publish the CSA² carry for the following layers.
 
         Args:
@@ -166,11 +167,12 @@ class CSA2Attention(nn.Module):
             **kwargs (Any): Further arguments of the shared calling convention, unused.
 
         Returns:
-            dict[str, Any]: ``projected_output`` of shape ``[batch, sequence, hidden_size]`` with
-            padded queries zeroed, and ``csa2_carry``, the tensor payload the following layers
-            consume. Under sequence parallelism ``hidden_states`` is the rank's stretch of the row,
-            the metadata carries the whole row's validity and the maps of the stretches, and the
-            window K/V is gathered over the ranks; the main KV is the same on every rank.
+            AttentionOutput: ``projected_output`` of shape ``[batch, sequence, hidden_size]`` with
+            padded queries zeroed, ``raw_output`` (unprojected attended heads), detached
+            ``softmax_lse``, and ``layer_extra`` holding the :class:`CSA2Carry` consumed by the
+            following layers. Under sequence parallelism ``hidden_states`` is the rank's stretch of
+            the row, the metadata carries the whole row's validity and the maps of the stretches,
+            and the window K/V is gathered over the ranks; the main KV is the same on every rank.
         """
         batch, sequence, _ = hidden_states.shape
         oracle = use_hf_oracle()
@@ -320,10 +322,10 @@ class CSA2Attention(nn.Module):
         rotated = apply_tail_rope(attended, angles, inverse=True)
         grouped = rotated.reshape(batch, sequence, self.num_groups, -1)
         output = self.wo_b(self.wo_a(grouped).flatten(2))
-        return {
-            "projected_output": output.masked_fill(~token_valid.unsqueeze(-1), 0),
-            "raw_output": attended,
+        return AttentionOutput(
+            projected_output=output.masked_fill(~token_valid.unsqueeze(-1), 0),
+            raw_output=attended,
             # Read by monitoring only; detached as in the dense attentions, and the same on both backends.
-            "softmax_lse": log_sum.detach(),
-            "csa2_carry": carry,
-        }
+            softmax_lse=log_sum.detach(),
+            layer_extra=carry,
+        )
