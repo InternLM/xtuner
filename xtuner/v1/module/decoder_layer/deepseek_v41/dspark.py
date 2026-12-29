@@ -467,6 +467,75 @@ def build_dspark_attention_mask(
     )
 
 
+def build_dspark_window_context(
+    anchor_positions: torch.Tensor,
+    block_keep_mask: torch.Tensor,
+    *,
+    context_sequence: int,
+    block_size: int,
+    sliding_window: int,
+    dtype: torch.dtype,
+    context_position_ids: torch.Tensor | None = None,
+    context_doc_ids_tensor: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build per-anchor SWA context indices, visibility, positions, and 5D
+    mask.
+
+    Each anchor only attends to ``[anchor - sliding_window, anchor)`` inside its
+    own document plus its ``block_size`` parallel draft slots. Packing those
+    local windows keeps the context size ``O(num_anchors * sliding_window)``
+    instead of materializing ``[batch, heads, draft_seq, full_seq]`` tensors.
+    """
+    if anchor_positions.ndim != 2 or block_keep_mask.shape != anchor_positions.shape:
+        raise ValueError("DSpark anchors and block_keep_mask must have matching [batch, num_anchors] shapes")
+    batch, num_anchors = anchor_positions.shape
+    if context_position_ids is not None and context_position_ids.shape != (batch, context_sequence):
+        raise ValueError(
+            f"DSpark context_position_ids must have shape {(batch, context_sequence)}, "
+            f"got {tuple(context_position_ids.shape)}"
+        )
+    if context_doc_ids_tensor is not None and context_doc_ids_tensor.shape != (batch, context_sequence):
+        raise ValueError(
+            f"DSpark context_doc_ids_tensor must have shape {(batch, context_sequence)}, "
+            f"got {tuple(context_doc_ids_tensor.shape)}"
+        )
+    window = min(sliding_window, context_sequence)
+    device = anchor_positions.device
+
+    window_offsets = torch.arange(-window, 0, device=device, dtype=torch.long).view(1, 1, window)
+    raw_indices = anchor_positions.to(torch.long).unsqueeze(-1) + window_offsets
+    context_visible = (raw_indices >= 0) & (raw_indices < context_sequence) & block_keep_mask.unsqueeze(-1)
+    safe_indices = raw_indices.clamp(0, max(context_sequence - 1, 0))
+    flat_indices = safe_indices.reshape(batch, num_anchors * window)
+    if context_doc_ids_tensor is not None and window > 0:
+        anchor_doc = torch.gather(context_doc_ids_tensor, 1, anchor_positions).unsqueeze(-1)
+        window_doc = torch.gather(context_doc_ids_tensor, 1, flat_indices).view(batch, num_anchors, window)
+        context_visible = context_visible & (window_doc == anchor_doc)
+
+    if window == 0:
+        ctx_pos = anchor_positions.new_empty((batch, 0), dtype=torch.long)
+    elif context_position_ids is None:
+        ctx_pos = flat_indices
+    else:
+        ctx_pos = torch.gather(context_position_ids.to(device=device, dtype=torch.long), 1, flat_indices)
+    draft_pos = create_position_ids(anchor_positions, block_size, context_position_ids)
+    window_position_ids = torch.cat((ctx_pos, draft_pos), dim=1)
+
+    ctx_mask = torch.where(
+        context_visible.unsqueeze(2).unsqueeze(3).expand(batch, num_anchors, 1, block_size, window),
+        torch.tensor(0.0, device=device, dtype=dtype),
+        torch.tensor(float("-inf"), device=device, dtype=dtype),
+    )
+    own_mask = torch.zeros((batch, num_anchors, 1, block_size, block_size), device=device, dtype=dtype)
+    window_attention_mask = torch.cat((ctx_mask, own_mask), dim=-1)
+    return (
+        flat_indices,
+        context_visible.reshape(batch, num_anchors * window),
+        window_position_ids,
+        window_attention_mask,
+    )
+
+
 def create_noise_ids(
     input_ids: torch.Tensor,
     anchor_positions: torch.Tensor,
@@ -648,6 +717,97 @@ def gather_sp_sequence(
     return _GatherSPSequence.apply(tensor, sp_mesh.get_group(), sp_mesh.size(), total_length)
 
 
+def _select_seq_indices(
+    tensor: torch.Tensor,
+    indices: torch.Tensor,
+    valid_mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """Gather ``indices`` along ``dim=1`` with deterministic
+    ``index_select``."""
+    batch, local_length = tensor.shape[:2]
+    trailing = tensor.shape[2:]
+    num_indices = indices.shape[1]
+    if num_indices == 0:
+        return tensor[:, :0]
+    if local_length == 0:
+        return tensor.new_zeros((batch, num_indices, *trailing))
+    flat_indices = (
+        torch.arange(batch, device=tensor.device, dtype=torch.long).unsqueeze(1) * local_length
+        + indices.to(device=tensor.device, dtype=torch.long)
+    ).reshape(-1)
+    selected = (
+        tensor.reshape(batch * local_length, -1).index_select(0, flat_indices).reshape(batch, num_indices, *trailing)
+    )
+    if valid_mask is not None:
+        mask = valid_mask.to(device=tensor.device, dtype=torch.bool).view(batch, num_indices, *([1] * len(trailing)))
+        selected = selected.masked_fill(~mask, 0)
+    return selected
+
+
+class _GatherSPIndices(torch.autograd.Function):
+    """Gather sparse global positions ``[batch, num_indices]`` across
+    ``sp_mesh`` without materializing the full sequence."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx,
+        tensor: torch.Tensor,
+        indices: torch.Tensor,
+        valid_mask: torch.Tensor | None,
+        sp_group: dist.ProcessGroup,
+        sp_rank: int,
+    ) -> torch.Tensor:
+        local_length = tensor.shape[1]
+        shard_start = sp_rank * local_length
+        global_indices = indices.to(device=tensor.device, dtype=torch.long)
+        owned = (global_indices >= shard_start) & (global_indices < shard_start + local_length)
+        if valid_mask is not None:
+            owned = owned & valid_mask.to(device=tensor.device, dtype=torch.bool)
+        local_indices = (global_indices - shard_start).clamp(0, max(local_length - 1, 0))
+        gathered = _select_seq_indices(tensor, local_indices, owned)
+        dist.all_reduce(gathered, op=dist.ReduceOp.SUM, group=sp_group)
+        ctx.save_for_backward(local_indices, owned)
+        ctx.sp_group = sp_group
+        ctx.local_length = local_length
+        ctx.input_shape = tuple(tensor.shape)
+        ctx.input_dtype = tensor.dtype
+        return gathered
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:  # type: ignore[override]
+        local_indices, owned = ctx.saved_tensors
+        grad_sum = grad_output.clone()
+        dist.all_reduce(grad_sum, op=dist.ReduceOp.SUM, group=ctx.sp_group)
+        grad_input = grad_sum.new_zeros(ctx.input_shape, dtype=ctx.input_dtype)
+        batch = ctx.input_shape[0]
+        if ctx.local_length > 0 and grad_sum.shape[1] > 0 and grad_input.numel() > 0:
+            owned_mask = owned.view(*owned.shape, *([1] * (grad_sum.ndim - 2)))
+            grad_owned = grad_sum.masked_fill(~owned_mask, 0).to(ctx.input_dtype)
+            flat_indices = (
+                torch.arange(batch, device=grad_sum.device, dtype=torch.long).unsqueeze(1) * ctx.local_length
+                + local_indices
+            ).reshape(-1)
+            row_width = grad_input.numel() // (batch * ctx.local_length)
+            grad_input.view(batch * ctx.local_length, row_width).index_add_(
+                0, flat_indices, grad_owned.reshape(-1, row_width)
+            )
+        return grad_input, None, None, None, None
+
+
+def gather_sp_indices(
+    tensor: torch.Tensor,
+    indices: torch.Tensor,
+    sp_mesh: DeviceMesh | None,
+    *,
+    valid_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Gather global ``indices`` ``[batch, num_indices]`` from sequence-sharded
+    ``tensor`` ``[batch, local_seq, ...]``."""
+    if indices.shape[1] == 0 or sp_mesh is None or sp_mesh.size() <= 1:
+        return _select_seq_indices(tensor, indices, valid_mask)
+    return _GatherSPIndices.apply(tensor, indices, valid_mask, sp_mesh.get_group(), sp_mesh.get_local_rank())
+
+
 class DeepseekV41DSparkAttention(CSA2Attention):
     """Cache-free SWA-only MLA attention over concatenated ``[target_kv,
     draft_kv]``."""
@@ -683,9 +843,25 @@ class DeepseekV41DSparkAttention(CSA2Attention):
             raise ValueError("DSpark target and draft hidden states must have the same batch size")
         if position_ids.shape != (batch, context_sequence + draft_sequence):
             raise ValueError("DSpark position_ids must cover the concatenated target and draft sequences")
-        expected_mask_shape = (batch, 1, draft_sequence, context_sequence + draft_sequence)
-        if attention_mask.shape != expected_mask_shape:
-            raise ValueError(f"DSpark attention_mask must have shape {expected_mask_shape}")
+        windowed = attention_mask.ndim == 5
+        if windowed:
+            _, num_anchors, _, block_size, window_kv = attention_mask.shape
+            window = window_kv - block_size
+            if (
+                attention_mask.shape[0] != batch
+                or attention_mask.shape[2] != 1
+                or num_anchors * block_size != draft_sequence
+                or window < 0
+                or num_anchors * window != context_sequence
+            ):
+                raise ValueError(
+                    f"DSpark windowed attention_mask shape {tuple(attention_mask.shape)} does not match "
+                    f"batch={batch}, draft_sequence={draft_sequence}, context_sequence={context_sequence}"
+                )
+        else:
+            expected_mask_shape = (batch, 1, draft_sequence, context_sequence + draft_sequence)
+            if attention_mask.shape != expected_mask_shape:
+                raise ValueError(f"DSpark attention_mask must have shape {expected_mask_shape}")
 
         target_angles = rope_angles(
             position_ids[:, :context_sequence],
@@ -712,22 +888,38 @@ class DeepseekV41DSparkAttention(CSA2Attention):
             format="fp8",
             block_size=32,
         )
-        kv = torch.cat((target_kv, draft_kv, target_kv.new_zeros(batch, 1, self.head_dim)), dim=1)
+        if windowed:
+            attn_batch = batch * num_anchors
+            attn_q = query.reshape(attn_batch, block_size, self.num_heads, self.head_dim)
+            kv = torch.cat(
+                (
+                    target_kv.reshape(attn_batch, window, self.head_dim),
+                    draft_kv.reshape(attn_batch, block_size, self.head_dim),
+                    target_kv.new_zeros(attn_batch, 1, self.head_dim),
+                ),
+                dim=1,
+            )
+            attn_mask_4d = attention_mask.reshape(attn_batch, 1, block_size, window_kv)
+        else:
+            attn_batch = batch
+            attn_q = query
+            kv = torch.cat((target_kv, draft_kv, target_kv.new_zeros(batch, 1, self.head_dim)), dim=1)
+            attn_mask_4d = attention_mask
 
-        bias = attention_mask.expand(-1, self.num_heads, -1, -1).float()
+        bias = attn_mask_4d.expand(-1, self.num_heads, -1, -1).float()
         sink = (
             materialize_full(self.attn_sink, name="attn_sink")
             .float()
             .view(1, self.num_heads, 1, 1)
-            .expand(batch, -1, draft_sequence, -1)
+            .expand(attn_batch, -1, attn_q.shape[1], -1)
         )
         bias = torch.cat((bias, sink), dim=-1)
 
         if self.attn_backend == "sdpa":
             # SDPA 使用原始激活精度，只有包含可学习 sink 的加性掩码保留 FP32。
-            with torch.autocast(device_type=query.device.type, enabled=False):
+            with torch.autocast(device_type=attn_q.device.type, enabled=False):
                 attended = F.scaled_dot_product_attention(
-                    query.transpose(1, 2),
+                    attn_q.transpose(1, 2),
                     kv.unsqueeze(1),
                     kv.unsqueeze(1),
                     attn_mask=bias,
@@ -735,18 +927,21 @@ class DeepseekV41DSparkAttention(CSA2Attention):
                     scale=self.head_dim**-0.5,
                 ).transpose(1, 2)
         else:
-            with torch.autocast(device_type=query.device.type, enabled=False):
-                logits = torch.einsum("bshd,btd->bhst", query.float(), kv.float()) * self.head_dim**-0.5
+            with torch.autocast(device_type=attn_q.device.type, enabled=False):
+                logits = torch.einsum("bshd,btd->bhst", attn_q.float(), kv.float()) * self.head_dim**-0.5
                 probabilities = (logits + bias).softmax(dim=-1)
-                attended = torch.einsum("bhst,btd->bshd", probabilities, kv.float()).to(query.dtype)
+                attended = torch.einsum("bhst,btd->bshd", probabilities, kv.float()).to(attn_q.dtype)
 
+        if windowed:
+            attended = attended.reshape(batch, draft_sequence, self.num_heads, self.head_dim)
         rotated = apply_tail_rope(attended, draft_angles, inverse=True)
         grouped = rotated.reshape(batch, draft_sequence, self.num_groups, -1)
         return self.wo_b(self.wo_a(grouped).flatten(2))
 
 
 def _attach_normal_init(module: nn.Module, initializer_range: float) -> None:
-    """Attach a leaf ``init_weights`` so ``default_init_weights`` initializes ``weight`` once with ``std``."""
+    """Attach a leaf ``init_weights`` so ``default_init_weights`` initializes
+    ``weight`` once with ``std``."""
 
     def init_weights() -> None:
         init_params(module.get_parameter("weight"), partial(nn.init.normal_, mean=0.0, std=initializer_range))
@@ -791,7 +986,8 @@ class DeepseekV41ConfidenceHead(nn.Module):
 
 
 class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
-    """One native DeepSeek-V4.1 DSpark stage (``mtp.{stage_idx}``) on Layer 4's composed decoder layer.
+    """One native DeepSeek-V4.1 DSpark stage (``mtp.{stage_idx}``) on Layer 4's
+    composed decoder layer.
 
     Reuses ``DeepseekV41DecoderLayer``'s ``SinglePassHC`` sites, ``DeepseekV41Gate`` and ``MoEFFN`` so
     routed experts, shared experts, EP/ExpertTP dispatchers and ``torch_moe_path`` behave identically
@@ -1047,9 +1243,9 @@ def compute_l1_dist_per_token(
     flat_draft = draft_logits.reshape(-1, vocab_size)
     flat_target = aligned_target_logits.reshape(-1, vocab_size)
     distances = []
-    for start in range(0, flat_draft.shape[0], chunk_size):
-        draft_chunk = flat_draft[start : start + chunk_size]
-        target_chunk = flat_target[start : start + chunk_size]
+    for draft_chunk, target_chunk in zip(
+        flat_draft.split(chunk_size, dim=0), flat_target.split(chunk_size, dim=0), strict=True
+    ):
         if torch.is_grad_enabled() and draft_chunk.requires_grad:
             distance = checkpoint(
                 _l1_probability_distance_chunk,
@@ -1286,15 +1482,15 @@ class DeepseekV41DSparkLossConfig(BaseLossConfig):
                 doc_remaining=doc_remaining,
                 generator=dspark.anchor_generator(input_ids.device, data.get("global_row_index")),
             )
-            if sp_mesh is not None and sp_mesh.size() > 1 and dist.is_initialized():
-                sp_group = sp_mesh.get_group()
-                sp_leader = dist.get_process_group_ranks(sp_group)[0]
-                sync_anchors = anchor_positions.to(device)
-                sync_keep = block_keep_mask.to(device)
-                dist.broadcast(sync_anchors, src=sp_leader, group=sp_group)
-                dist.broadcast(sync_keep, src=sp_leader, group=sp_group)
-                anchor_positions = sync_anchors.to(input_ids.device)
-                block_keep_mask = sync_keep.to(input_ids.device)
+        if sp_mesh is not None and sp_mesh.size() > 1 and dist.is_initialized():
+            sp_group = sp_mesh.get_group()
+            sp_leader = dist.get_process_group_ranks(sp_group)[0]
+            sync_anchors = anchor_positions.to(device, copy=True, memory_format=torch.contiguous_format)
+            sync_keep = block_keep_mask.to(device, copy=True, memory_format=torch.contiguous_format)
+            dist.broadcast(sync_anchors, src=sp_leader, group=sp_group)
+            dist.broadcast(sync_keep, src=sp_leader, group=sp_group)
+            anchor_positions = sync_anchors.to(input_ids.device)
+            block_keep_mask = sync_keep.to(input_ids.device)
 
         num_blocks = anchor_positions.shape[1]
         block_size = dspark.block_size
@@ -1452,8 +1648,10 @@ __all__ = [
     "create_noise_embed",
     "build_dspark_position_ids",
     "build_dspark_attention_mask",
+    "build_dspark_window_context",
     "derive_packing_and_loss_mask",
     "gather_sp_sequence",
+    "gather_sp_indices",
     "run_dspark_stages",
     "compute_l1_dist_per_token",
     "compute_dspark_loss_terms",

@@ -89,7 +89,9 @@ from xtuner.v1.module.decoder_layer.deepseek_v41.dspark import (
     DeepseekV41DSparkHeadInputs,
     build_dspark_attention_mask,
     build_dspark_position_ids,
+    build_dspark_window_context,
     derive_packing_and_loss_mask,
+    gather_sp_indices,
     sample_anchor_positions,
 )
 
@@ -538,6 +540,167 @@ class TestDSparkAttention:
         # Block 1 (anchor=6 in doc 1): window [2, 6) intersects doc 1 [4, 8) -> sees only keys 4, 5 + own block [13..18).
         assert visible[5, :8].tolist() == [False, False, False, False, True, True, False, False]
         assert visible[5, 13:18].all() and not visible[5, 8:13].any()
+
+    @pytest.mark.parametrize("attn_backend", ["sdpa", "eager"])
+    def test_windowed_context_matches_full_sequence_across_edges(self, attn_backend: str) -> None:
+        # 5D 局部窗口前反向与原 4D 全序列在 anchor=0/<W、重叠窗口、跨文档、dummy block、B=2 下数学等价。
+        torch.manual_seed(41)
+        cfg = tiny_mtp_config(
+            dspark=tiny_dspark_cfg(attn_backend=attn_backend, detach_target_features=False, num_anchors=4)
+        )
+        full_model = build_model(cfg)
+        win_model = build_model(cfg)
+        win_model.load_state_dict(full_model.state_dict())
+
+        # B=2, L=12: doc0=[0..5), doc1=[5..10), padding=[10..12) (doc_id=-2).
+        # Row 0 hits anchor=0, anchor=2 (<W=4), overlapping anchors 6 & 7 (cross doc boundary & |7-6|<4).
+        # Row 1 tests an all-False dummy-block row so every anchor has empty visible context.
+        batch, seq_len, block_size, window = 2, 12, 5, 4
+        anchors = torch.tensor([[0, 2, 6, 7], [0, 0, 0, 0]])
+        keep = torch.tensor([[True, True, True, True], [False, False, False, False]])
+        doc_pos = torch.tensor(
+            [
+                [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 0],
+                [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 0],
+            ]
+        )
+        doc_ids = torch.tensor(
+            [
+                [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, -2, -2],
+                [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, -2, -2],
+            ]
+        )
+        noise_full = torch.randn(batch, anchors.shape[1] * block_size, 16, requires_grad=True)
+        noise_win = noise_full.detach().clone().requires_grad_(True)
+        target_full = torch.randn(batch, seq_len, 48, requires_grad=True)
+        target_win = target_full.detach().clone().requires_grad_(True)
+        prev_ids = torch.randint(0, VOCAB, (batch, anchors.shape[1] * block_size))
+
+        full_pos = build_dspark_position_ids(anchors, seq_len, block_size, doc_pos)
+        full_mask = build_dspark_attention_mask(
+            anchors,
+            keep,
+            context_sequence=seq_len,
+            block_size=block_size,
+            sliding_window=window,
+            dtype=torch.float32,
+            context_doc_ids_tensor=doc_ids,
+        )
+        ctx_idx, ctx_vis, win_pos, win_mask = build_dspark_window_context(
+            anchors,
+            keep,
+            context_sequence=seq_len,
+            block_size=block_size,
+            sliding_window=window,
+            dtype=torch.float32,
+            context_position_ids=doc_pos,
+            context_doc_ids_tensor=doc_ids,
+        )
+        assert win_mask.shape == (batch, anchors.shape[1], 1, block_size, window + block_size)
+        # Row 0 block 0 (anchor=0) & all blocks in Row 1 (keep=False) must mask out every context slot.
+        assert torch.isneginf(win_mask[0, 0, 0, :, :window]).all()
+        assert torch.isneginf(win_mask[1, :, 0, :, :window]).all()
+        assert (win_mask[:, :, 0, :, window:] == 0).all()
+
+        with torch_moe_path():
+            out_full = full_model.forward_dspark_backbone(
+                noise_full,
+                target_full,
+                position_ids=full_pos,
+                attention_mask=full_mask,
+                previous_token_ids=prev_ids,
+            )
+            win_target = gather_sp_indices(target_win, ctx_idx, sp_mesh=None, valid_mask=ctx_vis)
+            out_win = win_model.forward_dspark_backbone(
+                noise_win,
+                win_target,
+                position_ids=win_pos,
+                attention_mask=win_mask,
+                previous_token_ids=prev_ids,
+            )
+
+        torch.testing.assert_close(out_win.normalized_hidden_states, out_full.normalized_hidden_states, rtol=1e-5, atol=1e-5)
+        assert out_win.transition_logits is not None and out_full.transition_logits is not None
+        torch.testing.assert_close(out_win.transition_logits, out_full.transition_logits, rtol=1e-5, atol=1e-5)
+        assert out_win.confidence_pred is not None and out_full.confidence_pred is not None
+        torch.testing.assert_close(out_win.confidence_pred, out_full.confidence_pred, rtol=1e-5, atol=1e-5)
+
+        loss_full = (
+            out_full.normalized_hidden_states.square().mean()
+            + out_full.transition_logits.square().mean()
+            + out_full.confidence_pred.square().mean()
+        )
+        loss_win = (
+            out_win.normalized_hidden_states.square().mean()
+            + out_win.transition_logits.square().mean()
+            + out_win.confidence_pred.square().mean()
+        )
+        loss_full.backward()
+        loss_win.backward()
+
+        assert target_win.grad is not None and target_full.grad is not None
+        torch.testing.assert_close(target_win.grad, target_full.grad, rtol=1e-5, atol=1e-5)
+        # Padding positions [10, 11] and entire dummy Row 1 must receive strictly zero gradient.
+        assert (target_win.grad[0, 10:] == 0).all() and (target_win.grad[1] == 0).all()
+        assert noise_win.grad is not None and noise_full.grad is not None
+        torch.testing.assert_close(noise_win.grad, noise_full.grad, rtol=1e-5, atol=1e-5)
+        for (name, p_win), (_, p_full) in zip(
+            win_model.mtp.named_parameters(), full_model.mtp.named_parameters(), strict=True
+        ):
+            assert (p_win.grad is None) == (p_full.grad is None), name
+            if p_win.grad is not None and p_full.grad is not None:
+                torch.testing.assert_close(p_win.grad, p_full.grad, rtol=1e-5, atol=1e-5)
+
+        # Public forward_dspark must still reject truncated position_ids instead of silently gathering a prefix.
+        with pytest.raises(ValueError, match="context_position_ids"):
+            win_model.forward_dspark(
+                torch.ones(1, 12, dtype=torch.long),
+                torch.randn(1, 12, 48),
+                torch.ones(1, 12),
+                position_ids=torch.arange(3).unsqueeze(0),
+                seq_lens=torch.tensor([[12]]),
+                anchor_positions=torch.tensor([[2]]),
+                block_keep_mask=torch.tensor([[True]]),
+            )
+
+    def test_dspark_training_reshards_last_backbone_layer(self, tmp_path: Path) -> None:
+        # 开启 DSpark 训练时，主干末层不再免除 reshard，避免与 mtp.2 双层同时滞留未分片 BF16 权重。
+        for frozen, expected_last_reshard in ((False, True), (True, False)):
+            dist.init_process_group(
+                "gloo",
+                store=dist.FileStore(str(tmp_path / f"reshard_{int(frozen)}"), 1),
+                rank=0,
+                world_size=1,
+            )
+            try:
+                with cpu_runtime_devices():
+                    model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(frozen=frozen)))
+                    recorded: dict[int, bool] = {}
+                    orig_fully_shard = model._fully_shard
+
+                    def _spy_fully_shard(
+                        mesh: Any,
+                        reshard_after_forward: bool,
+                        offload_policy: Any,
+                        module: Any = None,
+                        _orig: Any = orig_fully_shard,
+                        _model: Any = model,
+                        _recorded: dict[int, bool] = recorded,
+                    ) -> None:
+                        for layer_idx, layer in _model.layers.items():
+                            if module is layer:
+                                _recorded[int(layer_idx)] = reshard_after_forward
+                        _orig(mesh, reshard_after_forward, offload_policy, module)
+
+                    with patch.object(model, "_fully_shard", side_effect=_spy_fully_shard):
+                        model.fully_shard(
+                            FSDPConfig(reshard_after_forward=True, recompute_ratio=0.0, torch_compile=False)
+                        )
+
+                    last_idx = len(model.layers) - 1
+                    assert recorded[last_idx] is expected_last_reshard, f"frozen={frozen}: {recorded}"
+            finally:
+                dist.destroy_process_group()
 
     @pytest.mark.parametrize("stop_gradient", [False, True])
     def test_confidence_head_stop_gradient(self, stop_gradient: bool) -> None:
@@ -1097,9 +1260,107 @@ class TestDSparkSequenceParallel:
             diff = float((actual - expected).norm()) / denom
             assert diff <= 2e-4, f"{name}: diff={diff:.3e} (norm={float(expected.norm()):.3e})"
 
+    def test_gather_sp_indices_empty_shard_overlap_and_deterministic(self, tmp_path: Path) -> None:
+        # 2 路 SP + batch=2 + 重叠下标 + 空命中分片 + 确定性模式：前向与反向梯度尺度与单卡一致。
+        world_size = 2
+        store_path = str(tmp_path / "gather_store")
+        out_path = str(tmp_path / "gather_out.pt")
+        repo_root = str(Path(__file__).resolve().parents[2])
+        worker_env = {**os.environ, "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")}
+        procs = [
+            subprocess.Popen(
+                [sys.executable, __file__, "sp_gather_worker", str(rank), str(world_size), store_path, out_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=worker_env,
+            )
+            for rank in range(world_size)
+        ]
+        try:
+            stderrs = [p.communicate(timeout=120)[1] for p in procs]
+        except subprocess.TimeoutExpired:
+            for p in procs:
+                p.kill()
+            raise
+        assert [p.returncode for p in procs] == [0] * world_size, stderrs
+
+        sp_res = torch.load(out_path, weights_only=True)
+        torch.manual_seed(17)
+        full_x = torch.randn(2, 16, 6, requires_grad=True)
+        indices = torch.tensor([[1, 1, 3, 9, 0], [0, 2, 2, 4, 7]])
+        valid = torch.tensor([[True, True, False, True, True], [True, True, True, False, True]])
+        upstream = torch.randn(2, 5, 6)
+        ref_out = gather_sp_indices(full_x, indices, sp_mesh=None, valid_mask=valid)
+        (ref_out * upstream).sum().backward()
+        assert full_x.grad is not None
+        torch.testing.assert_close(sp_res["out"], ref_out.detach(), rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(sp_res["grad"], full_x.grad.detach(), rtol=1e-6, atol=1e-6)
+        # Unhit shard on row 1 ([8..16)) and masked positions must stay strictly zero.
+        assert (sp_res["grad"][1, 8:] == 0).all()
+        assert (sp_res["grad"][0, 3] == 0).all() and (sp_res["grad"][1, 4] == 0).all()
+
+
+def _sp_gather_indices_worker(rank: int, world_size: int, store_path: str, out_path: str) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        store=dist.FileStore(store_path, world_size),
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        torch.use_deterministic_algorithms(True)
+        sp_mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("sp",))
+        torch.manual_seed(17)
+        full_x = torch.randn(2, 16, 6)
+        # Row 0 hits overlapping positions on rank 0 plus one on rank 1; Row 1 hits only rank 0 (rank 1 shard unhit).
+        indices = torch.tensor([[1, 1, 3, 9, 0], [0, 2, 2, 4, 7]])
+        valid = torch.tensor([[True, True, False, True, True], [True, True, True, False, True]])
+        upstream = torch.randn(2, 5, 6)
+
+        local_x = full_x.chunk(world_size, dim=1)[rank].detach().clone().requires_grad_(True)
+        out = gather_sp_indices(local_x, indices, sp_mesh, valid_mask=valid)
+        # Mimic DSpark loss where each SP rank contributes 1/sp_size of the global gradient.
+        ((out * upstream).sum() / world_size).backward()
+        assert local_x.grad is not None
+
+        # Explicit anchor_positions passed via build_loss_ctx_batch must broadcast across SP ranks
+        # without mutating caller tensors in-place (even when two rows share one placeholder tensor).
+        with cpu_runtime_devices():
+            model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(num_anchors=1)))
+            shared_anchor = torch.tensor([[7]])
+            shared_keep = torch.tensor([[False]])
+            row0 = dict(_packed_sft_batch(pack_max_length=16)[0])
+            row1 = dict(_packed_sft_batch(pack_max_length=16)[0])
+            row0["anchor_positions"] = torch.tensor([[3]]) if rank == 0 else shared_anchor
+            row0["block_keep_mask"] = torch.tensor([[True]]) if rank == 0 else shared_keep
+            row1["anchor_positions"] = torch.tensor([[10]]) if rank == 0 else shared_anchor
+            row1["block_keep_mask"] = torch.tensor([[True]]) if rank == 0 else shared_keep
+            ctxs = model.build_loss_ctx_batch([row0, row1], sp_mesh=sp_mesh)
+            synced_0 = ctxs[0]["dspark"].loss_kwargs.anchor_positions.tolist()
+            synced_1 = ctxs[1]["dspark"].loss_kwargs.anchor_positions.tolist()
+            keep_0 = ctxs[0]["dspark"].loss_kwargs.block_keep_mask.tolist()
+            keep_1 = ctxs[1]["dspark"].loss_kwargs.block_keep_mask.tolist()
+        assert synced_0 == [[3]] and synced_1 == [[10]], f"rank={rank} got {synced_0}, {synced_1}"
+        assert keep_0 == [[True]] and keep_1 == [[True]], f"rank={rank} got {keep_0}, {keep_1}"
+        assert shared_anchor.tolist() == [[7]] and shared_keep.tolist() == [[False]]
+
+        gathered_grads = [torch.empty_like(local_x.grad) for _ in range(world_size)]
+        dist.all_gather(gathered_grads, local_x.grad)
+        if rank == 0:
+            torch.save(
+                {"out": out.detach(), "grad": torch.cat(gathered_grads, dim=1)},
+                out_path,
+            )
+    finally:
+        torch.use_deterministic_algorithms(False)
+        dist.destroy_process_group()
+
 
 if __name__ == "__main__" and len(sys.argv) in (6, 7) and sys.argv[1] == "sp_worker":
     _sp_fsdp_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6:] == ["1"])
+if __name__ == "__main__" and len(sys.argv) == 6 and sys.argv[1] == "sp_gather_worker":
+    _sp_gather_indices_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5])
 
 
 # --------------------------------------------------------------------------- AutoModel parity
