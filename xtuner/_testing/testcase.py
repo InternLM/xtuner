@@ -1,18 +1,26 @@
-from torch.testing._internal.common_distributed import DistributedTestBase, MultiProcessTestCase, logger, TEST_SKIPS, c10d
-import torch
-import torch.distributed as dist
-import threading
-import sys
-import os
-import re
 import contextlib
 import inspect
-import unittest
+import os
+import re
+import sys
+import threading
 import traceback
-from .utils import enable_full_determinism
-from xtuner.v1.utils.misc import monkey_patch_hf_modules_cache
-import torch.nn.functional as F
+import unittest
 
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch.testing._internal.common_distributed import (
+    TEST_SKIPS,
+    DistributedTestBase,
+    MultiProcessTestCase,
+    c10d,
+    logger,
+)
+
+from xtuner.v1.utils.misc import monkey_patch_hf_modules_cache
+
+from .utils import enable_full_determinism
 
 
 class DeterministicDDPTestCase(DistributedTestBase):
@@ -46,15 +54,14 @@ class DeterministicDDPTestCase(DistributedTestBase):
         try:
             self.run_func(test_name)
         except unittest.SkipTest as se:
-            logger.info(
-                "Process %s skipping test %s for following reason: %s", self.rank, test_name, str(se)
-            )
+            logger.info("Process %s skipping test %s for following reason: %s", self.rank, test_name, str(se))
             sys.exit(TEST_SKIPS["generic"].exit_code)
         except Exception:
             logger.error(
-                "Caught exception: \n%s exiting "
-                "process %s with exit code: %s",
-                traceback.format_exc(), self.rank, MultiProcessTestCase.TEST_ERROR_EXIT_CODE
+                "Caught exception: \n%s exiting process %s with exit code: %s",
+                traceback.format_exc(),
+                self.rank,
+                MultiProcessTestCase.TEST_ERROR_EXIT_CODE,
             )
             # Send error to parent process.
             parent_pipe.send(traceback.format_exc())
@@ -81,21 +88,22 @@ class DeterministicDDPTestCase(DistributedTestBase):
         losses: torch.Tensor,
         losses_ref: torch.Tensor,
         sim_tol: float = 0.01,
-        rtol: float=0.01,
+        rtol: float = 0.01,
     ):
-
         loss1_norm = F.normalize(losses, dim=0)
         loss2_norm = F.normalize(losses_ref, dim=0)
 
         similarity = torch.cosine_similarity(loss1_norm, loss2_norm, dim=0)
         if similarity <= 1 - sim_tol:
             raise AssertionError(
-                f"Failed to check the similarity of loss! expected: {losses_ref}, got {losses}, Similarity: {similarity}")
+                f"Failed to check the similarity of loss! expected: {losses_ref}, got {losses}, Similarity: {similarity}"
+            )
 
         avg_relative_diff = ((losses - losses_ref) / losses_ref).abs().mean()
         if avg_relative_diff >= rtol:
             raise AssertionError(
-                f"Failed to check relative error of loss, expected: {losses_ref}, got {losses}, Mean diff: {avg_relative_diff}")
+                f"Failed to check relative error of loss, expected: {losses_ref}, got {losses}, Mean diff: {avg_relative_diff}"
+            )
 
     def create_pg(self, device):
         ret = super().create_pg(device)
@@ -137,13 +145,19 @@ class DeterministicDDPTestCase(DistributedTestBase):
         single layer can be loaded without materializing the full model."""
         if key_for is None:
             if not hasattr(module, "to_hf_key_list"):
-                raise ValueError(
-                    f"module of type {type(module).__name__} has no `to_hf_key_list`; pass `key_for=`."
-                )
-            get_key = lambda n: module.to_hf_key_list(n)[0]
+                raise ValueError(f"module of type {type(module).__name__} has no `to_hf_key_list`; pass `key_for=`.")
+
+            def model_key(n: str) -> str:
+                return module.to_hf_key_list(n)[0]
+
+            get_key = model_key
         elif isinstance(key_for, str):
             prefix = key_for
-            get_key = lambda n: prefix + n
+
+            def prefixed_key(n: str) -> str:
+                return prefix + n
+
+            get_key = prefixed_key
         else:
             get_key = key_for
         for name, p in module.named_parameters():
@@ -197,6 +211,8 @@ class DeterministicDDPTestCase(DistributedTestBase):
                 if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                     init_args = None
                     break
+                if init_args is None:
+                    break
                 if hasattr(mod, pname):
                     init_args.append(getattr(mod, pname))
                 elif param.default is not inspect.Parameter.empty:
@@ -231,4 +247,3 @@ class DeterministicDDPTestCase(DistributedTestBase):
             return full
 
         self.load_params_from_hf(submodule, loader, key_for=key_for_param)
-

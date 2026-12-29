@@ -16,7 +16,7 @@ import torch
 from tokenizers import Tokenizer, models
 
 from transformers import PreTrainedTokenizerFast
-from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING
+from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING
 
 
 TINY_TOKENS = {"[UNK]": 0, " The": 1, "the": 2, "THE": 3, "é": 4, "E": 5, " ": 6, "x": 7, "\ufffd": 8}

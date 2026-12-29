@@ -1,7 +1,9 @@
+from typing import Any
+
 import torch.nn as nn
 from pydantic import BaseModel
 
-from xtuner.v1.model.compose.qwen3_vl.modeling_vision import Qwen3VLVisionModel
+from xtuner.v1.model.qwen3_vl.vision import Qwen3VLVisionModel
 from xtuner.v1.module import RMSNorm
 from xtuner.v1.module.rope.rope import Qwen3VLTextRotaryEmbedding, RopeParametersConfig
 
@@ -18,7 +20,7 @@ def patch_hf_rope(module: nn.Module) -> None:
 
     for name, submodule in module.named_modules():
         if "Qwen3VLTextRotaryEmbedding" in submodule.__class__.__name__ and isinstance(submodule, nn.Module):
-            hf_config = submodule.config
+            hf_config: Any = submodule.config
             rope_parameters_cfg = RopeParametersConfig.from_hf_config(hf_config)
             config = FakeXTunerConfig(
                 rope_parameters_cfg=rope_parameters_cfg,
@@ -35,7 +37,11 @@ def patch_hf_rope(module: nn.Module) -> None:
             replacements.append((parent, parts[-1], new_submodule))
 
         if "Qwen3VLVisionModel" in submodule.__class__.__name__ and isinstance(submodule, nn.Module):
-            submodule.__class__.fast_pos_embed_interpolate = Qwen3VLVisionModel.fast_pos_embed_interpolate
+            setattr(
+                submodule.__class__,
+                "fast_pos_embed_interpolate",
+                Qwen3VLVisionModel.fast_pos_embed_interpolate,
+            )
 
     for parent, attr_name, new_submodule in replacements:
         setattr(parent, attr_name, new_submodule)
@@ -45,9 +51,10 @@ def patch_hf_rms_norm(module: nn.Module) -> None:
     replacements = []
     for name, submodule in module.named_modules():
         if "RMSNorm" in submodule.__class__.__name__ and isinstance(submodule, nn.Module):
-            dim = submodule.weight.shape[0]
-            device = submodule.weight.device
-            eps = submodule.variance_epsilon
+            weight: Any = submodule.weight
+            dim = int(weight.shape[0])
+            device: Any = weight.device
+            eps: Any = submodule.variance_epsilon
             new_submodule = RMSNorm(hidden_size=dim, eps=eps).to(device)
             new_submodule.load_state_dict(submodule.state_dict())
             parts = name.split(".")
