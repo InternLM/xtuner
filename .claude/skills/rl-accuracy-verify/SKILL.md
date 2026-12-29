@@ -1,6 +1,6 @@
 ---
 name: rl-accuracy-verify
-description: Verify that a new change to XTuner does not regress RL training accuracy, by running the GRPO (Qwen3-8B gsm8k), OPD (Qwen3-VL-2B multi-teacher rollout MOPD), disaggregated PPO (Qwen3.5-35B-A3B), colocated PPO (Qwen3-30B-A3B gsm8k), and disk-resident Train-Teacher MOPD (Qwen3.5-9B + 27B/35B-A3B, SP=4) end-to-end trainings and comparing their tracker metrics against fixed baselines. Use when the user asks to validate RL precision/accuracy of a modification, run GRPO/OPD/MOPD/PPO accuracy checks, or do an RL e2e regression before merging.
+description: Verify that a new change to XTuner does not regress RL training accuracy, by running the GRPO (Qwen3-8B gsm8k), OPD (Qwen3-VL-2B multi-teacher rollout MOPD), disaggregated PPO (Qwen3.5-35B-A3B), colocated PPO (Qwen3-30B-A3B gsm8k), disk-resident Train-Teacher MOPD (Qwen3.5-9B + 27B/35B-A3B, SP=4), and colocated pure-multimodal reasoning PPO (Qwen3.5-35B-A3B Science-VL + ZeroBench-Gold) end-to-end trainings and comparing their tracker metrics against fixed baselines. Use when the user asks to validate RL precision/accuracy of a modification, run GRPO/OPD/MOPD/PPO accuracy checks, or do an RL e2e regression before merging.
 ---
 
 # RL Accuracy Verification (GRPO + OPD + PPO + Train-Teacher MOPD)
@@ -9,7 +9,8 @@ Verify a code change keeps GRPO, OPD (rollout-teacher & disk-resident train-teac
 (disaggregated / colocated) training accuracy aligned with baselines.
 All runs need a single 8-GPU node: GRPO takes ~40 min (45 steps), rollout-teacher OPD takes ~15 min
 (25 steps) up to a few hours (50 steps), disaggregated PPO (4 train + 4 rollout) takes ~2 h (32 steps),
-colocated PPO takes ~35 min (16 steps), and disk-resident Train-Teacher MOPD (SP=4) takes ~55 min (32 steps).
+colocated PPO takes ~35 min (16 steps), disk-resident Train-Teacher MOPD (SP=4) takes ~55 min (32 steps),
+and colocated pure-multimodal reasoning PPO takes ~62 min (16 steps + 2 evals).
 
 Before launching anything, present an experiment card (目标 / 判读标准 / 最小规模 / 前置条件)
 per the collaboration workflow and wait for confirmation.
@@ -31,6 +32,9 @@ per the collaboration workflow and wait for confirmation.
    - Train-Teacher disk MOPD (SP=4): Student `${CI_SHARE_MODEL}/Qwen3.5-9B`,
      teachers `${CI_SHARE_MODEL}/Qwen3.5-27B` and `${CI_SHARE_MODEL}/Qwen3.5-35B-A3B`,
      data `${CI_SHARE_DATA}/on_policy_distillation/gsm8k_geo3k_train.json`
+   - Colocated pure-multimodal reasoning PPO: `${CI_SHARE_MODEL}/Qwen3.5-35B-A3B`,
+     data `${CI_SHARE_DATA}/rl_vl_science_zerobench/{train_meta,eval_meta}.json`,
+     judgers `${CI_SHARE_DATA}/rl_vl_science_zerobench/code-snapshot-v7/trainkit/src`
 
 ## 1. GRPO accuracy run
 
@@ -389,7 +393,76 @@ Notes:
   baseline): `SKIP_UNUSED_OLD_LOGPROBS=1` (pure Top-K zero-forward Stage 1 fast path, when supported
   by the branch) and `ENABLE_MOE_FP8=1` (MoE-only tilewise FP8 on the 35B-A3B Teacher).
 
-## 6. Interpreting results
+## 6. Colocated Pure-Multimodal Reasoning PPO accuracy run (Qwen3.5-35B-A3B VL, 8 GPUs)
+
+Config: `autotest/config/rl_ppo_qwen35_35b_a3b_vl_colocate.py` (CI job `qwen3-5-rl-vl-lmdeploy-ppo-colocate` in
+`autotest/config.yaml`). Train (`FSDP4 x EP2`, actor + critic, unfrozen vision tower and projector,
+`swap_optimizer=True`) and LMDeploy rollout (`EP2, TP1`, R3 routed-experts replay) colocate on the same 8 GPUs
+with IPC weight sync and `DecoupledGAEAdvantageConfig` (`actor_length_adaptive_alpha = 2.0`). Data is 100% pure
+multimodal (`${CI_SHARE_DATA}/rl_vl_science_zerobench`: `560` train / `100` eval samples across single- and
+multi-image `science_vl` [MicroVQA, SFE Astro/Earth, SciDoc-rule] + `zerobench` [numeric & counting], scored on
+signed `[-1, +1]` rewards by the delivery v7 deterministic `VLRuleJudgerConfig` and `GoldRuleJudgerConfig`),
+`total_train_steps = 16`, `train_batch_size = 32`, `prompt_repeat_k = 4`, eval at steps 0 and 16 (~62 min on 8xH200).
+Set `XTUNER_USE_FA3=0` for `Qwen3.5-35B-A3B` `head_dim=256` deterministic backward and
+`LMDEPLOY_FP32_MAMBA_SSM_DTYPE=1` for GatedDeltaNet state parity.
+
+```bash
+export WORK_DIR=<work dir for this run>
+export MODEL_PATH=${CI_SHARE_MODEL}/Qwen3.5-35B-A3B
+export DATA_PATH=${CI_SHARE_DATA}/rl_vl_science_zerobench/train_meta.json
+export EVAL_DATA_PATH=${CI_SHARE_DATA}/rl_vl_science_zerobench/eval_meta.json
+export TRAINKIT_SRC=${CI_SHARE_DATA}/rl_vl_science_zerobench/code-snapshot-v7/trainkit/src
+export XTUNER_USE_LMDEPLOY=1
+export XTUNER_USE_FA3=0
+export XTUNER_DETERMINISTIC=true
+export LMDEPLOY_FP32_MAMBA_SSM_DTYPE=1
+
+bash autotest/utils/ci_run_rl.sh \
+    GPU \
+    lmdeploy \
+    autotest/config/rl_ppo_qwen35_35b_a3b_vl_colocate.py \
+    "${MODEL_PATH}" \
+    "${DATA_PATH}" \
+    "${EVAL_DATA_PATH}"
+```
+
+Tracker: `$WORK_DIR/<timestamp>/logs/exp_tracking/tracker.jsonl`.
+
+**Baseline**: `${CI_SHARE_BASELINE}/qwen3-5-rl-vl-lmdeploy-ppo-colocate/tracker.jsonl`
+(16-step run 2026-12-29 on `origin/main` commit `1af7417ed` + LMDeploy `main` `ea381ed`, 8xH200). Key golden values:
+
+| metric | value |
+|---|---|
+| `eval/accuracy` step 0 / step 16 | 0.4000 / 0.4900 (+9.0%) |
+| `eval/science_vl/acc` step 0 / step 16 | 0.3600 / 0.4600 (+10.0%) |
+| `eval/zerobench/acc` step 0 / step 16 | 0.4400 / 0.5200 (+8.0%) |
+| `response/rewards/mean` (signed `[-1, +1]`, step 1 / peak / last) | 0.3281 / 0.5781 / 0.0625 |
+| `response/response_len/mean` (mean over steps) | 2359.5 |
+| `response/consumed_img_tokens` (mean / min–max per step) | 500,509 (372,336–614,928) |
+| `mismatch/mismatch_k3_kl` (mean / max over steps) | 0.00046 / 0.00067 |
+| `response/critic/value_loss` (step 1 -> last / mean) | 0.4946 -> 0.2936 (0.2801) |
+| `memory/max_gpu_allocated_gb` / `memory/max_gpu_used_gb` | 39.73–50.44 GB / 61.26–62.21 GB |
+| `memory/cgroup_used_gb` / `memory/driver_rss_gb` | 960.1–967.7 GB / 2.37–3.59 GB |
+| `throughput/{e2e_effective,rollout,training}_tgs` (median) | 271.5 / 1187.9 / 384.5 tok/GPU/s |
+| `time/step` (median) | ~211.6 s |
+
+**Thresholds**:
+
+| metric | method | threshold |
+|---|---|---|
+| `eval/accuracy` | absolute | < 0.05 (final eval row) |
+| `eval/science_vl/acc` / `eval/zerobench/acc` | absolute | < 0.06 (final eval row) |
+| `response/rewards/mean` / `response/raw_rewards/mean` | absolute | < 0.15 |
+| `response/response_len/mean` | relative | < 25% |
+| `response/consumed_img_tokens` | relative, aggregate p80 | < 25% |
+| `mismatch/mismatch_k3_kl` | value, stepwise | < 0.001 |
+| `response/critic/value_loss` | absolute, aggregate p80 | < 0.06 |
+| `memory/max_gpu_allocated_gb` / `memory/max_gpu_used_gb` | relative (+ leak gradient check) | < 15% |
+| `memory/cgroup_used_gb` / `memory/driver_rss_gb` | value (+ leak gradient check) | < 1050.0 GB / < 80.0 GB |
+| `throughput/{e2e_effective,rollout,training}_tgs` | degradation, aggregate p80 | < 25% |
+| `time/step` | relative, aggregate p80 | < 30% (machine-dependent, reference only) |
+
+## 7. Interpreting results
 
 - A metric drifting past threshold at **step 1 / first eval** points to initialization or config
   differences (weight mapping, seed, data order), not the training loop.
@@ -403,14 +476,14 @@ Notes:
   points at Teacher `PackSpec` / `position_layout` / `CompactTeacherTargets` masking bugs; monotonic
   GPU peak or Driver RSS growth from Step 2+ indicates a leaked model reference outside `with_model()`.
 
-## 7. Report
+## 8. Report
 
 Report per run: PASS/FAIL -> metric table (baseline vs current vs error vs threshold) -> tracker and log
 paths -> commit under test -> suggested next step. Every number must point to a concrete tracker file;
 mark inference vs measurement explicitly. If anything failed or looks abnormal, report immediately
 rather than waiting to be asked.
 
-## 8. Cleanup
+## 9. Cleanup
 
 `ray stop --force`
 if a run died mid-flight, and keep the copied trackers/logs under the project directory for the record.

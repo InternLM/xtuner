@@ -68,7 +68,7 @@ from xtuner.v1.train.trainer import LoadCheckpointConfig, XTunerMeta
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_logger, is_hf_model_path, set_deterministic, timer
 from xtuner.v1.utils.device import get_device, get_torch_device_module
 from xtuner.v1.utils.env_check import get_rollout_engine_version
-from xtuner.v1.utils.memory_watch import log_memory_event
+from xtuner.v1.utils.memory_watch import log_memory_event, sample_memory_scalars
 
 
 # TODO: Move DEVICE to `xtuner.utils.device`
@@ -76,6 +76,40 @@ PG_READY_TIMEOUT = 30
 RL_TRAINER_RAY_GET_TIMEOUT = 3600
 DEVICE = get_device()
 DEVICE_MODULE = get_torch_device_module()
+
+
+def _aggregate_worker_resource_scalars(worker_log_items: list[WorkerLogItem]) -> dict[str, float]:
+    """Aggregate cluster-wide peak device memory (GB) and total consumed image tokens across workers."""
+    max_allocated: list[float] = []
+    max_reserved: list[float] = []
+    max_device_used: list[float] = []
+    img_tokens_sum = 0.0
+    has_img_tokens = False
+
+    for log_item in worker_log_items:
+        for mini_batch_log in log_item.get("train_metrics", ()):
+            if "max_memory" in mini_batch_log:
+                max_allocated.append(float(mini_batch_log["max_memory"]))
+            if "reserved_memory" in mini_batch_log:
+                max_reserved.append(float(mini_batch_log["reserved_memory"]))
+            if "cuda_used" in mini_batch_log:
+                max_device_used.append(float(mini_batch_log["cuda_used"]))
+            elif "npu_used" in mini_batch_log:
+                max_device_used.append(float(mini_batch_log["npu_used"]))
+            if "step_consumed_img_tokens" in mini_batch_log:
+                img_tokens_sum += float(mini_batch_log["step_consumed_img_tokens"])
+                has_img_tokens = True
+
+    scalars: dict[str, float] = {}
+    if max_allocated:
+        scalars["memory/max_gpu_allocated_gb"] = max(max_allocated)
+    if max_reserved:
+        scalars["memory/max_gpu_reserved_gb"] = max(max_reserved)
+    if max_device_used:
+        scalars["memory/max_gpu_used_gb"] = max(max_device_used)
+    if has_img_tokens:
+        scalars["response/consumed_img_tokens"] = img_tokens_sum
+    return scalars
 
 
 def _agent_loop_manager_requires_rollout_proxy(
@@ -1428,10 +1462,12 @@ class BaseRLTrainer:
                 for k, v in rank_sft_log.items():
                     all_scalars.update({f"sft_train_metrics/worker_{worker_idx}/{k}": v})
 
+            all_scalars.update(_aggregate_worker_resource_scalars(worker_log_items))
             all_scalars.update(self._distillation.metric_scalars(rank0_log_item["train_metrics"]))
 
             self._log_mini_batch_metrics(train_info["workers_log_item"])
 
+        all_scalars.update(sample_memory_scalars())
         if eval_info:
             all_scalars.update({f"eval/{k}": v for k, v in eval_info.items()})
             eval_str = " ".join([f"{k}: {v:.4f}" for k, v in eval_info.items()])
