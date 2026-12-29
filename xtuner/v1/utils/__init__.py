@@ -12,6 +12,7 @@ from .enum_helper import StrEnum
 from .exception_helper import ParallelConfigException
 from .init_weight import default_init_weights, init_params
 from .loader import HFCheckpointLoader
+from .log_info import ModelForwardExtraLogInfo
 from .logger import get_logger, log_format, log_rank0
 from .misc import (
     XTUNER_DETERMINISTIC,
@@ -35,6 +36,7 @@ from .update_weights_utils import monkey_unpatch_torch_reductions
 IGNORE_INDEX = -100
 
 __all__ = [
+    "ModelForwardExtraLogInfo",
     "get_logger",
     "log_rank0",
     "SharedMemory",

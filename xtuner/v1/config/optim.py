@@ -130,7 +130,6 @@ class MuonConfig(OptimConfig):
 
     def build(self, model) -> Optimizer:
         trainable_parameters_names = model.trainable_parameters()
-        trainable_names = {name for name, _ in trainable_parameters_names}
 
         # The blocks the modules declare for their fused projections; off, each fused projection is one matrix
         muon_split_sizes = {}
@@ -140,10 +139,17 @@ class MuonConfig(OptimConfig):
                 if callable(get_muon_split_sizes):
                     muon_split_sizes.update(get_muon_split_sizes())
 
+        # F5: BaseModel / BaseComposeModel 汇总模块角色并清洗 AC 包装前缀；非 BaseModel 模型回退到模块钩子。
+        from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn
+
+        collect_roles = getattr(model, "collect_optim_param_roles", None)
+        fqn_roles: dict[str, str] = collect_roles() if callable(collect_roles) else {}
+        role_alias = {"matrix": "muon_matrix", "embed": "embedding"}
+
         # Parameters a module keeps in two dimensions without being one matrix, such as a lookup
         # table or per-channel gains: they take AdamW, as the embeddings do.
         muon_excluded: set[Tensor] = set()
-        muon_roles: dict[Tensor, Literal["embedding", "matrix"]] = {}
+        muon_roles: dict[Tensor, str] = {}
         for module in model.modules():
             get_muon_excluded_params = getattr(module, "get_muon_excluded_params", None)
             if callable(get_muon_excluded_params):
@@ -190,22 +196,64 @@ class MuonConfig(OptimConfig):
         embed_params = []
         lm_head_params = []
 
-        for name, p in model.named_parameters():
+        # 收集每个参数的全部别名（含 tied 跨槽位/跨塔绑定），tied 角色优先级固定为
+        # embedding > lm_head > adamw > muon_matrix，避免注册顺序导致 tied embed/lm_head 落入 lm_head 组。
+        try:
+            all_named_params = list(model.named_parameters(remove_duplicate=False))
+        except TypeError:
+            all_named_params = list(model.named_parameters())
+
+        params_by_id: dict[int, Tensor] = {}
+        aliases_by_id: dict[int, list[str]] = {}
+        for name, p in all_named_params:
+            pid = id(p)
+            if pid not in params_by_id:
+                params_by_id[pid] = p
+            names = aliases_by_id.setdefault(pid, [])
+            if name not in names:
+                names.append(name)
+
+        trainable_param_ids = {id(p) for _, p in trainable_parameters_names}
+        role_rank = {"embedding": 0, "lm_head": 1, "adamw": 2, "muon_matrix": 3}
+        seen_param_ids: set[int] = set()
+        for pid, p in params_by_id.items():
+            # 先去重再累加 numel/统计，保证重复别名不重复计数且只进一个参数组。
+            if pid in seen_param_ids:
+                continue
+            seen_param_ids.add(pid)
+            names = aliases_by_id[pid]
+            name = names[0]
             n = p.numel()
             num_total += n
-            if name in trainable_names:
+            if pid in trainable_param_ids:
                 num_total_requires_grad += n
-                # 模块可标明词表查找和单输出投影的角色。其余参数沿用原有的名称与形状规则。
-                role = muon_roles.get(p)
-                is_embedding = role == "embedding" or "embed_tokens" in name
-                is_muon_tensor = (
-                    p not in muon_excluded
-                    and p.ndim == 2
-                    and not is_embedding
-                    and "lm_head" not in name
-                    and (role == "matrix" or p.numel() not in p.shape)
-                )
-                if is_muon_tensor:
+                role = "muon_matrix"
+                best_rank = len(role_rank) + 1
+                for alias in names:
+                    # 与 BaseModel._clean_param_name 对齐，同时剥离 _checkpoint_wrapped_module 与 _orig_mod
+                    raw_role = fqn_roles.get(clean_checkpoint_fqn(alias.replace("_orig_mod.", "")))
+                    if raw_role is None:
+                        raw_role = muon_roles.get(p)
+                    declared = role_alias.get(raw_role, raw_role) if raw_role is not None else None
+                    is_embedding = declared == "embedding" or (declared is None and "embed_tokens" in alias)
+                    is_lm_head = declared == "lm_head" or (declared is None and "lm_head" in alias)
+                    if is_embedding:
+                        alias_role = "embedding"
+                    elif is_lm_head:
+                        alias_role = "lm_head"
+                    elif (
+                        declared == "adamw"
+                        or p in muon_excluded
+                        or not (p.ndim == 2 and (declared == "muon_matrix" or p.numel() not in p.shape))
+                    ):
+                        alias_role = "adamw"
+                    else:
+                        alias_role = "muon_matrix"
+                    if role_rank[alias_role] < best_rank:
+                        best_rank = role_rank[alias_role]
+                        role = alias_role
+
+                if role == "muon_matrix":
                     p_experts = param_num_experts.get(p, num_experts)
                     if is_moe_model and p_experts > 1 and any(pattern in name for pattern in fused_w1w3_patterns):
                         muon_params_moe_fused_w1w3.setdefault(p_experts, []).append(p)
@@ -223,9 +271,9 @@ class MuonConfig(OptimConfig):
                         if dist.get_rank() == 0:
                             logger.info(f"Muon regular param: [{name}]: shape = {p.shape}")
                 else:
-                    if is_embedding:
+                    if role == "embedding":
                         embed_params.append(p)
-                    elif "lm_head" in name:
+                    elif role == "lm_head":
                         lm_head_params.append(p)
                     else:
                         adamw_params.append(p)
@@ -289,7 +337,7 @@ class MuonConfig(OptimConfig):
 
         # Sanity check: ensure all trainable parameters are assigned to optimizer
         total_assigned = sum(len(group["params"]) for group in param_groups)
-        total_trainable = len(trainable_names)
+        total_trainable = len(trainable_param_ids)
         assert total_assigned == total_trainable, (
             f"Parameter assignment mismatch: {total_assigned} assigned vs {total_trainable} trainable. "
             f"Some parameters may have their gradients not zeroed by optimizer.zero_grad()."

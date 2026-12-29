@@ -39,7 +39,7 @@ class ContextExtra(Protocol):
       - ``fill_missing(seq_ctx, reference)``: classmethod building a default payload for segments missing
         this extra key during ``SequenceContext.cat``; absent hook keeps mixed-key ``cat`` strict (``ValueError``).
       - ``is_visual: ClassVar[bool]`` (default ``False``): when ``True``, ``TrainTeacherManager`` strips the
-        payload for plain-text teachers while composed/VLM teachers keep it.
+        payload for plain-text teachers while composed/VLM teachers keep it (derived DeepStackExtra is always stripped).
     """
 
     def to(self, device: torch.device | str) -> Self: ...
@@ -186,7 +186,7 @@ class SequenceContext:
         _FieldSpec("position_ids", "eager", "cat_last"),
         _FieldSpec("cu_seq_lens_q", "npu_cpu", "cu"),
         _FieldSpec("cu_seq_lens_k", "npu_cpu", "cu"),
-        _FieldSpec("cu_seq_lens_q_cpu", "meta"),
+        _FieldSpec("cu_seq_lens_q_cpu", "meta", "cu"),
         _FieldSpec("max_length_q", "meta", "max"),
         _FieldSpec("max_length_k", "meta", "max"),
         _FieldSpec("num_padding", "meta", "sum"),
@@ -204,9 +204,6 @@ class SequenceContext:
         _FieldSpec("rollout_routed_experts", "unless_offloaded", "list"),
         _FieldSpec("offload_rollout_routed_experts", "meta", "or"),
         _FieldSpec("global_seq_len", "meta", attr="_global_seq_len"),
-        # Stage 1 过渡期保留顶层 deepstack 兼容字段；模型私有负载新契约走 extras。
-        _FieldSpec("deepstack_visual_embeds", "meta"),
-        _FieldSpec("visual_pos_masks", "meta"),
         _FieldSpec("raw_input_ids", "eager", attr="_raw_input_ids"),
         _FieldSpec("raw_inputs_embeds", "eager", attr="_raw_inputs_embeds"),
         _FieldSpec("shard_start", "meta", attr="_shard_start"),
@@ -233,8 +230,6 @@ class SequenceContext:
 
     # Qwen3VL
     image_grid_thw: torch.Tensor | None
-    deepstack_visual_embeds: list[torch.Tensor] | None
-    visual_pos_masks: torch.Tensor | None
     # mllm model
     pixel_values: torch.FloatTensor | None
     inputs_embeds: torch.FloatTensor | None
@@ -273,8 +268,6 @@ class SequenceContext:
         position_ids: torch.LongTensor | None = None,
         # Qwen3VL
         image_grid_thw: torch.Tensor | None = None,
-        deepstack_visual_embeds: list[torch.Tensor] | None = None,
-        visual_pos_masks: torch.Tensor | None = None,
         # mllm model
         pixel_values: torch.FloatTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
@@ -320,8 +313,6 @@ class SequenceContext:
         self.device = device
         self.position_ids = position_ids
         self.image_grid_thw = image_grid_thw
-        self.deepstack_visual_embeds = deepstack_visual_embeds
-        self.visual_pos_masks = visual_pos_masks
         self.pixel_values = pixel_values
         self.inputs_embeds = inputs_embeds
         self.num_img_tokens = num_img_tokens
@@ -370,6 +361,7 @@ class SequenceContext:
         # 广播恢复直接回填已广播字段，不重算 position/offset，保留张量引用共享；mesh/device 为各 rank 本地状态。
         ctx.__dict__.update(fields)
         ctx.sequence_parallel_mesh = sequence_parallel_mesh
+        ctx._sp_rank = sequence_parallel_mesh.get_local_rank() if sequence_parallel_mesh is not None else 0
         ctx.device = device
         return ctx
 
@@ -443,6 +435,22 @@ class SequenceContext:
         """
         return self._shard_start
 
+    @property
+    def shard_size(self) -> int:
+        """Local token count of this rank's SP shard (``0`` without sequence parallelism)."""
+        return self._shard_size
+
+    def slice_sp_tokens(self, unsharded: torch.Tensor, *, seq_dim: int = 1) -> torch.Tensor:
+        """Slice the local rank's SP token range from an unsharded tensor along ``seq_dim``."""
+        if self.sequence_parallel_mesh is None or self.sequence_parallel_mesh.size() <= 1:
+            return unsharded
+        return unsharded.narrow(seq_dim, self._shard_start, self._shard_size)
+
+    def validate_equal_contiguous_sp_shard(self, local_seq_len: int) -> None:
+        """Fail fast unless this context carries equal contiguous SP shards produced by ``split()``."""
+        if self._shard_start != self.sp_rank * local_seq_len or self._shard_size != local_seq_len:
+            raise ValueError("Requires equal contiguous shards from SequenceContext.split().")
+
     def packed_causal_query_ranges(
         self,
         query_len: int,
@@ -463,10 +471,10 @@ class SequenceContext:
     @classmethod
     def from_input_ids(
         cls,
-        input_ids: tuple[torch.LongTensor, ...],
+        input_ids: tuple[torch.Tensor, ...],
         block_table: torch.Tensor | None = None,
         sp_mesh: DeviceMesh | None = None,
-        device: str = "cuda",
+        device: str | torch.device = "cuda",
     ) -> Self:
         assert isinstance(input_ids, (list, tuple))
         for ids in input_ids:
@@ -620,8 +628,6 @@ class SequenceContext:
             device=seq_tensor.device,
             mm_token_type_ids=local_mm_token_type_ids,
             rollout_routed_experts=sp_rollout_routed_experts,
-            deepstack_visual_embeds=None,
-            visual_pos_masks=None,
             raw_input_ids=pad_input_ids,
             raw_inputs_embeds=pad_inputs_embeds,
             shard_start=start,
@@ -675,11 +681,13 @@ class SequenceContext:
                             flat.append(item)
                     packed[spec.arg] = flat if flat else None
             elif spec.cat == "cu":
-                cu_offsets: list[torch.Tensor] = []
-                for ctx in sequence_context_list:
-                    cu = getattr(ctx, spec.attr_name)
-                    cu_offsets.append(cu if not cu_offsets else (cu + cu_offsets[-1][-1])[1:])
-                packed[spec.arg] = torch.cat(cu_offsets, dim=0)
+                if len(non_none) != len(values):
+                    packed[spec.arg] = None
+                else:
+                    cu_offsets: list[torch.Tensor] = []
+                    for cu in non_none:
+                        cu_offsets.append(cu if not cu_offsets else (cu + cu_offsets[-1][-1])[1:])
+                    packed[spec.arg] = torch.cat(cu_offsets, dim=0)
             elif spec.cat == "max":
                 packed[spec.arg] = max(values)
             elif spec.cat == "sum":
@@ -845,6 +853,10 @@ class SequenceContext:
         self._raw_inputs_embeds = cast(torch.FloatTensor, gathered)
         return self._raw_inputs_embeds
 
+    def clear_raw_inputs_embeds_cache(self) -> None:
+        """Drop the cached SP-gathered full embeddings while preserving autograd edges."""
+        self._raw_inputs_embeds = None
+
     @property
     def raw_position_ids(self) -> torch.LongTensor | None:
         """Full (un-split) position_ids across all SP ranks.
@@ -877,7 +889,7 @@ class SequenceContext:
 
         attn_meta_list: list[Self] = []
         for i in range(num_chunks):
-            if self.block_table:
+            if self.block_table is not None:
                 block_table = self.block_table[i * n_per_chunk : (i + 1) * n_per_chunk]
             else:
                 block_table = None
