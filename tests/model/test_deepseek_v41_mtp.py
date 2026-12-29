@@ -33,6 +33,7 @@ TestAutoModelDSparkParity:
     test_single_and_packed_forward_loss_and_gradients_match_automodel  对照参考实现的单文档及打包样本前向、损失和梯度
     test_released_mtp_tensors_dequantize_bitwise_equal_to_automodel  抽取发布权重对照 FP8 和 FP4 反量化
 TestDSparkGPU:
+    test_sp8_window_gather_gradients  8 卡 NCCL 下核对重叠窗口、无命中分片和不同上游梯度
     test_reference_shared_experts_round_alike  主干和草稿层的共享专家在 BF16 舍入边界上使用相同激活
     test_gpu_production_mtp_experts_and_save_reload  使用正式专家算子验证草稿权重保存和严格重载
 TestDSparkExpertParallel:
@@ -550,6 +551,11 @@ class TestDSparkAttention:
         )
         full_model = build_model(cfg)
         win_model = build_model(cfg)
+        # 不同头的 sink 必须随查询头一起重排，默认全零无法检出头顺序错位。
+        with torch.no_grad():
+            for stage in full_model.mtp:
+                sink = stage.self_attn.attn_sink
+                sink.copy_(torch.linspace(-1.0, 1.0, sink.numel()))
         win_model.load_state_dict(full_model.state_dict())
 
         # B=2, L=12: doc0=[0..5), doc1=[5..10), padding=[10..12) (doc_id=-2).
@@ -619,7 +625,9 @@ class TestDSparkAttention:
                 previous_token_ids=prev_ids,
             )
 
-        torch.testing.assert_close(out_win.normalized_hidden_states, out_full.normalized_hidden_states, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(
+            out_win.normalized_hidden_states, out_full.normalized_hidden_states, rtol=1e-5, atol=1e-5
+        )
         assert out_win.transition_logits is not None and out_full.transition_logits is not None
         torch.testing.assert_close(out_win.transition_logits, out_full.transition_logits, rtol=1e-5, atol=1e-5)
         assert out_win.confidence_pred is not None and out_full.confidence_pred is not None
@@ -1766,8 +1774,41 @@ class TestAutoModelDSparkParity:
 # --------------------------------------------------------------------------- GPU production path
 
 
+def _sp8_window_worker(rank: int, store_path: str) -> None:
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", store=dist.FileStore(store_path, 8), rank=rank, world_size=8)
+    try:
+        mesh = init_device_mesh("cuda", (8,), mesh_dim_names=("sp",))
+        anchors = torch.tensor([[2, 9, 10, 61], [0, 8, 9, 34]], device="cuda")
+        rows, valid, _, _ = build_dspark_window_context(
+            anchors, anchors != 34, context_sequence=62, block_size=5, sliding_window=4, dtype=torch.bfloat16
+        )
+        # 62 tokens padded to 64. Several ranks own no requested rows.
+        full = torch.arange(2 * 64 * 8, device="cuda").view(2, 64, 8).remainder(127).bfloat16()
+        local = full.chunk(8, dim=1)[rank].contiguous().requires_grad_()
+        actual = gather_sp_indices(local, rows, mesh, valid_mask=valid)
+        upstream = torch.arange(actual.numel(), device="cuda").view_as(actual).remainder(3).bfloat16()
+        actual.backward(upstream + rank)
+
+        # Independent dense reference, with exact integer replica sums in BF16.
+        full.requires_grad_()
+        expected = full.gather(1, rows.unsqueeze(-1).expand_as(actual)).masked_fill(~valid.unsqueeze(-1), 0)
+        expected.backward(upstream * 8 + sum(range(8)))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert full.grad is not None
+        torch.testing.assert_close(local.grad, full.grad.chunk(8, dim=1)[rank], rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
 class TestDSparkGPU:
     """Production CUDA kernels and checkpoint round trip."""
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(torch.cuda.device_count() < 8, reason="requires 8 GPUs")
+    def test_sp8_window_gather_gradients(self, tmp_path: Path) -> None:
+        # 各卡梯度不同，跨分片及重复窗口的前反向都须与稠密参考逐元素一致。
+        torch.multiprocessing.spawn(_sp8_window_worker, args=(str(tmp_path / "sp8_store"),), nprocs=8)
 
     @pytest.mark.gpu
     @needs_gpu

@@ -740,7 +740,8 @@ def _select_seq_indices(
     )
     if valid_mask is not None:
         mask = valid_mask.to(device=tensor.device, dtype=torch.bool).view(batch, num_indices, *([1] * len(trailing)))
-        selected = selected.masked_fill(~mask, 0)
+        # index_select already allocated a private buffer for these rows.
+        selected.masked_fill_(~mask, 0)
     return selected
 
 
@@ -782,7 +783,7 @@ class _GatherSPIndices(torch.autograd.Function):
         batch = ctx.input_shape[0]
         if ctx.local_length > 0 and grad_sum.shape[1] > 0 and grad_input.numel() > 0:
             owned_mask = owned.view(*owned.shape, *([1] * (grad_sum.ndim - 2)))
-            grad_owned = grad_sum.masked_fill(~owned_mask, 0).to(ctx.input_dtype)
+            grad_owned = grad_sum.masked_fill_(~owned_mask, 0).to(ctx.input_dtype)
             flat_indices = (
                 torch.arange(batch, device=grad_sum.device, dtype=torch.long).unsqueeze(1) * ctx.local_length
                 + local_indices
@@ -918,14 +919,19 @@ class DeepseekV41DSparkAttention(CSA2Attention):
         if self.attn_backend == "sdpa":
             # SDPA 使用原始激活精度，只有包含可学习 sink 的加性掩码保留 FP32。
             with torch.autocast(device_type=attn_q.device.type, enabled=False):
+                if windowed:
+                    # All heads share KV. Flatten (draft slot, head) in both Q and bias
+                    # so math SDPA need not replicate KV across heads for every anchor.
+                    q = attn_q.flatten(1, 2)
+                    bias = bias.transpose(1, 2).flatten(1, 2)
+                else:
+                    q = attn_q.transpose(1, 2)
+                    kv = kv.unsqueeze(1)
                 attended = F.scaled_dot_product_attention(
-                    attn_q.transpose(1, 2),
-                    kv.unsqueeze(1),
-                    kv.unsqueeze(1),
-                    attn_mask=bias,
-                    dropout_p=0.0,
-                    scale=self.head_dim**-0.5,
-                ).transpose(1, 2)
+                    q, kv, kv, attn_mask=bias, dropout_p=0.0, scale=self.head_dim**-0.5
+                )
+                if not windowed:
+                    attended = attended.transpose(1, 2)
         else:
             with torch.autocast(device_type=attn_q.device.type, enabled=False):
                 logits = torch.einsum("bshd,btd->bhst", attn_q.float(), kv.float()) * self.head_dim**-0.5
