@@ -6,87 +6,12 @@ Support torch compile."""
 import torch
 from torch import Tensor
 
+from xtuner.v1.ops_core.moe_permute import (  # noqa: F401  # 兼容旧导入路径，Slice 2A 起调用方改从 ops_core.moe_permute 导入
+    permuted_rows_of,
+    routing_weights_by_row,
+)
 
-try:
-    from grouped_gemm import backend
-except ImportError:
-    backend = None
-
-# TODO: (yehaochen) maybe replace inherit from `torch.autograd.Function` with `register_autograd`
-
-
-@torch.library.custom_op("moe::permute", mutates_args=())
-def _permute(
-    input_act: Tensor,
-    indices: Tensor,
-    num_topK: int,
-    num_out_tokens: int,
-    num_negative_one_in_indices: int,
-) -> tuple[Tensor, Tensor]:
-    input_max_expanded_token_num = input_act.size(0) * num_topK
-    workspace_fw: list[Tensor] = []
-    permuted_act, row_id_map, _ = backend.permute(
-        input_act,
-        indices,
-        num_out_tokens,
-        workspace_fw,
-        input_max_expanded_token_num,
-        num_negative_one_in_indices,
-    )
-    return permuted_act, row_id_map
-
-
-@_permute.register_fake
-def _(
-    input_act: Tensor,
-    indices: Tensor,
-    num_topK: int,
-    num_out_tokens: int,
-    num_negative_one_in_indices: int,
-):
-    permuted_act = input_act.new_empty((input_act.shape[0] * num_topK, *input_act.shape[1:]))
-    row_id_map = indices.new_empty((indices.numel(),))
-    return permuted_act, row_id_map
-
-
-@torch.library.custom_op("moe::unpermute", mutates_args=())
-def _unpermute(input: Tensor, row_id_map: Tensor, prob: Tensor, max_tokens: int, num_topK: int) -> Tensor:
-    if not input.is_contiguous():
-        input = input.contiguous()
-    return backend.unpermute(input, row_id_map, prob, max_tokens, num_topK)
-
-
-@_unpermute.register_fake
-def _(input: Tensor, row_id_map: Tensor, prob: Tensor, max_tokens: int, num_topK: int) -> Tensor:
-    return input.new_empty((input.shape[0] // num_topK, *input.shape[1:]))
-
-
-@torch.library.custom_op("moe::unpermute_bwd", mutates_args=())
-def _unpermute_bwd(
-    input_bwd: Tensor,
-    input_fwd: Tensor,
-    row_id_map: Tensor,
-    prob: Tensor | None = None,
-) -> tuple[Tensor, Tensor]:
-    if not input_bwd.is_contiguous():
-        input_bwd = input_bwd.contiguous()
-    topk = input_fwd.shape[0] // input_bwd.shape[0]
-    if prob is None:
-        prob = torch.ones([input_bwd.size(0), topk], dtype=torch.float32, device=input_bwd.device)
-    return backend.unpermute_bwd(input_bwd, input_fwd, row_id_map, prob)
-
-
-@_unpermute_bwd.register_fake
-def _(
-    input_bwd: Tensor,
-    input_fwd: Tensor,
-    row_id_map: Tensor,
-    prob: Tensor,
-) -> tuple[Tensor, Tensor]:
-    act_grad = torch.empty_like(input_fwd)
-    topk = input_fwd.shape[0] // input_bwd.shape[0]
-    prob_grad = torch.empty((input_bwd.size(0), topk), dtype=torch.float32, device=input_bwd.device)
-    return act_grad, prob_grad
+from ..protocol import GROUPED_GEMM_BACKEND_DEP
 
 
 class PermuteMoE_topK(torch.autograd.Function):
@@ -228,42 +153,6 @@ def cuda_token_permute_torch(
     return permuted_tokens, sorted_indices
 
 
-def permuted_rows_of(expert_ids: Tensor) -> Tensor:
-    """The order ``permute`` gives the rows: expert ascending, then the flat
-    (token, slot) index.
-
-    Args:
-        expert_ids: Expert ids of shape ``[tokens, topk]``, or already flat.
-
-    Returns:
-        Tensor: For every row of ``permute``, the flat (token, slot) it comes from.
-    """
-    return torch.argsort(expert_ids.reshape(-1).long(), stable=True)
-
-
-def routing_weights_by_row(topk_ids: Tensor, topk_weights: Tensor) -> tuple[Tensor, Tensor]:
-    """The routing weight of every row ``permute`` produces, and the row of
-    every (token, slot).
-
-    ``permute`` orders the rows by expert and, within an expert, keeps the (token, slot) pairs in
-    their order, which ``cuda_token_permute_torch`` spells out as a stable sort of the expert ids.
-    The same order gives every row its routing weight; its inverse gives every (token, slot) the row
-    that carries it, which is what ``token_unpermute_sum_fp32`` adds. The dispatchers that apply the
-    routing weights inside the experts' activation both take both from here, so the order is known
-    in one place.
-
-    Args:
-        topk_ids: Expert ids of shape ``[tokens, topk]``.
-        topk_weights: Routing weights of the same shape.
-
-    Returns:
-        tuple[Tensor, Tensor]: ``router_weights`` of shape ``[tokens * topk]``, the weight of each
-        row in ``permute``'s order; ``row_of_slot`` of shape ``[tokens * topk]``, its inverse.
-    """
-    rows_in_order = permuted_rows_of(topk_ids)
-    return topk_weights.reshape(-1)[rows_in_order], rows_in_order.argsort()
-
-
 def token_unpermute_sum_fp32(
     input_act: Tensor, row_of_slot: Tensor, topk: int, *, expert_order: bool = False
 ) -> Tensor:
@@ -346,3 +235,86 @@ def cuda_token_unpermute_torch(
     unpermuted_tokens = unpermuted_tokens.sum(dim=1)
 
     return unpermuted_tokens.to(input_act.dtype)
+
+
+_GROUPED_GEMM_BACKEND = GROUPED_GEMM_BACKEND_DEP
+
+
+# TODO: (yehaochen) maybe replace inherit from `torch.autograd.Function` with `register_autograd`
+
+
+@torch.library.custom_op("moe::permute", mutates_args=())
+def _permute(
+    input_act: Tensor,
+    indices: Tensor,
+    num_topK: int,
+    num_out_tokens: int,
+    num_negative_one_in_indices: int,
+) -> tuple[Tensor, Tensor]:
+    input_max_expanded_token_num = input_act.size(0) * num_topK
+    workspace_fw: list[Tensor] = []
+    permuted_act, row_id_map, _ = _GROUPED_GEMM_BACKEND.require().permute(
+        input_act,
+        indices,
+        num_out_tokens,
+        workspace_fw,
+        input_max_expanded_token_num,
+        num_negative_one_in_indices,
+    )
+    return permuted_act, row_id_map
+
+
+@_permute.register_fake
+def _(
+    input_act: Tensor,
+    indices: Tensor,
+    num_topK: int,
+    num_out_tokens: int,
+    num_negative_one_in_indices: int,
+):
+    num_rows = (
+        num_out_tokens if num_out_tokens > 0 else max(input_act.shape[0] * num_topK - num_negative_one_in_indices, 0)
+    )
+    permuted_act = input_act.new_empty((num_rows, *input_act.shape[1:]))
+    row_id_map = indices.new_empty((indices.numel(),))
+    return permuted_act, row_id_map
+
+
+@torch.library.custom_op("moe::unpermute", mutates_args=())
+def _unpermute(input: Tensor, row_id_map: Tensor, prob: Tensor, max_tokens: int, num_topK: int) -> Tensor:
+    if not input.is_contiguous():
+        input = input.contiguous()
+    return _GROUPED_GEMM_BACKEND.require().unpermute(input, row_id_map, prob, max_tokens, num_topK)
+
+
+@_unpermute.register_fake
+def _(input: Tensor, row_id_map: Tensor, prob: Tensor, max_tokens: int, num_topK: int) -> Tensor:
+    return input.new_empty((max_tokens, *input.shape[1:]))
+
+
+@torch.library.custom_op("moe::unpermute_bwd", mutates_args=())
+def _unpermute_bwd(
+    input_bwd: Tensor,
+    input_fwd: Tensor,
+    row_id_map: Tensor,
+    prob: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    if not input_bwd.is_contiguous():
+        input_bwd = input_bwd.contiguous()
+    topk = input_fwd.shape[0] // input_bwd.shape[0]
+    if prob is None:
+        prob = torch.ones([input_bwd.size(0), topk], dtype=torch.float32, device=input_bwd.device)
+    return _GROUPED_GEMM_BACKEND.require().unpermute_bwd(input_bwd, input_fwd, row_id_map, prob)
+
+
+@_unpermute_bwd.register_fake
+def _(
+    input_bwd: Tensor,
+    input_fwd: Tensor,
+    row_id_map: Tensor,
+    prob: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    act_grad = torch.empty_like(input_fwd)
+    topk = input_fwd.shape[0] // input_bwd.shape[0]
+    prob_grad = torch.empty((input_bwd.size(0), topk), dtype=torch.float32, device=input_bwd.device)
+    return act_grad, prob_grad

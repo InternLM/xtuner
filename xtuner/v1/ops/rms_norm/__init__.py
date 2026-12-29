@@ -1,79 +1,123 @@
+from __future__ import annotations
+
 import os
+from typing import assert_never
 
 import torch
 
-from .protocol import RMSNormProtocol
+from xtuner.v1.ops_core.base import RMSNormBackendName, resolve_device_type, use_hf_oracle
+
+from .npu import NPURMSNormOp
+from .protocol import RMSNormOp, RMSNormProtocol
+from .torch import TORCH_RMS_NORM, ZERO_CENTERED_RMS_NORM, TorchRMSNormOp, ZeroCenteredRMSNormOp
+from .triton import TritonRMSNormOp
 
 
-def native_rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: float) -> torch.Tensor:
-    from torch.nn import functional as F
-
-    # Flatten the leading dims: for a [1, S, H] input Inductor lowers the weight gradient to one program per hidden
-    # column walking all S rows with an H stride (13.4 ms vs 0.93 ms at [1, 65536, 6144]), while a 2D input gets a
-    # coalesced split reduction.
-    return F.rms_norm(x.reshape(-1, *weight.shape), weight.shape, weight, epsilon).view_as(x)
+TRITON_RMS_NORM = TritonRMSNormOp()
+NPU_RMS_NORM = NPURMSNormOp()
 
 
-def npu_rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: float) -> torch.Tensor:
-    import torch_npu
+def resolve_rms_norm_op(
+    backend: RMSNormBackendName | RMSNormOp = "auto",
+    *,
+    device: str | torch.device | None = "auto",
+    respect_hf_oracle: bool = True,
+) -> RMSNormOp:
+    dev = resolve_device_type(device)
+    hf_oracle = respect_hf_oracle and use_hf_oracle()
+    if not isinstance(backend, str):
+        backend.require_available(dev)
+        return backend.oracle_op() if hf_oracle else backend
+    # zero_centered 自身即 Oracle，不能被 XTUNER_HF_IMPL 切回标准 RMSNorm
+    if backend == "zero_centered":
+        return ZERO_CENTERED_RMS_NORM
+    if hf_oracle:
+        return TORCH_RMS_NORM
+    match backend:
+        case "torch":
+            return TORCH_RMS_NORM
+        case "triton":
+            TRITON_RMS_NORM.require_available(dev)
+            return TRITON_RMS_NORM
+        case "npu":
+            NPU_RMS_NORM.require_available(dev)
+            return NPU_RMS_NORM
+        case "auto":
+            if dev == "npu":
+                return NPU_RMS_NORM if NPU_RMS_NORM.is_available(dev) else TORCH_RMS_NORM
+            # XTUNER_USE_NATIVE_RMSNORM 仅在 auto 分支实时读取
+            if (
+                dev == "cuda"
+                and os.getenv("XTUNER_USE_NATIVE_RMSNORM", "1") == "0"
+                and TRITON_RMS_NORM.is_available(dev)
+            ):
+                return TRITON_RMS_NORM
+            return TORCH_RMS_NORM
+        case _:
+            assert_never(backend)
 
-    return torch_npu.npu_rms_norm(x, weight, epsilon=epsilon)[0]
+
+def native_rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: float = 1e-6) -> torch.Tensor:
+    return TORCH_RMS_NORM(x, weight, epsilon)
 
 
-def _triton_rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: float) -> torch.Tensor:
-    from .gpu import rms_norm_fn
-
-    return rms_norm_fn(x, weight, bias=None, eps=epsilon)
+def npu_rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: float = 1e-6) -> torch.Tensor:
+    return NPU_RMS_NORM(x, weight, epsilon)
 
 
-def native_zero_centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: float) -> torch.Tensor:
-    def _norm(x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + epsilon)
+def native_zero_centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: float = 1e-6) -> torch.Tensor:
+    return ZERO_CENTERED_RMS_NORM(x, weight, epsilon)
 
-    output = _norm(x.float())
-    # Llama does x.to(float16) * w whilst Qwen3_5Moe is (x * w).to(float16)
-    # See https://github.com/huggingface/transformers/pull/29402
-    output = output * (1.0 + weight.float())
-    return output.type_as(x)
+
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: float = 1e-6) -> torch.Tensor:
+    return resolve_rms_norm_op("auto", device=x.device.type)(x, weight, epsilon)
+
+
+def zero_centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: float = 1e-6) -> torch.Tensor:
+    return ZERO_CENTERED_RMS_NORM(x, weight, epsilon)
 
 
 def get_rms_norm_fn() -> RMSNormProtocol:
-    from xtuner.v1.utils import get_device
-
-    device = get_device()
-    if device in ["cpu", "cuda"]:
-        # XTUNER_HF_IMPL forces the native torch path so the result matches HF bitwise.
-        use_triton = os.getenv("XTUNER_USE_NATIVE_RMSNORM", "1") == "0" and os.getenv("XTUNER_HF_IMPL") != "true"
-        # TODO: control triton rmsnorm by model config rather than env var
-        if use_triton and device == "cuda":
-            return _triton_rms_norm
-        else:
-            return native_rms_norm
-    elif device == "npu":
+    device = resolve_device_type(None)
+    if device == "npu":
         return npu_rms_norm
-    else:
-        raise NotImplementedError(f"RMSNorm is not implemented on {device}")
+    if device == "cuda":
+        return rms_norm
+    if device == "cpu":
+        return native_rms_norm
+    raise NotImplementedError(f"RMSNorm is not implemented on {device}")
 
 
 def get_zero_centered_rms_norm_fn() -> RMSNormProtocol:
-    from xtuner.v1.utils import get_device
-
-    device = get_device()
-    if device in ["cpu", "cuda"]:
-        # TODO: control triton rmsnorm by model config rather than env var
-        if os.getenv("XTUNER_USE_NATIVE_RMSNORM", "1") == "0" and device == "cuda":
-            raise NotImplementedError("Zero-centered RMSNorm is not implemented in triton")
-        else:
-            return native_zero_centered_rms_norm
-    elif device == "npu":
+    device = resolve_device_type(None)
+    if device in ("cpu", "cuda"):
+        return native_zero_centered_rms_norm
+    if device == "npu":
 
         def _not_implemented(*args, **kwargs):
             raise NotImplementedError("Zero-centered RMSNorm is not implemented on NPU")
 
         return _not_implemented
-    else:
-        raise NotImplementedError(f"RMSNorm is not implemented on {device}")
+    raise NotImplementedError(f"RMSNorm is not implemented on {device}")
 
 
-rms_norm = get_rms_norm_fn()
-zero_centered_rms_norm = get_zero_centered_rms_norm_fn()
+__all__ = [
+    "RMSNormOp",
+    "RMSNormProtocol",
+    "TorchRMSNormOp",
+    "ZeroCenteredRMSNormOp",
+    "TritonRMSNormOp",
+    "NPURMSNormOp",
+    "TORCH_RMS_NORM",
+    "ZERO_CENTERED_RMS_NORM",
+    "TRITON_RMS_NORM",
+    "NPU_RMS_NORM",
+    "resolve_rms_norm_op",
+    "rms_norm",
+    "zero_centered_rms_norm",
+    "native_rms_norm",
+    "native_zero_centered_rms_norm",
+    "npu_rms_norm",
+    "get_rms_norm_fn",
+    "get_zero_centered_rms_norm_fn",
+]

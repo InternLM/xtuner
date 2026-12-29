@@ -1,5 +1,12 @@
 import torch
-import torch_npu
+
+from xtuner.v1.ops_core.base import OptionalDep
+
+
+_NPU_EXT = OptionalDep(
+    "torch_npu",
+    install_hint="Install Ascend torch_npu matching the PyTorch version",
+)
 
 
 def npu_flash_varlen_attn(
@@ -20,6 +27,8 @@ def npu_flash_varlen_attn(
     return_attn_probs=False,
     block_table=None,
 ):
+    torch_npu = _NPU_EXT.require()
+    scale = softmax_scale if softmax_scale is not None else q.shape[-1] ** -0.5
     if not causal:
         fa_out = torch_npu.npu_fusion_attention(
             q,
@@ -28,7 +37,7 @@ def npu_flash_varlen_attn(
             q.shape[1],
             pse=None,
             atten_mask=None,
-            scale=q.shape[-1] ** -0.5,
+            scale=scale,
             keep_prob=1 - dropout_p,
             input_layout="TND",
             actual_seq_qlen=tuple(cu_seqlens_q[1:].tolist()),
@@ -42,7 +51,7 @@ def npu_flash_varlen_attn(
             q.shape[1],
             pse=None,
             atten_mask=torch.triu(torch.ones([2048, 2048], dtype=torch.bool, device=q.device), diagonal=1),
-            scale=q.shape[-1] ** -0.5,
+            scale=scale,
             keep_prob=1 - dropout_p,
             input_layout="TND",
             actual_seq_qlen=tuple(cu_seqlens_q[1:].tolist()),

@@ -115,7 +115,7 @@ def _cudnn_dsa_sparse_mla_backward_op(
         # in fixed order afterwards (see cudnn_dsa_det.py). Bitwise repeatable at
         # ~1.6x the stock cost. Covers every backend that routes through this op
         # (flash_mla_cudnn and cudnn_dsa).
-        from .cudnn_dsa_det import flash_attn_bwd_sm90_multilaunch
+        from ._cudnn_dsa_det import flash_attn_bwd_sm90_multilaunch
 
         dq, dkv = flash_attn_bwd_sm90_multilaunch(
             q.contiguous(),

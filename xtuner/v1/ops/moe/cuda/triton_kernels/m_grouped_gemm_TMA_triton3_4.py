@@ -365,7 +365,7 @@ def _(A: Tensor, B: Tensor, size_per_group: torch.Tensor, trans_b: bool = False)
 
 if __name__ == "__main__":
     from torch.profiler import ProfilerActivity, profile
-    from utils import generate_random_list, row_max_normalization
+    from utils import generate_random_list, row_max_normalization  # type: ignore[attr-defined]
 
     def gmm(a, b, batch_sizes, trans_b=False):
         batch_sizes = batch_sizes.numpy()

@@ -66,7 +66,7 @@ def _tilelang_sparse_mla_forward(
     indices: Tensor,
     scaling: float | None,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    from .tilelang_sparse_mla_fwd import sparse_mla_fwd_interface
+    from ._tilelang_sparse_mla_fwd import sparse_mla_fwd_interface
 
     q = q.contiguous()
     kv = kv.contiguous()
@@ -127,7 +127,7 @@ def _tilelang_sparse_mla_backward_op(
     lse_log2: Tensor,
     scaling: float | None,
 ) -> tuple[Tensor, Tensor]:
-    from .tilelang_sparse_mla_bwd import sparse_mla_bwd
+    from ._tilelang_sparse_mla_bwd import sparse_mla_bwd
 
     dq, dkv = sparse_mla_bwd(q, kv, raw_output, grad_output, indices, lse_log2, sm_scale=scaling)
     return dq, dkv.to(kv.dtype)
@@ -349,7 +349,7 @@ def _tilelang_dsa_topk_indices_from_ranges(
     ends: Tensor,
     index_topk: int,
 ) -> Tensor:
-    from .tilelang_indexer_fwd import indexer_fwd_interface
+    from ._tilelang_indexer_fwd import indexer_fwd_interface
 
     logits = indexer_fwd_interface(q, k, weights, starts, ends, clean_logits=True)
     topk = min(index_topk, k.shape[0])
@@ -382,7 +382,7 @@ def _deep_select_dsa_topk_indices_from_ranges(
 ) -> Tensor:
     import deep_select
 
-    from .tilelang_indexer_fwd import indexer_fwd_interface
+    from ._tilelang_indexer_fwd import indexer_fwd_interface
 
     # clean_logits keeps [0, start) at -inf so those keys never beat a valid key.
     logits = indexer_fwd_interface(q, k, weights, starts, ends, clean_logits=True)

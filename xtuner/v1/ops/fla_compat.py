@@ -19,12 +19,17 @@ from functools import lru_cache
 
 import torch
 
+from xtuner.v1.ops_core.base import OptionalDep
 
-try:
-    # Redundant alias marks this as a re-export for ``sequence_parallel_bwd``.
-    from fla.utils import USE_CUDA_GRAPH as USE_CUDA_GRAPH
-except ImportError:  # FLA 0.5.2 removed the global USE_CUDA_GRAPH switch.
-    USE_CUDA_GRAPH = False
+
+_FLA_UTILS_DEP = OptionalDep("fla.utils", install_hint="pip install flash-linear-attention")
+
+
+def use_cuda_graph() -> bool:
+    # FLA 0.5.2 移除了全局 USE_CUDA_GRAPH 开关；仅在私有内核访问时经 OptionalDep 读取
+    if _FLA_UTILS_DEP.is_available():
+        return bool(getattr(_FLA_UTILS_DEP.require(), "USE_CUDA_GRAPH", False))
+    return False
 
 
 def fla_state_layout_kwargs(

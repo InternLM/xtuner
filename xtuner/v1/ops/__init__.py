@@ -1,14 +1,52 @@
-from .comm import all_to_all_single_autograd, ulysses_all_to_all
+from __future__ import annotations
 
+from xtuner.v1.ops_core.base import (
+    ActFnName,
+    AttnBackendName,
+    Conv1dBackendName,
+    GroupGemmBackendName,
+    MoEPermuteBackendName,
+    OpBackend,
+    OpBackendConfig,
+    OptionalDep,
+    RMSNormBackendName,
+    RoPEStyleName,
+    resolve_device_type,
+    use_hf_oracle,
+)
+from xtuner.v1.ops_core.comm import (
+    all_to_all_single_autograd,
+    build_sp_causal_halos,
+    causal_halo_exchange,
+    ulysses_all_to_all,
+)
+from xtuner.v1.ops_core.comm.deepep_op import (
+    buffer_capture,
+    deep_ep_combine,
+    deep_ep_dispatch,
+    get_deepep_buffer,
+    get_low_latency_buffer,
+)
+from xtuner.v1.ops_core.tensor_parallel import attn_column_parallel, attn_row_parallel
 
-__all__ = ["all_to_all_single_autograd", "ulysses_all_to_all"]
-
-from .act_fn import get_act_fn
-from .attn_imp import AttnOpOutputs, attn_impl_mapping, get_attn_impl_fn
+from . import moe as _moe_pkg
+from . import sparse_mla as _sparse_mla_pkg
+from .act_fn import ActFnOp, get_act_fn, get_gated_act_fn, resolve_act_op
+from .attn import (
+    AttnOp,
+    AttnOpOutputs,
+    QueryScaleOp,
+    SSMaxQueryScaleOp,
+    resolve_attn_op,
+    slice_sinks_for_sp,
+)
+from .attn_imp import attn_impl_mapping, get_attn_impl_fn
+from .causal_conv1d import CausalConv1dOp, resolve_causal_conv1d_op
 from .flash_attn import flash_attn_varlen_func
-from .moe import group_gemm, permute, unpermute
-from .rms_norm import rms_norm, zero_centered_rms_norm
-from .rotary_emb import get_apply_rotary_emb
+from .moe import GroupGemmOp, MoEPermuteOp, resolve_group_gemm_op, resolve_moe_permute_op
+from .quant import FP8Block128Dequantizer, FP8Block128DequantOp, WeightDequantizer, resolve_dequantizer
+from .rms_norm import RMSNormOp, resolve_rms_norm_op, rms_norm, zero_centered_rms_norm
+from .rotary_emb import RoPEOp, get_apply_rotary_emb, resolve_rope_op
 from .sparse_mla import (
     DSATopKIndicesProtocol,
     SparseMLAOutputs,
@@ -16,42 +54,80 @@ from .sparse_mla import (
     dsa_topk_indices,
     get_dsa_topk_indices,
     get_sparse_mla,
-    sparse_mla,
 )
-from .tensor_parallel import attn_column_parallel, attn_row_parallel
 
 
-try:
-    from .comm.deepep_op import (
-        buffer_capture,
-        deep_ep_combine,
-        deep_ep_dispatch,
-        get_deepep_buffer,
-        get_low_latency_buffer,
-    )
-except ImportError:
-    ...
-else:
-    __all__.extend(
-        ["deep_ep_combine", "deep_ep_dispatch", "get_deepep_buffer", "get_low_latency_buffer", "buffer_capture"]
-    )
+permute = _moe_pkg.permute
+unpermute = _moe_pkg.unpermute
+group_gemm = _moe_pkg.group_gemm
+# 显式绑定子模块函数，避免 `from .sparse_mla import ...` 留下的同名子模块快照遮蔽 callable 导出
+sparse_mla = _sparse_mla_pkg.sparse_mla
 
 
-def __getattr__(name: str):
-    if name in ["permute", "unpermute", "grouped_gemm"]:
-        # TODO: (yehaochen) replace install url
-        raise ImportError(
-            f"{name} is not available, please install `grouped_gemm` from https://github.com/fanshiqing/grouped_gemm"
-        )
-    elif name in [
-        "deep_ep_dispatch",
-        "deep_ep_combine",
-        "get_low_latency_buffer",
-        "get_deepep_buffer",
-        "buffer_capture",
-    ]:
-        raise ImportError(
-            f"{name} is not available, please install `deep_ep` from https://github.com/deepseek-ai/DeepEP"
-        )
-    else:
-        raise AttributeError(f"module {__name__} has no attribute {name}")
+__all__ = [
+    # Legacy 27 exports
+    "all_to_all_single_autograd",
+    "ulysses_all_to_all",
+    "get_act_fn",
+    "AttnOpOutputs",
+    "attn_impl_mapping",
+    "get_attn_impl_fn",
+    "flash_attn_varlen_func",
+    "group_gemm",
+    "permute",
+    "unpermute",
+    "rms_norm",
+    "zero_centered_rms_norm",
+    "get_apply_rotary_emb",
+    "DSATopKIndicesProtocol",
+    "SparseMLAOutputs",
+    "SparseMLAProtocol",
+    "dsa_topk_indices",
+    "get_dsa_topk_indices",
+    "get_sparse_mla",
+    "sparse_mla",
+    "attn_column_parallel",
+    "attn_row_parallel",
+    "buffer_capture",
+    "deep_ep_combine",
+    "deep_ep_dispatch",
+    "get_deepep_buffer",
+    "get_low_latency_buffer",
+    # New Stage 2 PR 2.1b exports
+    "OpBackend",
+    "OpBackendConfig",
+    "OptionalDep",
+    "use_hf_oracle",
+    "resolve_device_type",
+    "AttnBackendName",
+    "RoPEStyleName",
+    "ActFnName",
+    "RMSNormBackendName",
+    "Conv1dBackendName",
+    "MoEPermuteBackendName",
+    "GroupGemmBackendName",
+    "AttnOp",
+    "RMSNormOp",
+    "RoPEOp",
+    "ActFnOp",
+    "MoEPermuteOp",
+    "GroupGemmOp",
+    "CausalConv1dOp",
+    "QueryScaleOp",
+    "SSMaxQueryScaleOp",
+    "resolve_attn_op",
+    "resolve_rms_norm_op",
+    "resolve_rope_op",
+    "resolve_act_op",
+    "resolve_moe_permute_op",
+    "resolve_group_gemm_op",
+    "resolve_causal_conv1d_op",
+    "slice_sinks_for_sp",
+    "get_gated_act_fn",
+    "causal_halo_exchange",
+    "build_sp_causal_halos",
+    "WeightDequantizer",
+    "FP8Block128Dequantizer",
+    "FP8Block128DequantOp",
+    "resolve_dequantizer",
+]
