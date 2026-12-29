@@ -81,6 +81,8 @@ class DeepseekV41MTPConfig(BaseModel):
     confidence_head_alpha: float = Field(default=1.0, ge=0.0)
     loss_decay_gamma: float | None = None
     probability_chunk_tokens: int = Field(default=128, gt=0)
+    # Optional first-order training path for a detached head. Count prediction positions, not anchors.
+    logits_chunk_tokens: int | None = Field(default=None, gt=0)
     anchor_seed: int | None = None
     anchor_mode: Literal["fixed", "dynamic"] = "fixed"
 
@@ -1083,10 +1085,7 @@ def compute_dspark_loss_terms(
 
     flat_logits = draft_logits.reshape(-1, vocab_size)
     flat_targets = target_ids.reshape(-1)
-    flat_weights = loss_weight_mask.reshape(-1)
     ce_per_token = F.cross_entropy(flat_logits.float(), flat_targets, reduction="none")
-    ce_loss_num = (ce_per_token * flat_weights).sum()
-    local_den = flat_weights.sum()
 
     aligned_target_logits = outputs.aligned_target_logits
     if aligned_target_logits is not None:
@@ -1102,6 +1101,37 @@ def compute_dspark_loss_terms(
             aligned_target_logits=aligned_target_logits,
             chunk_size=probability_chunk_tokens,
         )
+    return _reduce_dspark_loss(
+        ce_per_token,
+        l1_dist_per_token,
+        outputs.confidence_pred,
+        eval_mask,
+        outputs.block_keep_mask,
+        loss_weight_mask,
+        ce_loss_alpha,
+        l1_loss_alpha,
+        confidence_head_alpha,
+        global_denominator,
+    )
+
+
+def _reduce_dspark_loss(
+    ce_per_token: torch.Tensor,
+    l1_dist_per_token: torch.Tensor | None,
+    confidence_pred: torch.Tensor | None,
+    eval_mask: torch.Tensor,
+    block_keep_mask: torch.Tensor,
+    loss_weight_mask: torch.Tensor,
+    ce_loss_alpha: float,
+    l1_loss_alpha: float,
+    confidence_head_alpha: float,
+    global_denominator: torch.Tensor | None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    # Reduce once in the original token order, including blocks crossing a chunk boundary.
+    flat_weights = loss_weight_mask.reshape(-1)
+    ce_loss_num = (ce_per_token * flat_weights).sum()
+    local_den = flat_weights.sum()
+    has_confidence = confidence_pred is not None
     accept_rate_3d = (1.0 - 0.5 * l1_dist_per_token).clamp(0.0, 1.0) if l1_dist_per_token is not None else None
 
     zero = ce_loss_num.new_zeros(())
@@ -1109,10 +1139,10 @@ def compute_dspark_loss_terms(
         (l1_dist_per_token * loss_weight_mask).sum() if (l1_loss_alpha > 0 and l1_dist_per_token is not None) else zero
     )
     confidence_loss_num = zero
-    if has_confidence and outputs.confidence_pred is not None:
+    if confidence_pred is not None:
         assert accept_rate_3d is not None
         confidence_errors = F.binary_cross_entropy_with_logits(
-            outputs.confidence_pred.float(),
+            confidence_pred.float(),
             accept_rate_3d.detach(),
             reduction="none",
         )
@@ -1140,7 +1170,7 @@ def compute_dspark_loss_terms(
         eval_float = eval_mask.to(torch.float32)
         if accept_rate_3d is not None:
             valid_accept = accept_rate_3d.detach() * eval_float
-            valid_blocks = (outputs.block_keep_mask & eval_mask.any(dim=-1)).to(torch.float32)
+            valid_blocks = (block_keep_mask & eval_mask.any(dim=-1)).to(torch.float32)
             tau_per_block = valid_accept.cumprod(dim=-1).sum(dim=-1) + 1.0
             tau = (tau_per_block * valid_blocks).sum() / valid_blocks.sum().clamp_min(1.0)
             accept_rate = valid_accept.sum() / eval_float.sum().clamp_min(1.0)
@@ -1344,6 +1374,80 @@ class DeepseekV41DSparkLossConfig(BaseLossConfig):
         return DeepseekV41DSparkLossContext(self, kwargs)
 
 
+class _DSparkPrecomputedGradients(torch.autograd.Function):
+    """Scale first-order CE/L1 gradients and preserve the confidence loss graph."""
+
+    @staticmethod
+    def forward(ctx, loss, hidden, transition, grad_hidden, grad_transition):
+        ctx.save_for_backward(grad_hidden, grad_transition)
+        return loss
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, scale):
+        grad_hidden, grad_transition = ctx.saved_tensors
+        return scale, grad_hidden * scale, grad_transition * scale, None, None
+
+
+def _chunked_dspark_loss(
+    inputs: DeepseekV41DSparkHeadInputs,
+    weight: torch.Tensor,
+    data: DeepseekV41DSparkLossKwargs,
+    cfg: DeepseekV41MTPConfig,
+    denominator: torch.Tensor,
+    chunk_size: int,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Release each pair of vocabulary projections after computing its local derivatives."""
+    hidden, transition, confidence, teacher = inputs
+    need_target = cfg.l1_loss_alpha > 0 or confidence is not None
+    if need_target and teacher is None:
+        raise ValueError("aligned_target_logits is required when l1_loss_alpha > 0 or confidence_pred is enabled")
+    x = hidden.detach().flatten(0, 2)
+    delta = transition.detach().flatten(0, 2)
+    target = teacher.detach().flatten(0, 2) if teacher is not None else None
+    ids = data.target_ids.reshape(-1)
+    weights = data.loss_weight_mask.reshape(-1)
+    dx = torch.empty_like(x, memory_format=torch.contiguous_format)
+    dd = torch.empty_like(delta, memory_format=torch.contiguous_format)
+    ce_parts, distances = [], []
+    den = denominator + 1e-6
+    for start in range(0, ids.numel(), chunk_size):
+        part = slice(start, start + chunk_size)
+        h = x[part].requires_grad_()
+        d = delta[part].requires_grad_()
+        logits = F.linear(h.float(), weight) + d.float()
+        ce = F.cross_entropy(logits, ids[part], reduction="none")
+        ce_parts.append(ce.detach())
+        objective = cfg.ce_loss_alpha * ((ce * weights[part]).sum() / den)
+        if need_target and target is not None:
+            aligned = F.linear(target[part].float(), weight)
+            distance = _l1_probability_distance_chunk(logits, aligned)
+            distances.append(distance.detach())
+            if cfg.l1_loss_alpha > 0:
+                objective = objective + cfg.l1_loss_alpha * ((distance * weights[part]).sum() / den)
+            del aligned, distance
+        dh, dt = torch.autograd.grad(objective, (h, d))
+        dx[part].copy_(dh)
+        dd[part].copy_(dt)
+        del logits, ce, objective, dh, dt
+
+    loss, info = _reduce_dspark_loss(
+        torch.cat(ce_parts),
+        torch.cat(distances).reshape_as(data.eval_mask) if distances else None,
+        confidence,
+        data.eval_mask,
+        data.block_keep_mask,
+        data.loss_weight_mask,
+        cfg.ce_loss_alpha,
+        cfg.l1_loss_alpha,
+        cfg.confidence_head_alpha,
+        denominator,
+    )
+    return _DSparkPrecomputedGradients.apply(
+        loss, hidden, transition, dx.view_as(hidden), dd.view_as(transition)
+    ), info
+
+
 class DeepseekV41DSparkLossContext(BaseLossContext):
     """Loss context consumed via ``self.lm_head(dspark_head_inputs,
     dspark_loss_ctx)``."""
@@ -1378,13 +1482,40 @@ class DeepseekV41DSparkLossContext(BaseLossContext):
     ) -> tuple[torch.Tensor, tuple[None, dict[str, Any]]]:
         if head_bias is not None:
             raise NotImplementedError("DeepSeek-V4.1 DSpark loss does not support head_bias")
+        loss, diagnostics = self._local_loss(head_inputs, head_weight)
+        if dist.is_initialized():
+            loss = autograd_all_reduce(loss, op=dist.ReduceOp.SUM, group=dist.group.WORLD)
+
+        return loss, (None, diagnostics)
+
+    def _local_loss(
+        self, head_inputs: DeepseekV41DSparkHeadInputs, head_weight: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         dspark = self.loss_cfg.dspark
         kwargs = self.loss_kwargs
         draft_head_weight = head_weight.detach() if dspark.detach_embed_and_head else head_weight
 
+        global_den = kwargs.global_denominator
+        if global_den is None:
+            global_den = kwargs.loss_weight_mask.sum().detach().clone()
+            if dist.is_initialized():
+                dist.all_reduce(global_den, op=dist.ReduceOp.SUM)
+
         with torch.autocast(device_type=head_inputs.normalized_hidden_states.device.type, enabled=False):
             # Share the FP32 projection across both heads, keeping the teacher out of autograd.
             draft_head_weight = draft_head_weight.float()
+            chunk = dspark.logits_chunk_tokens
+            if (
+                chunk is not None
+                and kwargs.target_ids.numel() > chunk
+                and dspark.detach_embed_and_head
+                and head_inputs.normalized_hidden_states.dtype in (torch.bfloat16, torch.float32)
+                and head_inputs.transition_logits.dtype in (torch.bfloat16, torch.float32)
+                and not self.loss_cfg.reference_numerics
+                and torch.is_grad_enabled()
+            ):
+                return _chunked_dspark_loss(head_inputs, draft_head_weight, kwargs, dspark, global_den, chunk)
+
             base_logits = F.linear(head_inputs.normalized_hidden_states.float(), draft_head_weight)
             draft_logits = base_logits + head_inputs.transition_logits.float()
             aligned_target_logits: torch.Tensor | None = None
@@ -1403,12 +1534,6 @@ class DeepseekV41DSparkLossContext(BaseLossContext):
             confidence_pred=head_inputs.confidence_pred,
             aligned_target_logits=aligned_target_logits,
         )
-        global_den = kwargs.global_denominator
-        if global_den is None:
-            global_den = kwargs.loss_weight_mask.sum().detach().clone()
-            if dist.is_initialized():
-                dist.all_reduce(global_den, op=dist.ReduceOp.SUM)
-
         loss, diagnostics = compute_dspark_loss_terms(
             outputs=forward_outputs,
             loss_weight_mask=kwargs.loss_weight_mask,
@@ -1424,10 +1549,7 @@ class DeepseekV41DSparkLossContext(BaseLossContext):
             local_den = kwargs.loss_weight_mask.sum().detach()
             fraction = (local_den.double() + 1e-6) / (global_den.double() + copies * 1e-6)
             loss = loss * fraction.to(loss.dtype)
-        if dist.is_initialized():
-            loss = autograd_all_reduce(loss, op=dist.ReduceOp.SUM, group=dist.group.WORLD)
-
-        return loss, (None, diagnostics)
+        return loss, diagnostics
 
 
 __all__ = [

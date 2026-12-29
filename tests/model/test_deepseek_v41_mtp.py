@@ -23,6 +23,7 @@ TestDSparkTraining:
     test_anchor_span_coverage  同一预算先覆盖文档，再尽量覆盖不同的连续监督片段
     test_anchor_sampling_replays_global_rows  每行单独采样，恢复和显式锚点不依赖采样调用顺序
     test_head_projection_gradients  对照独立投影核对教师停梯度和草稿输出头的梯度开关
+    test_chunked_head_loss  分块投影保留跨块诊断、全局归一化和缩放后的梯度
     test_uneven_rows_preserve_loss_arithmetic  有效位置数不同时核对全局均值与参考回放的逐行加权梯度
     test_joint_detached_attached_and_frozen_backbone_training  检查目标特征的梯度开关与仅训练草稿时的更新
     test_captured_targets_cleared_after_forward_and_errors  正常与异常前向后 StackHooks 均不残留捕获的目标特征
@@ -809,6 +810,30 @@ class TestDSparkTraining:
             assert grads[3] is None and (grads[4] is None) == detach
             torch.testing.assert_close((loss, info, grads), (expected, metrics, reference), rtol=0, atol=0)
 
+    @pytest.mark.parametrize("l1,confidence", [(0.75, True), (0.0, True), (0.5, False), (0.0, False)])
+    def test_chunked_head_loss(self, l1: float, confidence: bool) -> None:
+        # 每块 3 个位置，跨过长度为 5 的草稿块，保留尾块并检查非单位上游梯度。
+        with cpu_runtime_devices():
+            cfg = tiny_dspark_cfg(ce_loss_alpha=0.25, l1_loss_alpha=l1, confidence_head_alpha=0.4)
+            model = build_model(tiny_mtp_config(dspark=cfg))
+            ctx = model.build_loss_ctx_batch(_packed_sft_batch() * 2)[0]["dspark"]
+            shape = ctx.loss_kwargs.target_ids.shape
+            x = torch.randn(*shape, 8, requires_grad=True)
+            delta = torch.randn(*shape, VOCAB, requires_grad=True)
+            pred = torch.randn(*shape, requires_grad=True) if confidence else None
+            teacher = torch.randn_like(x, requires_grad=True) if l1 or confidence else None
+            inputs = DeepseekV41DSparkHeadInputs(x, delta, pred, teacher)
+            head = torch.randn(VOCAB, 8, dtype=torch.bfloat16, requires_grad=True)
+            variables = (x, delta) if pred is None else (x, delta, pred)
+
+            def result(chunk: int | None):
+                ctx.loss_cfg.dspark.logits_chunk_tokens = chunk
+                loss, (_, metrics) = ctx.forward(inputs, head)
+                grads = torch.autograd.grad(3.5 * loss, variables)
+                return loss, metrics, grads
+
+            torch.testing.assert_close(result(3), result(None), rtol=2e-5, atol=2e-6)
+
     @pytest.mark.parametrize("reference", [False, True])
     def test_uneven_rows_preserve_loss_arithmetic(self, reference: bool) -> None:
         # 7 行各 80 个有效位置，另一行有 78 个。两种等价的平均方式在 FP32 反向舍入时会不同。
@@ -960,7 +985,9 @@ def _check_router_counts(model, output) -> None:
     assert (counts.sum(dim=-1) > 0).all()
 
 
-def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str, reference: bool = False) -> None:
+def _sp_fsdp_worker(
+    rank: int, world_size: int, store_path: str, out_path: str, reference: bool = False, chunk: int | None = None
+) -> None:
     torch.set_num_threads(1)
     dist.init_process_group(
         backend="gloo",
@@ -973,7 +1000,10 @@ def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str, 
         sp_mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("sp",))
         cfg = tiny_mtp_config(
             dspark=tiny_dspark_cfg(
-                anchor_seed=29, anchor_mode="fixed" if reference else "dynamic", detach_target_features=False
+                anchor_seed=29,
+                anchor_mode="fixed" if reference else "dynamic",
+                detach_target_features=False,
+                logits_chunk_tokens=chunk,
             ),
             reference_numerics=reference,
         )
@@ -1071,9 +1101,11 @@ class TestDSparkSequenceParallel:
         finally:
             dist.destroy_process_group()
 
-    @pytest.mark.parametrize("reference", [False, True])
-    def test_fsdp2_and_sequence_parallel_match_single_rank_in_fp32(self, tmp_path: Path, reference: bool) -> None:
-        # 常规及参考路径下，分片和序列并行恢复的 FP32 结果与单进程一致。
+    @pytest.mark.parametrize("reference,chunk", [(False, None), (True, None), (False, 3)])
+    def test_fsdp2_and_sequence_parallel_match_single_rank_in_fp32(
+        self, tmp_path: Path, reference: bool, chunk: int | None
+    ) -> None:
+        # 常规、参考和分块路径下，分片和序列并行恢复的 FP32 结果与单进程完整投影一致。
         world_size = 2
         store_path = str(tmp_path / "gloo_store")
         out_path = str(tmp_path / "sp_result.pt")
@@ -1090,6 +1122,7 @@ class TestDSparkSequenceParallel:
                     store_path,
                     out_path,
                     str(int(reference)),
+                    str(chunk or 0),
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1137,8 +1170,15 @@ class TestDSparkSequenceParallel:
             assert diff <= 2e-4, f"{name}: diff={diff:.3e} (norm={float(expected.norm()):.3e})"
 
 
-if __name__ == "__main__" and len(sys.argv) in (6, 7) and sys.argv[1] == "sp_worker":
-    _sp_fsdp_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6:] == ["1"])
+if __name__ == "__main__" and len(sys.argv) in (6, 7, 8) and sys.argv[1] == "sp_worker":
+    _sp_fsdp_worker(
+        int(sys.argv[2]),
+        int(sys.argv[3]),
+        sys.argv[4],
+        sys.argv[5],
+        sys.argv[6:7] == ["1"],
+        (int(sys.argv[7]) or None) if len(sys.argv) == 8 else None,
+    )
 
 
 # --------------------------------------------------------------------------- AutoModel parity
