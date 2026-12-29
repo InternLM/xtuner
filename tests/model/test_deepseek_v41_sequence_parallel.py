@@ -195,7 +195,8 @@ def _run_on_cpu(rank, world_size, store, output):
         ids = torch.randint(3, 9, (1, 20), generator=generator)
         # Four documents, three of them of odd length: the second starts off a compression boundary,
         # and the cuts of the row fall inside the third.
-        for lengths, padding in (((5, 3, 7, 4), 1), ((5, 3, 7, 4), 0), ((9, 1, 4, 2), 4)):
+        # 单文档跨越所有分片，后续 rank 的首个 token 需要完整的跨分片 N-gram 前缀。
+        for lengths, padding in (((5, 3, 7, 4), 1), ((5, 3, 7, 4), 0), ((9, 1, 4, 2), 4), ((20,), 0)):
             data = _data(ids, lengths, padding)
             with torch_moe_path():
                 baseline_loss_ctx = baseline_model.build_loss_ctx_batch([data], sp_mesh=None)[0]

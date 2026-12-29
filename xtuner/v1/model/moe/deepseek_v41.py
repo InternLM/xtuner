@@ -630,14 +630,17 @@ class DeepseekV41(MoE):
         hash_ids = None
         if self.engram_hash is not None:
             assert raw_input_ids is not None
-            ids = torch.where(kept, raw_input_ids[0, source], 0)
-            # 与 _row_state 一致屏蔽图像 token 及其回溯；image_mask 是本 rank 的 stretch，先 all-gather 回整行。
-            token_mask_full = (
-                token_valid_full
-                if image_mask is None
-                else token_valid_full & ~all_gather_stretch(image_mask.to(torch.uint8), shard).bool()
-            )
-            hash_ids = self.engram_hash(ids, token_mask=token_mask_full, sequence_ids=seq_ids_full)[:, stretch]
+            # Each hash only needs the preceding n-1 aligned positions. Include those
+            # positions before slicing so documents and images still stop the lookback.
+            left = max(0, shard.start - self.engram_hash.max_ngram_size + 1)
+            window = slice(left, shard.start + shard.length)
+            ids = raw_input_ids[0, source[:, window]]
+            token_mask = token_valid_full[:, window]
+            if image_mask is not None:
+                images = all_gather_stretch(image_mask.to(torch.uint8), shard)
+                token_mask = token_mask & ~images[:, window].bool()
+            hashes = self.engram_hash(ids, token_mask=token_mask, sequence_ids=seq_ids_full[:, window])
+            hash_ids = hashes[:, shard.start - left :]
 
         return CSA2State(
             token_valid=token_valid_full[:, stretch],
