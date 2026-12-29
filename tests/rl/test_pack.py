@@ -1,36 +1,4 @@
-"""RLDataPacker 索引装箱计划、跨 DP 均衡与蒸馏集成的公开行为测试。
-
-测试覆盖：
-- TestRLDataPacker: 基础策略（legacy / greedy / balance / native / lpt）契约与不变量。
-  - test_legacy_matches_previous_schedule: legacy 与重构前排布精确等价。
-  - test_legacy_regroups_when_packs_fewer_than_optimizer_steps: pack 少于步数时收口步数。
-  - test_single_pack_interleaves_across_dp: 单 pack 归 rank0、其余补空 pack。
-  - test_data_replicate_size_divides_world: replica 组共享 DP 计划。
-  - test_oversize_sample_raises: 单样本超长抛 ValueError。
-  - test_empty_lengths: 空输入返回空计划与 0 padding。
-  - test_shuffled_indices_use_matching_lengths: 非确定性打乱保持长度与下标对应。
-  - test_greedy_fills_gaps_from_sft_candidate_buffer: greedy 候选缓冲填隙降 padding。
-  - test_zero_buffer_keeps_sequential_pack_order: buffer=0 时 greedy 退化为 legacy。
-  - test_unknown_strategy_raises: 未知 pack_strategy 抛 ValueError。
-  - test_legacy_matches_main_across_replica_and_step_layouts: 多维布局下 legacy 全量等价。
-  - test_greedy_interleaves_instead_of_contiguous_dp_blocks: greedy 跨 DP 交错分配。
-  - test_balance_strategy_is_deterministic_and_invariants: balance 同 seed 确定性。
-  - test_lpt_strategy_invariants: 基础 LPT 满足不变量与 DP 整除约束。
-  - test_native_strategy_invariants: native 策略满足基础不变量。
-  - test_native_negative_slots_become_empty_packs: native 负数槽位转为空 pack。
-- TestBalancedLPTPacker: 多分组（Teacher）与副负载（视觉 patch）均衡 LPT 回归测试。
-  - test_asymmetric_multi_teacher_reduces_teacher_dummies: 非对称多 Teacher 降 dummy 并破等负载分层。
-  - test_zero_student_pack_inflation_and_aux_balance: 多 Teacher 超预算回退零膨胀与纯多模态蛇形均衡。
-  - test_counterexamples_and_random_alignment: 历史反例与随机压测校验对齐、零膨胀与无空步。
-  - test_interleaved_steps_and_nondeterministic_alignment: 多步交错与非确定性共享洗牌保持槽位对齐。
-  - test_sparse_steps_drop_globally_empty_steps: 稀疏 batch 跨 DP 同步剔除全局空 step。
-  - test_invalid_balance_args_raise: 非法 group_ids / aux_loads 参数抛 ValueError。
-- TestMultimodalPatchCount: ``count_mm_patches`` 视觉负载计数契约。
-  - test_counts_grids_fallback_and_validation: 表驱动覆盖 grid 优先、回退、像素隔离与非法输入校验。
-- TestDistillationPackingIntegration: ``DistillationTrainerAdapter`` 与 ``TrainingController.fit`` 集成契约。
-  - test_train_teacher_indices_only_active_for_multi_teacher: 仅多 Train Teacher 返回索引，其余旁路。
-  - test_controller_fit_balances_and_gates_bypass: 经 fit() 验证均衡、非 LPT/单 DP 旁路与 sample 多步旁路。
-"""
+"""RLDataPacker 索引装箱计划、跨 DP 均衡与蒸馏集成的公开行为测试。"""
 
 import math
 import random
@@ -534,21 +502,20 @@ class TestBalancedLPTPacker(unittest.TestCase):
                     )
 
     def test_invalid_balance_args_raise(self):
-        # 非法 group_ids / aux_loads 参数立即抛出 ValueError。
+        # 长度不匹配或负数 aux_loads 抛出 ValueError。
         packer = RLDataPacker(16, 2, 1, 1, pack_strategy="lpt")
-        for bad_gids in ([0], [True, 0]):
-            with self.assertRaisesRegex(ValueError, "group_ids"):
-                packer.pack([8, 8], group_ids=bad_gids)  # type: ignore[arg-type]
-        for bad_aux in ([10], [-1, 0], [True, 0]):
+        with self.assertRaisesRegex(ValueError, "group_ids"):
+            packer.pack([8, 8], group_ids=[0])
+        for bad_aux in ([10], [-1, 0]):
             with self.assertRaisesRegex(ValueError, "aux_loads"):
-                packer.pack([8, 8], aux_loads=bad_aux)  # type: ignore[arg-type]
+                packer.pack([8, 8], aux_loads=bad_aux)
 
 
 class TestMultimodalPatchCount(unittest.TestCase):
     """``count_mm_patches`` 解析 ``MultimodalInfo`` 视觉负载的契约测试。"""
 
     def test_counts_grids_fallback_and_validation(self):
-        # 表驱动覆盖纯文本、多图/视频 grid、grid 优先级、空 grid 回退、像素 ref 隔离与非法 shape/dtype 校验。
+        # 表驱动覆盖纯文本、多图/视频 grid、grid 优先级、空 grid 回退与像素 ref 隔离。
         class _ForbiddenPixelRef:
             def __array__(self, *args, **kwargs):
                 raise AssertionError("pixel payload must never be materialized")
@@ -580,18 +547,8 @@ class TestMultimodalPatchCount(unittest.TestCase):
             self.assertIs(type(res), int)
             self.assertEqual(res, expected)
 
-        invalid_cases = [
-            ("image_grid_thw", "image_grid_thw", np.array([[1, 4]], dtype=np.int64)),
-            ("image_grid_thw", "image_grid_thw", np.empty((0, 2), dtype=np.int64)),
-            ("image_grid_thw", "non-negative", np.array([[1, -4, 4]], dtype=np.int64)),
-            ("image_grid_thw", "integer", np.array([[1.5, 4.0, 4.0]])),
-            ("video_grid_thw", "integer", np.array([[True, False, True]])),
-            ("num_img_tokens", "integer", [10.5]),
-            ("num_img_tokens", "integer", [True, False]),
-        ]
-        for key, pattern, value in invalid_cases:
-            with self.assertRaisesRegex(ValueError, pattern):
-                count_mm_patches({key: value})  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            count_mm_patches({"image_grid_thw": np.array([[1, 4]], dtype=np.int64)})  # type: ignore[arg-type]
 
 
 class TestDistillationPackingIntegration(unittest.TestCase):

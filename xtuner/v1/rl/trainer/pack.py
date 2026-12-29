@@ -328,14 +328,8 @@ class RLDataPacker:
         for name, values in (("group_ids", group_ids), ("aux_loads", aux_loads)):
             if values is not None and len(values) != len(data_lengths):
                 raise ValueError(f"{name} length {len(values)} must match data_lengths length {len(data_lengths)}")
-        if group_ids is not None:
-            for data_index, group_id in enumerate(group_ids):
-                if type(group_id) is not int:
-                    raise ValueError(f"group_ids[{data_index}] must be an int, got {group_id!r}")
-        if aux_loads is not None:
-            for data_index, load in enumerate(aux_loads):
-                if type(load) is not int or load < 0:
-                    raise ValueError(f"aux_loads[{data_index}] must be a non-negative int, got {load!r}")
+        if aux_loads is not None and any(load < 0 for load in aux_loads):
+            raise ValueError("aux_loads must be non-negative")
         if not data_lengths:
             return [], 0
         for data_index, data_length in enumerate(data_lengths):
