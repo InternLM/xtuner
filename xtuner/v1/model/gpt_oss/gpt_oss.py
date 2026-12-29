@@ -1,15 +1,16 @@
+from __future__ import annotations
+
 from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 import torch.nn as nn
 from pydantic import Field, computed_field
 from typing_extensions import Self, override
 
-from transformers.models.gpt_oss import GptOssConfig as HFGptOssConfig
 from xtuner.v1.loss import BalancingLossConfig
 from xtuner.v1.model_core import MoE, MoEConfig
 from xtuner.v1.model_hf import (
@@ -22,12 +23,16 @@ from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 from xtuner.v1.module_core import MoEActFnConfig
-from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, MoEFFNConfig
+from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, MoEFFNConfig, StandardDecoderLayerConfig
 from xtuner.v1.module_core.rms_norm import RMSNormConfig
 from xtuner.v1.utils import get_device
 
 from .ops import GPT_OSS_FLASH_SINK_ATTN
 from .weight_adapter import GptOssWeightAdapter
+
+
+if TYPE_CHECKING:
+    from transformers.models.gpt_oss import GptOssConfig as HFGptOssConfig
 
 
 __all__ = [
@@ -57,14 +62,6 @@ class GptOss(MoE):
             tie_word_embeddings=config.tie_word_embeddings,
         )
 
-    def hf_tensor_to_canonical(self, name: str, loaded_tensor: torch.Tensor) -> torch.Tensor:
-        fn = getattr(self.hf_weight_adapter, "hf_tensor_to_canonical", None)
-        return fn(name, loaded_tensor) if callable(fn) else loaded_tensor
-
-    def param_to_safetensor(self, safetensor: torch.Tensor, hf_param_name: str) -> torch.Tensor:
-        fn = getattr(self.hf_weight_adapter, "param_to_safetensor", None)
-        return fn(safetensor, hf_param_name) if callable(fn) else safetensor
-
     @override
     @torch.no_grad()
     def init_weights(self) -> None:
@@ -81,31 +78,6 @@ class GptOss(MoE):
         missing = {self._clean_param_name(name) for name, _ in self.named_parameters()} - initialized
         if missing:
             raise RuntimeError(f"{missing} is not initialized")
-
-    @override
-    def _build_layer_attention(self, config: MoEConfig, layer_idx: int, layer_type: str) -> nn.Module:
-        assert isinstance(config, GptOssConfig)
-        attention_cfg = config.attention
-        assert isinstance(attention_cfg, MHAConfig)
-        has_explicit_attn_op_cfg = config.op_cfg is not None and config.op_cfg.attn_for(layer_type) is not None
-        attn_op_override = (
-            GPT_OSS_FLASH_SINK_ATTN
-            if not has_explicit_attn_op_cfg
-            and attention_cfg.with_sink
-            and attention_cfg.attn_impl in ("flash_attention", "auto")
-            and get_device() == "cuda"
-            else None
-        )
-        return attention_cfg.build(
-            hidden_size=config.hidden_size,
-            layer_type=cast(Any, layer_type),
-            layer_idx=layer_idx,
-            rope_scaling_cfg=config.rope_scaling_cfg,
-            generate_config=config.generate_config,
-            float8_cfg=config.float8_cfg,
-            op_cfg=config.op_cfg,
-            attn_op_override=attn_op_override,
-        )
 
 
 class GptOssConfig(MoEConfig):
@@ -140,6 +112,26 @@ class GptOssConfig(MoEConfig):
     @computed_field
     def layers_type(self) -> list[Literal["full_attention", "sliding_attention", "linear_attention"]]:
         return ["sliding_attention" if bool((i + 1) % 2) else "full_attention" for i in range(self.num_hidden_layers)]
+
+    @override
+    def layer_config(
+        self,
+        layer_idx: int,
+        layer_type: str = "default",
+        *,
+        is_moe: bool | None = None,
+    ) -> StandardDecoderLayerConfig:
+        base = super().layer_config(layer_idx, layer_type, is_moe=is_moe)
+        # 未显式指定 op_cfg.attn 且 CUDA 走 flash/auto 时，通过声明式 attn_kwargs 注入 GPT-OSS sink 算子
+        has_explicit_attn_op_cfg = self.op_cfg is not None and self.op_cfg.attn_for(layer_type) is not None
+        if (
+            not has_explicit_attn_op_cfg
+            and self.attention.with_sink
+            and self.attention.attn_impl in ("flash_attention", "auto")
+            and get_device() == "cuda"
+        ):
+            return base.model_copy(update={"attn_kwargs": {"attn_op_override": GPT_OSS_FLASH_SINK_ATTN}})
+        return base
 
     def build(self) -> GptOss:
         return GptOss(self)
@@ -193,6 +185,8 @@ class GptOssConfig(MoEConfig):
 
     @property
     def hf_config(self) -> HFGptOssConfig:
+        from transformers.models.gpt_oss import GptOssConfig as HFGptOssConfig
+
         assert isinstance(self.router, GreedyRouterConfig), "Only support saving GreedyRouter to HF GptOss format."
 
         return HFGptOssConfig(  # type: ignore[call-arg]

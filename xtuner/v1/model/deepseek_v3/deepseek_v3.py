@@ -1,13 +1,14 @@
+from __future__ import annotations
+
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from pydantic import Field
 from typing_extensions import Self
 
-from transformers.models.deepseek_v3 import DeepseekV3Config as HFDeepseekV3Config
 from xtuner.v1.loss import BalancingLossConfig, ZLossConfig
 from xtuner.v1.model_core import MoE, MoEConfig
 from xtuner.v1.model_hf import (
@@ -24,6 +25,10 @@ from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
 from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, MoEFFNConfig
 from xtuner.v1.module_core.rms_norm import RMSNormConfig
 from xtuner.v1.utils import get_logger
+
+
+if TYPE_CHECKING:
+    from transformers.models.deepseek_v3 import DeepseekV3Config as HFDeepseekV3Config
 
 
 __all__ = ["DeepSeekV3", "DeepSeekV3Config"]
@@ -172,10 +177,12 @@ class DeepSeekV3Config(MoEConfig):
         return cls(**kwargs)
 
     @property
-    def hf_config(self):
+    def hf_config(self) -> HFDeepseekV3Config:
         """HuggingFace configuration."""
+        from transformers.models.deepseek_v3 import DeepseekV3Config as HFDeepseekV3Config
+
         assert isinstance(self.router, NoAuxRouterConfig), "Only support saving NoAuxRouter to HF DeepSeekV3 format."
-        return HFDeepseekV3Config(
+        return HFDeepseekV3Config(  # type: ignore[call-arg]
             architectures=["DeepseekV3ForCausalLM"],
             vocab_size=self.vocab_size,
             max_position_embeddings=self.max_position_embeddings,

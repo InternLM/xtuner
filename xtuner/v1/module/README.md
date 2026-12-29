@@ -17,8 +17,8 @@ Linear/FP8/`LMHead` 不变量见 [module_core/README.md](../module_core/README.m
 
 ## 2. `attention/`（MHA / MLA / KDA / GDN）
 
-- `attn_outputs.py` 重导出规范 `AttentionOutput` 并保留过渡 `AttnOutputs`；实现返回 `AttentionOutput` 供
-  `StandardDecoderLayer` 消费。
+- `attention/__init__.py` 重导出 `module_core` 规范 `AttentionOutput(NamedTuple)`（旧 `attn_outputs.py`/`AttnOutputs` 已删除）；
+  所有注意力实现统一返回 `AttentionOutput` 供 `StandardDecoderLayer` 消费。
 - `mha.py`：`MHAConfig(SelfAttentionConfig).build(...)` 构造期解析/预热 `self.attn_op`（`attn_op_override` 直传），
   `XTUNER_HF_IMPL=true` 经 `oracle_op()` 切回；`with_sink` 在 Ulysses 切 Q heads 后切 `s_aux`。
 - `mla.py`：`MLAConfig(SelfAttentionConfig).op_backend` 构造期解析 `self.attn_op`，`forward` 经 `self.attn_op` 分派并透传
@@ -44,7 +44,7 @@ Linear/FP8/`LMHead` 不变量见 [module_core/README.md](../module_core/README.m
 ## 4. `rope/`
 
 - `rope/rope.py`：`RopeParametersConfig(DefaultRoPEConfig)`（`from_hf_config` 兼容 HF `rope_parameters`/旧 `rope_scaling`/
-  YARN/FoPE/mrope，`.build(config)` 返回 `RotaryEmbedding`）、`RopeScalingConfig.to_rope_config(...)`、
-  `RotaryEmbedding(BaseRotaryEmbedding)`/`FourierEmbedding`/`Qwen3VLTextRotaryEmbedding`、`get_rope_embedding`。
-- `rope.py` 零 `xtuner.v1.model*` 导入且不依赖 `RoPEConfigProtocol`；`Qwen3VLVisionRotaryEmbedding` 定义在
-  `model/qwen3_vl/vision.py`。
+  YARN/FoPE/mrope，`.build(config)` 返回对应 `BaseRotaryEmbedding`）、`RopeScalingConfig.to_rope_config(...)`、
+  `RotaryEmbedding`/`FourierEmbedding`/`InterleavedMRoPEEmbedding`、`get_rope_embedding`。
+- `rope.py` 零 `xtuner.v1.model*` 导入且不依赖 `RoPEConfigProtocol`；`Qwen3VLTextRotaryEmbedding` /
+  `Qwen3VLVisionRotaryEmbedding` 定义在 `model/qwen3_vl/`。

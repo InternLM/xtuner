@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import Literal, TypedDict, assert_never, cast
+from typing import ClassVar, Literal, TypedDict, assert_never, cast
 
 import torch
 from torch import nn
@@ -10,7 +10,6 @@ from xtuner.v1.config import GenerateConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config
 from xtuner.v1.model_core import reuse_during_recompute
-from xtuner.v1.module.attention.attn_outputs import AttnOutputs
 from xtuner.v1.module.attention.mla import MLAConfig, MultiLatentAttention, mla_apply_rotary_pos_emb
 from xtuner.v1.module.rope import RopeScalingConfig
 from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
@@ -40,12 +39,6 @@ from xtuner.v1.ops_core.base import (
 from xtuner.v1.ops_core.comm import gather_for_sequence_parallel
 
 from .dsa_topk_sharing import dsa_topk_source_layer
-
-
-class GLM52AttnOutputs(AttnOutputs):
-    """GLM-5.2 attention outputs carrying DSA IDs in ``layer_extra``."""
-
-    layer_extra: torch.Tensor
 
 
 class DSAIndexerOutput(TypedDict):
@@ -285,6 +278,7 @@ class DSAMLAConfig(MLAConfig):
 class DSAMultiLatentAttention(MultiLatentAttention):
     # DSA indexer/top-k 与稀疏注意力内核在 Dynamo 下含不可追踪断点；由 CompileResolver 自动将外层降级 fullgraph=False
     supports_fullgraph_compile: bool = False
+    accepts_layer_ctx: ClassVar[bool] = True
 
     def __init__(
         self,

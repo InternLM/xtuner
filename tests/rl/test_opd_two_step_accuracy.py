@@ -541,7 +541,7 @@ class TestOpdTopKTrainTeacherTwoStep(_BaseOpdTwoStepAccuracyTest):
         # Ensure VL rope section matches Qwen3-VL HF checkpoints.
         geo3k_teacher_model_cfg.text_config.rope_parameters_cfg = RopeParametersConfig(
             rope_theta=5000000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[24, 20, 20],
         )
         return DistillationConfig(

@@ -527,10 +527,10 @@ class TestInternS1VisionContracts:
         hidden_states = torch.randn(1, 2, 32)
         monkeypatch.setenv("XTUNER_HF_IMPL", "false")
         out_prod = attn(hidden_states)
-        torch.testing.assert_close(out_prod["raw_output"], torch.full((1, 4, 2, 8), 1.0))
+        torch.testing.assert_close(out_prod.raw_output, torch.full((1, 4, 2, 8), 1.0))
         monkeypatch.setenv("XTUNER_HF_IMPL", "true")
         out_oracle = attn(hidden_states)
-        torch.testing.assert_close(out_oracle["raw_output"], torch.full((1, 4, 2, 8), 2.0))
+        torch.testing.assert_close(out_oracle.raw_output, torch.full((1, 4, 2, 8), 2.0))
 
 
 class TestInternComposeFailFastAndFullyShard:

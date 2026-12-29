@@ -603,6 +603,10 @@ class TransformerConfig(XTunerBaseModelConfig):
     def build_norm(self) -> RMSNorm:
         return self.to_rms_norm_config().build(op_cfg=self.op_cfg)
 
+    def validate_mtp_config(self, mtp_config: DraftHeadConfig) -> None:
+        """Hook for model-specific MTP topology validation (default no-op)."""
+        return None
+
     def layer_config(
         self,
         layer_idx: int,

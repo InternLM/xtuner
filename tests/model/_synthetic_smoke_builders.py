@@ -172,7 +172,7 @@ def _gdn() -> GatedDeltaNetConfig:
 
 def _q35_rope() -> RopeParametersConfig:
     return RopeParametersConfig(
-        rope_theta=10000000.0, rope_type="qwen3_vl", mrope_section=[2, 2, 2], partial_rotary_factor=0.5
+        rope_theta=10000000.0, rope_type="mrope_interleaved", mrope_section=[2, 2, 2], partial_rotary_factor=0.5
     )
 
 

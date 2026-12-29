@@ -140,7 +140,7 @@ class Qwen3VLBaseConfig(BaseComposeConfig):
         }
         rope_kwargs["rope_theta"] = rope_raw.get("rope_theta", text.get("rope_theta", 10000.0))
         rope_kwargs["rope_type"] = (
-            "qwen3_vl"
+            "mrope_interleaved"
             if rope_kwargs.get("mrope_section") is not None
             else rope_raw.get("rope_type", rope_raw.get("type", "default"))
         )
@@ -247,7 +247,7 @@ class Qwen3VLMoE30BA3Config(Qwen3VLBaseConfig):
         max_position_embeddings=262144,
         rope_parameters_cfg=RopeParametersConfig(
             rope_theta=5000000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[24, 20, 20],
         ),
     )
@@ -260,7 +260,7 @@ class Qwen3VLMoE235BA22Config(Qwen3VLBaseConfig):
         max_position_embeddings=262144,
         rope_parameters_cfg=RopeParametersConfig(
             rope_theta=5000000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[24, 20, 20],
         ),
     )
@@ -277,7 +277,7 @@ class Qwen3VLDense2BConfig(Qwen3VLBaseConfig):
         max_position_embeddings=262144,
         rope_parameters_cfg=RopeParametersConfig(
             rope_theta=5000000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[24, 20, 20],
         ),
     )
@@ -294,7 +294,7 @@ class Qwen3VLDense4BConfig(Qwen3VLBaseConfig):
         max_position_embeddings=262144,
         rope_parameters_cfg=RopeParametersConfig(
             rope_theta=5000000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[24, 20, 20],
         ),
     )
@@ -307,7 +307,7 @@ class Qwen3VLDense8BConfig(Qwen3VLBaseConfig):
         max_position_embeddings=262144,
         rope_parameters_cfg=RopeParametersConfig(
             rope_theta=5000000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[24, 20, 20],
         ),
     )

@@ -29,7 +29,7 @@ from pydantic import ConfigDict, Field
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config
-from xtuner.v1.module_core.decoder_layer.contract import AttentionConfig
+from xtuner.v1.module_core.decoder_layer.contract import AttentionConfig, AttentionOutput
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.ops import CausalConv1dOp, resolve_causal_conv1d_op
 from xtuner.v1.ops.fp32_linear import fp32_linear
@@ -39,7 +39,6 @@ from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
 
-from .attn_outputs import AttentionOutput
 from .causal_conv import active_causal_conv1d_op, run_causal_conv1d
 
 

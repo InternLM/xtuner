@@ -6,7 +6,7 @@
   - test_four_norm_sandwich_slots 验证 attn_output_norm 与 mlp_output_norm 仅作用于分支输出 delta 且参数键注册正确
   - test_single_operator_mode_no_dangling_keys 验证 attention=None / mlp=None 时强制清空传入的对应 norm/残差，state_dict 无悬空键且前向走通
   - test_hyperconnection_residual_math_parity 验证 HyperConnection 作为 attn_residual/ffn_residual 时与 GLM-5.3 mHC hc_pre/hc_post 参考流程数值一致
-  - test_layer_ctx_forwarding_and_layer_extra 验证带 layer_ctx 形参的 self_attn 收到跨层负载且 layer_extra 进入 LayerForwardOutput，普通 MHA 不传该形参
+  - test_layer_ctx_forwarding_and_layer_extra 验证声明 accepts_layer_ctx=True 的 self_attn 收到跨层负载且 layer_extra 进入 LayerForwardOutput，未声明者不传该形参
   - test_compile_fullgraph_and_resolver_downgrade 验证三个编译目标 fullgraph=True 可追踪执行，且 CompileResolver 对含 GDN/KDA 子树实例自动降级 fullgraph=False
   - test_true_async_domino_hyperconnection_parity 验证绕过 NaiveDispatcher 同步回退的真实异步 Domino（pre_dispatch async_op=True + forward_domino）与 HyperConnection 前反向一致
   - test_domino_shared_non_list_layer_ctx 验证 MoE Domino 路径对非 list 共享 layer_ctx 广播到每个微批并逐微批回传 layer_extra
@@ -33,6 +33,7 @@ from xtuner.v1.module.residual import HyperConnection
 from xtuner.v1.module.residual.mhc import hc_post, hc_pre
 from xtuner.v1.module.router import NoAuxRouterConfig
 from xtuner.v1.module_core.decoder_layer import (
+    AttentionOutput,
     DenseMLPConfig,
     LayerForwardOutput,
     MoEFFN,
@@ -113,6 +114,8 @@ def cpu_moe_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _LayerCtxAttention(nn.Module):
+    accepts_layer_ctx = True
+
     def __init__(self, hidden_size: int) -> None:
         super().__init__()
         self.proj = nn.Linear(hidden_size, hidden_size, bias=False)
@@ -125,13 +128,10 @@ class _LayerCtxAttention(nn.Module):
         position_embeddings: Any = None,
         seq_ctx: Any = None,
         layer_ctx: Any = None,
-    ) -> dict[str, Any]:
+    ) -> AttentionOutput:
         self.seen_layer_ctx.append(layer_ctx)
         tag = layer_ctx.get("tag") if isinstance(layer_ctx, dict) else None
-        out: dict[str, Any] = {"projected_output": self.proj(hidden_states)}
-        if tag is not None:
-            out["layer_extra"] = tag
-        return out
+        return AttentionOutput(projected_output=self.proj(hidden_states), layer_extra=tag)
 
 
 class _CpuAsyncDispatcher:
@@ -253,8 +253,8 @@ class TestStandardDecoderLayer:
 
             def forward(
                 self, x: torch.Tensor, *, position_embeddings: Any = None, seq_ctx: Any = None
-            ) -> dict[str, Any]:
-                return {"projected_output": self.lin(x)}
+            ) -> AttentionOutput:
+                return AttentionOutput(projected_output=self.lin(x))
 
         attn = _DummyAttn()
         mlp = nn.Linear(h_dim, h_dim, bias=False)
@@ -281,7 +281,7 @@ class TestStandardDecoderLayer:
         assert not any(k.startswith("attn_residual.") for k in keys)  # PlainResidual 零参数
         x = torch.randn(1, 5, h_dim)
         out = layer(x, seq_ctx=_make_seq_ctx(5), position_embeddings=None).hidden_states
-        a_delta = attn(x)["projected_output"] * 0.5 + 0.25
+        a_delta = attn(x).projected_output * 0.5 + 0.25
         f_delta = (mlp(x + a_delta)) * 0.5 + 0.25
         expected = x + a_delta + f_delta
         torch.testing.assert_close(out, expected)
@@ -368,7 +368,7 @@ class TestStandardDecoderLayer:
         assert hc_a.fp32_param_names == ("base", "scale")
 
     def test_layer_ctx_forwarding_and_layer_extra(self) -> None:
-        # 验证带 layer_ctx 形参的 self_attn 收到跨层负载且 layer_extra 进入 LayerForwardOutput，普通 MHA 不传该形参
+        # 验证声明 accepts_layer_ctx=True 的 self_attn 收到跨层负载且 layer_extra 进入 LayerForwardOutput，未声明者不传该形参
         h_dim = 16
         ctx_attn = _LayerCtxAttention(h_dim)
         layer = StandardDecoderLayer(
@@ -388,7 +388,29 @@ class TestStandardDecoderLayer:
         assert ctx_attn.seen_layer_ctx == [lc0, lc1]
         assert [o.layer_extra for o in outs] == ["first", "second"]
 
-        # 不支持 layer_ctx 形参的 self_attn（标准 MHA）收到外部 layer_ctx 时不触发 TypeError
+        # 仅在 forward 签名中带 layer_ctx 但未声明 accepts_layer_ctx=True 的注意力不接收 layer_ctx（零 inspect 反射）
+        class _UndeclaredCtxAttn(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.proj = nn.Linear(h_dim, h_dim, bias=False)
+                self.seen: list[Any] = []
+
+            def forward(
+                self, hidden_states: torch.Tensor, *, position_embeddings: Any = None, seq_ctx: Any = None, layer_ctx: Any = "UNSET"
+            ) -> AttentionOutput:
+                self.seen.append(layer_ctx)
+                return AttentionOutput(projected_output=self.proj(hidden_states))
+
+        undeclared = _UndeclaredCtxAttn()
+        undeclared_layer = StandardDecoderLayer(
+            layer_idx=0,
+            attention=undeclared,
+            mlp=nn.Linear(h_dim, h_dim, bias=False),
+        )
+        undeclared_layer(torch.randn(1, 4, h_dim), seq_ctx=_make_seq_ctx(4), position_embeddings=None, layer_ctx=lc0)
+        assert undeclared.seen == ["UNSET"]
+
+        # 不支持 layer_ctx 的 self_attn（标准 MHA）收到外部 layer_ctx 时不触发 TypeError
         mha_layer = StandardDecoderLayer(
             layer_idx=0,
             attention=_make_mha(h_dim),

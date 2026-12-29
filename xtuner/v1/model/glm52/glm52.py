@@ -197,14 +197,6 @@ class Glm52MoE(MoE):
         checkpoint_io = bind_hf_checkpoint_io(self, adapter=hf_weight_adapter, dequantizer=weight_dequantizer)
         super().__init__(config, checkpoint_io=checkpoint_io)
 
-    def hf_tensor_to_canonical(self, name: str, loaded_tensor: torch.Tensor) -> torch.Tensor:
-        fn = getattr(self.hf_weight_adapter, "hf_tensor_to_canonical", None)
-        return fn(name, loaded_tensor) if callable(fn) else loaded_tensor
-
-    def param_to_safetensor(self, safetensor: torch.Tensor, hf_param_name: str) -> torch.Tensor:
-        fn = getattr(self.hf_weight_adapter, "param_to_safetensor", None)
-        return fn(safetensor, hf_param_name) if callable(fn) else safetensor
-
     @override
     def _build_stack_hooks(self) -> Glm52StackHooks:
         attn_cfg = self.config.attention

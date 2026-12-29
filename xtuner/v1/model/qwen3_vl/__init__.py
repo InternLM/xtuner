@@ -10,6 +10,7 @@ from .config import (
 )
 from .modeling import Qwen3VLForConditionalGeneration
 from .projector import Qwen3VLProjector
+from .rope import Qwen3VLTextRotaryEmbedding
 from .text_dense import (
     Qwen3VLDeepStackHooks,
     Qwen3VLTextDense,
@@ -48,6 +49,7 @@ __all__ = [
     "Qwen3VLTextMoE235BA22Config",
     "Qwen3VLTextMoE30BA3Config",
     "Qwen3VLTextMoEConfig",
+    "Qwen3VLTextRotaryEmbedding",
     "Qwen3VLVisionConfig",
     "Qwen3VLVisionModel",
     "Qwen3VLVisionPatchEmbed",

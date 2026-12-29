@@ -111,7 +111,7 @@ class Qwen3_5_VLTextMoE35BA3BConfig(Qwen3_5_VLTextMoEConfig):
     rope_parameters_cfg: RopeParametersConfig = Field(
         default_factory=lambda: RopeParametersConfig(
             rope_theta=10000000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[11, 11, 10],
             partial_rotary_factor=0.25,
         )

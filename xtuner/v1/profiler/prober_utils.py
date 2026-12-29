@@ -8,11 +8,11 @@ import torch.nn as nn
 from xtuner.v1.module.attention.gated_deltanet import FusedRMSNormGated, GatedDeltaNet, has_fused_rms_norm_gated
 from xtuner.v1.module.attention.mha import MultiHeadAttention
 from xtuner.v1.module.attention.mla import MultiLatentAttention
-from xtuner.v1.module.rope.rope import FourierEmbedding, Qwen3VLTextRotaryEmbedding, RotaryEmbedding
 from xtuner.v1.module_core.decoder_layer import DecoderLayerContract, MoEBlock, MoEGate, MoEMLP
 from xtuner.v1.module_core.head import LMHead
 from xtuner.v1.module_core.linear.linear import _Linear
 from xtuner.v1.module_core.rms_norm.rms_norm import RMSNorm
+from xtuner.v1.module_core.rope import BaseRotaryEmbedding
 from xtuner.v1.profiler.prober import ProberList
 
 
@@ -21,7 +21,7 @@ def register_prober_list(model: nn.Module):
         if isinstance(module, nn.Embedding):
             wrapped = ProberList.wrap_embedding_forward(module.forward, name)
             module.forward = types.MethodType(wrapped, module)  # type: ignore
-        elif isinstance(module, (RotaryEmbedding, Qwen3VLTextRotaryEmbedding, FourierEmbedding)):
+        elif isinstance(module, BaseRotaryEmbedding):
             wrapped = ProberList.wrap_rotary_emb_forward(module.forward, name)
             module.forward = types.MethodType(wrapped, module)  # type: ignore
         elif isinstance(module, DecoderLayerContract):

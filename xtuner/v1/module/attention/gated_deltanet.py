@@ -12,7 +12,7 @@ from typing_extensions import overload
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config
-from xtuner.v1.module_core.decoder_layer.contract import AttentionConfig
+from xtuner.v1.module_core.decoder_layer.contract import AttentionConfig, AttentionOutput
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.ops import CausalConv1dOp, resolve_causal_conv1d_op, use_hf_oracle
 from xtuner.v1.ops_core.base import Conv1dBackendName, OpBackendConfig, resolve_backend_choice
@@ -20,7 +20,6 @@ from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import get_logger
 
 from ...ops.gated_deltanet import get_chunk_gated_delta_rule_fn
-from .attn_outputs import AttentionOutput
 from .causal_conv import active_causal_conv1d_op, run_causal_conv1d
 
 

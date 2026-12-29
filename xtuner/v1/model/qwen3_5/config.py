@@ -64,7 +64,7 @@ class Qwen3_5_BaseConfig(Qwen3VLBaseConfig):
         }
         rope_kwargs["rope_theta"] = rope_raw.get("rope_theta", text.get("rope_theta", 10000.0))
         rope_kwargs["rope_type"] = (
-            "qwen3_vl"
+            "mrope_interleaved"
             if rope_kwargs.get("mrope_section") is not None
             else rope_raw.get("rope_type", rope_raw.get("type", "default"))
         )

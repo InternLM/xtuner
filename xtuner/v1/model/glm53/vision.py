@@ -21,7 +21,7 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.utils import pad_to_max_length, split_for_sequence_parallel
 from xtuner.v1.model_core import BaseModel, CompileResolver, TorchCompileOption, apply_activation_checkpointing
 from xtuner.v1.model_hf import bind_hf_checkpoint_io
-from xtuner.v1.module.attention.attn_outputs import AttnOutputs
+from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
 from xtuner.v1.ops import AttnBackendName, AttnOp, AttnOpOutputs, resolve_attn_op, use_hf_oracle
 from xtuner.v1.ops.act_fn import get_act_fn
 from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
@@ -268,7 +268,7 @@ class Glm53VisionAttention(nn.Module):
         max_seqlen: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         sequence_parallel_mesh: DeviceMesh | None = None,
-    ) -> AttnOutputs:
+    ) -> AttentionOutput:
         # `hidden_states` is this rank's patch shard; `cu_seqlens`/`max_seqlen` describe the whole
         # (padded) global sequence, which is what the all-to-all below reassembles per head.
         seq_length = hidden_states.shape[0]
@@ -323,7 +323,12 @@ class Glm53VisionAttention(nn.Module):
             raw_output = ulysses_all_to_all(raw_output, scatter_dim=1, gather_dim=2, mesh=sequence_parallel_mesh)
         raw_output = raw_output[0].reshape(seq_length, -1).contiguous()
         projected_output = self.proj(raw_output)
-        return {"projected_output": projected_output, **attn_op_outputs}
+        return AttentionOutput(
+            projected_output=projected_output,
+            raw_output=attn_op_outputs["raw_output"],
+            softmax_lse=attn_op_outputs.get("softmax_lse"),
+            attn_logits=attn_op_outputs.get("attn_logits"),
+        )
 
 
 class Glm53VisionBlock(nn.Module):
@@ -346,7 +351,7 @@ class Glm53VisionBlock(nn.Module):
             hidden_states
             + self.attn(
                 self.norm1(hidden_states), cu_seqlens, max_seqlen, position_embeddings, sequence_parallel_mesh
-            )["projected_output"]
+            ).projected_output
         )
         hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
         return hidden_states

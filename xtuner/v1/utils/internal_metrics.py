@@ -206,16 +206,13 @@ class InternalMetricsRecorder:
         """Register attention output hook as a forward hook."""
         self._check_closed()
 
-        def hook(module, input, output):
-            if isinstance(output, AttentionOutput):
-                softmax_lse, attn_logits = output.softmax_lse, output.attn_logits
-            else:
-                softmax_lse, attn_logits = output.get("softmax_lse"), output.get("attn_logits")
+        def hook(module, input, output: AttentionOutput):
+            softmax_lse, attn_logits = output.softmax_lse, output.attn_logits
             if softmax_lse is not None:
                 self.attn_max_lse[module.name] = torch.max(self.attn_max_lse[module.name], softmax_lse.max())
 
             if attn_logits is not None:
-                self.attn_max_logits[module.name] = max(self.attn_max_logits[module.name], attn_logits.max())
+                self.attn_max_logits[module.name] = torch.max(self.attn_max_logits[module.name], attn_logits.max())
 
         hook_handle: RemovableHandle = module.register_forward_hook(hook)
         self.hooks.append(hook_handle)

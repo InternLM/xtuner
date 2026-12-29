@@ -376,7 +376,7 @@ assert fla_modules == set(), f"resolving qwen3 loaded fla: {sorted(fla_modules)}
         assert isinstance(cfg, Qwen3VLBaseConfig)
         assert cfg.vision_config.depth == 2 and cfg.text_config.hidden_size == 16
         assert cfg.text_config.rope_parameters_cfg is not None
-        assert cfg.text_config.rope_parameters_cfg.rope_type == "qwen3_vl"  # type: ignore[attr-defined]
+        assert cfg.text_config.rope_parameters_cfg.rope_type == "mrope_interleaved"  # type: ignore[attr-defined]
         assert cfg.projector_config.text_hidden_size == 16
 
         qwen3_vl_moe_raw = json.loads(json.dumps(qwen3_vl_raw))
@@ -439,7 +439,7 @@ assert fla_modules == set(), f"resolving qwen3 loaded fla: {sorted(fla_modules)}
         linear_attention = cfg35.text_config.linear_attention
         assert linear_attention is not None and getattr(linear_attention, "conv_kernel_dim", None) == 4
         rope_cfg = cfg35.text_config.rope_parameters_cfg
-        assert rope_cfg is not None and rope_cfg.rope_type == "qwen3_vl"  # type: ignore[attr-defined]
+        assert rope_cfg is not None and rope_cfg.rope_type == "mrope_interleaved"  # type: ignore[attr-defined]
 
         intern_vision = {
             "num_channels": 3,

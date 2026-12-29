@@ -2,6 +2,7 @@
 - TestBackboneCoreContracts
   - test_dense_moe_thin_shells_and_config_composers, test_state_dict_keys_invariant_across_model_families
   - test_deepseek_v41_decoder_layer_eight_slot_contract, test_unified_mtp_draft_head_protocol_single_and_domino
+  - test_backbone_decontamination_layer_config_and_lazy_transformers_imports
 - TestBackboneDraftHeadAndMoERuntime
   - test_single_rope_module_dict_and_nope_resolution
   - test_freeze_backbone_stateless_draft_context_single_and_domino
@@ -304,6 +305,82 @@ class TestBackboneCoreContracts:
             position_embeddings=None,
         )
         assert isinstance(draft_out, DraftHeadOutput) and draft_out.loss is None
+
+    def test_backbone_decontamination_layer_config_and_lazy_transformers_imports(self):
+        # 验证 backbone 清除 Wave-4 双轨钩子与模型特判、Glm53 mHC norm_eps/MTP 校验、GptOss layer_config 覆盖与家族懒导入 transformers
+        import ast
+        from pathlib import Path
+
+        from xtuner.v1.model.glm52 import dsa_mla as glm52_dsa_mod
+        from xtuner.v1.model.glm53.text import Glm53TextMoE
+        from xtuner.v1.model.gpt_oss import GptOss
+        from xtuner.v1.model.gpt_oss.ops import GPT_OSS_FLASH_SINK_ATTN
+        from xtuner.v1.module.residual import HyperConnection, MHCConfig
+        from xtuner.v1.module_core.decoder_layer import PlainResidual
+        from xtuner.v1.ops_core.base import OpBackendConfig
+
+        for attr in (
+            "_build_layer_attention",
+            "_build_layer_ffn",
+            "_build_layer_residuals",
+            "_uses_custom_layer_hooks",
+            "_build_custom_decoder_layer",
+            "mtp_require_share_weights",
+            "mtp_require_single_physical",
+        ):
+            assert not hasattr(TransformerBackbone, attr), attr
+            assert not hasattr(Glm53TextMoE, attr), attr
+            assert not hasattr(GptOss, attr), attr
+
+        assert glm52_dsa_mod.DSAMultiLatentAttention.accepts_layer_ctx is True
+        assert not hasattr(glm52_dsa_mod, "GLM52AttnOutputs")
+
+        configs = self._tiny_configs()
+        glm53_cfg = configs["Glm53"].model_copy(
+            update={
+                "rms_norm_eps": 1e-5,
+                "mhc": MHCConfig(hc_mult=4, hc_eps=1e-6, hc_sinkhorn_iters=4),
+                "mtp_config": MTPConfig(num_layers=1, share_weights=True),
+            }
+        )
+        glm53_model = self._build_meta(glm53_cfg)
+        assert isinstance(glm53_model.layers["0"].attn_residual, HyperConnection)
+        assert isinstance(glm53_model.layers["0"].ffn_residual, HyperConnection)
+        assert glm53_model.layers["0"].attn_residual is not glm53_model.layers["0"].ffn_residual
+        assert glm53_model.layers["0"].attn_residual.norm_eps == 1e-5
+        assert glm53_model.layers["0"].ffn_residual.norm_eps == 1e-5
+        mtp_layer0 = glm53_model.mtp_block.layers[0].decoder_layer
+        assert isinstance(mtp_layer0.attn_residual, PlainResidual)
+        assert isinstance(mtp_layer0.ffn_residual, PlainResidual)
+
+        bad_glm53 = glm53_cfg.model_copy(update={"mtp_config": MTPConfig(num_layers=1, share_weights=False)})
+        with pytest.raises(ValueError, match="shared physical MTP layer"):
+            self._build_meta(bad_glm53)
+
+        gpt_cfg = configs["GptOss"]
+        with patch("xtuner.v1.model.gpt_oss.gpt_oss.get_device", return_value="cuda"):
+            lc_default = gpt_cfg.layer_config(0, "full_attention", is_moe=True)
+            assert lc_default.attn_kwargs == {"attn_op_override": GPT_OSS_FLASH_SINK_ATTN}
+            gpt_override = gpt_cfg.model_copy(update={"op_cfg": OpBackendConfig(attn="torch")})
+            lc_override = gpt_override.layer_config(0, "full_attention", is_moe=True)
+            assert lc_override.attn_kwargs is None
+
+        repo_root = Path(__file__).resolve().parents[2]
+        for rel in (
+            "xtuner/v1/model/qwen2/qwen2.py",
+            "xtuner/v1/model/qwen3/dense.py",
+            "xtuner/v1/model/qwen3/moe.py",
+            "xtuner/v1/model/deepseek_v3/deepseek_v3.py",
+            "xtuner/v1/model/gpt_oss/gpt_oss.py",
+        ):
+            tree = ast.parse((repo_root / rel).read_text(encoding="utf-8"), filename=rel)
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    assert all(a.name.split(".")[0] != "transformers" for a in node.names), rel
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    assert node.module.split(".")[0] != "transformers", rel
+        for key in ("Qwen2", "Qwen3Dense", "Qwen3MoE", "DeepSeekV3", "GptOss"):
+            assert configs[key].hf_config is not None, key
 
 
 class TestBackboneDraftHeadAndMoERuntime:

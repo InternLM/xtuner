@@ -6,7 +6,7 @@
   - test_package_inits_have_no_module_getattr module_core 与 module 的 __init__.py 无 __getattr__
 - TestAttentionOutputContracts
   - test_attention_modules_return_attention_output MHA/MLA/KDA/GatedDeltaNet forward 均返回 AttentionOutput
-  - test_standard_decoder_layer_consumes_attention_output StandardDecoderLayer 消费 AttentionOutput 并兼容旧 dict
+  - test_standard_decoder_layer_consumes_attention_output StandardDecoderLayer 仅消费 AttentionOutput 并拒绝旧 dict 输出
 - TestMoEBlockAndResidualContracts
   - test_moe_block_identity_canonical MoEBlock 与 StandardDecoderLayer 规范 module_core 类对象及 pydoc 路径唯一
   - test_residual_default_compile_targets PlainResidual 与 HyperConnection 的默认编译目标钩子契约
@@ -40,7 +40,7 @@ import xtuner.v1.module_core as module_core
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.float8.float8_linear_tile_wise import TileWiseFloat8Linear
-from xtuner.v1.module.attention.attn_outputs import AttentionOutput, AttnOutputs
+from xtuner.v1.module.attention import AttentionOutput
 from xtuner.v1.module.attention.gated_deltanet import GatedDeltaNet
 from xtuner.v1.module.attention.kda import KimiDeltaAttention
 from xtuner.v1.module.attention.mha import MHAConfig, MultiHeadAttention
@@ -153,12 +153,16 @@ class TestAttentionOutputContracts:
 
     def test_attention_modules_return_attention_output(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证 MHA/MLA/KDA/GatedDeltaNet 在真实 forward 代码路径下均返回 AttentionOutput（仅替换 GPU 内核边界）
+        import importlib
+
         import xtuner.v1.module.attention.kda as kda_mod
         import xtuner.v1.module.attention.mla as mla_mod
         from xtuner.v1.module.attention.mha import MHAConfig
         from xtuner.v1.module.attention.mla import MLAConfig
 
-        assert AttnOutputs is not None and AttentionOutput.__name__ == "AttentionOutput"
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("xtuner.v1.module.attention.attn_outputs")
+        assert not hasattr(legacy_module, "AttnOutputs") and AttentionOutput.__name__ == "AttentionOutput"
         seq_ctx = SequenceContext.from_input_ids(
             (cast(torch.LongTensor, torch.ones(1, 8, dtype=torch.long)),), device="cpu"
         )
@@ -221,19 +225,26 @@ class TestAttentionOutputContracts:
         assert isinstance(gdn_out, AttentionOutput) and gdn_out.raw_output is None
 
     def test_standard_decoder_layer_consumes_attention_output(self) -> None:
-        # 验证 StandardDecoderLayer 同时消费 AttentionOutput.layer_extra 与旧 dict 输出
+        # 验证 StandardDecoderLayer 仅消费单一 AttentionOutput 契约（含 layer_extra），旧 dict 输出直接 fail-fast
         seq_ctx = SequenceContext.from_input_ids(
             (cast(torch.LongTensor, torch.ones(1, 6, dtype=torch.long)),), device="cpu"
         )
-        for as_nt, expected_extra in ((True, {"tag": "extra-token"}), (False, {"tag": "extra-token"})):
-            layer = StandardDecoderLayer(
-                layer_idx=0,
-                attention=_FixedAttn(as_namedtuple=as_nt),
-                mlp=DenseMLPConfig(hidden_size=16, intermediate_size=32, hidden_act="silu").build(),
-            )
-            out = layer(torch.randn(1, 6, 16), seq_ctx=seq_ctx)
-            assert torch.isfinite(out.hidden_states).all()
-            assert out.layer_extra == expected_extra and out.router_results is None
+        layer = StandardDecoderLayer(
+            layer_idx=0,
+            attention=_FixedAttn(as_namedtuple=True),
+            mlp=DenseMLPConfig(hidden_size=16, intermediate_size=32, hidden_act="silu").build(),
+        )
+        out = layer(torch.randn(1, 6, 16), seq_ctx=seq_ctx)
+        assert torch.isfinite(out.hidden_states).all()
+        assert out.layer_extra == {"tag": "extra-token"} and out.router_results is None
+
+        legacy_layer = StandardDecoderLayer(
+            layer_idx=0,
+            attention=_FixedAttn(as_namedtuple=False),
+            mlp=DenseMLPConfig(hidden_size=16, intermediate_size=32, hidden_act="silu").build(),
+        )
+        with pytest.raises(AttributeError):
+            legacy_layer(torch.randn(1, 6, 16), seq_ctx=seq_ctx)
 
 
 class TestMoEBlockAndResidualContracts:

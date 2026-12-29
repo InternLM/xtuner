@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple, cast
 
@@ -39,6 +38,7 @@ class StandardDecoderLayerConfig(BaseModel):
     # 预留 4-Norm Sandwich 的可选分支输出归一化槽位（None 时不注册对应子模块）
     attn_output_norm_cfg: RMSNormConfig | None = None
     mlp_output_norm_cfg: RMSNormConfig | None = None
+    attn_kwargs: Mapping[str, Any] | None = None
 
     @model_validator(mode="after")
     def _check_single_ffn(self) -> Self:
@@ -72,6 +72,8 @@ class StandardDecoderLayerConfig(BaseModel):
                 "float8_cfg": float8_cfg,
                 "op_cfg": op_cfg,
             }
+            if self.attn_kwargs:
+                attention_build_kwargs.update(self.attn_kwargs)
             if attn_kwargs:
                 attention_build_kwargs.update(attn_kwargs)
             attention = self.attention.build(**attention_build_kwargs)
@@ -172,10 +174,8 @@ class StandardDecoderLayer(DecoderLayerContract):
             self.self_attn = attention
             self.attn_output_norm = attn_output_norm
             self.attn_residual = attn_residual if attn_residual is not None else PlainResidual()
-            params = inspect.signature(attention.forward).parameters
-            self._attn_takes_layer_ctx = "layer_ctx" in params or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
+            # 读注意力模块显式类属性契约，避免构造期 inspect.signature 反射
+            self._attn_takes_layer_ctx = bool(getattr(attention, "accepts_layer_ctx", False))
 
         if mlp is None:
             self.post_attention_layernorm = None
@@ -209,12 +209,8 @@ class StandardDecoderLayer(DecoderLayerContract):
             attn_outputs = self.self_attn(x, position_embeddings=pos_emb, seq_ctx=seq_ctx, layer_ctx=layer_ctx)
         else:
             attn_outputs = self.self_attn(x, position_embeddings=pos_emb, seq_ctx=seq_ctx)
-        if isinstance(attn_outputs, dict):
-            delta = attn_outputs["projected_output"]
-            layer_extra = attn_outputs.get("layer_extra")
-        else:
-            delta = attn_outputs.projected_output
-            layer_extra = getattr(attn_outputs, "layer_extra", None)
+        delta = attn_outputs.projected_output
+        layer_extra = attn_outputs.layer_extra
         if self.attn_output_norm is not None:
             delta = self.attn_output_norm(delta)
         return self.attn_residual.post(delta, res_state), layer_extra

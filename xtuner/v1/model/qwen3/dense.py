@@ -1,13 +1,14 @@
+from __future__ import annotations
+
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from pydantic import Field
 from typing_extensions import Self
 
-from transformers.models.qwen3 import Qwen3Config as HFQwen3DenseConfig
 from xtuner.v1.model_core import Dense, TransformerConfig
 from xtuner.v1.model_hf import (
     CheckpointIO,
@@ -20,6 +21,10 @@ from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module_core.decoder_layer import DenseMLPConfig
 from xtuner.v1.module_core.rms_norm import RMSNormConfig
+
+
+if TYPE_CHECKING:
+    from transformers.models.qwen3 import Qwen3Config as HFQwen3DenseConfig
 
 
 __all__ = [
@@ -99,6 +104,8 @@ class Qwen3DenseConfig(TransformerConfig):
     @property
     def hf_config(self) -> HFQwen3DenseConfig:
         """Check if the configuration can be saved in HuggingFace format."""
+        from transformers.models.qwen3 import Qwen3Config as HFQwen3DenseConfig
+
         attn: Any = self.attention
         kwargs: dict[str, Any] = {
             "architectures": ["Qwen3ForCausalLM"],

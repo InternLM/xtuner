@@ -16,7 +16,7 @@ from transformers.models.internvl.modeling_internvl import InternVLVisionEmbeddi
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.model_core import BaseModel, apply_activation_checkpointing
 from xtuner.v1.model_hf import bind_hf_checkpoint_io
-from xtuner.v1.module.attention.attn_outputs import AttnOutputs
+from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
 from xtuner.v1.module_core.rms_norm import RMSNorm
 from xtuner.v1.ops import AttnBackendName, AttnOp, AttnOpOutputs, resolve_attn_op, use_hf_oracle
 from xtuner.v1.ops.act_fn import get_act_fn
@@ -110,7 +110,7 @@ class InternS1VisionAttention(nn.Module):
         self.attn_op: AttnOp = resolve_attn_op(mapped_backend, respect_hf_oracle=False)
         self.attn_impl_func: Callable[..., AttnOpOutputs] = self.attn_op  # type: ignore[assignment]
 
-    def forward(self, hidden_states: torch.Tensor):
+    def forward(self, hidden_states: torch.Tensor) -> AttentionOutput:
         batch_size, seq_len, _ = hidden_states.size()
         seq_len_tensor = torch.tensor(seq_len, device="cpu")
 
@@ -146,11 +146,12 @@ class InternS1VisionAttention(nn.Module):
         raw_output = raw_output.reshape(batch_size, seq_len, self.embed_dim)
         projected_output = self.projection_layer(raw_output)
         projected_output = self.projection_dropout(projected_output)
-        attn_outputs: AttnOutputs = {
-            "projected_output": projected_output,
-            **attn_op_outputs,
-        }
-        return attn_outputs
+        return AttentionOutput(
+            projected_output=projected_output,
+            raw_output=attn_op_outputs["raw_output"],
+            softmax_lse=attn_op_outputs.get("softmax_lse"),
+            attn_logits=attn_op_outputs.get("attn_logits"),
+        )
 
 
 class InternS1VisionMLP(nn.Module):
@@ -226,7 +227,7 @@ class InternS1VisionLayer(nn.Module):
 
     def attention_pre_forward(self, hidden_states):
         attn_outputs = self.attention(self.layernorm_before(hidden_states))
-        attn_final_output = attn_outputs["projected_output"]
+        attn_final_output = attn_outputs.projected_output
         attn_final_output = self.lambda_1 * attn_final_output
         return attn_final_output
 

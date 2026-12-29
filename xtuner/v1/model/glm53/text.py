@@ -22,11 +22,15 @@ from xtuner.v1.model_hf import (
 )
 from xtuner.v1.module.attention.kda import KDAConfig
 from xtuner.v1.module.mtp import MTPConfig
-from xtuner.v1.module.residual import HyperConnection, MHCConfig
+from xtuner.v1.module.residual import MHCConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, MoEFFNConfig
+from xtuner.v1.module_core.decoder_layer import (
+    DenseMLPConfig,
+    DraftHeadConfig,
+    MoEFFNConfig,
+    StandardDecoderLayerConfig,
+)
 from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
-from xtuner.v1.module_core.decoder_layer.residual_connector import PlainResidual, ResidualConnector
 from xtuner.v1.module_core.rms_norm import RMSNormConfig
 
 from .nope_dsa_mla import NoPEDSAMLAConfig
@@ -60,7 +64,6 @@ class Glm53StackHooks(StackHooks[None, None]):
 class Glm53TextMoE(MoE):
     config: "Glm53TextMoEConfig"
     mtp_decoder_layer_type = "full_attention"
-    mtp_require_share_weights = True
 
     def __init__(
         self,
@@ -86,14 +89,6 @@ class Glm53TextMoE(MoE):
         checkpoint_io = bind_hf_checkpoint_io(self, adapter=hf_weight_adapter, dequantizer=weight_dequantizer)
         super().__init__(config, checkpoint_io=checkpoint_io)
 
-    def hf_tensor_to_canonical(self, name: str, loaded_tensor: torch.Tensor) -> torch.Tensor:
-        fn = getattr(self.hf_weight_adapter, "hf_tensor_to_canonical", None)
-        return fn(name, loaded_tensor) if callable(fn) else loaded_tensor
-
-    def param_to_safetensor(self, safetensor: torch.Tensor, hf_param_name: str) -> torch.Tensor:
-        fn = getattr(self.hf_weight_adapter, "param_to_safetensor", None)
-        return fn(safetensor, hf_param_name) if callable(fn) else safetensor
-
     @override
     def build_rotary_embedding(self, config: "Glm53TextMoEConfig") -> None:
         # 真 NoPE：KDA 与 NoPE-DSA 均不使用旋转位置编码
@@ -102,28 +97,6 @@ class Glm53TextMoE(MoE):
     @override
     def _build_stack_hooks(self) -> Glm53StackHooks:
         return Glm53StackHooks(self.config.mhc)
-
-    @override
-    def _build_layer_residuals(
-        self, config: MoEConfig, layer_idx: int
-    ) -> tuple[ResidualConnector | None, ResidualConnector | None]:
-        assert isinstance(config, Glm53TextMoEConfig)
-        if config.mhc is None or layer_idx >= config.num_hidden_layers:
-            return PlainResidual(), PlainResidual()
-        return (
-            HyperConnection(
-                config.hidden_size,
-                mhc_cfg=config.mhc,
-                norm_eps=config.rms_norm_eps,
-                op_cfg=config.op_cfg,
-            ),
-            HyperConnection(
-                config.hidden_size,
-                mhc_cfg=config.mhc,
-                norm_eps=config.rms_norm_eps,
-                op_cfg=config.op_cfg,
-            ),
-        )
 
 
 class Glm53TextMoEConfig(MoEConfig):
@@ -216,6 +189,30 @@ class Glm53TextMoEConfig(MoEConfig):
     @property
     def layers_type(self) -> list[Literal["full_attention", "sliding_attention", "linear_attention"]]:  # type: ignore[override]
         return ["linear_attention" if t == "linear_attention" else "full_attention" for t in self.glm53_layer_types]
+
+    @override
+    def validate_mtp_config(self, mtp_config: DraftHeadConfig) -> None:
+        if not (bool(getattr(mtp_config, "share_weights", False)) and int(getattr(mtp_config, "num_layers", 0)) > 0):
+            raise ValueError(
+                "GLM-5.3-Flash requires one shared physical MTP layer (layers.45) and positive logical depth."
+            )
+
+    @override
+    def layer_config(
+        self,
+        layer_idx: int,
+        layer_type: str = "default",
+        *,
+        is_moe: bool | None = None,
+    ) -> StandardDecoderLayerConfig:
+        base = super().layer_config(layer_idx, layer_type, is_moe=is_moe)
+        # 主干层透传模型 rms_norm_eps 构建 mHC，MTP 层（layer_idx >= num_hidden_layers）保持 PlainResidual
+        residual_cfg = (
+            self.mhc.model_copy(update={"norm_eps": self.rms_norm_eps})
+            if self.mhc is not None and layer_idx < self.num_hidden_layers
+            else None
+        )
+        return base.model_copy(update={"residual_cfg": residual_cfg})
 
     def build(self) -> Glm53TextMoE:
         assert len(self.glm53_layer_types) == self.num_hidden_layers

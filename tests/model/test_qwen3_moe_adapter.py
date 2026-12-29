@@ -94,7 +94,7 @@ def _qwen3_5_dense_cfg(**overrides) -> Qwen3_5_VLTextDenseConfig:
         linear_attention=_gdn(),
         rope_parameters_cfg=RopeParametersConfig(
             rope_theta=10000000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[2, 2, 2],
             partial_rotary_factor=0.5,
         ),
@@ -123,7 +123,7 @@ def _qwen3_5_moe_cfg(cls=Qwen3_5_VLTextMoEConfig, **overrides):
         router=_greedy_router(),
         rope_parameters_cfg=RopeParametersConfig(
             rope_theta=10000000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[2, 2, 2],
             partial_rotary_factor=0.5,
         ),

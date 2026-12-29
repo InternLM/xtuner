@@ -4,7 +4,6 @@ from xtuner.v1.module_core.rms_norm import RMSNorm, RMSNormConfig
 
 from .attention import (
     AttentionOutput,
-    AttnOutputs,
     GatedDeltaNet,
     GatedDeltaNetConfig,
     KDAConfig,
@@ -15,7 +14,7 @@ from .attention import (
     MultiLatentAttention,
 )
 from .rope import (
-    Qwen3VLTextRotaryEmbedding,
+    InterleavedMRoPEEmbedding,
     RopeScalingConfig,
     RotaryEmbedding,
     get_rope_embedding,
@@ -37,7 +36,6 @@ __all__ = [
     "KDAConfig",
     "KimiDeltaAttention",
     "AttentionOutput",
-    "AttnOutputs",
     "RopeScalingConfig",
     "RotaryEmbedding",
     "TorchAll2AllDispatcher",
@@ -50,6 +48,6 @@ __all__ = [
     "RouterResults",
     "LMHead",
     "ValueHead",
-    "Qwen3VLTextRotaryEmbedding",
+    "InterleavedMRoPEEmbedding",
     "get_rope_embedding",
 ]

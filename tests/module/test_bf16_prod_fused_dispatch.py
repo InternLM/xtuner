@@ -30,7 +30,12 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module.attention import GatedDeltaNetConfig, KDAConfig, MHAConfig, MLAConfig
 from xtuner.v1.module.mtp import MTPBlock, MTPConfig
 from xtuner.v1.module.residual import HyperConnection, MHCConfig, SinglePassHC, SinglePassHCConfig
-from xtuner.v1.module.rope import RopeParametersConfig, RopeScalingConfig, RotaryEmbedding
+from xtuner.v1.module.rope import (
+    InterleavedMRoPEEmbedding,
+    RopeParametersConfig,
+    RopeScalingConfig,
+    RotaryEmbedding,
+)
 from xtuner.v1.module.router import GreedyRouter, GreedyRouterConfig, NoAuxRouter, NoAuxRouterConfig
 from xtuner.v1.module_core.decoder_layer.contract import (
     AttentionConfig,
@@ -302,17 +307,25 @@ class TestModuleD5ABCInheritance:
         router.reset_router_buffers()
         router.update_bias(torch.tensor([1.0, -1.0, 0.0, 2.0]), 0.1)
         torch.testing.assert_close(router.e_score_correction_bias, torch.tensor([-0.1, 0.1, 0.0, -0.1]))
+        assert not hasattr(router, "e_score_correction_bias_vl")
 
     def test_mhc_and_single_pass_configs_build_connectors(self) -> None:
-        # 验证 MHCConfig/SinglePassHCConfig 作为 ResidualConfig 分别构建 HyperConnection/SinglePassHC
+        # 验证 MHCConfig/SinglePassHCConfig 作为 ResidualConfig 构建对应连接器且透传可选 norm_eps
         mhc_cfg = MHCConfig(hc_mult=4)
         single_cfg = SinglePassHCConfig()
         assert isinstance(mhc_cfg, ResidualConfig) and isinstance(single_cfg, MHCConfig)
-        assert isinstance(mhc_cfg.build(hidden_size=16), HyperConnection)
+        hc_default = mhc_cfg.build(hidden_size=16)
+        assert isinstance(hc_default, HyperConnection) and hc_default.norm_eps == 1e-6
+        hc_custom = MHCConfig(hc_mult=4, norm_eps=1e-5).build(hidden_size=16)
+        assert isinstance(hc_custom, HyperConnection) and hc_custom.norm_eps == 1e-5
         assert isinstance(single_cfg.build(hidden_size=16), SinglePassHC)
 
     def test_rope_parameters_config_build_and_legacy_conversion(self) -> None:
-        # 验证 RopeParametersConfig 继承 DefaultRoPEConfig、可构建 BaseRotaryEmbedding 且旧 RopeScalingConfig 可转换
+        # 验证 RopeParametersConfig 继承 DefaultRoPEConfig、mrope_interleaved 构建与 HF default 导出，以及 Qwen3VLTextRotaryEmbedding 归属 model/qwen3_vl
+        import xtuner.v1.module as module_pkg
+        import xtuner.v1.module.rope as rope_pkg
+        from xtuner.v1.model.qwen3_vl import Qwen3VLTextRotaryEmbedding
+
         cfg = RopeParametersConfig(rope_theta=500000.0, partial_rotary_factor=0.5)
         assert isinstance(cfg, DefaultRoPEConfig)
         model_cfg = SimpleNamespace(
@@ -333,6 +346,27 @@ class TestModuleD5ABCInheritance:
         converted = legacy.to_rope_config(rope_theta=1234.0)
         assert isinstance(converted, RopeParametersConfig)
         assert converted.rope_theta == 1234.0 and converted.rope_type == "linear" and converted.factor == 2.0
+
+        mrope_cfg = RopeParametersConfig(rope_theta=5000000.0, rope_type="mrope_interleaved", mrope_section=[2, 1, 1])
+        mrope_model_cfg = SimpleNamespace(
+            max_position_embeddings=32,
+            hidden_size=16,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=8,
+            rope_parameters_cfg=mrope_cfg,
+            rope_scaling_cfg=None,
+            rope_theta=5000000.0,
+        )
+        mrope = mrope_cfg.build(mrope_model_cfg)
+        assert isinstance(mrope, InterleavedMRoPEEmbedding) and isinstance(mrope, BaseRotaryEmbedding)
+        assert issubclass(Qwen3VLTextRotaryEmbedding, InterleavedMRoPEEmbedding)
+        assert not hasattr(rope_pkg, "Qwen3VLTextRotaryEmbedding")
+        assert not hasattr(module_pkg, "Qwen3VLTextRotaryEmbedding")
+        hf_params = mrope_cfg.to_rope_parameters_dict()
+        assert hf_params["rope_type"] == "default" and hf_params["mrope_section"] == [2, 1, 1]
+        hf_scaling = mrope_cfg.to_rope_scaling_dict()
+        assert hf_scaling is not None and hf_scaling["type"] == "default" and hf_scaling["mrope_section"] == [2, 1, 1]
 
     def test_sequence_context_deep_sp_methods_used_without_private_fields(self) -> None:
         # 验证 MTP 与 KDA 代码中不再直接访问 SequenceContext 私有 SP 字段

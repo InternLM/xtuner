@@ -31,12 +31,12 @@ class RopeScalingConfig(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
-    type: Literal["default", "linear", "dynamic", "yarn", "longrope", "llama3", "qwen3_vl"] = "default"
+    type: Literal["default", "linear", "dynamic", "yarn", "longrope", "llama3", "mrope_interleaved"] = "default"
 
     max_position_embeddings: int | None = None
     original_max_position_embeddings: int | None = None
 
-    # For Qwen3VL
+    # For interleaved 3D mRoPE
     mrope_section: list[int] | None = None  # e.g. [24, 20, 20]
     partial_rotary_factor: float = 1.0
 
@@ -80,7 +80,7 @@ class RopeParametersConfig(DefaultRoPEConfig):
 
     # Core rope parameters (transformers 5.2.0+ style)
     rope_theta: float = 10000.0
-    rope_type: Literal["default", "linear", "dynamic", "yarn", "longrope", "llama3", "qwen3_vl"] = "default"
+    rope_type: Literal["default", "linear", "dynamic", "yarn", "longrope", "llama3", "mrope_interleaved"] = "default"
 
     # Position embeddings
     # chenchiyu: remove max_position_embeddings since no one use it, no value fill into it,
@@ -99,7 +99,7 @@ class RopeParametersConfig(DefaultRoPEConfig):
     mscale_all_dim: float | None = None
     truncate: bool = False
 
-    # For Qwen3VL
+    # For interleaved 3D mRoPE
     mrope_section: list[int] | None = None  # e.g. [24, 20, 20]
     partial_rotary_factor: float = 1.0
 
@@ -177,7 +177,9 @@ class RopeParametersConfig(DefaultRoPEConfig):
         if self.rope_type == "default" and not self.use_fope:
             return None
 
-        result: dict = {"type": self.rope_type}
+        # HF 侧识别 mrope_section + "default"，不导出内部标识 "mrope_interleaved"
+        hf_rope_type = "default" if self.rope_type == "mrope_interleaved" else self.rope_type
+        result: dict = {"type": hf_rope_type}
 
         # Add all non-None scaling parameters dynamically
         for field_name in self.get_rope_scaling_field_names():
@@ -190,9 +192,12 @@ class RopeParametersConfig(DefaultRoPEConfig):
     def to_rope_parameters_dict(self) -> dict | None:
         """Convert to rope_parameters dict format for HF compatibility."""
         if not self.use_fope:
-            return self.model_dump(exclude={"fope_init_factor", "fope_sep_head", "num_inv_freq"})
+            result = self.model_dump(exclude={"fope_init_factor", "fope_sep_head", "num_inv_freq"})
         else:
-            return self.model_dump()
+            result = self.model_dump()
+        if result.get("rope_type") == "mrope_interleaved":
+            result["rope_type"] = "default"
+        return result
 
     @classmethod
     def from_hf_config(cls, hf_config, default_value_dict=None) -> Optional["RopeParametersConfig"]:
@@ -246,8 +251,8 @@ class RopeParametersConfig(DefaultRoPEConfig):
             return None
 
     def build(self, config: Any, device: Any = None) -> BaseRotaryEmbedding:
-        if self.rope_type == "qwen3_vl":
-            return Qwen3VLTextRotaryEmbedding(config, device=device)
+        if self.rope_type == "mrope_interleaved" or self.mrope_section is not None:
+            return InterleavedMRoPEEmbedding(config, device=device)
         if self.use_fope:
             log_rank0.info("Using FoPE rotary embedding.")
             return FourierEmbedding(config, device=device)
@@ -506,7 +511,7 @@ class FourierEmbedding(RotaryEmbedding):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
-class Qwen3VLTextRotaryEmbedding(BaseRotaryEmbedding):
+class InterleavedMRoPEEmbedding(BaseRotaryEmbedding):
     inv_freq: torch.Tensor
 
     def __init__(self, config, device=None):
@@ -540,7 +545,7 @@ class Qwen3VLTextRotaryEmbedding(BaseRotaryEmbedding):
             self.mrope_section = rope_scaling_cfg.mrope_section
         else:
             self.mrope_section = None
-        assert self.mrope_section is not None, "mrope_section is required for Qwen3VLTextRotaryEmbedding"
+        assert self.mrope_section is not None, "mrope_section is required for InterleavedMRoPEEmbedding"
 
     def apply_interleaved_mrope(self, freqs, mrope_section):
         """Apply interleaved MRoPE to 3D rotary embeddings.
@@ -606,8 +611,11 @@ def get_rope_embedding(config: Any, device=None) -> BaseRotaryEmbedding:
 
     if isinstance(rope_parameters_cfg, RopeParametersConfig):
         return rope_parameters_cfg.build(config, device=device)
-    elif rope_parameters_cfg is not None and getattr(rope_parameters_cfg, "rope_type", None) == "qwen3_vl":
-        return Qwen3VLTextRotaryEmbedding(config, device=device)
+    elif rope_parameters_cfg is not None and (
+        getattr(rope_parameters_cfg, "rope_type", None) == "mrope_interleaved"
+        or getattr(rope_parameters_cfg, "mrope_section", None) is not None
+    ):
+        return InterleavedMRoPEEmbedding(config, device=device)
     elif rope_parameters_cfg is not None and getattr(rope_parameters_cfg, "use_fope", False):
         log_rank0.info("Using FoPE rotary embedding.")
         return FourierEmbedding(config, device=device)

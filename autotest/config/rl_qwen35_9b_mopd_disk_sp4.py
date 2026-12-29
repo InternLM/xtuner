@@ -104,7 +104,7 @@ def _build_dense_qwen35_cfg(
             rms_norm_eps=text["rms_norm_eps"],
         ),
         rope_parameters_cfg=RopeParametersConfig(
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             **{key: text["rope_parameters"][key] for key in ("rope_theta", "mrope_section", "partial_rotary_factor")},
         ),
         float8_cfg=None,

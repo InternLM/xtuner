@@ -122,7 +122,7 @@ class Qwen3_5_VLTextMoE35BA3BSplitConfig(Qwen3_5_VLTextMoESplitConfig):
     rope_parameters_cfg: RopeParametersConfig = Field(
         default_factory=lambda: RopeParametersConfig(
             rope_theta=10000000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[11, 11, 10],
             partial_rotary_factor=0.25,
         )
@@ -183,7 +183,7 @@ class Qwen3_5_VLTextMoE397BA17BSplitConfig(Qwen3_5_VLTextMoESplitConfig):
     tie_word_embeddings: bool = False
     first_k_dense_replace: int = 0
     rope_parameters_cfg: RopeParametersConfig = RopeParametersConfig(
-        rope_type="qwen3_vl",
+        rope_type="mrope_interleaved",
         mrope_section=[11, 11, 10],
         partial_rotary_factor=0.25,
         rope_theta=10000000,

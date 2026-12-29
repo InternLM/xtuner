@@ -797,11 +797,9 @@ class AccProber(BaseProber):
         cls.record_tensor(hidden_states, f"[{name}][before]hidden_states")
 
     @classmethod
-    def after_attention(cls, name: str, outputs: torch.Tensor):
+    def after_attention(cls, name: str, outputs: AttentionOutput | torch.Tensor):
         if isinstance(outputs, AttentionOutput):
             outputs = outputs.projected_output
-        elif isinstance(outputs, dict):
-            outputs = outputs["projected_output"]
         else:
             assert isinstance(outputs, torch.Tensor), f"Unsupported outputs type: {type(outputs)}"
 

@@ -81,9 +81,6 @@ class NoAuxRouter(Router):
 
     def reset_router_buffers(self) -> None:
         self.e_score_correction_bias.zero_()
-        bias_vl = getattr(self, "e_score_correction_bias_vl", None)
-        if bias_vl is not None:
-            bias_vl.zero_()
 
     @torch.no_grad()
     def update_bias(self, *args: Any, **kwargs: Any) -> None:
@@ -287,7 +284,7 @@ _SQRT_SOFTPLUS_STABLE_BELOW = -20.0
 
 
 def _sqrt_softplus(logits: torch.Tensor) -> torch.Tensor:
-    """DeepSeek-V4's router scoring, stable for very negative logits.
+    """Sqrt-softplus router scoring, stable for very negative logits.
 
     For ``x < -20`` the softplus underflows towards zero (from about ``-104`` on it is exactly zero
     in float32), and the backward of ``sqrt`` then divides by zero; the asymptote ``exp(x / 2)``

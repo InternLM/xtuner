@@ -72,7 +72,7 @@ def _build_tiny_qwen3_vl():
         ),
         rope_parameters_cfg=RopeParametersConfig(
             rope_theta=10000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[2, 1, 1],
         ),
         compile_cfg=False,

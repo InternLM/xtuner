@@ -3,9 +3,10 @@ from typing import Any
 import torch.nn as nn
 from pydantic import BaseModel
 
+from xtuner.v1.model.qwen3_vl.rope import Qwen3VLTextRotaryEmbedding
 from xtuner.v1.model.qwen3_vl.vision import Qwen3VLVisionModel
 from xtuner.v1.module import RMSNorm
-from xtuner.v1.module.rope.rope import Qwen3VLTextRotaryEmbedding, RopeParametersConfig
+from xtuner.v1.module.rope.rope import RopeParametersConfig
 
 
 def patch_hf_rope(module: nn.Module) -> None:

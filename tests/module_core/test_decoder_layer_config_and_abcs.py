@@ -69,10 +69,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 class _ToyAttention(nn.Module):
     """最小注意力：仅投影并返回 AttentionOutput。"""
 
-    def __init__(self, hidden_size: int, layer_idx: int = 0, scale: float = 1.0) -> None:
+    def __init__(self, hidden_size: int, layer_idx: int = 0, scale: float = 1.0, custom_tag: str | None = None) -> None:
         super().__init__()
         self.layer_idx = layer_idx
         self.scale = scale
+        self.custom_tag = custom_tag
         self.proj = nn.Linear(hidden_size, hidden_size, bias=False)
 
     def forward(self, hidden_states: torch.Tensor, **kwargs: Any) -> AttentionOutput:
@@ -82,8 +83,8 @@ class _ToyAttention(nn.Module):
 class _ToyAttentionConfig(AttentionConfig):
     scale: float = 1.0
 
-    def build(self, *, hidden_size: int, layer_idx: int = 0, **kwargs: Any) -> nn.Module:
-        return _ToyAttention(hidden_size, layer_idx=layer_idx, scale=self.scale)
+    def build(self, *, hidden_size: int, layer_idx: int = 0, custom_tag: str | None = None, **kwargs: Any) -> nn.Module:
+        return _ToyAttention(hidden_size, layer_idx=layer_idx, scale=self.scale, custom_tag=custom_tag)
 
 
 class _ToySelfAttentionConfig(SelfAttentionConfig):
@@ -268,6 +269,7 @@ class TestRank3ABCContracts:
 
         draft_cfg = _ToyDraftHeadConfig(num_stages=2)
         assert _ToyDraftHeadConfig(**draft_cfg.model_dump()) == draft_cfg
+        assert draft_cfg.validate_with_backbone(None) is None  # type: ignore[func-returns-value]
         assert isinstance(draft_cfg.build(), DraftHead)
 
     def test_module_abcs_reject_abstract_and_support_concrete(self) -> None:
@@ -378,9 +380,13 @@ class TestStandardDecoderLayerConfig:
             activation_checkpoint_override=True,
             attn_output_norm_cfg=RMSNormConfig(eps=1e-5),
             mlp_output_norm_cfg=RMSNormConfig(eps=1e-5),
+            attn_kwargs={"custom_tag": "from_cfg"},
         )
         dense_layer = dense_cfg.build(hidden_size=16, layer_idx=3)
         assert isinstance(dense_layer, StandardDecoderLayer)
+        assert getattr(dense_layer.self_attn, "custom_tag", None) == "from_cfg"
+        override_layer = dense_cfg.build(hidden_size=16, layer_idx=3, attn_kwargs={"custom_tag": "from_call"})
+        assert getattr(override_layer.self_attn, "custom_tag", None) == "from_call"
         assert dense_layer.layer_idx == 3 and dense_layer.layer_type == "full_attention"
         assert dense_layer.hidden_factor == 1.5 and dense_layer.activation_checkpoint_override is True
         assert dense_layer.input_layernorm is not None and dense_layer.post_attention_layernorm is not None

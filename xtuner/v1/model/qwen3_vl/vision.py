@@ -23,7 +23,7 @@ from xtuner.v1.model_core import (
     apply_activation_checkpointing,
 )
 from xtuner.v1.model_hf import bind_hf_checkpoint_io
-from xtuner.v1.module import AttnOutputs
+from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
 from xtuner.v1.ops import (
     AttnBackendName,
     AttnOp,
@@ -181,7 +181,7 @@ class Qwen3VLVisionAttention(nn.Module):
         max_seqlen: int,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         sequence_parallel_mesh: DeviceMesh | None = None,
-    ):
+    ) -> AttentionOutput:
         seq_length = hidden_states.shape[0]  # s, d
         query_states, key_states, value_states = (
             self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
@@ -246,11 +246,12 @@ class Qwen3VLVisionAttention(nn.Module):
 
         raw_output = raw_output[0].reshape(seq_length, -1).contiguous()  # s, d
         projected_output = self.proj(raw_output)
-        attn_outputs: AttnOutputs = {
-            "projected_output": projected_output,
-            **attn_op_outputs,
-        }
-        return attn_outputs
+        return AttentionOutput(
+            projected_output=projected_output,
+            raw_output=attn_op_outputs["raw_output"],
+            softmax_lse=attn_op_outputs.get("softmax_lse"),
+            attn_logits=attn_op_outputs.get("attn_logits"),
+        )
 
 
 class Qwen3VLVisionLayer(nn.Module):
@@ -277,7 +278,7 @@ class Qwen3VLVisionLayer(nn.Module):
                 max_seqlen=max_seqlen,
                 position_embeddings=position_embeddings,
                 sequence_parallel_mesh=sequence_parallel_mesh,
-            )["projected_output"]
+            ).projected_output
         )
         hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
         return hidden_states

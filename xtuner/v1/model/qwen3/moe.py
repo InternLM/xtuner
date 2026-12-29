@@ -1,13 +1,14 @@
+from __future__ import annotations
+
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from pydantic import Field
 from typing_extensions import Self
 
-from transformers.models.qwen3_moe import Qwen3MoeConfig as HFQwen3MoeConfig
 from xtuner.v1.loss import BalancingLossConfig, ZLossConfig
 from xtuner.v1.model_core import MoE, MoEConfig
 from xtuner.v1.model_hf import (
@@ -22,6 +23,10 @@ from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, MoEFFNConfig
 from xtuner.v1.module_core.rms_norm import RMSNormConfig
+
+
+if TYPE_CHECKING:
+    from transformers.models.qwen3_moe import Qwen3MoeConfig as HFQwen3MoeConfig
 
 
 __all__ = [
@@ -52,14 +57,6 @@ class Qwen3MoE(MoE):
             n_routed_experts=config.n_routed_experts,
             tie_word_embeddings=config.tie_word_embeddings,
         )
-
-    def hf_tensor_to_canonical(self, name: str, loaded_tensor: torch.Tensor) -> torch.Tensor:
-        fn = getattr(self.hf_weight_adapter, "hf_tensor_to_canonical", None)
-        return fn(name, loaded_tensor) if callable(fn) else loaded_tensor
-
-    def param_to_safetensor(self, safetensor: torch.Tensor, hf_param_name: str) -> torch.Tensor:
-        fn = getattr(self.hf_weight_adapter, "param_to_safetensor", None)
-        return fn(safetensor, hf_param_name) if callable(fn) else safetensor
 
 
 class Qwen3MoEConfig(MoEConfig):
@@ -125,6 +122,8 @@ class Qwen3MoEConfig(MoEConfig):
     @property
     def hf_config(self) -> HFQwen3MoeConfig:
         """HuggingFace configuration."""
+        from transformers.models.qwen3_moe import Qwen3MoeConfig as HFQwen3MoeConfig
+
         assert isinstance(self.router, GreedyRouterConfig), "Only support saving GreedyRouter to HF Qwen3MoE format."
         attn: Any = self.attention
         kwargs: dict[str, Any] = {

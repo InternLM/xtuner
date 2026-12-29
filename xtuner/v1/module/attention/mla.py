@@ -14,7 +14,7 @@ from xtuner.v1.config import GenerateConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config
 from xtuner.v1.module.rope import RopeScalingConfig
-from xtuner.v1.module_core.decoder_layer.contract import SelfAttentionConfig
+from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput, SelfAttentionConfig
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.module_core.rms_norm import RMSNorm
 from xtuner.v1.ops import (
@@ -28,8 +28,6 @@ from xtuner.v1.ops import (
 from xtuner.v1.ops_core.base import AttnBackendName, OpBackendConfig, resolve_backend_choice
 from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_logger
-
-from .attn_outputs import AttentionOutput
 
 
 logger = get_logger()

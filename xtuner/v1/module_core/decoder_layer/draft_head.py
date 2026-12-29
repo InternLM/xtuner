@@ -55,5 +55,9 @@ class DraftHeadConfig(BaseModel, ABC):
 
     model_config = ConfigDict(extra="forbid")
 
+    def validate_with_backbone(self, backbone_cfg: Any) -> None:
+        """Validate draft head compatibility against the owning backbone config (default no-op)."""
+        return None
+
     @abstractmethod
     def build(self, *args: Any, **kwargs: Any) -> DraftHead: ...

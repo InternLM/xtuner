@@ -73,6 +73,16 @@ class MTPConfig(DraftHeadConfig):
     tv_loss_chunk_size: Annotated[int, Parameter(group="model")] = 128
     use_local_future_embeddings: Annotated[bool, Parameter(group="model")] = True
 
+    def validate_with_backbone(self, backbone_cfg: Any) -> None:
+        """Validate generic Dense MTP constraints against the owning backbone config."""
+        # Rank 4 module/ 不导入 Rank 5 model_core；按 MoEConfig 标志字段判定 Dense 与 MoE
+        is_moe = getattr(backbone_cfg, "moe_ffn_cfg", None) is not None
+        if not is_moe:
+            if not self.frozen:
+                raise ValueError("Dense MTP requires frozen=True")
+            if self.num_layers < 1:
+                raise ValueError("Dense MTP requires a positive num_layers")
+
     def build(
         self,
         config: Any = None,

@@ -94,6 +94,7 @@ class MHCConfig(ResidualConfig):
     hc_mult: int
     hc_eps: float = 1e-6
     hc_sinkhorn_iters: int = 20
+    norm_eps: float | None = None
     projection_block_size: int = Field(default=0, ge=0)
 
     def build(
@@ -106,7 +107,12 @@ class MHCConfig(ResidualConfig):
         from .hyper_connection import HyperConnection
 
         del layer_idx
-        return HyperConnection(hidden_size, mhc_cfg=self, op_cfg=op_cfg)
+        return HyperConnection(
+            hidden_size,
+            mhc_cfg=self,
+            norm_eps=self.norm_eps if self.norm_eps is not None else 1e-6,
+            op_cfg=op_cfg,
+        )
 
 
 def sinkhorn_normalize(logits: Tensor, iters: int, eps: float) -> Tensor:
