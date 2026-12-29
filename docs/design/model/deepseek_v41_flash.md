@@ -419,7 +419,7 @@ table stays where the other parameters are).
   of the run and the first row of the block, and a rank draws whole blocks and
   keeps its rows of them. A row is the same whichever rank holds it, as it is
   for a parameter the generic initializer fills.
-- **Parameter.** The weight becomes a `Shard(0)` DTensor on a mesh of all the
+- **Default parameter layout.** The weight becomes a `Shard(0)` DTensor on a mesh of all the
   ranks, and FSDP leaves it alone through the new `BaseModel._fsdp_ignored_params`
   hook: it is not sharded again, not cast for the forward, and its gradient is
   not reduced by FSDP. A table that is trained keeps the master dtype and its
@@ -441,6 +441,21 @@ table stays where the other parameters are).
   lookup group sizes at the cost of extra sorting and a second exchange.
   The group size must divide the world size, with at least two groups of at
   least two ranks. Leave it unset for direct lookup.
+- **Local lookup with inter-host FSDP2.** For the same 32 hosts set both
+  `engram.lookup_group_size = 8` and `engram.fsdp_shard_table = True`.
+  Each host splits rows among eight local owners. Ranks with the same local
+  index form a 32-rank FSDP2 group. Each group all-gathers its owner weight
+  before lookup and reshards after forward. Only local ranks exchange IDs,
+  values and row gradients by All-to-All. Backward divides the local owner
+  sums by eight and FSDP2 averages over 32 hosts by reduce-scatter.
+  The decoder's FSDP group leaves the table alone.
+  This trades cross-host request traffic for dense weight communication.
+  For the first released table a BF16 owner occupies 22.89 GiB during lookup,
+  compared with 0.72 GiB for the resident BF16 shard. Allow additional space
+  for gradients, collective buffers and master weights.
+  The stored row count rounds up to a multiple of the world size. HF export
+  omits padding and loading restores it as zeros. Use the same layout for
+  DCP resume and an HF checkpoint to switch layouts.
 - **Loading.** A rank reads its rows only: `HFCheckpointLoader.load_rows`
   reads a range of rows of a safetensors tensor, and `DeepseekV41._load_hf_param`
   routes the tables there, with the rows of their scales. A released table is

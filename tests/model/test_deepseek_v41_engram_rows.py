@@ -8,7 +8,7 @@ TestHFExportConfig:
     test_match_saved_keys_without_modifying_source: Quantization and draft metadata follow the export.
     test_orphan_scale_and_incomplete_draft: Ignore orphan scales and reject gaps in draft stages.
 TestTwoHopLookup:
-    test_two_hop_lookup: Four Gloo ranks check routing, empty requests and model gradients.
+    test_two_hop_lookup: Four Gloo ranks check two-hop and owner FSDP routing, gradients and resume.
 TestEngramSave:
     test_header_covers_the_entire_released_table: Byte offsets for a full-size BF16 table.
     test_writes_partial_rows_and_noncontiguous_sources: Load streamed strided rows with safetensors.
@@ -89,7 +89,7 @@ def _tiny_engram_config(**overrides):
     return EngramConfig(**values)
 
 
-def _tiny_config(shard_rows=True, lookup_group_size=None):
+def _tiny_config(shard_rows=True, lookup_group_size=None, fsdp_shard_table=False):
     return DeepseekV41Config(
         vocab_size=64,
         max_position_embeddings=64,
@@ -126,7 +126,9 @@ def _tiny_config(shard_rows=True, lookup_group_size=None):
         n_routed_experts=8,
         n_shared_experts=1,
         num_experts_per_tok=2,
-        engram=_tiny_engram_config(shard_rows=shard_rows, lookup_group_size=lookup_group_size),
+        engram=_tiny_engram_config(
+            shard_rows=shard_rows, lookup_group_size=lookup_group_size, fsdp_shard_table=fsdp_shard_table
+        ),
     )
 
 
@@ -356,7 +358,7 @@ def _check_split_table(mesh: DeviceMesh):
     assert not frozen(rows).requires_grad
 
 
-def _check_model_with_split_tables(mesh: DeviceMesh, lookup_group_size=None):
+def _check_model_with_split_tables(mesh: DeviceMesh, lookup_group_size=None, *, shard_owners=False):
     """Inside a model, a split table gives the loss and the table gradient of a
     whole one."""
     rank, world_size = mesh.get_local_rank(), mesh.size()
@@ -364,10 +366,14 @@ def _check_model_with_split_tables(mesh: DeviceMesh, lookup_group_size=None):
     torch.manual_seed(0)
     whole = _build(_tiny_config())
     torch.manual_seed(0)
-    split = _split_model(_tiny_config(lookup_group_size=lookup_group_size), mesh)
+    split = _split_model(_tiny_config(lookup_group_size=lookup_group_size, fsdp_shard_table=shard_owners), mesh)
     table = split.layers["1"].engram.embed
-    assert table.weight.device_mesh.ndim == 1
-    if lookup_group_size is None:
+    if shard_owners:
+        assert table.weight.device_mesh.shape == (2, 2)
+        rank = (rank % 2) * 2 + rank // 2  # Local owner first, then the FSDP shard.
+    else:
+        assert table.weight.device_mesh.ndim == 1 and table.weight.placements == (Shard(0),)
+    if lookup_group_size is None or shard_owners:
         assert table.lookup_mesh is None
     else:
         assert table.lookup_mesh.shape == (world_size // lookup_group_size, lookup_group_size)
@@ -376,8 +382,8 @@ def _check_model_with_split_tables(mesh: DeviceMesh, lookup_group_size=None):
         for name, parameter in whole.named_parameters():
             target = split.get_parameter(name)
             if isinstance(target, DTensor):
-                assert name == TABLE_KEY and target.placements == (Shard(0),)
-                target.to_local().copy_(parameter[start:end])
+                assert name == TABLE_KEY
+                target.to_local()[: end - start].copy_(parameter[start:end])
             else:
                 target.copy_(parameter)
 
@@ -392,8 +398,8 @@ def _check_model_with_split_tables(mesh: DeviceMesh, lookup_group_size=None):
         expected = whole.layers["1"].engram.embed.weight.grad / world_size
         dist.all_reduce(expected, op=dist.ReduceOp.SUM)
         gradient = table.weight.grad
-        assert isinstance(gradient, DTensor) and gradient.placements == (Shard(0),)
-        torch.testing.assert_close(gradient.full_tensor(), expected, rtol=1e-5, atol=1e-6)
+        assert isinstance(gradient, DTensor) and gradient.placements == table.weight.placements
+        torch.testing.assert_close(gradient.full_tensor()[: table.num_embeddings], expected, rtol=1e-5, atol=1e-6)
 
         # A shard on the mesh of the table: the gradient norm reduces it over that mesh.
         norm, grouped = split.cal_grad_norm([gradient])
@@ -401,13 +407,18 @@ def _check_model_with_split_tables(mesh: DeviceMesh, lookup_group_size=None):
         assert [key[0] for key in grouped] == [split.engram_mesh]
 
 
-def _check_released_table_is_loaded_by_rows(mesh: DeviceMesh, checkpoint: Path):
+def _check_released_table_is_loaded_by_rows(mesh: DeviceMesh, checkpoint: Path, *, shard_owners=False):
     """Each rank reads its own rows of a released table, and nothing reads the
     table whole."""
     rank, world_size = mesh.get_local_rank(), mesh.size()
     assert rank is not None
     torch.manual_seed(0)
-    model = _split_model(_tiny_config(), mesh)
+    config = _tiny_config()
+    if shard_owners:
+        config = _tiny_config(lookup_group_size=2, fsdp_shard_table=True)
+        config.freeze_engram_tables = True
+        rank = (rank % 2) * 2 + rank // 2
+    model = _split_model(config, mesh)
     table = model.layers["1"].engram.embed
     start, end = shard_row_range(rank, table.num_embeddings, world_size)
     with safe_open(checkpoint / "model.safetensors", framework="pt") as file:
@@ -429,7 +440,11 @@ def _check_released_table_is_loaded_by_rows(mesh: DeviceMesh, checkpoint: Path):
     ):
         loaded, _, _ = model.from_hf(checkpoint, strict=False)
     assert TABLE_KEY in loaded and not whole_reads
-    assert torch.equal(table.weight.to_local(), released[start:end].to(torch.float32))
+    assert torch.equal(table.weight.to_local()[: end - start], released[start:end].to(torch.float32))
+    if shard_owners:
+        rows = torch.tensor([112, 0, 30, 57, 58])
+        values = table(rows)
+        assert not values.requires_grad and torch.equal(values, released[rows].float())
 
 
 def _check_a_table_split_by_something_else_is_refused(mesh: DeviceMesh):
@@ -636,12 +651,12 @@ def _check_composed_hf_save(source: Path) -> None:
                 assert torch.equal(whole.language_model.get_parameter(key), table.full_tensor())
 
 
-def _check_fsdp_resume(source: Path) -> None:
+def _check_fsdp_resume(source: Path, *, shard_owners=False) -> None:
     # Exercise the training engine after FSDP wrapping. A deterministic gradient avoids the
     # CUDA-only expert dispatcher and makes the first update after DCP reload reproducible.
     from xtuner.v1.engine.train_engine import TrainEngine
 
-    config = _tiny_config()
+    config = _tiny_config(lookup_group_size=2, fsdp_shard_table=True) if shard_owners else _tiny_config()
     config.compile_cfg = False
     with (
         patch("torch.cuda.Stream"),
@@ -655,7 +670,11 @@ def _check_fsdp_resume(source: Path) -> None:
         model.init_weights()
         model.set_hf(source)
         table = model._engram_tables()[0].weight
-        assert isinstance(table, DTensor) and table.placements == (Shard(0),)
+        assert isinstance(table, DTensor)
+        if shard_owners:
+            assert table.device_mesh.shape == (2, 2)
+        else:
+            assert table.placements == (Shard(0),)
 
         def update(gradient: float) -> None:
             engine.optimizer.zero_grad()
@@ -666,6 +685,8 @@ def _check_fsdp_resume(source: Path) -> None:
 
         update(0.25)
         before = table.to_local().detach().clone()
+        if shard_owners:
+            unpadded = table.full_tensor()[:113].bfloat16()
         state = engine.optimizer.state[table]
         moments = {k: _plain(state[k]).clone() for k in ("exp_avg", "exp_avg_sq", "step")}
         dcp, hf = source.parent / "dcp", source.parent / "fsdp_hf"
@@ -681,6 +702,12 @@ def _check_fsdp_resume(source: Path) -> None:
         update(-0.5)
         assert torch.equal(table.to_local(), expected)
         model.from_hf(hf, strict=True)
+        if shard_owners:
+            with safe_open(next(hf.glob("*-engram-1.safetensors")), framework="pt") as file:
+                assert torch.equal(file.get_tensor(TABLE_KEY), unpadded)
+            # The optimizer above also updated padding, which HF omits.
+            if dist.get_rank() == 3:
+                before[-3:].zero_()
         assert torch.equal(table.to_local(), before.bfloat16())
 
 
@@ -708,6 +735,35 @@ def _check_two_hop(mesh: DeviceMesh):
         assert torch.equal(table.weight.grad.full_tensor(), expected / mesh.size())
 
 
+def _check_fsdp_owners(mesh, source):
+    """Exchange IDs locally and unshard each owner across the two groups."""
+    with pytest.raises(ValueError, match="lookup_group_size"):
+        _split_model(_tiny_config(fsdp_shard_table=True), mesh)
+    _check_model_with_split_tables(mesh, lookup_group_size=2, shard_owners=True)
+    torch.manual_seed(123)
+    model = _split_model(_tiny_config(lookup_group_size=2, fsdp_shard_table=True), mesh)
+    table = model.layers["1"].engram.embed
+    rank = dist.get_rank()
+    assert table.weight.device_mesh.shape == (2, 2)
+    assert table.weight.to_local().shape == (29, 4)
+    whole = EngramTable(113, 4)
+    whole.init_weights()
+    assert torch.equal(table.weight.full_tensor()[:113], whole.weight)
+    for ids in ([112, 0, 60, 58, 58, rank], [1, 112] if rank == 1 else []):
+        rows = torch.tensor(ids, dtype=torch.long)
+        table.weight.grad = None
+        values = table(rows)
+        assert torch.equal(values, whole.weight[rows])
+        upstream = torch.arange(values.numel()).reshape_as(values).float() + rank
+        values.backward(upstream)
+        expected = torch.zeros(116, 4).index_add_(0, rows, upstream)
+        dist.all_reduce(expected)
+        assert torch.equal(table.weight.grad.full_tensor(), expected / mesh.size())
+        assert table.weight.to_local().shape == (29, 4)
+    _check_released_table_is_loaded_by_rows(mesh, source, shard_owners=True)
+    _check_fsdp_resume(source, shard_owners=True)
+
+
 def _run_on_cpu(rank, world_size, store, released, output):
     """Run the row-sharding or two-hop checks in a fresh process."""
     # A rank that fails leaves the others waiting in a collective: they give up after the timeout.
@@ -718,6 +774,7 @@ def _run_on_cpu(rank, world_size, store, released, output):
         mesh = init_device_mesh("cpu", (world_size,))
         if world_size == 4:
             _check_two_hop(mesh)
+            _check_fsdp_owners(mesh, Path(released))
         else:
             _check_a_table_split_by_something_else_is_refused(mesh)
             _check_split_table(mesh)
@@ -736,7 +793,10 @@ def _run_on_cpu(rank, world_size, store, released, output):
 
 
 def test_split_tables_match_whole_tables_in_three_processes(tmp_path):
-    world_size = 3  # 37 and 113 rows do not divide by three: the ranges are uneven
+    _run_processes(tmp_path, _make_checkpoint(tmp_path), world_size=3)
+
+
+def _make_checkpoint(tmp_path):
     released = tmp_path / "released"
     released.mkdir()
     torch.manual_seed(3)
@@ -750,15 +810,15 @@ def test_split_tables_match_whole_tables_in_three_processes(tmp_path):
         "vision_config": {"hidden_size": 16},
     }
     (released / "config.json").write_text(json.dumps(config))
-    _run_processes(tmp_path, released, world_size)
+    return released
 
 
 class TestTwoHopLookup:
     """Check lookup routing independently of parameter sharding."""
 
     def test_two_hop_lookup(self, tmp_path):
-        # 两组各两个进程，覆盖组内中转、跨组查表和反向梯度归并。
-        _run_processes(tmp_path, tmp_path, world_size=4)
+        # 两组各两个进程，校验两阶段查表和组间 FSDP 的梯度、导出及续训。
+        _run_processes(tmp_path, _make_checkpoint(tmp_path), world_size=4)
 
 
 def _run_processes(tmp_path, released, world_size):

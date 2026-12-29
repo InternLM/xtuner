@@ -47,9 +47,11 @@ class EngramConfig(BaseModel):
             next to the model. ``False`` keeps a whole copy of each table wherever the parameters of
             the model are kept whole: where FSDP splits them, the first lookup of such a table is
             refused.
-        lookup_group_size (int | None): Ranks per contiguous group for two-hop row lookup.
+        lookup_group_size (int | None): Ranks per contiguous lookup group.
             Set to the number of GPUs per host when ranks are host contiguous. Requires
             row sharding and at least two groups. By default requests go directly to owners.
+        fsdp_shard_table (bool): With a lookup group size, shard each group-local owner table
+            over hosts with FSDP2 instead of forwarding requests to the second group.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -67,6 +69,7 @@ class EngramConfig(BaseModel):
     token_map: list[int] | None = None
     shard_rows: bool = True
     lookup_group_size: int | None = Field(default=None, ge=2)
+    fsdp_shard_table: bool = False
 
 
 def compressed_token_map(tokenizer: Any) -> tuple[tuple[int, ...], int]:
@@ -423,6 +426,27 @@ class _OwnerShardedEmbedding(torch.autograd.Function):
 _ROWS_PER_BLOCK = 1 << 16
 
 
+def table_row_range(weight: DTensor, logical_rows: int) -> tuple[int, int]:
+    """Locate the logical rows of a direct or FSDP2-sharded owner."""
+    mesh = weight.device_mesh
+    if mesh.ndim == 1 and weight.placements == (Shard(0),):
+        rank = mesh.get_local_rank()
+    elif (
+        mesh.ndim == 2
+        and getattr(weight.placements[0], "split_factor", None) == mesh.size(1)
+        and getattr(weight.placements[0], "dim", None) == 0
+        and weight.placements[1] == Shard(0)
+    ):
+        # FSDP2 prepends a strided shard. The inner lookup dimension split the table first.
+        rank = mesh.get_local_rank(1) * mesh.size(0) + mesh.get_local_rank(0)
+    else:
+        raise ValueError(f"Unexpected Engram row placements: {weight.placements}")
+    start, end = shard_row_range(rank, weight.size(0), mesh.size())
+    if not start < logical_rows <= weight.size(0) or weight.to_local().size(0) != end - start:
+        raise ValueError(f"Invalid Engram shard [{start}, {end}) for {logical_rows} rows")
+    return start, min(end, logical_rows)
+
+
 def _first_row(weight: torch.Tensor) -> int:
     """First of the rows of a table that the shard on this rank holds.
 
@@ -434,6 +458,8 @@ def _first_row(weight: torch.Tensor) -> int:
         int: The first row. A parameter that is not split by rows starts at the first row of the table.
     """
     if isinstance(weight, DTensor):
+        if weight.device_mesh.ndim == 2 and getattr(weight.placements[0], "split_factor", None) is not None:
+            return table_row_range(weight, weight.size(0))[0]
         mesh = weight.device_mesh
         for dim, placement in enumerate(weight.placements):
             if is_sharded_placement(placement) and placement.dim == 0:
@@ -481,10 +507,11 @@ class EngramTable(nn.Module):
         weight = self.weight
         local = weight.to_local() if isinstance(weight, DTensor) else weight
         first_row = _first_row(weight)
-        row, stop = first_row, first_row + local.shape[0]
+        row, stop = first_row, min(first_row + local.shape[0], self.num_embeddings)
         generator = torch.Generator(device=local.device)
         seed = torch.initial_seed()
         with torch.no_grad():
+            local[stop - first_row :].zero_()
             while row < stop:
                 first = row - row % _ROWS_PER_BLOCK
                 last = min(stop, first + _ROWS_PER_BLOCK)
@@ -501,19 +528,19 @@ class EngramTable(nn.Module):
         weight = self.weight
         return isinstance(weight, DTensor) and any(is_sharded_placement(p) for p in weight.placements)
 
-    def shard_rows(self, device_mesh: DeviceMesh, *, dtype: torch.dtype | None = None) -> None:
+    def shard_rows(self, device_mesh: DeviceMesh, *, dtype: torch.dtype | None = None, fsdp_size: int = 1) -> None:
         """Split the table by rows over ``device_mesh`` and keep the rows of
         this rank.
 
         The parameter becomes a ``Shard(0)`` DTensor on ``device_mesh``, split as :func:`shard_row_range`
-        splits. Whatever shards the model after that has to leave the parameter alone: nothing casts
-        it for the forward and nothing reduces its gradient.
+        splits. Only the optional inter-host FSDP group may further shard this parameter.
 
         Splitting a table that is split already over the same mesh does nothing. A table whose split
         failed halfway is not marked as split: the next call splits what is left.
 
         Args:
             device_mesh (DeviceMesh): One-dimensional mesh of the ranks that split the table.
+            fsdp_size (int): Number of outer shards per owner. Pad only the last owner for FSDP.
             dtype (torch.dtype | None): Storage dtype of a table that is not trained, which has no
                 master weights. A table that is trained keeps the dtype it has. Rows of the table
                 that do not reach every rank of the mesh raise ``ValueError``.
@@ -526,26 +553,35 @@ class EngramTable(nn.Module):
                 raise RuntimeError("This Engram table is split by rows over another mesh already.")
             return
         world_size = device_mesh.size()
-        start, end = shard_row_range(device_mesh.get_local_rank(), self.num_embeddings, world_size)
+        storage_rows = self.num_embeddings
+        if fsdp_size > 1:
+            # Equal slices keep the FSDP2 strided layout and DCP offsets unambiguous.
+            shards = world_size * fsdp_size
+            shard_row_range(shards - 1, self.num_embeddings, shards)
+            storage_rows = -(-self.num_embeddings // shards) * shards
+        start, end = shard_row_range(device_mesh.get_local_rank(), storage_rows, world_size)
         full = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
+        local = full[start:end].detach().clone()
         if dtype is not None and not self.weight.requires_grad:
-            full = full.to(dtype)
+            local = local.to(dtype)
+        if end > self.num_embeddings:
+            local = F.pad(local, (0, 0, 0, end - self.num_embeddings))
         self.register_parameter(
             "weight",
             nn.Parameter(
                 DTensor.from_local(
                     # A copy, not a view: the parameter owns its rows and nothing of the rest.
-                    full[start:end].detach().clone(),
+                    local,
                     device_mesh=device_mesh,
                     placements=(Shard(0),),
                     run_check=False,
-                    shape=torch.Size((self.num_embeddings, self.embedding_dim)),
+                    shape=torch.Size((storage_rows, self.embedding_dim)),
                     stride=(self.embedding_dim, 1),
                 ),
                 requires_grad=self.weight.requires_grad,
             ),
         )
-        self.rows_per_rank = -(-self.num_embeddings // world_size)
+        self.rows_per_rank = -(-storage_rows // world_size)
         self.split_by_rows = True
 
     def forward(self, rows: torch.Tensor, *, dtype: torch.dtype | None = None) -> torch.Tensor:
