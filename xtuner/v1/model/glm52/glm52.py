@@ -3,7 +3,7 @@ import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal, NamedTuple, cast
+from typing import Any, Literal, cast
 
 import torch
 from pydantic import Field, computed_field
@@ -30,22 +30,15 @@ from xtuner.v1.module.mtp import MTPBlock, MTPConfig, MTPLayer
 from xtuner.v1.module.mtp.mtp_block import MTPInternalOutput
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, MoEFFNConfig
-from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput
+from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, LayerForwardOutput, MoEFFNConfig
 from xtuner.v1.module_core.rms_norm import RMSNormConfig
 
-from .dsa_mla import DSAMLAConfig
+from .dsa_mla import DSAMLAConfig, Glm52DSACarry
 from .dsa_topk_sharing import dsa_topk_source_layer, dsa_topk_source_layers
 
 
-class Glm52DSACarry(NamedTuple):
-    """Tensor-only cross-layer DSA top-k carry (PyTree-safe for reentrant AC)."""
-
-    dsa_topk_ids: torch.Tensor | None = None
-
-
-class Glm52StackHooks(StackHooks[None, Glm52DSACarry]):
-    """Thread source layers' ``dsa_topk_ids`` to shared layers via ``layer_ctx``."""
+class Glm52StackHooks(StackHooks[None, Glm52DSACarry, None]):
+    """Thread source layers' ``dsa_topk_ids`` to shared layers via ``before_layer`` and ``Glm52DSACarry``."""
 
     def __init__(self, source_layers: Sequence[int]) -> None:
         self.source_layers = tuple(source_layers)
@@ -57,15 +50,22 @@ class Glm52StackHooks(StackHooks[None, Glm52DSACarry]):
     @override
     def before_stack(
         self, hidden_states: torch.Tensor, seq_ctx: SequenceContext
-    ) -> tuple[torch.Tensor, None, Glm52DSACarry]:
-        return hidden_states, None, Glm52DSACarry()
+    ) -> tuple[torch.Tensor, None, Glm52DSACarry, None]:
+        return hidden_states, None, Glm52DSACarry(), None
 
     @override
-    def build_layer_ctx(self, layer_idx: int, static_meta: None, carry: Glm52DSACarry | None) -> torch.Tensor | None:
+    def before_layer(
+        self,
+        layer_idx: int,
+        static_meta: None,
+        carry: Glm52DSACarry | None,
+        stack_acc: None,
+    ) -> Glm52DSACarry | None:
+        del static_meta, stack_acc
         # source 层自己跑 indexer；shared 层复用上一棒 carry 中携带的 source topk_ids
         if carry is None or self.source_layers[layer_idx] == layer_idx:
             return None
-        return carry.dsa_topk_ids
+        return carry
 
     @override
     def offload_tensors_for_layer(
@@ -83,20 +83,25 @@ class Glm52StackHooks(StackHooks[None, Glm52DSACarry]):
         return []
 
     @override
-    def after_layer(
+    def on_layer_end(
         self,
         layer_idx: int,
         hidden_states: torch.Tensor,
         layer_out: LayerForwardOutput,
         static_meta: None,
         carry: Glm52DSACarry | None,
+        stack_acc: None,
     ) -> tuple[torch.Tensor, Glm52DSACarry]:
-        dsa_topk_ids = layer_out.layer_extra if isinstance(layer_out.layer_extra, torch.Tensor) else None
+        del layer_idx, static_meta, carry, stack_acc
+        raw = layer_out.next_carry
+        if isinstance(raw, Glm52DSACarry):
+            return hidden_states, raw
+        dsa_topk_ids = raw if isinstance(raw, torch.Tensor) else None
         return hidden_states, Glm52DSACarry(dsa_topk_ids=dsa_topk_ids)
 
 
 class _Glm52MTPLayer(MTPLayer):
-    """MTP layer threading ``dsa_topk_ids`` into its ``StandardDecoderLayer`` via ``layer_ctx``."""
+    """MTP layer threading ``dsa_topk_ids`` into its ``StandardDecoderLayer`` via ``carry``."""
 
     @override
     def forward(
@@ -118,7 +123,7 @@ class _Glm52MTPLayer(MTPLayer):
                 projected_list,
                 position_embeddings=position_embeddings,
                 seq_ctx=seq_ctx,
-                layer_ctx=dsa_topk_ids,
+                carry=dsa_topk_ids,
             )
             rrs = [o.router_results for o in outs]
             return {
@@ -126,7 +131,7 @@ class _Glm52MTPLayer(MTPLayer):
                 "router_logits": [rr["logits"] if rr is not None else None for rr in rrs],
                 "router_weights": [rr["router_weights"] if rr is not None else None for rr in rrs],
                 "router_topk_ids": [rr["topk_ids"] if rr is not None else None for rr in rrs],
-                "dsa_topk_ids": [o.layer_extra for o in outs],
+                "dsa_topk_ids": [o.next_carry for o in outs],
             }
 
         assert isinstance(future_embeddings, torch.Tensor)
@@ -135,7 +140,7 @@ class _Glm52MTPLayer(MTPLayer):
             projected,
             position_embeddings=position_embeddings,
             seq_ctx=seq_ctx,
-            layer_ctx=dsa_topk_ids,
+            carry=dsa_topk_ids,
         )
         rr = layer_out.router_results
         return {
@@ -143,7 +148,7 @@ class _Glm52MTPLayer(MTPLayer):
             "router_logits": rr["logits"] if rr is not None else None,
             "router_weights": rr["router_weights"] if rr is not None else None,
             "router_topk_ids": rr["topk_ids"] if rr is not None else None,
-            "dsa_topk_ids": layer_out.layer_extra,
+            "dsa_topk_ids": layer_out.next_carry,
         }
 
 

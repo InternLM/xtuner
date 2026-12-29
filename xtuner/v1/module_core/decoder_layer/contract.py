@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from collections.abc import Mapping
+from typing import Any, ClassVar, NamedTuple
 
 import torch
 import torch.nn as nn
@@ -12,10 +13,6 @@ from typing_extensions import TypedDict
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.ops_core.base import OpBackendConfig
-
-
-if TYPE_CHECKING:
-    from .moe_ffn import LayerForwardOutput
 
 
 PositionEmbeddings = tuple[torch.Tensor, torch.Tensor]
@@ -37,6 +34,24 @@ class RouterResults(TypedDict):
     topk_weights: torch.Tensor
     topk_ids: torch.Tensor
     tokens_per_expert: torch.Tensor
+
+
+class LayerForwardOutput(NamedTuple):
+    """PyTree-native decoder-layer output (``next_carry`` flows across layers; ``tap_feature`` exits AC)."""
+
+    hidden_states: torch.Tensor
+    router_results: RouterResults | None = None
+    next_carry: Any = None
+    tap_feature: torch.Tensor | None = None
+
+
+class MoEInput(NamedTuple):
+    """Optional structured FFN input envelope carrying ``shared_input``, ``route_step_idx``, or ``router_kwargs``."""
+
+    ffn_input: torch.Tensor
+    shared_input: torch.Tensor | None = None
+    route_step_idx: int | None = None
+    router_kwargs: Mapping[str, Any] | None = None
 
 
 class AttentionConfig(BaseModel, ABC):
@@ -131,6 +146,7 @@ class DecoderLayerContract(nn.Module):
         *,
         seq_ctx: SequenceContext | list[SequenceContext],
         position_embeddings: PositionEmbeddings | list[PositionEmbeddings] | None = None,
-        layer_ctx: Any = None,
+        static_meta: Any = None,
+        carry: Any = None,
     ) -> LayerForwardOutput | list[LayerForwardOutput]:
         raise NotImplementedError

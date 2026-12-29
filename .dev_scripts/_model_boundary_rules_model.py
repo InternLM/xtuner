@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 
 from _model_boundary_constants import (
+    _CORE_DEEP2_FORBIDDEN_MOE_FFN_SYMBOLS,
+    _CORE_DEEP2_MOE_FFN_PATHS,
     _D15_TESTING_SHIMS,
     _DELETED_LEGACY_SYMBOLS,
     _FORBIDDEN_CORE_HF_ATTRS,
@@ -414,6 +416,74 @@ def check_r15_no_internal_legacy_shim_imports(root: Path, repo: _RepoIndex | Non
                     f"R15: {rel}:{node.lineno}: non-shim internal module imports legacy shim path {bad!r} "
                     "(use canonical 7-package path)"
                 )
+    return sorted(set(out))
+
+
+def _annotation_contains_callable(annotation: ast.expr | None) -> bool:
+    if annotation is None:
+        return False
+    return any(
+        (isinstance(sub, ast.Name) and sub.id == "Callable")
+        or (isinstance(sub, ast.Attribute) and sub.attr == "Callable")
+        for sub in ast.walk(annotation)
+    )
+
+
+def _iter_fn_args(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.arg]:
+    args = list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs)
+    if fn.args.vararg is not None:
+        args.append(fn.args.vararg)
+    if fn.args.kwarg is not None:
+        args.append(fn.args.kwarg)
+    return args
+
+
+def check_core_deep2_moe_ffn_purity(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    """Enforce CORE-DEEP-2: moe_ffn.py stays pure L3 with zero callback inversion or Domino glue."""
+    index = repo or _RepoIndex(root)
+    out: list[str] = []
+    for rel in _CORE_DEEP2_MOE_FFN_PATHS:
+        path = root / rel
+        if not path.is_file():
+            continue
+        for node in index.iter_nodes(path):
+            if (
+                isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name in _CORE_DEEP2_FORBIDDEN_MOE_FFN_SYMBOLS
+            ):
+                out.append(f"CORE-DEEP-2: {rel}:{node.lineno}: forbidden definition {node.name!r} in moe_ffn.py")
+            elif isinstance(node, ast.arg) and node.arg in _CORE_DEEP2_FORBIDDEN_MOE_FFN_SYMBOLS:
+                out.append(f"CORE-DEEP-2: {rel}:{node.lineno}: forbidden parameter {node.arg!r} in moe_ffn.py")
+            elif isinstance(node, ast.Name) and node.id in _CORE_DEEP2_FORBIDDEN_MOE_FFN_SYMBOLS:
+                out.append(f"CORE-DEEP-2: {rel}:{node.lineno}: forbidden symbol {node.id!r} in moe_ffn.py")
+            elif isinstance(node, ast.Attribute) and node.attr in _CORE_DEEP2_FORBIDDEN_MOE_FFN_SYMBOLS:
+                out.append(f"CORE-DEEP-2: {rel}:{node.lineno}: forbidden attribute {node.attr!r} in moe_ffn.py")
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    tail = alias.name.rsplit(".", 1)[-1]
+                    if tail in _CORE_DEEP2_FORBIDDEN_MOE_FFN_SYMBOLS or (
+                        alias.asname in _CORE_DEEP2_FORBIDDEN_MOE_FFN_SYMBOLS
+                    ):
+                        out.append(f"CORE-DEEP-2: {rel}:{node.lineno}: forbidden import {alias.name!r} in moe_ffn.py")
+
+        tree = index.tree(path)
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for arg in _iter_fn_args(stmt):
+                    if _annotation_contains_callable(arg.annotation):
+                        out.append(
+                            f"CORE-DEEP-2: {rel}:{stmt.lineno}: Callable callback param {arg.arg!r} forbidden on {stmt.name}"
+                        )
+            elif isinstance(stmt, ast.ClassDef) and stmt.name == "MoEFFN":
+                for member in stmt.body:
+                    if not isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) or member.name == "__init__":
+                        continue
+                    for arg in _iter_fn_args(member):
+                        if _annotation_contains_callable(arg.annotation):
+                            out.append(
+                                f"CORE-DEEP-2: {rel}:{member.lineno}: Callable callback param {arg.arg!r} "
+                                f"forbidden on MoEFFN.{member.name}"
+                            )
     return sorted(set(out))
 
 

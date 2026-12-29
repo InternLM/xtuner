@@ -36,14 +36,15 @@ from xtuner.v1.module_core.rms_norm import RMSNormConfig
 from .nope_dsa_mla import NoPEDSAMLAConfig
 
 
-class Glm53StackHooks(StackHooks[None, None]):
+class Glm53StackHooks(StackHooks[None, None, None]):
     """Expand/collapse the mHC residual streams around the backbone stack."""
 
     def __init__(self, mhc_cfg: MHCConfig | None) -> None:
         self.hc_mult = mhc_cfg.hc_mult if mhc_cfg is not None else None
 
     @override
-    def before_stack(self, hidden_states: torch.Tensor, seq_ctx: Any) -> tuple[torch.Tensor, None, None]:
+    def before_stack(self, hidden_states: torch.Tensor, seq_ctx: Any) -> tuple[torch.Tensor, None, None, None]:
+        del seq_ctx
         # mHC 开启时主干内部持有 hc_mult 条残差流，进第一层前一次性扩流
         if self.hc_mult is not None:
             hidden_states = (
@@ -51,10 +52,13 @@ class Glm53StackHooks(StackHooks[None, None]):
                 .expand(*hidden_states.shape[:-1], self.hc_mult, hidden_states.shape[-1])
                 .contiguous()
             )
-        return hidden_states, None, None
+        return hidden_states, None, None, None
 
     @override
-    def after_stack(self, hidden_states: torch.Tensor, static_meta: None, carry: None) -> torch.Tensor:
+    def after_stack(
+        self, hidden_states: torch.Tensor, static_meta: None, carry: None, stack_acc: None = None
+    ) -> torch.Tensor:
+        del static_meta, carry, stack_acc
         # after_stack 在 norm 与 MTP 之前执行：按流均值折叠回单流 [B, S, hidden_size]
         if self.hc_mult is not None:
             return hidden_states.mean(dim=-2)

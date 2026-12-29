@@ -81,6 +81,19 @@ _DELETED_LEGACY_SYMBOLS = frozenset(
         "PreMoEOutput",
     }
 )
+_CORE_DEEP2_MOE_FFN_PATHS = (
+    "xtuner/v1/module_core/decoder_layer/moe_ffn.py",
+    "xtuner/v1/module/decoder_layer/moe_ffn.py",
+)
+_CORE_DEEP2_FORBIDDEN_MOE_FFN_SYMBOLS = frozenset(
+    {
+        "PreMLPStep",
+        "forward_domino_moe_layer",
+        "before_mlp",
+        "after_mlp",
+        "prepare_single_input",
+    }
+)
 _FORBIDDEN_SC_FIELDS = frozenset(
     {
         "token_types",

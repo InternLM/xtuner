@@ -87,6 +87,7 @@ class TestFrozenMTP:
                     kwargs["hidden_states_list"],
                     [None] * len(kwargs["hidden_states_list"]),
                     [None] * len(kwargs["hidden_states_list"]),
+                    [None] * len(kwargs["hidden_states_list"]),
                 ),
             ),
             patch.object(model, "norm", nn.Identity()),

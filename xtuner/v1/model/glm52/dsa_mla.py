@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import ClassVar, Literal, TypedDict, assert_never, cast
+from typing import ClassVar, Literal, NamedTuple, TypedDict, assert_never, cast
 
 import torch
 from torch import nn
@@ -39,6 +39,12 @@ from xtuner.v1.ops_core.base import (
 from xtuner.v1.ops_core.comm import gather_for_sequence_parallel
 
 from .dsa_topk_sharing import dsa_topk_source_layer
+
+
+class Glm52DSACarry(NamedTuple):
+    """Tensor-only cross-layer DSA top-k carry (PyTree-safe for reentrant AC)."""
+
+    dsa_topk_ids: torch.Tensor | None = None
 
 
 class DSAIndexerOutput(TypedDict):
@@ -278,7 +284,7 @@ class DSAMLAConfig(MLAConfig):
 class DSAMultiLatentAttention(MultiLatentAttention):
     # DSA indexer/top-k 与稀疏注意力内核在 Dynamo 下含不可追踪断点；由 CompileResolver 自动将外层降级 fullgraph=False
     supports_fullgraph_compile: bool = False
-    accepts_layer_ctx: ClassVar[bool] = True
+    accepts_carry: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -400,7 +406,7 @@ class DSAMultiLatentAttention(MultiLatentAttention):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         seq_ctx: SequenceContext,
-        layer_ctx: torch.Tensor | None = None,
+        carry: Glm52DSACarry | torch.Tensor | None = None,
     ) -> AttentionOutput:
         """Absorbed DSA-MLA forward for packed training (``bsz == 1``).
 
@@ -474,8 +480,8 @@ class DSAMultiLatentAttention(MultiLatentAttention):
         key_states = gather_for_sequence_parallel(key_states, dim=0, sp_mesh=seq_ctx.sequence_parallel_mesh)
 
         # A source layer computes IDs once; shared layers receive the source's
-        # explicit tensor reference via layer_ctx (threaded by Glm52StackHooks).
-        dsa_topk_ids = layer_ctx
+        # explicit tensor reference via carry (threaded by Glm52StackHooks.before_layer).
+        dsa_topk_ids = carry.dsa_topk_ids if isinstance(carry, Glm52DSACarry) else carry
         if dsa_topk_ids is None:
             if not hasattr(self, "indexer"):
                 raise RuntimeError(f"DSA shared layer {self.layer_idx} requires dsa_topk_ids.")
@@ -533,7 +539,7 @@ class DSAMultiLatentAttention(MultiLatentAttention):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         seq_ctx: SequenceContext,
-        layer_ctx: torch.Tensor | None = None,
+        carry: Glm52DSACarry | torch.Tensor | None = None,
     ) -> AttentionOutput: ...
 
     __call__ = nn.Module.__call__

@@ -382,7 +382,7 @@ class TestGlm52StackHooks:
 
     def test_hooks_deliver_source_topk_to_shared_only_and_offload_last_consumer(self, monkeypatch):
         from xtuner.v1.model.glm52 import Glm52DSACarry, Glm52StackHooks
-        from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput
+        from xtuner.v1.module_core.decoder_layer import LayerForwardOutput
 
         hooks = Glm52StackHooks([0, 0, 2, 2])
         assert hooks.last_consumers == frozenset({1, 3})
@@ -390,31 +390,35 @@ class TestGlm52StackHooks:
         topk2 = torch.tensor([[3], [4]], dtype=torch.int32)
 
         monkeypatch.setenv("XTUNER_DSA_TOPK_OFFLOAD", "1")
-        # 层 0 是 source：不接收 layer_ctx，after_layer 记录其产出的 topk
-        assert hooks.build_layer_ctx(0, None, Glm52DSACarry()) is None
-        _, carry = hooks.after_layer(
+        # 层 0 是 source：不接收 carry，on_layer_end 记录其产出的 topk
+        assert hooks.before_layer(0, None, Glm52DSACarry(), None) is None
+        _, carry = hooks.on_layer_end(
             0,
             torch.ones(1),
-            LayerForwardOutput(hidden_states=torch.ones(1), router_results=None, layer_extra=topk0),
+            LayerForwardOutput(hidden_states=torch.ones(1), router_results=None, next_carry=topk0),
+            None,
             None,
             None,
         )
-        # 层 1 是 shared 且为 source 0 的最后消费者：收到 topk0 并进入 offload 列表
-        assert hooks.build_layer_ctx(1, None, carry) is topk0
-        assert hooks.offload_tensors_for_layer(1, torch.ones(1), carry) == [topk0]
+        # 层 1 是 shared 且为 source 0 的最后消费者：收到 Glm52DSACarry(topk0) 并进入 offload 列表
+        c1 = hooks.before_layer(1, None, carry, None)
+        assert isinstance(c1, Glm52DSACarry) and c1.dsa_topk_ids is topk0
+        assert hooks.offload_tensors_for_layer(1, torch.ones(1), c1) == [topk0]
 
         # 层 2 是新的 source：不接收前序 carry，且非 source 2 的最后消费者窗口不提前卸载
-        assert hooks.build_layer_ctx(2, None, carry) is None
-        _, carry2 = hooks.after_layer(
+        assert hooks.before_layer(2, None, carry, None) is None
+        _, carry2 = hooks.on_layer_end(
             2,
             torch.ones(1),
-            LayerForwardOutput(hidden_states=torch.ones(1), router_results=None, layer_extra=topk2),
+            LayerForwardOutput(hidden_states=torch.ones(1), router_results=None, next_carry=topk2),
             None,
             carry,
+            None,
         )
         assert hooks.offload_tensors_for_layer(2, torch.ones(1), carry) == []
-        assert hooks.build_layer_ctx(3, None, carry2) is topk2
-        assert hooks.offload_tensors_for_layer(3, torch.ones(1), carry2) == [topk2]
+        c3 = hooks.before_layer(3, None, carry2, None)
+        assert isinstance(c3, Glm52DSACarry) and c3.dsa_topk_ids is topk2
+        assert hooks.offload_tensors_for_layer(3, torch.ones(1), c3) == [topk2]
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_stack_forward_uses_layer_ctx_without_shared_indexers(self):
@@ -442,32 +446,38 @@ class TestGlm52StackHooks:
         assert torch.isfinite(out["loss"])
         out["loss"].backward()
 
-        # 换成不做跨层交接的空 StackHooks 后，shared 层拿不到 layer_ctx 即按契约报错
-        model.stack_hooks = StackHooks()
+        # 换成剥离 carry 的 StackHooks 后，shared 层拿不到 dsa_topk_ids 即按契约报错
+        class _DropCarryHooks(StackHooks):
+            def before_layer(self, layer_idx, static_meta, carry, stack_acc):
+                return None
+
+        model.stack_hooks = _DropCarryHooks()
         with pytest.raises(RuntimeError, match="requires dsa_topk_ids"):
             model(seq_ctx=seq_ctx, loss_ctx=None)
 
     def test_offload_skips_solo_full_source_layers(self, monkeypatch):
         # source_layers=[0,1,2,2,4,5,5] 中所有 source 层（含 solo full 0/1/2/4/5）都不 offload；仅 shared 末消费层 3/6 offload
         from xtuner.v1.model.glm52 import Glm52StackHooks
-        from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput
+        from xtuner.v1.module_core.decoder_layer import LayerForwardOutput
 
         monkeypatch.setenv("XTUNER_DSA_TOPK_OFFLOAD", "1")
         hooks = Glm52StackHooks([0, 1, 2, 2, 4, 5, 5])
         carry = None
         for layer_idx, src in enumerate((0, 1, 2, 2, 4, 5, 5)):
-            offload = hooks.offload_tensors_for_layer(layer_idx, torch.ones(1), carry)
+            layer_carry = hooks.before_layer(layer_idx, None, carry, None)
+            offload = hooks.offload_tensors_for_layer(layer_idx, torch.ones(1), layer_carry)
             if layer_idx in (3, 6):
                 assert offload == [carry.dsa_topk_ids]
             else:
                 assert offload == [], f"layer {layer_idx} must not offload"
             produced = torch.full((4, 1, 2), layer_idx, dtype=torch.int32)
-            _, carry = hooks.after_layer(
+            _, carry = hooks.on_layer_end(
                 layer_idx,
                 torch.ones(1),
-                LayerForwardOutput(hidden_states=torch.ones(1), router_results=None, layer_extra=produced),
+                LayerForwardOutput(hidden_states=torch.ones(1), router_results=None, next_carry=produced),
                 None,
                 carry,
+                None,
             )
 
     @pytest.mark.parametrize("share_weights", [True, False])

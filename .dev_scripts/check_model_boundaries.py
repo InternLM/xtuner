@@ -66,6 +66,7 @@ check_r11_core_external_isolation = _pillars.check_r11_core_external_isolation
 check_r12_static_entrypoints = _pillars.check_r12_static_entrypoints
 check_r13_flattened_model_hygiene = _model.check_r13_flattened_model_hygiene
 check_r15_no_internal_legacy_shim_imports = _model.check_r15_no_internal_legacy_shim_imports
+check_core_deep2_moe_ffn_purity = _model.check_core_deep2_moe_ffn_purity
 check_new_model_diff = _model.check_new_model_diff
 _is_legacy_l2_ops_shim_dir = _ops._is_legacy_l2_ops_shim_dir
 _l2_ops_packages = _ops._l2_ops_packages
@@ -111,6 +112,7 @@ RULES: tuple[tuple[str, Any, bool], ...] = (
     ("R13", check_r13_flattened_model_hygiene, False),
     ("R14", check_r14_conformance_hygiene, False),
     ("R15", check_r15_no_internal_legacy_shim_imports, False),
+    ("CORE-DEEP-2", check_core_deep2_moe_ffn_purity, False),
 )
 
 PASS_LABELS = (
@@ -132,6 +134,7 @@ PASS_LABELS = (
     "R13        flattened model/{dense,moe,compose} pure shims + no model-private dirs in module_core",
     "R14        zero skip/xfail/SkipTest (model + L1/L2 ops) + M1/M2/op-tolerance allowlists + zero spec escape kwargs",
     "R15        zero shim imports in xtuner/v1, _testing, core/model tests + frozen model/ shim allowlist",
+    "CORE-DEEP-2 moe_ffn.py L3 purity (zero PreMLPStep/forward_domino_moe_layer/before_mlp/after_mlp/prepare_single_input/Callable callbacks)",
 )
 
 

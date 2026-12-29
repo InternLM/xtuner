@@ -3,6 +3,7 @@
 
 - TestEngramV2ACBypassAndPrefetch
   - test_reentrant_ac_bypass_and_prefetch_zero_recompute_lookups_and_csa2_coexistence
+  - test_domino_ac_bypass_prefetch_and_downstream_zero_retention
   - test_distributed_ac_bypass_and_prefetch_zero_extra_comm_in_gloo
 """
 
@@ -25,10 +26,10 @@ from torch.distributed.tensor import DTensor
 from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path
 from transformers import PreTrainedTokenizerFast
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model import DeepseekV41Config
+from xtuner.v1.model import DeepseekV41Config, DeepseekV41MTPConfig
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.model.deepseek_v41.engram import EngramConfig, compressed_token_map
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
+from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn, unwrap_checkpoint
 from xtuner.v1.utils.interleaved_shard import RuntimeLayout
 
 
@@ -49,7 +50,24 @@ def _six_layer_config(
     bypass_lookup_on_recompute: bool = True,
     prefetch_across_layers: bool = True,
     mesh_prefix: str = "ac_test",
+    with_dspark: bool = False,
 ) -> DeepseekV41Config:
+    dspark = (
+        DeepseekV41MTPConfig(
+            num_layers=3,
+            block_size=5,
+            noise_token_id=63,
+            target_layer_ids=[1, 3, 5],
+            markov_rank=4,
+            n_routed_experts=2,
+            num_experts_per_tok=2,
+            num_anchors=2,
+            attn_backend="eager",
+            anchor_seed=7,
+        )
+        if with_dspark
+        else None
+    )
     return DeepseekV41Config(
         vocab_size=64,
         max_position_embeddings=64,
@@ -71,7 +89,7 @@ def _six_layer_config(
             rms_norm_eps=1e-20,
             rope_theta=10000.0,
             rope_scaling=DEFAULT_ROPE_SCALING,
-            compress_ratios=[0, 0, 2, 2, 1, 1],
+            compress_ratios=[0, 0, 2, 2, 1, 1] + ([0, 0, 0] if with_dspark else []),
             compress_rope_theta=160000.0,
             kv_source_layer_ids=[2, 4],
             index_source_layer_ids=[2, 4, 5],
@@ -87,6 +105,7 @@ def _six_layer_config(
         num_experts_per_tok=2,
         compile_cfg=False,
         mesh_prefix=mesh_prefix,
+        dspark=dspark,
         engram=EngramConfig(
             layer_ids=[1, 4],
             num_embeddings=[113, 253],
@@ -295,6 +314,106 @@ class TestEngramV2ACBypassAndPrefetch:
         assert grads_ac_on.keys() == grads_base.keys()
         for name, expected in grads_base.items():
             torch.testing.assert_close(grads_ac_on[name], expected, rtol=1e-5, atol=1e-6, msg=f"grad mismatch: {name}")
+
+    def test_domino_ac_bypass_prefetch_and_downstream_zero_retention(self) -> None:
+        # 验证 Domino 多微批（与单批 DSpark tap_feature/_V41StackAcc）下 StackHooks.before_layer + Engram v2 重入 AC
+        # 零重算查表与 CSA² 正交，且 Engram 层出口立刻清空 engram_embeddings=None（下游非 Engram 层 0 持有）。
+        gen0 = torch.Generator().manual_seed(101)
+        gen1 = torch.Generator().manual_seed(202)
+        ids0 = torch.randint(0, len(TOKENS), (1, 14), generator=gen0)
+        ids1 = torch.randint(0, len(TOKENS), (1, 14), generator=gen1)
+        s0 = SequenceContext.from_input_ids((ids0,), device="cpu")
+        s1 = SequenceContext.from_input_ids((ids1,), device="cpu")
+        batch = [
+            {"seq_ctx": s0, "shifted_labels": ids0.roll(-1, dims=1)},
+            {"seq_ctx": s1, "shifted_labels": ids1.roll(-1, dims=1)},
+        ]
+
+        # 1) Domino 2-microbatch + Engram v2 AC bypass/prefetch + CSA² + 下游 0 持有
+        torch.manual_seed(33)
+        ref_dom = _build_cpu_model(
+            _six_layer_config(bypass_lookup_on_recompute=False, prefetch_across_layers=False, with_dspark=False),
+            with_ac=False,
+        )
+        torch.manual_seed(33)
+        ac_dom = _build_cpu_model(
+            _six_layer_config(bypass_lookup_on_recompute=True, prefetch_across_layers=True, with_dspark=False),
+            with_ac=True,
+        )
+        lcs_ref = ref_dom.build_loss_ctx_batch(batch, sp_mesh=None)
+        lcs_ac = ac_dom.build_loss_ctx_batch(batch, sp_mesh=None)
+
+        seen_engram_emb: dict[int, list[bool]] = {i: [] for i in range(6)}
+        handles = []
+        for layer_idx in range(6):
+            raw_layer = unwrap_checkpoint(ac_dom.layers[str(layer_idx)])
+
+            def _observe(_m: Any, _args: tuple, kwargs: dict, idx: int = layer_idx) -> None:
+                carry = kwargs.get("carry")
+                carries = carry if isinstance(carry, list) else [carry]
+                seen_engram_emb[idx].extend(
+                    bool(c is not None and getattr(c, "engram_embeddings", None) is not None) for c in carries
+                )
+
+            handles.append(raw_layer.register_forward_pre_hook(_observe, with_kwargs=True))
+
+        try:
+            with torch_moe_path():
+                out_ref = ref_dom([s0, s1], lcs_ref)
+                out_ref.loss.backward()
+
+                out_ac = ac_dom([s0, s1], lcs_ac)
+                out_ac.loss.backward()
+        finally:
+            for h in handles:
+                h.remove()
+
+        # 2 个微批 × 每 Engram 层 1 次前向查表，重入 AC 重算期额外查表次数严格为 0
+        assert [t.lookup_count for t in ref_dom._engram_tables()] == [2, 2]
+        assert [t.lookup_count for t in ac_dom._engram_tables()] == [2, 2]
+
+        # 只有 Engram 层（L1, L4）拿到非 None engram_embeddings，下游非 Engram 层（L0, L2, L3, L5）恒为 False（0 持有）
+        for idx in (1, 4):
+            assert seen_engram_emb[idx] and all(seen_engram_emb[idx]), (idx, seen_engram_emb[idx])
+        for idx in (0, 2, 3, 5):
+            assert seen_engram_emb[idx] and not any(seen_engram_emb[idx]), (idx, seen_engram_emb[idx])
+
+        torch.testing.assert_close(out_ac.loss, out_ref.loss, rtol=1e-5, atol=1e-6)
+        grads_ref = _clean_grads(ref_dom)
+        grads_ac = _clean_grads(ac_dom)
+        assert grads_ac.keys() == grads_ref.keys()
+        for name, expected in grads_ref.items():
+            torch.testing.assert_close(grads_ac[name], expected, rtol=1e-5, atol=1e-6, msg=f"grad mismatch: {name}")
+
+        # 2) 单批 + DSpark tap_feature/_V41StackAcc（捕获点含 Engram 层 L1 与非 Engram 层 L3/L5）+ Engram v2 重入 AC 正交
+        torch.manual_seed(44)
+        ref_ds = _build_cpu_model(
+            _six_layer_config(bypass_lookup_on_recompute=False, prefetch_across_layers=False, with_dspark=True),
+            with_ac=False,
+        )
+        torch.manual_seed(44)
+        ac_ds = _build_cpu_model(
+            _six_layer_config(bypass_lookup_on_recompute=True, prefetch_across_layers=True, with_dspark=True),
+            with_ac=True,
+        )
+        lc_ref_ds = ref_ds.build_loss_ctx_batch([batch[0]], sp_mesh=None)[0]
+        lc_ac_ds = ac_ds.build_loss_ctx_batch([batch[0]], sp_mesh=None)[0]
+        with torch_moe_path():
+            out_ref_ds = ref_ds(s0, lc_ref_ds)
+            (out_ref_ds.loss + out_ref_ds.mtp_loss).backward()
+
+            out_ac_ds = ac_ds(s0, lc_ac_ds)
+            (out_ac_ds.loss + out_ac_ds.mtp_loss).backward()
+
+        assert [t.lookup_count for t in ref_ds._engram_tables()] == [1, 1]
+        assert [t.lookup_count for t in ac_ds._engram_tables()] == [1, 1]
+        torch.testing.assert_close(out_ac_ds.loss, out_ref_ds.loss, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(out_ac_ds.mtp_loss, out_ref_ds.mtp_loss, rtol=1e-5, atol=1e-6)
+        grads_ref_ds = _clean_grads(ref_ds)
+        grads_ac_ds = _clean_grads(ac_ds)
+        assert grads_ac_ds.keys() == grads_ref_ds.keys()
+        for name, expected in grads_ref_ds.items():
+            torch.testing.assert_close(grads_ac_ds[name], expected, rtol=1e-5, atol=1e-6, msg=f"grad mismatch: {name}")
 
     def test_distributed_ac_bypass_and_prefetch_zero_extra_comm_in_gloo(self, tmp_path: Path) -> None:
         # CPU+Gloo 4 卡 hierarchical_all2all 下，重入 AC + bypass + prefetch 分布式查表通信次数严格为 len(layer_ids)=2。

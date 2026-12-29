@@ -408,16 +408,23 @@ class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
         if self.main_proj is not None and self.main_norm is not None:
             draft_target = self.main_norm(self.main_proj(draft_target))
 
-        # 复用 DeepseekV41DecoderLayer 单批 mHC+MoE 子步骤（seq_ctx=None 跳过路由回放，self_attn 先于 mlp）。
-        streams, ffn_state, router_results, _ = self._run_single_mhc_moe(
-            hidden_states,
-            incoming_pre=pre_mix,
-            projection_rows=0 if use_hf_oracle() else None,
-            run_attn=lambda normed: (
-                self.self_attn(normed, draft_target, position_ids=position_ids, attention_mask=attention_mask),
-                None,
-            ),
+        # 内联直读调用单遍 mHC + DSpark 注意力 + MoEFFN（seq_ctx=None 跳过路由回放，零双轨包装）。
+        projection_rows = 0 if use_hf_oracle() else None
+        incoming_pre = self._default_pre_mix(hidden_states) if pre_mix is None else pre_mix
+        attn_in, attn_state = self.attn_hc.pre(
+            hidden_states, incoming_pre=incoming_pre, projection_block_size=projection_rows
         )
+        attn_out = self.self_attn(
+            self.input_layernorm(attn_in), draft_target, position_ids=position_ids, attention_mask=attention_mask
+        )
+        streams_mid = self.attn_hc.post(attn_out, attn_state)
+        ffn_in, ffn_state = self.mlp_hc.pre(
+            streams_mid, incoming_pre=attn_state.next_pre, projection_block_size=projection_rows
+        )
+        mlp_out, router_results = self.mlp(
+            self.post_attention_layernorm(ffn_in), None, projection_block_size=projection_rows
+        )
+        streams = self.mlp_hc.post(mlp_out, ffn_state)
         ffn_pre = ffn_state.next_pre
         normalized, transition_logits, confidence_pred = None, None, None
         if self.norm is not None:

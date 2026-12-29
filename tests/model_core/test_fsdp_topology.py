@@ -114,7 +114,8 @@ class _PosLayer(DecoderLayerContract):
         *,
         seq_ctx: SequenceContext | list[SequenceContext],
         position_embeddings: Any = None,
-        layer_ctx: Any = None,
+        static_meta: Any = None,
+        carry: Any = None,
     ) -> Any:
         if isinstance(hidden_states, list):
             pos_list = (
@@ -165,16 +166,16 @@ class _TinyBackbone(TransformerBackbone):
         return _ToyRope(10.0)
 
 
-class _StackCarryHooks(StackHooks[Any, Any]):
+class _StackCarryHooks(StackHooks[Any, Any, Any]):
     """Stateless StackHooks carrying per-layer inputs via immutable tuple carry."""
 
     def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext):
-        return hidden_states, None, (hidden_states.mean(dim=-2),)
+        return hidden_states, None, (hidden_states.mean(dim=-2),), None
 
-    def after_layer(self, layer_idx, hidden_states, layer_out, static_meta, carry):
+    def on_layer_end(self, layer_idx, hidden_states, layer_out, static_meta, carry, stack_acc=None):
         return hidden_states, (*carry, hidden_states.mean(dim=-2))
 
-    def extract_draft_context(self, static_meta: Any, carry: Any) -> Any:
+    def extract_draft_context(self, hidden_states: Any, static_meta: Any, carry: Any, stack_acc: Any = None) -> Any:
         # 无状态提取：只读入参 carry 组装草稿上下文，不在 hooks 实例上缓存任何跨步列表
         return tuple(carry)
 
@@ -429,7 +430,8 @@ class TestF2TiedIdentityAndLoopedPrefetch:
                 *,
                 seq_ctx: SequenceContext,
                 position_embeddings: Any = None,
-                layer_ctx: Any = None,
+                static_meta: Any = None,
+                carry: Any = None,
             ) -> LayerForwardOutput:
                 out = self.lin(hidden_states)
                 logits = out.reshape(-1, 4)

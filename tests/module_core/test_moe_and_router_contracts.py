@@ -12,7 +12,7 @@
   - test_residual_default_compile_targets PlainResidual 与 HyperConnection 的默认编译目标钩子契约
   - test_router_protocol_and_config_contract Router/RouterConfig ABC 同源、具体配置满足基类且 Pydantic 往返不丢类型
 - TestF5F6LayerRouterLinearAndSPContracts
-  - test_standard_decoder_layer_single_batch_forwards_shared_input_and_route_step_idx 单批转发 PreMLPStep 字段且 RouterResults 键为 tokens_per_expert
+  - test_standard_decoder_layer_single_batch_forwards_shared_input_and_route_step_idx 单批转发 MoEInput 字段且 RouterResults 键为 tokens_per_expert
   - test_build_linear_enable_float8_false_returns_plain_linear enable_float8=False 时 build_linear 返回普通线性层
   - test_tile_wise_float8_linear_rejects_non_128_in_features TileWiseFloat8Linear 构造期拒绝非 128 对齐 in_features
   - test_from_broadcast_dict_refreshes_sp_rank 广播反序列化按本地 SP mesh 刷新 _sp_rank
@@ -52,8 +52,8 @@ from xtuner.v1.module_core.decoder_layer import (
     DispatchTicket,
     MoEFFN,
     MoEFFNConfig,
+    MoEInput,
     PlainResidual,
-    PreMLPStep,
     ResidualConnector,
     RouterResults,
     StandardDecoderLayer,
@@ -236,7 +236,7 @@ class TestAttentionOutputContracts:
         )
         out = layer(torch.randn(1, 6, 16), seq_ctx=seq_ctx)
         assert torch.isfinite(out.hidden_states).all()
-        assert out.layer_extra == {"tag": "extra-token"} and out.router_results is None
+        assert out.next_carry == {"tag": "extra-token"} and out.router_results is None
 
         legacy_layer = StandardDecoderLayer(
             layer_idx=0,
@@ -315,7 +315,7 @@ class TestMoEBlockAndResidualContracts:
 
 
 class TestF5F6LayerRouterLinearAndSPContracts:
-    """F5 单批 PreMLPStep 转发、RouterResults 键名与 F6 线性/SP 广播契约测试。"""
+    """F5 单批 MoEInput 转发、RouterResults 键名与 F6 线性/SP 广播契约测试。"""
 
     def test_standard_decoder_layer_single_batch_forwards_shared_input_and_route_step_idx(
         self, monkeypatch: pytest.MonkeyPatch
@@ -367,16 +367,19 @@ class TestF5F6LayerRouterLinearAndSPContracts:
                 hidden_states: torch.Tensor,
                 *,
                 seq_ctx: SequenceContext,
-                pos_emb: Any,
-                layer_ctx: Any = None,
-            ) -> PreMLPStep[Any]:
-                step = super()._before_mlp(hidden_states, seq_ctx=seq_ctx, pos_emb=pos_emb, layer_ctx=layer_ctx)
-                return PreMLPStep(
-                    step.ffn_input,
-                    step.state,
-                    shared_input=shared_sentinel,
-                    route_step_idx=2,
-                    router_kwargs=step.router_kwargs,
+                pos_emb: Any = None,
+                static_meta: Any = None,
+                carry: Any = None,
+            ) -> tuple[torch.Tensor | MoEInput, Any, Any, torch.Tensor | None]:
+                moe_in, state, next_carry, tap = super()._before_mlp(
+                    hidden_states, seq_ctx=seq_ctx, pos_emb=pos_emb, static_meta=static_meta, carry=carry
+                )
+                assert isinstance(moe_in, torch.Tensor)
+                return (
+                    MoEInput(moe_in, shared_input=shared_sentinel, route_step_idx=2),
+                    state,
+                    next_carry,
+                    tap,
                 )
 
         layer = _InjectStepLayer(layer_idx=0, attention=_FixedAttn(as_namedtuple=True), mlp=mlp)

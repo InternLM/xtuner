@@ -18,7 +18,7 @@ parallel DSpark drafter (``mtp.*``), trained alongside the target or alone with 
 import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
@@ -45,16 +45,16 @@ from xtuner.v1.model_core import (
 from xtuner.v1.model_core.moe import MoE, MoELossContextDict, MoEModelOutputs
 from xtuner.v1.model_hf import CheckpointIO, bind_hf_checkpoint_io
 from xtuner.v1.module.residual import hc_collapse
+from xtuner.v1.module_core.decoder_layer.contract import LayerForwardOutput
 from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead
 from xtuner.v1.module_core.decoder_layer.moe_components import MoEMLP
-from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput, MoEFFN
+from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFN
 from xtuner.v1.module_core.grouped_linear.moe_block import MoEBlock
 from xtuner.v1.utils.device import get_device
 
 from .csa2.compressor import CSA2Compressor
 from .csa2.sequence import (
     AlignedRow,
-    CSA2Carry,
     CSA2StaticMeta,
     ShardAlignedRow,
     compression_aligned_row,
@@ -65,8 +65,8 @@ from .csa2.sequence import (
 from .csa2.sequence_parallel import all_gather_stretch
 from .decoder_layer import (
     DeepseekV41DecoderLayer,
-    DeepseekV41LayerCtx,
-    DeepseekV41LayerExtra,
+    DeepseekV41StaticMeta,
+    V41LayerCarry,
     build_v41_layer_components,
 )
 from .dspark import (
@@ -92,55 +92,29 @@ if TYPE_CHECKING:
 DEVICE = get_device()
 
 
-class _DeepseekV41StaticMeta(CSA2StaticMeta):
-    """Plain ``__slots__`` per-forward metadata: never ``@dataclass`` nor a PyTree node.
-
-    Extends :class:`CSA2StaticMeta` with the row plan and per-microbatch Engram prefetch handles.
-    """
-
-    __slots__ = ("plan", "embed_dtype", "engram_handles")
-
-    def __init__(
-        self,
-        state: CSA2StaticMeta,
-        plan: AlignedRow | ShardAlignedRow | None,
-        *,
-        embed_dtype: torch.dtype,
-    ) -> None:
-        super().__init__(
-            token_valid=state.token_valid,
-            seq_ids=state.seq_ids,
-            image_mask=state.image_mask,
-            doc_offsets=state.doc_offsets,
-            doc_spans=state.doc_spans,
-            engram_hash_ids=state.engram_hash_ids,
-            row_token_valid=state.row_token_valid,
-            row_seq_ids=state.row_seq_ids,
-            query_start=state.query_start,
-            shard=state.shard,
-            position_ids=state.position_ids,
-        )
-        self.plan = plan
-        self.embed_dtype = embed_dtype
-        self.engram_handles: dict[int, LookupPrefetchHandle] = {}
+_DeepseekV41StaticMeta = DeepseekV41StaticMeta
+_DeepseekV41Carry = V41LayerCarry
 
 
-class _DeepseekV41Carry(NamedTuple):
-    """Tensor-only cross-layer dynamic payload tracked by reentrant activation checkpointing."""
+class _V41StackAcc:
+    """Per-micro-batch mutable stack accumulator kept strictly outside ``DecoderLayer`` / ``CheckpointWrapper``."""
 
-    pre_mix: torch.Tensor | None = None
-    csa2: CSA2Carry = CSA2Carry()
-    dspark_targets: tuple[torch.Tensor | None, ...] = ()
+    __slots__ = ("dspark_targets", "pending_prefetch")
+
+    def __init__(self) -> None:
+        self.dspark_targets: dict[int, torch.Tensor] = {}
+        self.pending_prefetch: tuple[int, LookupPrefetchHandle] | None = None
 
 
-class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry]):
+class DeepseekV41StackHooks(StackHooks[DeepseekV41StaticMeta, V41LayerCarry, _V41StackAcc]):
     """Drive CSA² row layout, Engram hashing/prefetch/AC-bypass, ``pre_mix`` handoff and ``CSA2Carry``.
 
-    ``carry`` is a tensor-only ``NamedTuple`` so reentrant activation checkpointing keeps autograd
+    ``V41LayerCarry`` is a tensor-only ``NamedTuple`` so reentrant activation checkpointing keeps autograd
     edges for ``pre_mix`` and the shared CSA² KV/index tensors across layers. When
-    ``bypass_lookup_on_recompute`` is enabled, Engram table lookups run outside each layer's
-    ``CheckpointWrapper`` and enter via ``DeepseekV41LayerCtx.engram_embeddings`` so AC recomputation
-    performs zero extra table lookups.
+    ``bypass_lookup_on_recompute`` is enabled, ``before_layer`` performs Engram table lookups outside each
+    layer's ``CheckpointWrapper`` and passes ``engram_embeddings`` through ``V41LayerCarry``; the layer
+    clears ``engram_embeddings=None`` on exit so downstream AC frames retain zero stale Engram tensors.
+    DSpark tapped features and in-flight Engram prefetch handles live strictly in ``_V41StackAcc``.
     """
 
     def __init__(
@@ -164,8 +138,7 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
     ) -> None:
         self.hc_mult = hc_mult
         self._dspark_target_layer_ids = tuple(dspark_target_layer_ids)
-        self._dspark_target_layer_set = {i for i in dspark_target_layer_ids if i >= 0}
-        self._target_slot_index = {layer_id: pos for pos, layer_id in enumerate(self._dspark_target_layer_ids)}
+        self._dspark_target_layer_set = frozenset(i for i in dspark_target_layer_ids if i >= 0)
         self._detach_dspark_target = detach_dspark_target
         self._router_vision_bias = router_vision_bias
         self.alignment = alignment
@@ -196,7 +169,7 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
         return True
 
     def _launch_engram_prefetch(
-        self, layer_idx: int, static_meta: _DeepseekV41StaticMeta
+        self, layer_idx: int, static_meta: DeepseekV41StaticMeta
     ) -> LookupPrefetchHandle:
         assert self._get_engram_table is not None and static_meta.engram_hash_ids is not None
         table = self._get_engram_table(layer_idx)
@@ -208,9 +181,10 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
             stream_manager=self._engram_streams,
         )
 
+    @override
     def before_stack(
         self, hidden_states: torch.Tensor, seq_ctx: SequenceContext
-    ) -> tuple[torch.Tensor, _DeepseekV41StaticMeta, _DeepseekV41Carry]:
+    ) -> tuple[torch.Tensor, DeepseekV41StaticMeta, V41LayerCarry, _V41StackAcc]:
         if self._before_forward_step is not None:
             self._before_forward_step()
         types = seq_ctx.mm_token_type_ids
@@ -221,108 +195,116 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
                     "A row with image spans needs its embeddings, with what the vision side made of the images in them"
                 )
         streams = hidden_states.unsqueeze(-2).expand(*hidden_states.shape[:-1], self.hc_mult, -1).contiguous()
-        # ``-1`` 目标特征在调用方行/分片布局的流均值处捕获（gather 进对齐行之前），随本次栈的 carry 局部传递。
-        slots: list[torch.Tensor | None] = [None] * len(self._dspark_target_layer_ids)
-        if -1 in self._target_slot_index:
+        acc = _V41StackAcc()
+        # ``-1`` 目标特征在调用方行/分片布局的流均值处捕获（gather 进对齐行之前），仅留在 CheckpointWrapper 外的 stack_acc。
+        if -1 in self._dspark_target_layer_ids:
             first = streams.detach() if self._detach_dspark_target else streams
-            slots[self._target_slot_index[-1]] = first.mean(dim=-2)
+            acc.dspark_targets[-1] = first.mean(dim=-2)
         sp_mesh = seq_ctx.sequence_parallel_mesh
         plan: AlignedRow | ShardAlignedRow | None
         if sp_mesh is not None and sp_mesh.size() > 1:
             shard = shard_aligned_row(seq_ctx, self.alignment, sp_mesh)
-            row = None
             state = self._shard_state_fn(seq_ctx, shard)
             streams = shard.gather(streams)
             plan = shard
         else:
-            shard = None
             row = compression_aligned_row(seq_ctx, self.alignment)
             state = self._row_state_fn(seq_ctx, row)
             if row is not None:
                 streams = row.gather(streams)
             plan = row
-        static_meta = _DeepseekV41StaticMeta(state, plan, embed_dtype=streams.dtype)
+        static_meta = DeepseekV41StaticMeta(
+            state,
+            plan,
+            embed_dtype=streams.dtype,
+            dspark_capture_layers=self._dspark_target_layer_set,
+            detach_dspark_target=self._detach_dspark_target,
+        )
         # 首个可提升的 Engram 层在入栈前预取（与前置层计算重叠），且位于 CheckpointWrapper 之外。
         if self._prefetch_across_layers and static_meta.engram_hash_ids is not None:
             first_engram = next((lid for lid in self._engram_layer_ids if self._can_hoist_engram_lookup(lid)), None)
             if first_engram is not None:
-                static_meta.engram_handles[first_engram] = self._launch_engram_prefetch(first_engram, static_meta)
+                acc.pending_prefetch = (first_engram, self._launch_engram_prefetch(first_engram, static_meta))
         # Packed row count varies per forward; mark the sequence axis weakly dynamic so a
         # single-document / multi-document switch reuses one compiled graph.
         if not torch.compiler.is_compiling():
             torch._dynamo.maybe_mark_dynamic(streams, 1)
-        return streams, static_meta, _DeepseekV41Carry(dspark_targets=tuple(slots))
+        return streams, static_meta, V41LayerCarry(), acc
 
-    def build_layer_ctx(
-        self, layer_idx: int, static_meta: _DeepseekV41StaticMeta | None, carry: _DeepseekV41Carry | None
-    ) -> DeepseekV41LayerCtx:
-        assert static_meta is not None and carry is not None
-        engram_embeddings: torch.Tensor | None = None
+    @override
+    def before_layer(
+        self,
+        layer_idx: int,
+        static_meta: DeepseekV41StaticMeta | None,
+        carry: V41LayerCarry | None,
+        stack_acc: _V41StackAcc | None,
+    ) -> V41LayerCarry | None:
         if (
-            self._bypass_lookup_on_recompute
-            and layer_idx in self._engram_hash_index
-            and static_meta.engram_hash_ids is not None
-            and self._can_hoist_engram_lookup(layer_idx)
+            not self._bypass_lookup_on_recompute
+            or layer_idx not in self._engram_hash_index
+            or static_meta is None
+            or static_meta.engram_hash_ids is None
+            or not self._can_hoist_engram_lookup(layer_idx)
         ):
-            handle = static_meta.engram_handles.pop(layer_idx, None)
-            if handle is not None:
-                engram_embeddings = handle.wait_and_consume()
-            else:
-                assert self._get_engram_table is not None
-                table = self._get_engram_table(layer_idx)
-                rows = static_meta.engram_hash_ids[:, :, self._engram_hash_index[layer_idx]]
-                engram_embeddings = table(rows, dtype=static_meta.embed_dtype)
-        return DeepseekV41LayerCtx(
-            pre_mix=carry.pre_mix,
-            static_meta=static_meta,
-            carry=carry.csa2,
-            capture_dspark_feature=layer_idx in self._dspark_target_layer_set,
-            detach_dspark_feature=self._detach_dspark_target,
-            engram_embeddings=engram_embeddings,
-        )
+            return carry
+        if (
+            stack_acc is not None
+            and stack_acc.pending_prefetch is not None
+            and stack_acc.pending_prefetch[0] == layer_idx
+        ):
+            _, handle = stack_acc.pending_prefetch
+            stack_acc.pending_prefetch = None
+            engram_embeddings = handle.wait_and_consume()
+        else:
+            assert self._get_engram_table is not None
+            table = self._get_engram_table(layer_idx)
+            rows = static_meta.engram_hash_ids[:, :, self._engram_hash_index[layer_idx]]
+            engram_embeddings = table(rows, dtype=static_meta.embed_dtype)
+        cur = carry if carry is not None else V41LayerCarry()
+        return V41LayerCarry(pre_mix=cur.pre_mix, csa2=cur.csa2, engram_embeddings=engram_embeddings)
 
-    def after_layer(
+    @override
+    def on_layer_end(
         self,
         layer_idx: int,
         hidden_states: torch.Tensor,
         layer_out: LayerForwardOutput,
-        static_meta: _DeepseekV41StaticMeta | None,
-        carry: _DeepseekV41Carry | None,
-    ) -> tuple[torch.Tensor, _DeepseekV41Carry]:
-        extra = cast(DeepseekV41LayerExtra, layer_out.layer_extra)
-        features = carry.dspark_targets if carry is not None else (None,) * len(self._dspark_target_layer_ids)
-        if static_meta is not None and layer_idx in self._dspark_target_layer_set:
-            # 层内 ``dspark_feature`` 在栈的对齐行布局，按 ``plan`` 还原回调用方行/分片布局，无 SP 集合通信。
-            feature = extra.dspark_feature
-            assert isinstance(feature, torch.Tensor)
-            if static_meta.plan is not None:
+        static_meta: DeepseekV41StaticMeta | None,
+        carry: V41LayerCarry | None,
+        stack_acc: _V41StackAcc | None,
+    ) -> tuple[torch.Tensor, V41LayerCarry | None]:
+        del carry
+        if layer_out.tap_feature is not None and stack_acc is not None:
+            # 层内 tap_feature 在栈的对齐行布局，按 plan 还原回调用方行/分片布局（无 SP 集合通信）并留在 stack_acc。
+            feature = layer_out.tap_feature
+            if static_meta is not None and static_meta.plan is not None:
                 feature = static_meta.plan.restore(feature)
-            slots = list(features)
-            slots[self._target_slot_index[layer_idx]] = feature
-            features = tuple(slots)
+            stack_acc.dspark_targets[layer_idx] = feature
         # 离开当前 Engram 层后立刻启动下一可提升 Engram 层预取，单在途 handle 严守 NCCL PG 流隔离不变量。
         if (
             self._prefetch_across_layers
             and static_meta is not None
             and static_meta.engram_hash_ids is not None
+            and stack_acc is not None
+            and stack_acc.pending_prefetch is None
         ):
             next_engram = self._next_engram_layer.get(layer_idx)
             while next_engram is not None and not self._can_hoist_engram_lookup(next_engram):
                 next_engram = self._next_engram_layer.get(next_engram)
-            if next_engram is not None and next_engram not in static_meta.engram_handles:
-                static_meta.engram_handles[next_engram] = self._launch_engram_prefetch(next_engram, static_meta)
-        next_carry = _DeepseekV41Carry(
-            pre_mix=extra.pre_mix,
-            csa2=extra.csa2_carry,
-            dspark_targets=features,
-        )
-        return hidden_states, next_carry
+            if next_engram is not None:
+                stack_acc.pending_prefetch = (next_engram, self._launch_engram_prefetch(next_engram, static_meta))
+        return hidden_states, cast(V41LayerCarry | None, layer_out.next_carry)
 
+    @override
     def after_stack(
-        self, hidden_states: torch.Tensor, static_meta: _DeepseekV41StaticMeta | None, carry: _DeepseekV41Carry | None
+        self,
+        hidden_states: torch.Tensor,
+        static_meta: DeepseekV41StaticMeta | None,
+        carry: V41LayerCarry | None,
+        stack_acc: _V41StackAcc | None = None,
     ) -> torch.Tensor:
-        if static_meta is not None:
-            static_meta.engram_handles.clear()
+        if stack_acc is not None:
+            stack_acc.pending_prefetch = None
         # final norm 与 mtp_block 只读单流：先用最后一站 pre 折叠，再映射回调用方的行/分片布局。
         assert carry is not None and carry.pre_mix is not None
         collapsed = hc_collapse(hidden_states, carry.pre_mix)
@@ -332,12 +314,19 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
 
     @override
     def extract_draft_context(
-        self, static_meta: _DeepseekV41StaticMeta | None, carry: _DeepseekV41Carry | None
+        self,
+        hidden_states: torch.Tensor,
+        static_meta: DeepseekV41StaticMeta | None,
+        carry: V41LayerCarry | None,
+        stack_acc: _V41StackAcc | None = None,
     ) -> torch.Tensor | None:
-        # 无状态交接：目标特征只挂在本次栈调用的不可变 carry 上，不在 hooks 实例上跨步残留。
-        if carry is None or not carry.dspark_targets or any(f is None for f in carry.dspark_targets):
+        del hidden_states, static_meta, carry
+        # 无状态交接：目标特征只存在本次栈调用的独立 stack_acc 上，不在 hooks 实例上跨步残留。
+        if not self._dspark_target_layer_ids or stack_acc is None:
             return None
-        return torch.cat([f for f in carry.dspark_targets if f is not None], dim=-1)
+        if any(lid not in stack_acc.dspark_targets for lid in self._dspark_target_layer_ids):
+            return None
+        return torch.cat([stack_acc.dspark_targets[lid] for lid in self._dspark_target_layer_ids], dim=-1)
 
 
 # Safe layered compile regions: numerically sensitive or collective regions (Sinkhorn/hc_pre,
@@ -429,7 +418,7 @@ class DeepseekV41(MoE):
         return isinstance(self.layers[str(layer_idx)], FSDPModule) or isinstance(self, FSDPModule)
 
     @override
-    def _build_stack_hooks(self) -> StackHooks[Any, Any]:
+    def _build_stack_hooks(self) -> StackHooks[Any, Any, Any]:
         dspark = self.config.dspark
         engram = self.config.engram
         engram_layer_ids: list[int] = []

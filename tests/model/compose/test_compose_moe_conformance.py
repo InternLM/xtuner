@@ -46,12 +46,12 @@ from xtuner.v1.model_hf import bind_hf_checkpoint_io
 from xtuner.v1.module import RMSNorm
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router import GreedyRouterConfig, RouterResults
-from xtuner.v1.module_core.decoder_layer.moe_ffn import (
+from xtuner.v1.module_core.decoder_layer import (
+    BaseMoEDecoderLayer,
     LayerForwardOutput,
     MoEFFN,
     MoEFFNConfig,
-    PreMLPStep,
-    forward_domino_moe_layer,
+    MoEInput,
 )
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
@@ -116,7 +116,7 @@ class _DeepStackSPExtra(DeepStackExtra):
         )
 
 
-class _ComposeMoEMoEFFNLayer(nn.Module):
+class _ComposeMoEMoEFFNLayer(BaseMoEDecoderLayer[Any, Any, torch.Tensor]):
     """Minimal attention + layer.mlp=MoEFFN(router_weight_in_activation=True) decoder layer."""
 
     def __init__(self, config: MoEConfig, layer_idx: int) -> None:
@@ -143,57 +143,54 @@ class _ComposeMoEMoEFFNLayer(nn.Module):
         ).build(layer_idx=layer_idx)
 
     def _before_mlp(
-        self, h: torch.Tensor, *, seq_ctx: SequenceContext, pos_emb: Any, layer_ctx: Any = None
-    ) -> PreMLPStep[torch.Tensor]:
-        attn_out = self.self_attn(
-            self.input_layernorm(h), position_embeddings=pos_emb, seq_ctx=seq_ctx
-        ).projected_output
-        h_post = h + attn_out
-        ffn_in = self.post_attention_layernorm(h_post)
-        return PreMLPStep(ffn_input=ffn_in, state=h_post)
-
-    def _after_mlp(self, out: Any, rr: RouterResults, step: PreMLPStep[torch.Tensor]) -> LayerForwardOutput:
-        return LayerForwardOutput(hidden_states=step.state + out, router_results=rr)
-
-    def forward(
         self,
-        hidden_states: torch.Tensor | list[torch.Tensor],
+        hidden_states: torch.Tensor,
         *,
-        seq_ctx: SequenceContext | list[SequenceContext],
-        position_embeddings: Any,
-        layer_ctx: Any = None,
-    ) -> Any:
-        if isinstance(hidden_states, list):
-            assert isinstance(seq_ctx, list)
-            pos_list = (
-                position_embeddings
-                if isinstance(position_embeddings, list)
-                else [position_embeddings] * len(hidden_states)
-            )
-            return forward_domino_moe_layer(
-                self.mlp,
-                hidden_states,
-                seq_ctx_list=seq_ctx,
-                position_embeddings_list=pos_list,
-                before_mlp=self._before_mlp,
-                after_mlp=self._after_mlp,
-                layer_ctx_list=layer_ctx,
-            )
-        assert isinstance(seq_ctx, SequenceContext)
-        step = self._before_mlp(hidden_states, seq_ctx=seq_ctx, pos_emb=position_embeddings)
-        out, rr = self.mlp(step.ffn_input, seq_ctx)
-        return self._after_mlp(out, rr, step)
+        seq_ctx: SequenceContext,
+        pos_emb: Any = None,
+        static_meta: Any = None,
+        carry: Any = None,
+    ) -> tuple[torch.Tensor | MoEInput, torch.Tensor, Any, torch.Tensor | None]:
+        del static_meta, carry
+        attn_out = self.self_attn(
+            self.input_layernorm(hidden_states), position_embeddings=pos_emb, seq_ctx=seq_ctx
+        ).projected_output
+        h_post = hidden_states + attn_out
+        ffn_in = self.post_attention_layernorm(h_post)
+        return ffn_in, h_post, None, None
+
+    def _after_mlp(
+        self,
+        mlp_out: Any,
+        router_results: RouterResults | None,
+        mlp_state: torch.Tensor,
+        next_carry: Any,
+        tap_feature: torch.Tensor | None,
+    ) -> LayerForwardOutput:
+        return LayerForwardOutput(
+            hidden_states=mlp_state + mlp_out,
+            router_results=router_results,
+            next_carry=next_carry,
+            tap_feature=tap_feature,
+        )
 
 
-class _TestDeepStackHooks(StackHooks[DeepStackExtra, None]):
+class _TestDeepStackHooks(StackHooks[DeepStackExtra, None, None]):
     """测试局部 DeepStack 钩子：从 extras["deepstack"] 读取视觉嵌入并按层注入 hidden_states。"""
 
     def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext):
-        return hidden_states, seq_ctx.get_extra("deepstack", DeepStackExtra), None
+        return hidden_states, seq_ctx.get_extra("deepstack", DeepStackExtra), None, None
 
-    def after_layer(
-        self, layer_idx: int, hidden_states: torch.Tensor, layer_out: LayerForwardOutput, static_meta: Any, carry: Any
+    def on_layer_end(
+        self,
+        layer_idx: int,
+        hidden_states: torch.Tensor,
+        layer_out: LayerForwardOutput,
+        static_meta: Any,
+        carry: Any,
+        stack_acc: Any = None,
     ) -> tuple[torch.Tensor, None]:
+        del layer_out, stack_acc
         if static_meta is not None and layer_idx < len(static_meta.visual_embeds):
             mask = static_meta.visual_pos_masks.to(device=hidden_states.device)
             emb = static_meta.visual_embeds[layer_idx].to(device=hidden_states.device, dtype=hidden_states.dtype)
@@ -212,7 +209,7 @@ class _ComposeMoETextMoE(Qwen3MoE):
     def build_layers(self, config: MoEConfig) -> nn.ModuleDict:  # type: ignore[override]
         return nn.ModuleDict({str(i): _ComposeMoEMoEFFNLayer(config, i) for i in range(config.num_hidden_layers)})
 
-    def _build_stack_hooks(self) -> StackHooks[Any, Any]:
+    def _build_stack_hooks(self) -> StackHooks[Any, Any, Any]:
         return _TestDeepStackHooks()
 
 

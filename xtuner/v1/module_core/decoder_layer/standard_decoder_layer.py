@@ -1,9 +1,9 @@
-"""Unified post-3B standard decoder layer built on ``DecoderLayerContract`` and ``MoEFFN``."""
+"""Unified post-3B ``BaseMoEDecoderLayer`` and ``StandardDecoderLayer`` built on ``DecoderLayerContract`` and ``MoEFFN``."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any, NamedTuple, cast
+from collections.abc import Mapping
+from typing import Any, ClassVar, Generic, TypeVar, cast, overload
 
 import torch
 import torch.nn as nn
@@ -16,10 +16,201 @@ from xtuner.v1.float8 import Float8Config
 from xtuner.v1.ops_core.base import OpBackendConfig
 
 from ..rms_norm import RMSNormConfig
-from .contract import AttentionConfig, DecoderLayerContract, PositionEmbeddings, ResidualConfig, RouterResults
+from .contract import (
+    AttentionConfig,
+    DecoderLayerContract,
+    LayerForwardOutput,
+    MoEInput,
+    PositionEmbeddings,
+    ResidualConfig,
+    RouterResults,
+)
 from .dense_mlp import DenseMLPConfig
-from .moe_ffn import LayerForwardOutput, MoEFFN, MoEFFNConfig, MoEMeshContext, PreMLPStep, forward_domino_moe_layer
+from .moe_ffn import DispatchTicket, MoEFFN, MoEFFNConfig, MoEMeshContext
 from .residual_connector import PlainResidual, ResidualConnector
+
+
+MetaT = TypeVar("MetaT")
+CarryT = TypeVar("CarryT")
+StateT = TypeVar("StateT")
+
+
+class BaseMoEDecoderLayer(DecoderLayerContract, Generic[MetaT, CarryT, StateT]):
+    """L2 DeepClass owning single-batch and callback-free Domino orchestration over ``MoEFFN``."""
+
+    mlp: nn.Module | None
+    _domino_return_split: ClassVar[bool] = False
+
+    @property
+    def is_moe(self) -> bool:
+        return isinstance(self.mlp, MoEFFN)
+
+    @property
+    def supports_domino(self) -> bool:
+        return isinstance(self.mlp, MoEFFN)
+
+    def _before_mlp(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        seq_ctx: SequenceContext,
+        pos_emb: PositionEmbeddings | None = None,
+        static_meta: MetaT | None = None,
+        carry: CarryT | None = None,
+    ) -> tuple[torch.Tensor | MoEInput, StateT, CarryT | None, torch.Tensor | None]:
+        raise NotImplementedError
+
+    def _after_mlp(
+        self,
+        mlp_out: Any,
+        router_results: RouterResults | None,
+        mlp_state: StateT,
+        next_carry: CarryT | None,
+        tap_feature: torch.Tensor | None,
+    ) -> LayerForwardOutput:
+        raise NotImplementedError
+
+    def _forward_non_moe(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        seq_ctx: SequenceContext,
+        pos_emb: PositionEmbeddings | None = None,
+        static_meta: MetaT | None = None,
+        carry: CarryT | None = None,
+    ) -> LayerForwardOutput:
+        raise NotImplementedError
+
+    @staticmethod
+    def _unpack_moe_input(
+        moe_in: torch.Tensor | MoEInput,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, int | None, Mapping[str, Any]]:
+        if isinstance(moe_in, MoEInput):
+            return moe_in.ffn_input, moe_in.shared_input, moe_in.route_step_idx, moe_in.router_kwargs or {}
+        return moe_in, None, None, {}
+
+    @overload
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        seq_ctx: SequenceContext,
+        position_embeddings: PositionEmbeddings | None = None,
+        static_meta: MetaT | None = None,
+        carry: CarryT | None = None,
+    ) -> LayerForwardOutput: ...
+
+    @overload
+    def forward(
+        self,
+        hidden_states: list[torch.Tensor],
+        *,
+        seq_ctx: list[SequenceContext],
+        position_embeddings: list[PositionEmbeddings] | list[PositionEmbeddings | None] | None = None,
+        static_meta: MetaT | list[MetaT | None] | None = None,
+        carry: CarryT | list[CarryT | None] | None = None,
+    ) -> list[LayerForwardOutput]: ...
+
+    @overload
+    def forward(
+        self,
+        hidden_states: torch.Tensor | list[torch.Tensor],
+        *,
+        seq_ctx: SequenceContext | list[SequenceContext],
+        position_embeddings: PositionEmbeddings
+        | list[PositionEmbeddings]
+        | list[PositionEmbeddings | None]
+        | None = None,
+        static_meta: Any = None,
+        carry: Any = None,
+    ) -> LayerForwardOutput | list[LayerForwardOutput]: ...
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor | list[torch.Tensor],
+        *,
+        seq_ctx: SequenceContext | list[SequenceContext],
+        position_embeddings: PositionEmbeddings
+        | list[PositionEmbeddings]
+        | list[PositionEmbeddings | None]
+        | None = None,
+        static_meta: Any = None,
+        carry: Any = None,
+    ) -> LayerForwardOutput | list[LayerForwardOutput]:
+        if not isinstance(hidden_states, list):
+            assert isinstance(seq_ctx, SequenceContext) and not isinstance(position_embeddings, list)
+            assert not isinstance(static_meta, list) and not isinstance(carry, list)
+            if not isinstance(self.mlp, MoEFFN):
+                return self._forward_non_moe(
+                    hidden_states,
+                    seq_ctx=seq_ctx,
+                    pos_emb=position_embeddings,
+                    static_meta=static_meta,
+                    carry=carry,
+                )
+            moe_in, mlp_state, next_carry, tap_feature = self._before_mlp(
+                hidden_states, seq_ctx=seq_ctx, pos_emb=position_embeddings, static_meta=static_meta, carry=carry
+            )
+            ffn_in, shared_in, route_step_idx, router_kw = self._unpack_moe_input(moe_in)
+            mlp_out, router_res = self.mlp(
+                ffn_in,
+                seq_ctx,
+                shared_input=shared_in,
+                route_step_idx=route_step_idx,
+                return_split=self._domino_return_split,
+                **router_kw,
+            )
+            return self._after_mlp(mlp_out, router_res, mlp_state, next_carry, tap_feature)
+
+        n = len(hidden_states)
+        assert isinstance(seq_ctx, list) and len(seq_ctx) == n
+        if position_embeddings is None:
+            pos_list: list[PositionEmbeddings | None] = [None] * n
+        else:
+            assert isinstance(position_embeddings, list) and len(position_embeddings) == n
+            pos_list = list(position_embeddings)
+        if isinstance(static_meta, list):
+            assert len(static_meta) == n
+            meta_list: list[Any] = static_meta
+        else:
+            meta_list = [static_meta] * n
+        if isinstance(carry, list):
+            assert len(carry) == n
+            carry_list: list[Any] = carry
+        else:
+            carry_list = [carry] * n
+
+        # Dense MLP 或无 ETP 同步 NaiveDispatcher：直调 self.forward 复用单批路径（不经 __call__ 避免重入 FSDP/用户钩子）
+        if not isinstance(self.mlp, MoEFFN) or not self.mlp.supports_async_domino:
+            return [
+                self.forward(h_i, seq_ctx=s_i, position_embeddings=p_i, static_meta=m_i, carry=c_i)
+                for h_i, s_i, p_i, m_i, c_i in zip(hidden_states, seq_ctx, pos_list, meta_list, carry_list, strict=True)
+            ]
+
+        # Loop A：逐微批交错执行 _before_mlp 与 pre_dispatch(async_op=True)，保持反向 Autograd sequence_nr_ 交错重叠
+        tickets: list[DispatchTicket] = []
+        continuations: list[tuple[StateT, CarryT | None, torch.Tensor | None]] = []
+        for h_i, s_i, p_i, m_i, c_i in zip(hidden_states, seq_ctx, pos_list, meta_list, carry_list, strict=True):
+            moe_in, mlp_state, next_carry, tap_feature = self._before_mlp(
+                h_i, seq_ctx=s_i, pos_emb=p_i, static_meta=m_i, carry=c_i
+            )
+            ffn_in, shared_in, route_step_idx, router_kw = self._unpack_moe_input(moe_in)
+            tickets.append(
+                self.mlp.pre_dispatch(
+                    ffn_in,
+                    s_i,
+                    shared_input=shared_in,
+                    route_step_idx=route_step_idx,
+                    async_op=True,
+                    **router_kw,
+                )
+            )
+            continuations.append((mlp_state, next_carry, tap_feature))
+        mlp_outs = self.mlp.forward_domino(tickets, return_split=self._domino_return_split)
+        return [
+            self._after_mlp(out_i, t_i.router_results, st_i, nc_i, tap_i)
+            for out_i, t_i, (st_i, nc_i, tap_i) in zip(mlp_outs, tickets, continuations, strict=True)
+        ]
 
 
 class StandardDecoderLayerConfig(BaseModel):
@@ -131,7 +322,7 @@ class StandardDecoderLayerConfig(BaseModel):
         )
 
 
-class StandardDecoderLayer(DecoderLayerContract):
+class StandardDecoderLayer(BaseMoEDecoderLayer[Any, Any, Any]):
     """Unified Layer-1 decoder block composing Norm, Attention, ResidualConnector, and DenseMLP/MoEFFN."""
 
     # 预留 4-Norm Sandwich 槽位与单算子模式（None 时不注册对应子模块与残差，保证 state_dict 无悬空键）
@@ -168,14 +359,14 @@ class StandardDecoderLayer(DecoderLayerContract):
             self.self_attn = None
             self.attn_output_norm = None
             self.attn_residual = None
-            self._attn_takes_layer_ctx = False
+            self._attn_takes_carry = False
         else:
             self.input_layernorm = input_layernorm
             self.self_attn = attention
             self.attn_output_norm = attn_output_norm
             self.attn_residual = attn_residual if attn_residual is not None else PlainResidual()
             # 读注意力模块显式类属性契约，避免构造期 inspect.signature 反射
-            self._attn_takes_layer_ctx = bool(getattr(attention, "accepts_layer_ctx", False))
+            self._attn_takes_carry = bool(getattr(attention, "accepts_carry", False))
 
         if mlp is None:
             self.post_attention_layernorm = None
@@ -188,16 +379,12 @@ class StandardDecoderLayer(DecoderLayerContract):
             self.mlp_output_norm = mlp_output_norm
             self.mlp_residual = mlp_residual if mlp_residual is not None else PlainResidual()
 
-    @property
-    def is_moe(self) -> bool:
-        return isinstance(self.mlp, MoEFFN)
-
     def _run_attn(
         self,
         hidden_states: torch.Tensor,
         seq_ctx: SequenceContext,
         pos_emb: PositionEmbeddings | None,
-        layer_ctx: Any,
+        carry: Any,
     ) -> tuple[torch.Tensor, Any]:
         if self.self_attn is None:
             return hidden_states, None
@@ -205,49 +392,63 @@ class StandardDecoderLayer(DecoderLayerContract):
         x, res_state = self.attn_residual.pre(hidden_states)
         if self.input_layernorm is not None:
             x = self.input_layernorm(x)
-        if self._attn_takes_layer_ctx:
-            attn_outputs = self.self_attn(x, position_embeddings=pos_emb, seq_ctx=seq_ctx, layer_ctx=layer_ctx)
+        if self._attn_takes_carry:
+            attn_outputs = self.self_attn(x, position_embeddings=pos_emb, seq_ctx=seq_ctx, carry=carry)
         else:
             attn_outputs = self.self_attn(x, position_embeddings=pos_emb, seq_ctx=seq_ctx)
         delta = attn_outputs.projected_output
-        layer_extra = attn_outputs.layer_extra
+        next_carry = attn_outputs.layer_extra
         if self.attn_output_norm is not None:
             delta = self.attn_output_norm(delta)
-        return self.attn_residual.post(delta, res_state), layer_extra
+        return self.attn_residual.post(delta, res_state), next_carry
 
     def _before_mlp(
         self,
         hidden_states: torch.Tensor,
         *,
         seq_ctx: SequenceContext,
-        pos_emb: PositionEmbeddings | None,
-        layer_ctx: Any = None,
-    ) -> PreMLPStep[_StandardLayerState]:
+        pos_emb: PositionEmbeddings | None = None,
+        static_meta: Any = None,
+        carry: Any = None,
+    ) -> tuple[torch.Tensor | MoEInput, Any, Any, torch.Tensor | None]:
+        del static_meta
         assert self.mlp_residual is not None
-        hidden_states, layer_extra = self._run_attn(hidden_states, seq_ctx, pos_emb, layer_ctx)
+        hidden_states, next_carry = self._run_attn(hidden_states, seq_ctx, pos_emb, carry)
         x, ffn_state = self.mlp_residual.pre(hidden_states)
         if self.post_attention_layernorm is not None:
             x = self.post_attention_layernorm(x)
-        return PreMLPStep(x, _StandardLayerState(ffn_state=ffn_state, layer_extra=layer_extra))
+        return x, ffn_state, next_carry, None
 
     def _after_mlp(
-        self, mlp_out: torch.Tensor, router_res: RouterResults, step: PreMLPStep[_StandardLayerState]
+        self,
+        mlp_out: torch.Tensor,
+        router_results: RouterResults | None,
+        mlp_state: Any,
+        next_carry: Any,
+        tap_feature: torch.Tensor | None,
     ) -> LayerForwardOutput:
         assert self.mlp_residual is not None
         if self.mlp_output_norm is not None:
             mlp_out = self.mlp_output_norm(mlp_out)
-        out = self.mlp_residual.post(mlp_out, step.state.ffn_state)
-        return LayerForwardOutput(hidden_states=out, router_results=router_res, layer_extra=step.state.layer_extra)
+        out = self.mlp_residual.post(mlp_out, mlp_state)
+        return LayerForwardOutput(
+            hidden_states=out,
+            router_results=router_results,
+            next_carry=next_carry,
+            tap_feature=tap_feature,
+        )
 
     def _forward_non_moe(
         self,
         hidden_states: torch.Tensor,
         *,
         seq_ctx: SequenceContext,
-        pos_emb: PositionEmbeddings | None,
-        layer_ctx: Any = None,
+        pos_emb: PositionEmbeddings | None = None,
+        static_meta: Any = None,
+        carry: Any = None,
     ) -> LayerForwardOutput:
-        hidden_states, layer_extra = self._run_attn(hidden_states, seq_ctx, pos_emb, layer_ctx)
+        del static_meta
+        hidden_states, next_carry = self._run_attn(hidden_states, seq_ctx, pos_emb, carry)
         if self.mlp is not None:
             assert self.mlp_residual is not None
             x, ffn_state = self.mlp_residual.pre(hidden_states)
@@ -259,71 +460,4 @@ class StandardDecoderLayer(DecoderLayerContract):
             if self.hidden_factor != 1.0:
                 mlp_out = mlp_out * self.hidden_factor
             hidden_states = self.mlp_residual.post(mlp_out, ffn_state)
-        return LayerForwardOutput(hidden_states=hidden_states, router_results=None, layer_extra=layer_extra)
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor | list[torch.Tensor],
-        *,
-        seq_ctx: SequenceContext | list[SequenceContext],
-        position_embeddings: PositionEmbeddings | list[PositionEmbeddings] | None = None,
-        layer_ctx: Any = None,
-    ) -> LayerForwardOutput | list[LayerForwardOutput]:
-        if not isinstance(self.mlp, MoEFFN):
-            if isinstance(hidden_states, list):
-                assert isinstance(seq_ctx, list) and len(seq_ctx) == len(hidden_states)
-                pos_list: Sequence[PositionEmbeddings | None]
-                if position_embeddings is None:
-                    pos_list = [None] * len(hidden_states)
-                else:
-                    assert isinstance(position_embeddings, list) and len(position_embeddings) == len(hidden_states)
-                    pos_list = position_embeddings
-                non_moe_ctx_list = layer_ctx if isinstance(layer_ctx, list) else [layer_ctx] * len(hidden_states)
-                return [
-                    self._forward_non_moe(h, seq_ctx=s, pos_emb=p, layer_ctx=c)
-                    for h, s, p, c in zip(hidden_states, seq_ctx, pos_list, non_moe_ctx_list, strict=True)
-                ]
-            assert isinstance(seq_ctx, SequenceContext) and not isinstance(position_embeddings, list)
-            assert not isinstance(layer_ctx, list)
-            return self._forward_non_moe(
-                hidden_states, seq_ctx=seq_ctx, pos_emb=position_embeddings, layer_ctx=layer_ctx
-            )
-
-        if isinstance(hidden_states, list):
-            assert isinstance(seq_ctx, list) and len(seq_ctx) == len(hidden_states)
-            if position_embeddings is None:
-                pos_list = [None] * len(hidden_states)
-            else:
-                assert isinstance(position_embeddings, list) and len(position_embeddings) == len(hidden_states)
-                pos_list = position_embeddings
-            ctx_list = (
-                layer_ctx
-                if isinstance(layer_ctx, list)
-                else ([layer_ctx] * len(hidden_states) if layer_ctx is not None else None)
-            )
-            return forward_domino_moe_layer(
-                self.mlp,
-                hidden_states,
-                seq_ctx_list=seq_ctx,
-                position_embeddings_list=pos_list,
-                before_mlp=self._before_mlp,
-                after_mlp=self._after_mlp,
-                layer_ctx_list=ctx_list,
-            )
-
-        assert isinstance(seq_ctx, SequenceContext) and not isinstance(position_embeddings, list)
-        assert not isinstance(layer_ctx, list)
-        step = self._before_mlp(hidden_states, seq_ctx=seq_ctx, pos_emb=position_embeddings, layer_ctx=layer_ctx)
-        mlp_out, router_res = self.mlp(
-            step.ffn_input,
-            seq_ctx,
-            shared_input=step.shared_input,
-            route_step_idx=step.route_step_idx,
-            **step.router_kwargs,
-        )
-        return self._after_mlp(mlp_out, router_res, step)
-
-
-class _StandardLayerState(NamedTuple):
-    ffn_state: Any
-    layer_extra: Any = None
+        return LayerForwardOutput(hidden_states=hidden_states, router_results=None, next_carry=next_carry)

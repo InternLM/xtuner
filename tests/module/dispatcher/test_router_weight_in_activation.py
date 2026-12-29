@@ -36,14 +36,14 @@ from torch.distributed.tensor import DTensor
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module.router import NoAuxRouterConfig, RouterResults
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig, MoEBlock
-from xtuner.v1.module_core.decoder_layer.moe_ffn import (
+from xtuner.v1.module_core.decoder_layer import (
+    BaseMoEDecoderLayer,
     LayerForwardOutput,
     MoEFFN,
     MoEFFNConfig,
-    PreMLPStep,
-    forward_domino_moe_layer,
+    MoEInput,
 )
+from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig, MoEBlock
 from xtuner.v1.module_core.dispatcher import PostDispatchResult, build_dispatcher
 from xtuner.v1.module_core.dispatcher.agrs import (
     MoEAGRSCombineResult,
@@ -122,20 +122,33 @@ def _execute_moeffn_once(
 
     assert isinstance(seq_ctx, list)
 
-    def before_mlp(h: torch.Tensor, *, seq_ctx: SequenceContext, **_kwargs: Any) -> PreMLPStep[torch.Tensor]:
-        return PreMLPStep(torch.nn.functional.rms_norm(h, (h.shape[-1],)), h)
+    class _ResidMoELayer(BaseMoEDecoderLayer[Any, Any, torch.Tensor]):
+        def __init__(self, mlp: MoEFFN) -> None:
+            super().__init__()
+            self.mlp = mlp
 
-    def after_mlp(out: Any, rr: RouterResults, step: PreMLPStep[torch.Tensor]) -> LayerForwardOutput:
-        return LayerForwardOutput(hidden_states=step.state + out, router_results=rr)
+        def _before_mlp(
+            self,
+            hidden_states: torch.Tensor,
+            *,
+            seq_ctx: SequenceContext,
+            pos_emb: Any = None,
+            static_meta: Any = None,
+            carry: Any = None,
+        ) -> tuple[torch.Tensor | MoEInput, torch.Tensor, Any, torch.Tensor | None]:
+            return torch.nn.functional.rms_norm(hidden_states, (hidden_states.shape[-1],)), hidden_states, None, None
 
-    outs = forward_domino_moe_layer(
-        m,
-        x,
-        seq_ctx_list=seq_ctx,
-        position_embeddings_list=[None] * len(x),
-        before_mlp=before_mlp,
-        after_mlp=after_mlp,
-    )
+        def _after_mlp(
+            self,
+            mlp_out: Any,
+            router_results: RouterResults | None,
+            mlp_state: torch.Tensor,
+            next_carry: Any,
+            tap_feature: torch.Tensor | None,
+        ) -> LayerForwardOutput:
+            return LayerForwardOutput(hidden_states=mlp_state + mlp_out, router_results=router_results)
+
+    outs = _ResidMoELayer(m)(x, seq_ctx=seq_ctx, position_embeddings=[None] * len(x))
     return [o.hidden_states for o in outs], [o.router_results["logits"] for o in outs if o.router_results is not None]
 
 

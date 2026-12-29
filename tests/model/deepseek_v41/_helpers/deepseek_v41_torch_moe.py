@@ -114,7 +114,7 @@ def _run_tickets_with_torch_moe(
 def torch_moe_path() -> Iterator[None]:
     """Run DeepSeek-V4.1 MoE blocks with the pure-torch expert loop instead of the CUDA kernels.
 
-    Both single-batch ``MoEFFN.forward`` and Domino ``forward_domino_moe_layer`` (as well as MTP
+    Both single-batch ``MoEFFN.forward`` and Domino ``BaseMoEDecoderLayer.forward`` (as well as MTP
     stages calling ``MoEFFN``) go through ``pre_dispatch`` + ``_run_tickets`` and are covered unchanged.
     """
     from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFN

@@ -18,9 +18,9 @@ model(7)`。层契约见 [module_core/README.md](../module_core/README.md)，HF 
 - `TransformerBackbone`（`backbone.py`）统一 Dense/MoE 骨架；`MoE` 挂 `MoERuntime` 管理 EP/ETP mesh、5 阶段
   `EPExecutionRuntime`（含默认 no-op `destroy()`）、AuxLoss 与 router bias；子配置走 `XXXConfig.build(...)`；
   `iter_moe_blocks` 按 `MoEBlock` 发现，`destroy_runtime_resources()` 委托 `moe_runtime.destroy()`。
-- 跨层状态只经 `StackHooks`（`before_stack`/`layer_schedule`/`build_layer_ctx`/`after_layer`/`after_stack`）与
-  `LayerForwardOutput`（`NamedTuple`）传递；静态元数据不进 AC pytree，Dynamic Carry 只留最小张量；禁覆写
-  `_decoder_stack`/`_forward`。
+- 跨层经 `StackHooks`（`before_stack`/`layer_schedule`/`before_layer`/`on_layer_end`/`after_stack`/
+  `extract_draft_context`）与 `LayerForwardOutput` 传递；`static_meta`/`stack_acc` 不进 AC，单批与 Domino 共用
+  `_finalize_backbone_outputs`；禁覆写 `_decoder_stack`/`_forward`。
 - 草稿/MTP 头走 `DraftHead`（`module_core` ABC，`backbone.py` 托管 `merge_draft_output` 与主干 `no_grad`），
   `FSDPTopology` 统一分片/预取/AC 并保证 `layers[-1]` reshard；冻结主干 `freeze_backbone=True`，选择性重算走
   `activation_checkpoint_override`。

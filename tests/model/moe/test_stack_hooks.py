@@ -1,17 +1,15 @@
 """StackHooks 主干集成、Stage 1 过渡适配、checkpoint 助手与存量模型零改动兼容测试索引。
 
 TestStackHooksContract:
-  - test_default_stack_hooks_are_passthrough: 默认 StackHooks 全部钩子保持恒等直通且 build_layer_ctx 为 None
+  - test_default_stack_hooks_are_passthrough: 默认 StackHooks 全部钩子保持恒等直通、before_layer 透传 carry、on_layer_end 交接 next_carry
   - test_layer_schedule_identity_and_chinese_docstring: layer_schedule 默认恒等返回注册顺序
-  - test_layer_ctx_kwarg_passed_only_when_non_none_single: 单批仅当 build_layer_ctx 非 None 时才传 layer_ctx 关键字
-  - test_micro_batch_build_layer_ctx_partial_and_all_none: 微批 build_layer_ctx 部分非 None 传列表、全 None 省略关键字
+  - test_carry_kwarg_passed_only_when_non_none_single: 单批仅当 before_layer 返回非 None 时才传 carry 关键字
+  - test_micro_batch_before_layer_partial_and_all_none: 微批 before_layer 部分非 None 传列表、全 None 省略关键字
 TestCheckpointHelpersAndRouterRecording:
   - test_decoder_stack_keep_router_records_full_expert_router_weights: 主干 keep_router 记录的 router_weights 为全专家 [N,E]
-  - test_unwrap_checkpoint_and_clean_checkpoint_fqn: checkpoint 解包与名称清理
-  - test_decoder_stack_keep_router_records_full_expert_router_weights: 主干 keep_router 记录的 router_weights 形状为全专家 [N,E] 而非 topk
   - test_unwrap_checkpoint_and_clean_checkpoint_fqn: unwrap_checkpoint 解包单层/嵌套 CheckpointWrapper 且 clean_checkpoint_fqn 清除所有层包装段
 TestStackHooksACAndCarry:
-  - test_reentrant_ac_namedtuple_carry_grad_and_static_meta_no_replace: 重入 AC 下 NamedTuple Carry 经 layer_ctx/layer_extra 梯度不断裂且 StaticMeta 不触发 dataclasses.replace
+  - test_reentrant_ac_namedtuple_carry_grad_and_static_meta_no_replace: 重入 AC 下 NamedTuple Carry 经 carry/next_carry 梯度不断裂且 StaticMeta 不触发 dataclasses.replace
   - test_after_stack_runs_before_norm_and_mtp: after_stack 在最终 norm 与 MTPBlock 之前执行
 TestStackHooksOffload:
   - test_monotonic_zero_based_offload_block_idx_and_last_consumer_offload: offload_block_idx 稠密 0-based 单调且末消费者 offload 后数值/梯度与无 offload 一致
@@ -58,13 +56,15 @@ from xtuner.v1.module import RMSNorm
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.residual.mhc import MHCConfig
 from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouter, NoAuxRouterConfig, RouterResults
-from xtuner.v1.module_core.decoder_layer import MoEActFnConfig, MoEBlock, StandardDecoderLayer
-from xtuner.v1.module_core.decoder_layer.moe_ffn import (
+from xtuner.v1.module_core.decoder_layer import (
+    BaseMoEDecoderLayer,
     LayerForwardOutput,
+    MoEActFnConfig,
+    MoEBlock,
     MoEFFN,
     MoEFFNConfig,
-    PreMLPStep,
-    forward_domino_moe_layer,
+    MoEInput,
+    StandardDecoderLayer,
 )
 from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher
 from xtuner.v1.utils.activation_offload import OffloadManager
@@ -309,39 +309,43 @@ def _stack_kwargs(model: MoE, seq_ctx: SequenceContext, hidden: torch.Tensor) ->
 
 
 class TestStackHooksContract:
-    """StackHooks 默认行为与 build_layer_ctx 单入参契约。"""
+    """StackHooks 默认行为与 before_layer/on_layer_end 四元组契约。"""
 
     def test_default_stack_hooks_are_passthrough(self):
-        # 验证默认 StackHooks 各钩子返回恒等直通值、build_layer_ctx 为 None、after_layer 接受 LayerForwardOutput
-        hooks: StackHooks[Any, Any] = StackHooks()
+        # 验证默认 StackHooks 各钩子返回恒等直通值、before_layer 透传 carry、on_layer_end 交接 next_carry
+        hooks: StackHooks[Any, Any, Any] = StackHooks()
         h = torch.randn(2, 3, 4)
         seq_ctx = _cpu_seq_ctx(torch.ones(1, 3, dtype=torch.long))
-        h_out, meta, carry = hooks.before_stack(h, seq_ctx)
-        assert h_out is h and meta is None and carry is None
-        assert hooks.build_layer_ctx(0, meta, carry) is None
+        h_out, meta, carry, acc = hooks.before_stack(h, seq_ctx)
+        assert h_out is h and meta is None and carry is None and acc is None
+        assert hooks.before_layer(0, meta, carry, acc) is None
         assert hooks.offload_tensors_for_layer(0, h, carry) == []
-        out2, c2 = hooks.after_layer(0, h, LayerForwardOutput(h), meta, carry)
-        assert out2 is h and c2 is carry
-        assert hooks.after_stack(h, meta, c2) is h
+        sentinel = object()
+        out2, c2 = hooks.on_layer_end(0, h, LayerForwardOutput(h, next_carry=sentinel), meta, carry, acc)
+        assert out2 is h and c2 is sentinel
+        assert hooks.after_stack(h, meta, c2, acc) is h
+        assert hooks.extract_draft_context(h, meta, c2, acc) is None
 
     def test_layer_schedule_identity_and_chinese_docstring(self):
         # 验证 layer_schedule 默认返回同一 Sequence 对象（零开销恒等）且说明预留用途
-        hooks: StackHooks[Any, Any] = StackHooks()
+        hooks: StackHooks[Any, Any, Any] = StackHooks()
         keys = ["0", "1", "2"]
         assert hooks.layer_schedule(keys) is keys
         assert StackHooks.layer_schedule.__doc__
 
-    def test_layer_ctx_kwarg_passed_only_when_non_none_single(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证单批 build_layer_ctx 返回非 None 时传 layer_ctx=，返回 None 时层完全收不到 layer_ctx 关键字
+    def test_carry_kwarg_passed_only_when_non_none_single(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证单批 before_layer 返回非 None 时传 carry=，返回 None 时层完全收不到 carry 关键字
         _apply_cpu_moe_shims(monkeypatch)
         model = _build_tiny_moe(num_hidden_layers=2, first_k_dense_replace=2)
         token = torch.randn(1, 4, 32)
 
-        class _ToggleHooks(StackHooks[None, None]):
+        class _ToggleHooks(StackHooks[None, torch.Tensor, None]):
             def __init__(self, enabled: bool) -> None:
                 self.enabled = enabled
 
-            def build_layer_ctx(self, layer_idx: int, static_meta: None, carry: None) -> Any:
+            def before_layer(
+                self, layer_idx: int, static_meta: None, carry: torch.Tensor | None, stack_acc: None
+            ) -> torch.Tensor | None:
                 return token if self.enabled else None
 
         class _CaptureLayer(nn.Module):
@@ -355,9 +359,9 @@ class TestStackHooksContract:
                 *,
                 seq_ctx: Any,
                 position_embeddings: Any,
-                layer_ctx: Any = "MISSING",
+                carry: Any = "MISSING",
             ) -> LayerForwardOutput:
-                self.received = layer_ctx
+                self.received = carry
                 return LayerForwardOutput(hidden_states=hidden_states * 1.0)
 
         l0, l1 = _CaptureLayer(), _CaptureLayer()
@@ -374,13 +378,13 @@ class TestStackHooksContract:
         model._decoder_stack(hidden_states=h, **_stack_kwargs(model, sctx, h))
         assert l0.received == "MISSING" and l1.received == "MISSING"
 
-    def test_micro_batch_build_layer_ctx_partial_and_all_none(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证微批 build_layer_ctx 部分微批非 None 时层收到 [None, value] 列表，全 None 时不传 layer_ctx 关键字
+    def test_micro_batch_before_layer_partial_and_all_none(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证微批 before_layer 部分微批非 None 时层收到 [None, value] 列表，全 None 时不传 carry 关键字
         _apply_cpu_moe_shims(monkeypatch)
         model = _build_tiny_moe(num_hidden_layers=2, first_k_dense_replace=2)
         value = torch.randn(2)
 
-        class _AsymCtxHooks(StackHooks[str, None]):
+        class _AsymCtxHooks(StackHooks[str, torch.Tensor, None]):
             def __init__(self, value: torch.Tensor, partial: bool) -> None:
                 self.value = value
                 self.partial = partial
@@ -389,9 +393,11 @@ class TestStackHooksContract:
             def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext):
                 tag = f"mb{self.calls}"
                 self.calls += 1
-                return hidden_states, tag, None
+                return hidden_states, tag, None, None
 
-            def build_layer_ctx(self, layer_idx: int, static_meta: str | None, carry: None) -> Any:
+            def before_layer(
+                self, layer_idx: int, static_meta: str | None, carry: torch.Tensor | None, stack_acc: None
+            ) -> torch.Tensor | None:
                 if not self.partial or static_meta == "mb0":
                     return None
                 return self.value
@@ -400,6 +406,7 @@ class TestStackHooksContract:
             def __init__(self) -> None:
                 super().__init__()
                 self.received: Any = "MISSING"
+                self.received_meta: Any = "MISSING"
 
             def forward(
                 self,
@@ -407,9 +414,11 @@ class TestStackHooksContract:
                 *,
                 seq_ctx: Any,
                 position_embeddings: Any,
-                layer_ctx: Any = "MISSING",
+                static_meta: Any = "MISSING",
+                carry: Any = "MISSING",
             ) -> list[LayerForwardOutput]:
-                self.received = layer_ctx
+                self.received_meta = static_meta
+                self.received = carry
                 return [LayerForwardOutput(hidden_states=h * 1.0) for h in hidden_states]
 
         l0, l1 = _CtxCaptureLayer(), _CtxCaptureLayer()
@@ -437,6 +446,7 @@ class TestStackHooksContract:
         model.stack_hooks = _AsymCtxHooks(value, partial=True)
         run_mb()
         for layer in (l0, l1):
+            assert layer.received_meta == ["mb0", "mb1"]
             assert isinstance(layer.received, list) and len(layer.received) == 2
             assert layer.received[0] is None and torch.equal(layer.received[1], value)
 
@@ -459,7 +469,7 @@ class TestCheckpointHelpersAndRouterRecording:
         h = model.embed_tokens(ids)
         pos = model.rotary_emb(h, sctx.position_ids)
         out: dict[str, Any] = {"router_logits": {}, "router_weights": {}}
-        h_out, _, _ = model._decoder_stack(
+        h_out, _, _, _ = model._decoder_stack(
             hidden_states=h,
             position_embeddings=pos,
             seq_ctx=sctx,
@@ -544,37 +554,22 @@ class _CarryTestLayer(nn.Module):
         *,
         seq_ctx: SequenceContext,
         position_embeddings: Any,
-        layer_ctx: torch.Tensor | None = None,
+        static_meta: _StaticMetaOnly | None = None,
+        carry: _DynamicCarry | None = None,
     ) -> LayerForwardOutput:
+        assert static_meta is not None and static_meta.tag == "meta"
         base = self.lin(hidden_states)
-        out = base + (layer_ctx * 0.5 if layer_ctx is not None else 0.0)
-        return LayerForwardOutput(hidden_states=out, router_results=None, layer_extra=out * 1.2)
+        out = base + (carry.t * 0.5 if carry is not None else 0.0)
+        return LayerForwardOutput(hidden_states=out, router_results=None, next_carry=_DynamicCarry(out * 1.2))
 
 
-class _CarryHooks(StackHooks[_StaticMetaOnly, _DynamicCarry]):
+class _CarryHooks(StackHooks[_StaticMetaOnly, _DynamicCarry, None]):
     def __init__(self, init_carry: torch.Tensor, meta_tensor: torch.Tensor) -> None:
         self.init_carry = init_carry
         self.meta_tensor = meta_tensor
 
     def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext):
-        return hidden_states, _StaticMetaOnly("meta", self.meta_tensor), _DynamicCarry(self.init_carry)
-
-    def build_layer_ctx(
-        self, layer_idx: int, static_meta: _StaticMetaOnly | None, carry: _DynamicCarry | None
-    ) -> torch.Tensor | None:
-        assert static_meta is not None and static_meta.tag == "meta"
-        return carry.t if carry is not None else None
-
-    def after_layer(
-        self,
-        layer_idx: int,
-        hidden_states: torch.Tensor,
-        layer_out: LayerForwardOutput,
-        static_meta: _StaticMetaOnly | None,
-        carry: _DynamicCarry | None,
-    ) -> tuple[torch.Tensor, _DynamicCarry]:
-        assert isinstance(layer_out.layer_extra, torch.Tensor)
-        return hidden_states, _DynamicCarry(layer_out.layer_extra)
+        return hidden_states, _StaticMetaOnly("meta", self.meta_tensor), _DynamicCarry(self.init_carry), None
 
 
 class TestStackHooksACAndCarry:
@@ -676,8 +671,10 @@ class TestStackHooksACAndCarry:
         model.init_weights()
         events: list[str] = []
 
-        class _RecordHooks(StackHooks[None, None]):
-            def after_stack(self, hidden_states: torch.Tensor, static_meta: None, carry: None) -> torch.Tensor:
+        class _RecordHooks(StackHooks[None, None, None]):
+            def after_stack(
+                self, hidden_states: torch.Tensor, static_meta: None, carry: None, stack_acc: None = None
+            ) -> torch.Tensor:
                 events.append("after_stack")
                 return hidden_states * 3.0
 
@@ -727,16 +724,16 @@ class _DenseCarryLayer(nn.Module):
         *,
         seq_ctx: SequenceContext,
         position_embeddings: Any,
-        layer_ctx: _DenseLayerCtx | None = None,
+        carry: _DenseLayerCtx | None = None,
     ) -> LayerForwardOutput:
-        carry_in = layer_ctx.carry_in if layer_ctx is not None else None
-        extra_token = layer_ctx.extra_token if layer_ctx is not None else None
+        carry_in = carry.carry_in if carry is not None else None
+        extra_token = carry.extra_token if carry is not None else None
         x = hidden_states * (carry_in if carry_in is not None else 1.0)
         out = self.lin(x)
-        return LayerForwardOutput(hidden_states=out, layer_extra=extra_token)
+        return LayerForwardOutput(hidden_states=out, next_carry=extra_token)
 
 
-class _LastConsumerOffloadHooks(StackHooks[None, torch.Tensor]):
+class _LastConsumerOffloadHooks(StackHooks[None, Any, None]):
     """Carry is consumed by layers 0..2 (last consumer = 2); extra buffer offloaded at layer 3 creates a following window."""
 
     def __init__(self, carry: torch.Tensor, extra3: torch.Tensor, enabled: bool = True) -> None:
@@ -745,31 +742,32 @@ class _LastConsumerOffloadHooks(StackHooks[None, torch.Tensor]):
         self.enabled = enabled
 
     def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext):
-        return hidden_states, None, self.carry
+        return hidden_states, None, self.carry, None
 
-    def build_layer_ctx(self, layer_idx: int, static_meta: None, carry: torch.Tensor | None) -> _DenseLayerCtx:
+    def before_layer(self, layer_idx: int, static_meta: None, carry: Any, stack_acc: None) -> _DenseLayerCtx:
         return _DenseLayerCtx(
             carry_in=carry if layer_idx < 3 else None,
             extra_token=self.extra3 if layer_idx == 3 else None,
         )
 
-    def offload_tensors_for_layer(self, layer_idx: int, hidden_states: torch.Tensor, carry: torch.Tensor | None):
+    def offload_tensors_for_layer(self, layer_idx: int, hidden_states: torch.Tensor, carry: Any):
         # 末消费者（layer 2）才返回跨层 carry；layer 3 返回一个当前层内的额外张量形成下一 offload 窗口
         if not self.enabled:
             return []
-        if layer_idx == 2 and carry is not None:
-            return [carry]
+        if layer_idx == 2 and isinstance(carry, _DenseLayerCtx) and carry.carry_in is not None:
+            return [carry.carry_in]
         if layer_idx == 3:
             return [self.extra3]
         return []
 
-    def after_layer(
+    def on_layer_end(
         self,
         layer_idx: int,
         hidden_states: torch.Tensor,
         layer_out: LayerForwardOutput,
         static_meta: None,
-        carry: torch.Tensor | None,
+        carry: Any,
+        stack_acc: None = None,
     ):
         return hidden_states, carry
 
@@ -799,7 +797,7 @@ class TestStackHooksOffload:
                 m.setenv("XTUNER_ACTIVATION_OFFLOAD", "1" if offload else "0")
                 OffloadManager().clear(clear_pin_memory_cache=True)
                 try:
-                    h, _, _ = model._decoder_stack(
+                    h, _, _, _ = model._decoder_stack(
                         hidden_states=torch.ones(1, 8, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True),
                         position_embeddings=pos,
                         seq_ctx=seq_ctx,
@@ -838,7 +836,7 @@ class TestStackHooksOffload:
         torch.testing.assert_close(g_off, g_no, atol=2e-3, rtol=2e-3)
 
 
-class _MoEFFNWrapperLayer(nn.Module):
+class _MoEFFNWrapperLayer(BaseMoEDecoderLayer[Any, Any, torch.Tensor]):
     """Minimal custom frontier-style layer hosting ``self.mlp = MoEFFN(...)``."""
 
     def __init__(self, mlp: MoEFFN, hidden_size: int) -> None:
@@ -846,40 +844,27 @@ class _MoEFFNWrapperLayer(nn.Module):
         self.mlp = mlp
         self.norm = RMSNorm(hidden_size)
 
-    def _before_mlp(self, h: torch.Tensor, *, seq_ctx: SequenceContext, **_kwargs: Any) -> PreMLPStep[torch.Tensor]:
-        return PreMLPStep(self.norm(h), h)
-
-    def _after_mlp(self, out: torch.Tensor, rr: RouterResults, step: PreMLPStep[torch.Tensor]) -> LayerForwardOutput:
-        return LayerForwardOutput(hidden_states=step.state + out, router_results=rr)
-
-    def forward(
+    def _before_mlp(
         self,
-        hidden_states: torch.Tensor | list[torch.Tensor],
+        hidden_states: torch.Tensor,
         *,
-        seq_ctx: SequenceContext | list[SequenceContext],
-        position_embeddings: Any,
-        layer_ctx: Any = None,
-    ) -> Any:
-        if isinstance(hidden_states, list):
-            assert isinstance(seq_ctx, list)
-            pos_list = (
-                position_embeddings
-                if isinstance(position_embeddings, list)
-                else [position_embeddings] * len(hidden_states)
-            )
-            return forward_domino_moe_layer(
-                self.mlp,
-                hidden_states,
-                seq_ctx_list=seq_ctx,
-                position_embeddings_list=pos_list,
-                before_mlp=self._before_mlp,
-                after_mlp=self._after_mlp,
-                layer_ctx_list=layer_ctx,
-            )
-        assert isinstance(seq_ctx, SequenceContext)
-        step = self._before_mlp(hidden_states, seq_ctx=seq_ctx)
-        out, rr = self.mlp(step.ffn_input, seq_ctx)
-        return self._after_mlp(out, rr, step)
+        seq_ctx: SequenceContext,
+        pos_emb: Any = None,
+        static_meta: Any = None,
+        carry: Any = None,
+    ) -> tuple[torch.Tensor | MoEInput, torch.Tensor, Any, torch.Tensor | None]:
+        del seq_ctx, pos_emb, static_meta, carry
+        return self.norm(hidden_states), hidden_states, None, None
+
+    def _after_mlp(
+        self,
+        mlp_out: Any,
+        router_results: RouterResults | None,
+        mlp_state: torch.Tensor,
+        next_carry: Any,
+        tap_feature: torch.Tensor | None,
+    ) -> LayerForwardOutput:
+        return LayerForwardOutput(hidden_states=mlp_state + mlp_out, router_results=router_results)
 
 
 class TestMoEBackboneInputsEmbedsAndDiscovery:
@@ -1114,18 +1099,18 @@ class TestMigratedModelsStackHooks:
 
         def manual_single(h: torch.Tensor, s: SequenceContext) -> torch.Tensor:
             pos = model.rotary_emb(h, s.position_ids) if model.rotary_emb is not None else None
-            carry = Glm52DSACarry()
+            carry: Any = Glm52DSACarry()
             hooks = model.stack_hooks
             for idx_str, layer in model.layers.items():
                 lidx = int(idx_str)
-                l_ctx = hooks.build_layer_ctx(lidx, None, carry)
-                out = layer(h, position_embeddings=pos, seq_ctx=s, layer_ctx=l_ctx)
+                layer_carry = hooks.before_layer(lidx, None, carry, None)
+                out = layer(h, position_embeddings=pos, seq_ctx=s, carry=layer_carry)
                 h = out.hidden_states
-                h, carry = hooks.after_layer(lidx, h, out, None, carry)  # type: ignore[assignment]
+                h, carry = hooks.on_layer_end(lidx, h, out, None, carry, None)
             return h
 
         emb = model.embed_tokens(ids).detach()
-        h_stack, _, _ = model._decoder_stack(hidden_states=emb, **_stack_kwargs(model, sctx, emb))
+        h_stack, _, _, _ = model._decoder_stack(hidden_states=emb, **_stack_kwargs(model, sctx, emb))
         h_manual = manual_single(emb.clone(), sctx)
         torch.testing.assert_close(h_stack.float(), h_manual.float(), atol=1e-4, rtol=1e-4)
 
@@ -1154,13 +1139,13 @@ class TestMigratedModelsStackHooks:
         ids = torch.randint(0, 64, (1, 16))
         sctx = _cpu_seq_ctx(ids)
         emb = model.embed_tokens(ids)
-        streams, _, _ = model.stack_hooks.before_stack(emb, sctx)
+        streams, _, _, _ = model.stack_hooks.before_stack(emb, sctx)
         assert streams.shape == (1, 16, cfg.mhc.hc_mult, cfg.hidden_size)  # type: ignore[union-attr]
-        collapsed = model.stack_hooks.after_stack(streams, None, None)
+        collapsed = model.stack_hooks.after_stack(streams, None, None, None)
         torch.testing.assert_close(collapsed, streams.mean(dim=-2))
 
         self._run_single_and_micro_backward(model, ids)
-        h_stack, _, _ = model._decoder_stack(hidden_states=emb, **_stack_kwargs(model, sctx, emb))
+        h_stack, _, _, _ = model._decoder_stack(hidden_states=emb, **_stack_kwargs(model, sctx, emb))
         assert h_stack.shape == (1, 16, cfg.hidden_size) and torch.isfinite(h_stack.float()).all()
 
     def test_qwen3vl_stack_hooks_deepstack_extra_and_backward(self, monkeypatch: pytest.MonkeyPatch):

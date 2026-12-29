@@ -6,10 +6,10 @@
   - test_four_norm_sandwich_slots 验证 attn_output_norm 与 mlp_output_norm 仅作用于分支输出 delta 且参数键注册正确
   - test_single_operator_mode_no_dangling_keys 验证 attention=None / mlp=None 时强制清空传入的对应 norm/残差，state_dict 无悬空键且前向走通
   - test_hyperconnection_residual_math_parity 验证 HyperConnection 作为 attn_residual/mlp_residual 时与 GLM-5.3 mHC hc_pre/hc_post 参考流程数值一致
-  - test_layer_ctx_forwarding_and_layer_extra 验证声明 accepts_layer_ctx=True 的 self_attn 收到跨层负载且 layer_extra 进入 LayerForwardOutput，未声明者不传该形参
+  - test_carry_forwarding_and_next_carry 验证声明 accepts_carry=True 的 self_attn 收到 carry 且 layer_extra 进入 LayerForwardOutput.next_carry，未声明者不传该形参
   - test_compile_fullgraph_and_resolver_downgrade 验证三个编译目标 fullgraph=True 可追踪执行，且 CompileResolver 对含 GDN/KDA 子树实例自动降级 fullgraph=False
   - test_true_async_domino_hyperconnection_parity 验证绕过 NaiveDispatcher 同步回退的真实异步 Domino（pre_dispatch async_op=True + forward_domino）与 HyperConnection 前反向一致
-  - test_domino_shared_non_list_layer_ctx 验证 MoE Domino 路径对非 list 共享 layer_ctx 广播到每个微批并逐微批回传 layer_extra
+  - test_domino_shared_non_list_carry 验证 MoE Domino 路径对非 list 共享 carry 广播到每个微批并逐微批回传 next_carry
   - test_init_guards_and_dense_hidden_factor 验证空层与 MoE hidden_factor 非法组合 fail-fast，以及 Dense hidden_factor 缩放分支输出
 """
 
@@ -113,13 +113,13 @@ def cpu_moe_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
     _apply_cpu_moe_kernel_shims(monkeypatch)
 
 
-class _LayerCtxAttention(nn.Module):
-    accepts_layer_ctx = True
+class _CarryAttention(nn.Module):
+    accepts_carry = True
 
     def __init__(self, hidden_size: int) -> None:
         super().__init__()
         self.proj = nn.Linear(hidden_size, hidden_size, bias=False)
-        self.seen_layer_ctx: list[Any] = []
+        self.seen_carry: list[Any] = []
 
     def forward(
         self,
@@ -127,10 +127,10 @@ class _LayerCtxAttention(nn.Module):
         *,
         position_embeddings: Any = None,
         seq_ctx: Any = None,
-        layer_ctx: Any = None,
+        carry: Any = None,
     ) -> AttentionOutput:
-        self.seen_layer_ctx.append(layer_ctx)
-        tag = layer_ctx.get("tag") if isinstance(layer_ctx, dict) else None
+        self.seen_carry.append(carry)
+        tag = carry.get("tag") if isinstance(carry, dict) else None
         return AttentionOutput(projected_output=self.proj(hidden_states), layer_extra=tag)
 
 
@@ -357,10 +357,10 @@ class TestStandardDecoderLayer:
         torch.testing.assert_close(streams.grad, ref_a.grad, rtol=1e-4, atol=1e-5)
         assert hc_a.fp32_param_names == ("base", "scale")
 
-    def test_layer_ctx_forwarding_and_layer_extra(self) -> None:
-        # 验证声明 accepts_layer_ctx=True 的 self_attn 收到跨层负载且 layer_extra 进入 LayerForwardOutput，未声明者不传该形参
+    def test_carry_forwarding_and_next_carry(self) -> None:
+        # 验证声明 accepts_carry=True 的 self_attn 收到 carry 且 layer_extra 进入 LayerForwardOutput.next_carry，未声明者不传该形参
         h_dim = 16
-        ctx_attn = _LayerCtxAttention(h_dim)
+        ctx_attn = _CarryAttention(h_dim)
         layer = StandardDecoderLayer(
             layer_idx=0,
             attention=ctx_attn,
@@ -373,34 +373,34 @@ class TestStandardDecoderLayer:
             [torch.randn(1, 4, h_dim), torch.randn(1, 4, h_dim)],
             seq_ctx=[_make_seq_ctx(4), _make_seq_ctx(4)],
             position_embeddings=[None, None],
-            layer_ctx=[lc0, lc1],
+            carry=[lc0, lc1],
         )
-        assert ctx_attn.seen_layer_ctx == [lc0, lc1]
-        assert [o.layer_extra for o in outs] == ["first", "second"]
+        assert ctx_attn.seen_carry == [lc0, lc1]
+        assert [o.next_carry for o in outs] == ["first", "second"]
 
-        # 仅在 forward 签名中带 layer_ctx 但未声明 accepts_layer_ctx=True 的注意力不接收 layer_ctx（零 inspect 反射）
-        class _UndeclaredCtxAttn(nn.Module):
+        # 仅在 forward 签名中带 carry 但未声明 accepts_carry=True 的注意力不接收 carry（零 inspect 反射）
+        class _UndeclaredCarryAttn(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
                 self.proj = nn.Linear(h_dim, h_dim, bias=False)
                 self.seen: list[Any] = []
 
             def forward(
-                self, hidden_states: torch.Tensor, *, position_embeddings: Any = None, seq_ctx: Any = None, layer_ctx: Any = "UNSET"
+                self, hidden_states: torch.Tensor, *, position_embeddings: Any = None, seq_ctx: Any = None, carry: Any = "UNSET"
             ) -> AttentionOutput:
-                self.seen.append(layer_ctx)
+                self.seen.append(carry)
                 return AttentionOutput(projected_output=self.proj(hidden_states))
 
-        undeclared = _UndeclaredCtxAttn()
+        undeclared = _UndeclaredCarryAttn()
         undeclared_layer = StandardDecoderLayer(
             layer_idx=0,
             attention=undeclared,
             mlp=nn.Linear(h_dim, h_dim, bias=False),
         )
-        undeclared_layer(torch.randn(1, 4, h_dim), seq_ctx=_make_seq_ctx(4), position_embeddings=None, layer_ctx=lc0)
+        undeclared_layer(torch.randn(1, 4, h_dim), seq_ctx=_make_seq_ctx(4), position_embeddings=None, carry=lc0)
         assert undeclared.seen == ["UNSET"]
 
-        # 不支持 layer_ctx 的 self_attn（标准 MHA）收到外部 layer_ctx 时不触发 TypeError
+        # 不支持 carry 的 self_attn（标准 MHA）收到外部 carry 时不触发 TypeError
         mha_layer = StandardDecoderLayer(
             layer_idx=0,
             attention=_make_mha(h_dim),
@@ -408,7 +408,7 @@ class TestStandardDecoderLayer:
             input_layernorm=RMSNorm(h_dim),
             post_attention_layernorm=RMSNorm(h_dim),
         )
-        res = mha_layer(torch.randn(1, 4, h_dim), seq_ctx=_make_seq_ctx(4), position_embeddings=None, layer_ctx=lc0)
+        res = mha_layer(torch.randn(1, 4, h_dim), seq_ctx=_make_seq_ctx(4), position_embeddings=None, carry=lc0)
         assert res.hidden_states.shape == (1, 4, h_dim)
 
     def test_compile_fullgraph_and_resolver_downgrade(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -435,11 +435,13 @@ class TestStandardDecoderLayer:
         )
         b_eager = plain._before_mlp(h, seq_ctx=sc, pos_emb=pos)
         b_comp = torch.compile(plain._before_mlp, fullgraph=True)(h, seq_ctx=sc, pos_emb=pos)
-        torch.testing.assert_close(b_comp.ffn_input, b_eager.ffn_input, rtol=1e-4, atol=1e-5)
+        assert isinstance(b_eager[0], torch.Tensor) and isinstance(b_comp[0], torch.Tensor)
+        torch.testing.assert_close(b_comp[0], b_eager[0], rtol=1e-4, atol=1e-5)
         mlp_out = torch.randn(1, 8, h_dim)
         rr_none = cast(RouterResults, None)
-        a_eager = plain._after_mlp(mlp_out, rr_none, b_eager)
-        a_comp = torch.compile(plain._after_mlp, fullgraph=True)(mlp_out, rr_none, b_eager)
+        _, ffn_state, next_carry, tap_feature = b_eager
+        a_eager = plain._after_mlp(mlp_out, rr_none, ffn_state, next_carry, tap_feature)
+        a_comp = torch.compile(plain._after_mlp, fullgraph=True)(mlp_out, rr_none, ffn_state, next_carry, tap_feature)
         torch.testing.assert_close(a_comp.hidden_states, a_eager.hidden_states, rtol=1e-4, atol=1e-5)
 
         gdn = GatedDeltaNet(
@@ -562,11 +564,11 @@ class TestStandardDecoderLayer:
             assert g_ref is not None
             torch.testing.assert_close(g_dom, g_ref, rtol=1e-4, atol=1e-6)
 
-    def test_domino_shared_non_list_layer_ctx(self, cpu_moe_kernels: None) -> None:
-        # 验证 MoE Domino 路径对非 list 共享 layer_ctx 广播到每个微批并逐微批回传 layer_extra
+    def test_domino_shared_non_list_carry(self, cpu_moe_kernels: None) -> None:
+        # 验证 MoE Domino 路径对非 list 共享 carry 广播到每个微批并逐微批回传 next_carry
         torch.manual_seed(18)
         h_dim = 16
-        ctx_attn = _LayerCtxAttention(h_dim)
+        ctx_attn = _CarryAttention(h_dim)
         layer = StandardDecoderLayer(
             layer_idx=0,
             attention=ctx_attn,
@@ -579,11 +581,11 @@ class TestStandardDecoderLayer:
             [torch.randn(1, 4, h_dim), torch.randn(1, 4, h_dim)],
             seq_ctx=[_make_seq_ctx(4), _make_seq_ctx(4)],
             position_embeddings=None,
-            layer_ctx=shared_ctx,
+            carry=shared_ctx,
         )
         assert isinstance(outs, list) and len(outs) == 2
-        assert ctx_attn.seen_layer_ctx == [shared_ctx, shared_ctx]
-        assert [o.layer_extra for o in outs] == ["shared_tag", "shared_tag"]
+        assert ctx_attn.seen_carry == [shared_ctx, shared_ctx]
+        assert [o.next_carry for o in outs] == ["shared_tag", "shared_tag"]
 
     def test_init_guards_and_dense_hidden_factor(self) -> None:
         # 验证空层与 MoE hidden_factor 非法组合 fail-fast，以及 Dense hidden_factor 缩放分支输出

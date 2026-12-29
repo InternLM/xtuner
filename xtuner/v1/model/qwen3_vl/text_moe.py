@@ -28,7 +28,7 @@ class Qwen3VLTextMoE(MoE):
             tie_word_embeddings=config.tie_word_embeddings,
         )
 
-    def _build_stack_hooks(self) -> StackHooks[Any, Any]:
+    def _build_stack_hooks(self) -> StackHooks[Any, Any, Any]:
         return make_qwen3vl_deepstack_hooks()
 
 

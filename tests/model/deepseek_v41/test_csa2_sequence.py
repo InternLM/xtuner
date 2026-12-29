@@ -340,7 +340,7 @@ class TestCSA2StaticMetaDocSpans:
                 sharded = whole.split(_StubSPMesh(world_size, rank))  # type: ignore[arg-type]
                 assert sharded.input_ids is not None
                 hidden = torch.zeros(1, sharded.input_ids.shape[-1], cfg.hidden_size)
-                _, static_meta, _ = model.stack_hooks.before_stack(hidden, sharded)
+                _, static_meta, _, _ = model.stack_hooks.before_stack(hidden, sharded)
                 assert isinstance(static_meta, CSA2StaticMeta)
                 assert not dataclasses.is_dataclass(static_meta)
                 assert static_meta.doc_spans == expected_spans

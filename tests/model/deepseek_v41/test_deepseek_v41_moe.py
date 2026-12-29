@@ -38,7 +38,7 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8 import Float8Config, ScalingGranularity
 from xtuner.v1.model import DeepseekV41Config, get_model_config, get_model_config_from_hf
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.model.deepseek_v41.decoder_layer import DeepseekV41LayerCtx
+from xtuner.v1.model.deepseek_v41.decoder_layer import V41LayerCarry
 from xtuner.v1.model.deepseek_v41.engram import EngramConfig, compressed_token_map
 from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
 from xtuner.v1.module.mtp import MTPConfig
@@ -222,20 +222,18 @@ def run_two_layers(model, checkpointed=()):
         streams,
         position_embeddings=pos,
         seq_ctx=ctx,
-        layer_ctx=DeepseekV41LayerCtx(pre_mix=None, static_meta=model._row_state(ctx, None), carry=None),
+        static_meta=model._row_state(ctx, None),
+        carry=None,
     )
     second = model.layers["3"](
         first.hidden_states,
         position_embeddings=pos,
         seq_ctx=ctx,
-        layer_ctx=DeepseekV41LayerCtx(
-            pre_mix=first.layer_extra.pre_mix,
-            static_meta=model._row_state(ctx, None),
-            carry=first.layer_extra.csa2_carry,
-        ),
+        static_meta=model._row_state(ctx, None),
+        carry=first.next_carry,
     )
-    main_kv = first.layer_extra.csa2_carry.compressed_kv
-    objective = second.hidden_states.square().sum() + second.layer_extra.pre_mix.sum() + main_kv.square().sum()
+    main_kv = first.next_carry.csa2.compressed_kv
+    objective = second.hidden_states.square().sum() + second.next_carry.pre_mix.sum() + main_kv.square().sum()
     objective.backward()
     gradients = {clean_checkpoint_fqn(name): parameter.grad for name, parameter in model.named_parameters()}
     return second.hidden_states.detach(), main_kv.detach(), gradients
@@ -364,9 +362,9 @@ def test_projection_block_sizes_reach_the_router_and_the_mixing_coefficients():
     assert DeepseekV41Config().hc.projection_block_size == 0
 
 
-def test_layer_ctx_drops_static_router_layout_and_reuses_moe_ffn_cfg():
-    # F8.2: 非张量静态布局移出 LayerCtx PyTree，层构件直接复用 config.moe_ffn_cfg 单一真源。
-    assert "router_layout" not in DeepseekV41LayerCtx._fields
+def test_carry_drops_static_router_layout_and_reuses_moe_ffn_cfg():
+    # F8.2: 非张量静态布局不进入 V41LayerCarry PyTree，层构件直接复用 config.moe_ffn_cfg 单一真源。
+    assert "router_layout" not in V41LayerCarry._fields
     config = tiny_config()
     config.moe_ffn_cfg = config.moe_ffn_cfg.model_copy(update={"hidden_factor": 0.5})
     with patch("torch.cuda.Stream"):
@@ -1363,7 +1361,7 @@ def test_deepseek_v41_default_compile_cfg_and_dynamic_marks(monkeypatch):
     md_calls.clear()
     seq_ctx_obj, _ = seq_ctx(sequence=8)
     hidden = torch.randn(1, 8, 16)
-    streams, _, _ = model.stack_hooks.before_stack(hidden, seq_ctx_obj)
+    streams, _, _, _ = model.stack_hooks.before_stack(hidden, seq_ctx_obj)
     assert (tuple(streams.shape), 1) in md_calls
 
 

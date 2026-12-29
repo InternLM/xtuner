@@ -957,18 +957,20 @@ class TestDSparkTraining:
 
             seen_ids: set[int] = set()
             target_refs: list[weakref.ref[torch.Tensor]] = []
-            orig_after_layer = hooks.after_layer
+            orig_on_layer_end = hooks.on_layer_end
 
-            def spy_after_layer(*args: Any, **kwargs: Any) -> Any:
-                hidden, next_carry = orig_after_layer(*args, **kwargs)
-                for tensor in next_carry.dspark_targets:
-                    if tensor is not None and id(tensor) not in seen_ids:
-                        seen_ids.add(id(tensor))
-                        target_refs.append(weakref.ref(tensor))
+            def spy_on_layer_end(*args: Any, **kwargs: Any) -> Any:
+                hidden, next_carry = orig_on_layer_end(*args, **kwargs)
+                stack_acc = args[5] if len(args) > 5 else kwargs.get("stack_acc")
+                if stack_acc is not None:
+                    for tensor in stack_acc.dspark_targets.values():
+                        if tensor is not None and id(tensor) not in seen_ids:
+                            seen_ids.add(id(tensor))
+                            target_refs.append(weakref.ref(tensor))
                 return hidden, next_carry
 
             # 直接赋值普通函数而非 MagicMock，避免 mock 的 call_args_list 自身持有 carry/layer_out 干扰弱引用回收。
-            hooks.after_layer = spy_after_layer  # type: ignore[method-assign]
+            hooks.on_layer_end = spy_on_layer_end  # type: ignore[method-assign]
             try:
                 out = model(seq_ctx, loss_ctx)
                 assert not hasattr(model, "_last_stack_static_carry")
@@ -989,7 +991,7 @@ class TestDSparkTraining:
                 gc.collect()
                 assert all(ref() is None for ref in target_refs)
             finally:
-                hooks.after_layer = orig_after_layer
+                hooks.on_layer_end = orig_on_layer_end
 
             out_retry = model(seq_ctx, loss_ctx)
             torch.testing.assert_close(out_retry.mtp_loss, expected_mtp, rtol=0, atol=0)
@@ -1124,8 +1126,8 @@ class TestDSparkSequenceParallel:
                 dtypes = []
 
                 def observe(module, args, kwargs):
-                    if kwargs.get("layer_ctx") is not None:
-                        mix = kwargs["layer_ctx"].pre_mix
+                    if kwargs.get("carry") is not None:
+                        mix = kwargs["carry"].pre_mix
                     else:
                         mix = kwargs["pre_mix"] if "pre_mix" in kwargs else args[1]
                     if mix is not None:

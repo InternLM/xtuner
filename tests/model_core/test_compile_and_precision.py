@@ -291,7 +291,8 @@ class TestF5HybridRopeResolution:
                 *,
                 seq_ctx: SequenceContext,
                 position_embeddings: Any = None,
-                layer_ctx: Any = None,
+                static_meta: Any = None,
+                carry: Any = None,
             ) -> LayerForwardOutput:
                 self.received_pos = position_embeddings
                 return LayerForwardOutput(hidden_states)

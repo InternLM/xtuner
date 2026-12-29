@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput
+from xtuner.v1.module_core.decoder_layer.contract import LayerForwardOutput
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.module_core.rms_norm import RMSNorm
 from xtuner.v1.ops_core.base import OpBackendConfig

@@ -10,7 +10,6 @@ Single-pass mHC 围绕 CSA² 注意力和 MoEFFN 组织：每个子层站点从�
 继承 ``DecoderLayerContract`` 并组合 MoE/HC 子模块，不依赖类级 attach 参数注入。
 """
 
-from collections.abc import Callable
 from typing import Any, ClassVar, NamedTuple, cast
 
 import torch
@@ -21,15 +20,16 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module.residual import SinglePassHC, SinglePassHCConfig
 from xtuner.v1.module.residual.hyper_connection import _SinglePassHCState
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput, DecoderLayerContract, RouterResults
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig, MoEBlock, MoEMLP
-from xtuner.v1.module_core.decoder_layer.moe_ffn import (
+from xtuner.v1.module_core.decoder_layer.contract import (
+    AttentionOutput,
     LayerForwardOutput,
-    MoEFFN,
-    MoEFFNConfig,
-    PreMLPStep,
-    forward_domino_moe_layer,
+    MoEInput,
+    PositionEmbeddings,
+    RouterResults,
 )
+from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig, MoEBlock, MoEMLP
+from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig
+from xtuner.v1.module_core.decoder_layer.standard_decoder_layer import BaseMoEDecoderLayer
 from xtuner.v1.module_core.rms_norm import RMSNorm, RMSNormConfig
 from xtuner.v1.ops_core.base import use_hf_oracle
 
@@ -40,35 +40,58 @@ from .router import DeepseekV41Gate, DeepseekV41NoAuxRouterConfig
 
 __all__ = [
     "DeepseekV41DecoderLayer",
-    "DeepseekV41LayerCtx",
-    "DeepseekV41LayerExtra",
+    "DeepseekV41StaticMeta",
+    "V41LayerCarry",
 ]
 
 
-class DeepseekV41LayerCtx(NamedTuple):
-    """Single typed cross-layer input for ``DeepseekV41DecoderLayer``."""
+class DeepseekV41StaticMeta(CSA2StaticMeta):
+    """Plain ``__slots__`` per-forward metadata: never ``@dataclass`` nor a PyTree node.
+
+    Extends :class:`CSA2StaticMeta` with the row plan, embedding dtype, and DSpark capture config.
+    """
+
+    __slots__ = ("plan", "embed_dtype", "dspark_capture_layers", "detach_dspark_target")
+
+    def __init__(
+        self,
+        state: CSA2StaticMeta,
+        plan: AlignedRow | ShardAlignedRow | None = None,
+        *,
+        embed_dtype: torch.dtype = torch.bfloat16,
+        dspark_capture_layers: frozenset[int] = frozenset(),
+        detach_dspark_target: bool = True,
+    ) -> None:
+        super().__init__(
+            token_valid=state.token_valid,
+            seq_ids=state.seq_ids,
+            image_mask=state.image_mask,
+            doc_offsets=state.doc_offsets,
+            doc_spans=state.doc_spans,
+            engram_hash_ids=state.engram_hash_ids,
+            row_token_valid=state.row_token_valid,
+            row_seq_ids=state.row_seq_ids,
+            query_start=state.query_start,
+            shard=state.shard,
+            position_ids=state.position_ids,
+        )
+        self.plan = plan
+        self.embed_dtype = embed_dtype
+        self.dspark_capture_layers = dspark_capture_layers
+        self.detach_dspark_target = detach_dspark_target
+
+
+class V41LayerCarry(NamedTuple):
+    """Pure-tensor cross-layer dynamic carry tracked by reentrant activation checkpointing.
+
+    ``engram_embeddings`` is populated only at Engram layers by ``StackHooks.before_layer`` outside
+    ``CheckpointWrapper`` and cleared back to ``None`` in ``next_carry`` so downstream layers hold
+    zero stale Engram tensors.
+    """
 
     pre_mix: torch.Tensor | None = None
-    static_meta: CSA2StaticMeta | None = None
-    carry: CSA2Carry | None = None
-    capture_dspark_feature: bool = False
-    detach_dspark_feature: bool = True
+    csa2: CSA2Carry = CSA2Carry()
     engram_embeddings: torch.Tensor | None = None
-
-
-class DeepseekV41LayerExtra(NamedTuple):
-    """PyTree-native cross-layer dynamic outputs stored in ``LayerForwardOutput.layer_extra``."""
-
-    pre_mix: torch.Tensor  # FP32 [batch, sequence, hc_mult]: the next site collapses with it
-    csa2_carry: CSA2Carry  # pure-tensor main KV, index keys and selection for the following layers
-    dspark_feature: torch.Tensor | None = None  # optional [batch, sequence, hidden_size] pre-attention stream mean
-
-
-class _V41LayerState(NamedTuple):
-    ffn_state: _SinglePassHCState
-    csa2_carry: CSA2Carry
-    dspark_feature: torch.Tensor | None
-    router_layout: AlignedRow | ShardAlignedRow | None = None
 
 
 def _restore_router_results(
@@ -233,7 +256,13 @@ def build_v41_layer_components(
     }
 
 
-class DeepseekV41DecoderLayer(DecoderLayerContract):
+class DeepseekV41DecoderLayer(
+    BaseMoEDecoderLayer[
+        CSA2StaticMeta,
+        V41LayerCarry,
+        tuple[_SinglePassHCState, AlignedRow | ShardAlignedRow | None],
+    ]
+):
     """One DeepSeek-V4.1 block: optional Engram, CSA² attention site, MoE site.
 
     Args:
@@ -306,63 +335,7 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
         """Dispatcher inside ``self.mlp``."""
         return self.mlp.dispatcher
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor | list[torch.Tensor],
-        *,
-        seq_ctx: SequenceContext | list[SequenceContext],
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]] | None = None,
-        layer_ctx: DeepseekV41LayerCtx | list[DeepseekV41LayerCtx | None] | None = None,
-    ) -> LayerForwardOutput | list[LayerForwardOutput]:
-        """Run one block on one tensor or a list of Domino micro-batches.
-
-        Args:
-            hidden_states: Residual streams ``[batch, sequence, hc_mult, hidden_size]`` (or per-micro-batch list).
-            seq_ctx: Sequence context of the packed row(s).
-            position_embeddings: ``(cos, sin)`` of the shared calling convention (unused by CSA² itself).
-            layer_ctx: Typed cross-layer input (``pre_mix``, ``static_meta``, ``carry``,
-                ``capture_dspark_feature``, ``detach_dspark_feature``); the read-only
-                ``static_meta.plan`` restores router outputs to the caller's token positions, or
-                per-micro-batch list. ``pre_mix=None`` selects the first stream only at the first
-                layer.
-
-        Returns:
-            ``LayerForwardOutput`` for a single tensor input, or ``list[LayerForwardOutput]`` for a
-            ``list[Tensor]`` micro-batch input; cross-layer payloads live in ``layer_extra``
-            (:class:`DeepseekV41LayerExtra`).
-        """
-        if isinstance(hidden_states, list):
-            n = len(hidden_states)
-            assert isinstance(seq_ctx, list) and len(seq_ctx) == n
-            assert position_embeddings is None or (
-                isinstance(position_embeddings, list) and len(position_embeddings) == n
-            )
-            if layer_ctx is not None:
-                assert isinstance(layer_ctx, list) and len(layer_ctx) == n
-            pos_list = cast("list[Any]", position_embeddings) if position_embeddings is not None else [None] * n
-            return forward_domino_moe_layer(
-                self.mlp,
-                hidden_states,
-                seq_ctx_list=seq_ctx,
-                position_embeddings_list=pos_list,
-                before_mlp=self._before_mlp,
-                after_mlp=self._after_mlp,
-                layer_ctx_list=layer_ctx,
-            )
-
-        assert isinstance(seq_ctx, SequenceContext) and (
-            position_embeddings is None or isinstance(position_embeddings, tuple)
-        )
-        assert not isinstance(layer_ctx, list)
-        step = self._before_mlp(hidden_states, seq_ctx=seq_ctx, pos_emb=position_embeddings, layer_ctx=layer_ctx)
-        mlp_out, router_res = self.mlp(
-            step.ffn_input,
-            seq_ctx,
-            shared_input=step.shared_input,
-            route_step_idx=step.route_step_idx,
-            **step.router_kwargs,
-        )
-        return self._after_mlp(mlp_out, router_res, step)
+    mlp: MoEFFN
 
     def _default_pre_mix(self, streams: torch.Tensor) -> torch.Tensor:
         """默认第 0 流独热折叠权重（主干首层与草稿首段共用）。"""
@@ -370,56 +343,22 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
         incoming[..., 0] = 1.0
         return incoming
 
-    def _run_attn_and_ffn_pre(
-        self,
-        streams: torch.Tensor,
-        *,
-        incoming_pre: torch.Tensor | None,
-        projection_rows: int | None,
-        run_attn: Callable[[torch.Tensor], tuple[torch.Tensor, Any]],
-    ) -> tuple[torch.Tensor, _SinglePassHCState, Any]:
-        """执行 attn_hc.pre → input_layernorm → 注意力 → attn_hc.post → mlp_hc.pre → post_attention_layernorm。"""
-        pre = self._default_pre_mix(streams) if incoming_pre is None else incoming_pre
-        attn_in, attn_state = self.attn_hc.pre(streams, incoming_pre=pre, projection_block_size=projection_rows)
-        attn_out, attn_extra = run_attn(self.input_layernorm(attn_in))
-        streams_mid = self.attn_hc.post(attn_out, attn_state)
-        ffn_in, ffn_state = self.mlp_hc.pre(
-            streams_mid, incoming_pre=attn_state.next_pre, projection_block_size=projection_rows
-        )
-        return self.post_attention_layernorm(ffn_in), ffn_state, attn_extra
-
-    def _run_single_mhc_moe(
-        self,
-        hidden_states: torch.Tensor,
-        *,
-        incoming_pre: torch.Tensor | None,
-        projection_rows: int | None,
-        run_attn: Callable[[torch.Tensor], tuple[torch.Tensor, Any]],
-        seq_ctx: SequenceContext | None = None,
-        router_kwargs: dict[str, Any] | None = None,
-    ) -> tuple[torch.Tensor, _SinglePassHCState, RouterResults, Any]:
-        """单批 mHC + 注意力 + MoE + 写回残差流（主干与 DSpark 草稿段共用）。"""
-        moe_input, ffn_state, attn_extra = self._run_attn_and_ffn_pre(
-            hidden_states,
-            incoming_pre=incoming_pre,
-            projection_rows=projection_rows,
-            run_attn=run_attn,
-        )
-        mlp_kwargs = {"projection_block_size": projection_rows, **(router_kwargs or {})}
-        mlp_out, router_results = self.mlp(moe_input, seq_ctx, **mlp_kwargs)
-        return self.mlp_hc.post(mlp_out, ffn_state), ffn_state, router_results, attn_extra
-
     def _before_mlp(
         self,
         streams_in: torch.Tensor,
         *,
         seq_ctx: SequenceContext,
-        pos_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
-        layer_ctx: DeepseekV41LayerCtx | None = None,
-    ) -> PreMLPStep[_V41LayerState]:
-        """Engram → attention site → FFN HC ``pre`` + norm，返回 ``PreMLPStep`` 交由 ``self.mlp`` 路由与分发。"""
-        l_ctx = layer_ctx if layer_ctx is not None else DeepseekV41LayerCtx()
-        static_meta = l_ctx.static_meta
+        pos_emb: PositionEmbeddings | None = None,
+        static_meta: CSA2StaticMeta | None = None,
+        carry: V41LayerCarry | None = None,
+    ) -> tuple[
+        MoEInput,
+        tuple[_SinglePassHCState, AlignedRow | ShardAlignedRow | None],
+        V41LayerCarry,
+        torch.Tensor | None,
+    ]:
+        """Engram → DSpark 特征采样 → CSA² 注意力 → FFN HC ``pre`` + norm，返回扁平四元组供 ``BaseMoEDecoderLayer`` 编排。"""
+        cur_carry = carry if carry is not None else V41LayerCarry()
         streams = streams_in
         if self.engram is not None:
             if static_meta is None or static_meta.engram_hash_ids is None:
@@ -432,61 +371,69 @@ class DeepseekV41DecoderLayer(DecoderLayerContract):
                 streams,
                 static_meta.engram_hash_ids[:, :, self.engram.layer_hash_index],
                 token_mask=token_mask,
-                precomputed_embeddings=l_ctx.engram_embeddings,
+                precomputed_embeddings=cur_carry.engram_embeddings,
             )
 
-        dspark_feature = None
-        if l_ctx.capture_dspark_feature:
-            captured = streams.detach() if l_ctx.detach_dspark_feature else streams
-            dspark_feature = captured.mean(dim=-2)
+        tap_feature: torch.Tensor | None = None
+        if isinstance(static_meta, DeepseekV41StaticMeta) and self.layer_idx in static_meta.dspark_capture_layers:
+            captured = streams.detach() if static_meta.detach_dspark_target else streams
+            tap_feature = captured.mean(dim=-2)
 
         oracle = use_hf_oracle()
-        shard = getattr(static_meta, "shard", None) if static_meta is not None else None
+        shard = static_meta.shard if static_meta is not None else None
         # Oracle 模式下对齐未切分全行宽 GEMM（若配置了固定 projection_block_size，在 Oracle 下自动让位于全行宽或 0）
         projection_rows = shard.maps.length if (oracle and shard is not None) else (0 if oracle else None)
 
-        def _run_csa2(normed: torch.Tensor) -> tuple[torch.Tensor, CSA2Carry]:
-            attn_outputs = cast(
-                AttentionOutput,
-                self.self_attn(
-                    hidden_states=normed,
-                    position_embeddings=pos_emb,
-                    seq_ctx=seq_ctx,
-                    static_meta=static_meta,
-                    carry=l_ctx.carry,
-                ),
-            )
-            return attn_outputs.projected_output, cast(CSA2Carry, attn_outputs.layer_extra)
-
-        moe_input, ffn_state, csa2_carry = self._run_attn_and_ffn_pre(
-            streams,
-            incoming_pre=l_ctx.pre_mix,
-            projection_rows=projection_rows,
-            run_attn=_run_csa2,
+        pre = self._default_pre_mix(streams) if cur_carry.pre_mix is None else cur_carry.pre_mix
+        attn_in, attn_state = self.attn_hc.pre(streams, incoming_pre=pre, projection_block_size=projection_rows)
+        attn_outputs = cast(
+            AttentionOutput,
+            self.self_attn(
+                hidden_states=self.input_layernorm(attn_in),
+                position_embeddings=pos_emb,
+                seq_ctx=seq_ctx,
+                static_meta=static_meta,
+                carry=cur_carry.csa2,
+            ),
         )
+        csa2_carry = cast(CSA2Carry, attn_outputs.layer_extra)
+        streams_mid = self.attn_hc.post(attn_outputs.projected_output, attn_state)
+        ffn_in, ffn_state = self.mlp_hc.pre(
+            streams_mid, incoming_pre=attn_state.next_pre, projection_block_size=projection_rows
+        )
+        moe_input = self.post_attention_layernorm(ffn_in)
         # 布局信息挂在普通 __slots__ static_meta 上，重入 AC tree_flatten 不会展开 plan 静态索引字段。
-        router_layout = getattr(static_meta, "plan", None) if static_meta is not None else None
-        return PreMLPStep(
-            ffn_input=moe_input,
-            state=_V41LayerState(ffn_state, csa2_carry, dspark_feature, router_layout),
-            router_kwargs={
-                "image_mask": None if static_meta is None else static_meta.image_mask,
-                "projection_block_size": projection_rows,
-            },
+        router_layout = static_meta.plan if isinstance(static_meta, DeepseekV41StaticMeta) else None
+        # engram_embeddings 已在本层消费完毕，next_carry 立刻清空为 None，确保下游层 0 持有且 AC 帧不保留。
+        next_carry = V41LayerCarry(pre_mix=ffn_state.next_pre, csa2=csa2_carry, engram_embeddings=None)
+        return (
+            MoEInput(
+                ffn_input=moe_input,
+                router_kwargs={
+                    "image_mask": None if static_meta is None else static_meta.image_mask,
+                    "projection_block_size": projection_rows,
+                },
+            ),
+            (ffn_state, router_layout),
+            next_carry,
+            tap_feature,
         )
 
     def _after_mlp(
-        self, mlp_out: torch.Tensor, router_results: RouterResults, step: PreMLPStep[_V41LayerState]
+        self,
+        mlp_out: torch.Tensor,
+        router_results: RouterResults | None,
+        mlp_state: tuple[_SinglePassHCState, AlignedRow | ShardAlignedRow | None],
+        next_carry: V41LayerCarry | None,
+        tap_feature: torch.Tensor | None,
     ) -> LayerForwardOutput:
-        """把 ``MoEFFN`` 合并输出写回单遍 HC 残差流，并封装跨层 ``DeepseekV41LayerExtra``。"""
-        st = step.state.ffn_state
-        out = self.mlp_hc.post(mlp_out, st)
+        """把 ``MoEFFN`` 合并输出写回单遍 HC 残差流，并直出 ``next_carry`` 与 ``tap_feature``。"""
+        ffn_state, router_layout = mlp_state
+        out = self.mlp_hc.post(mlp_out, ffn_state)
+        restored_rr = _restore_router_results(router_results, router_layout) if router_results is not None else None
         return LayerForwardOutput(
             hidden_states=out,
-            router_results=_restore_router_results(router_results, step.state.router_layout),
-            layer_extra=DeepseekV41LayerExtra(
-                pre_mix=st.next_pre,
-                csa2_carry=step.state.csa2_carry,
-                dspark_feature=step.state.dspark_feature,
-            ),
+            router_results=restored_rr,
+            next_carry=next_carry,
+            tap_feature=tap_feature,
         )

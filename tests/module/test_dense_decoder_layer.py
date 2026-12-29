@@ -94,9 +94,9 @@ class TestStandardDecoderLayerMicroBatch:
         ]
 
         output_hidden = [o.hidden_states for o in outputs]
-        output_ids = [o.layer_extra for o in outputs]
+        output_ids = [o.next_carry for o in outputs]
         reference_hidden = tuple(result.hidden_states for result in reference_outputs)
-        reference_ids = tuple(result.layer_extra for result in reference_outputs)
+        reference_ids = tuple(result.next_carry for result in reference_outputs)
         for output, reference_output in zip(output_hidden, reference_hidden):
             torch.testing.assert_close(output, reference_output)
         for dsa_topk_ids, reference_dsa_topk_ids in zip(output_ids, reference_ids):

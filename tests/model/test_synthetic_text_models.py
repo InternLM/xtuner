@@ -34,8 +34,6 @@ from typing import Any
 
 import pytest
 import torch
-from safetensors import safe_open
-
 from model._synthetic_smoke_builders import (
     _build_model_for_spec,
     _cpu_kernel_shims,
@@ -53,6 +51,8 @@ from model._synthetic_smoke_builders import (
     _text_sample,
 )
 from model.test_synthetic_vlm_models import _make_spec
+from safetensors import safe_open
+
 from xtuner._testing.synthetic_conformance import (
     SyntheticModelConformanceSuite,
 )
@@ -346,13 +346,13 @@ class TestGlm52MoEConformance(SyntheticModelConformanceSuite):
                 layer = unwrap_checkpoint(model.layers[str(idx)])
 
                 def _pre(mod: Any, args: tuple, kwargs: dict, i: int = idx) -> None:
-                    lc = kwargs.get("layer_ctx")
+                    lc = kwargs.get("carry")
                     ctxs = lc if isinstance(lc, list) else [lc]
-                    events.append(("in", i, ctxs))
+                    events.append(("in", i, [getattr(c, "dsa_topk_ids", c) for c in ctxs]))
 
                 def _post(mod: Any, args: tuple, out: Any, i: int = idx) -> None:
                     outs = out if isinstance(out, list) else [out]
-                    events.append(("out", i, [getattr(o, "layer_extra", None) for o in outs]))
+                    events.append(("out", i, [getattr(o, "next_carry", None) for o in outs]))
 
                 handles.append(layer.register_forward_pre_hook(_pre, with_kwargs=True))
                 handles.append(layer.register_forward_hook(_post))
@@ -436,7 +436,7 @@ def _assert_dsa_events_share_source(events: list[tuple[str, int, Any]], source_l
             assert last_source_extras is not None and len(vals) == len(last_source_extras)
             for got, src in zip(vals, last_source_extras):
                 assert isinstance(got, torch.Tensor) and torch.equal(got, src), (
-                    f"shared layer {idx} layer_ctx != source layer {source_layers[idx]} dsa_topk_ids"
+                    f"shared layer {idx} carry != source layer {source_layers[idx]} dsa_topk_ids"
                 )
             shared_checks += 1
     assert shared_checks > 0, "cross-layer dsa_topk_sharing hook observed zero shared-layer checks"

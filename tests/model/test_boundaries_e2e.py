@@ -4,7 +4,7 @@
   - test_r13_no_model_private_dirs_in_module_core, test_r13_ops_module_model_hf_pure_cross_package_shims_banned
   - test_r15_unfrozen_shim_and_test_shim_import, test_r15_non_shim_files_never_import_legacy_shims
   - test_r15_non_allowlisted_model_shim_trees_rejected, test_r11_to_r15_wired_into_run_all_checks
-  - test_r14_moe_spec_classification_and_omitted_supports_ep
+  - test_r14_moe_spec_classification_and_omitted_supports_ep, test_core_deep2_moe_ffn_purity_positive_and_negative
 - TestModelBoundaryCheckerEndToEnd
   - test_run_all_checks_on_live_repo_is_clean, test_cli_main_pass_table_and_failure_format
   - test_checker_stdlib_only_and_executable, test_pre_commit_config_wires_model_boundaries
@@ -45,6 +45,53 @@ class TestModelBoundaryCheckerR13R15Rules:
         self._tmp.cleanup()
 
     """验证 R13/R15 shim 卫生、冻结垫片白名单与 R11-R15 接线。"""
+
+    def test_core_deep2_moe_ffn_purity_positive_and_negative(self) -> None:
+        # 验证 CORE-DEEP-2 放行真实仓库与合法 MoEFFN，拦截 PreMLPStep/forward_domino_moe_layer/prepare_single_input/before_mlp/after_mlp/Callable 回调
+        mod = _load_checker()
+        assert mod.check_core_deep2_moe_ffn_purity(REPO_ROOT) == []
+
+        root = Path(self._tmp.name)
+        _write(
+            root,
+            "xtuner/v1/module_core/decoder_layer/moe_ffn.py",
+            "from collections.abc import Callable\n"
+            "class MoEFFNConfig:\n"
+            "    act_fn: Callable | None = None\n"
+            "class MoEFFN:\n"
+            "    def __init__(self) -> None:\n"
+            "        self.recv_tokens_hook: Callable | None = None\n"
+            "    def forward(self, x):\n"
+            "        return x\n",
+        )
+        assert mod.check_core_deep2_moe_ffn_purity(root) == []
+
+        _write(
+            root,
+            "xtuner/v1/module_core/decoder_layer/moe_ffn.py",
+            "from collections.abc import Callable\n"
+            "class PreMLPStep:\n"
+            "    pass\n"
+            "def forward_domino_moe_layer(before_mlp: Callable, after_mlp: Callable):\n"
+            "    return before_mlp, after_mlp\n"
+            "class MoEFFN:\n"
+            "    def prepare_single_input(self, x):\n"
+            "        return x\n"
+            "    def forward(self, x, hook: Callable[[int], int] | None = None):\n"
+            "        return x\n",
+        )
+        bad = mod.check_core_deep2_moe_ffn_purity(root)
+        assert all(v.startswith("CORE-DEEP-2:") for v in bad), bad
+        joined = "\n".join(bad)
+        for token in (
+            "PreMLPStep",
+            "forward_domino_moe_layer",
+            "before_mlp",
+            "after_mlp",
+            "prepare_single_input",
+            "Callable callback param 'hook'",
+        ):
+            assert token in joined, (token, bad)
 
     def test_r13_dense_moe_compose_pure_shims_only(self) -> None:
         # 验证 R13 拦截 model/{dense,moe,compose} 的类/函数/sys.modules 改写与非 re-export 语句，放行纯静态 shim
@@ -629,18 +676,19 @@ class TestMergedRuntimeBoundaryBehaviors:
             assert not _is_single_model_ops_file(ok), ok
 
     def test_moe_ffn_linear_contract_and_no_transition_glue(self) -> None:
-        # 验证 moe_ffn.py 无 PreMoEOutput/execute/run_domino、_run_tickets 统一调 _combine_epilogue 与 mark_dynamic，且主干无 Stage-1 过渡胶水
+        # 验证 moe_ffn.py 遵循 L3 纯净契约（无 PreMLPStep/forward_domino_moe_layer/LayerForwardOutput），_run_tickets 调 _combine_epilogue 与 maybe_mark_dynamic，且主干无过渡胶水
         path = REPO_ROOT / "xtuner" / "v1" / "module_core" / "decoder_layer" / "moe_ffn.py"
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))
         classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
-        assert "PreMoEOutput" not in classes
-        assert "PreMoEOutput" not in source
-        assert {"LayerForwardOutput", "PreMLPStep", "DispatchTicket", "MoEFFN"} <= set(classes)
+        assert "PreMoEOutput" not in classes and "PreMoEOutput" not in source
+        assert "PreMLPStep" not in classes and "LayerForwardOutput" not in classes
+        assert {"DispatchTicket", "MoEFFNConfig", "MoEFFN"} <= set(classes)
         mlp_methods = {n.name for n in classes["MoEFFN"].body if isinstance(n, ast.FunctionDef)}
         assert "execute" not in mlp_methods and "run_domino" not in mlp_methods
         assert "prepare_single_input" not in mlp_methods and "prepare_layer_inputs" not in mlp_methods
         assert {
+            "supports_async_domino",
             "route",
             "pre_dispatch",
             "shared_experts_forward",
@@ -665,16 +713,15 @@ class TestMergedRuntimeBoundaryBehaviors:
             for n in ast.walk(run_tickets_def)
         )
         fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
-        domino_fn = fns["forward_domino_moe_layer"]
-        assert not any(
-            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "getattr"
-            for n in ast.walk(domino_fn)
-        )
-        from xtuner.v1.module_core.decoder_layer.moe_ffn import DispatchTicket, LayerForwardOutput, PreMLPStep
+        assert "forward_domino_moe_layer" not in fns
+        from xtuner.v1.module_core.decoder_layer import BaseMoEDecoderLayer, LayerForwardOutput, MoEInput
+        from xtuner.v1.module_core.decoder_layer.moe_ffn import DispatchTicket
 
-        assert issubclass(LayerForwardOutput, tuple) and issubclass(DispatchTicket, tuple)
+        assert issubclass(LayerForwardOutput, tuple) and issubclass(DispatchTicket, tuple) and issubclass(MoEInput, tuple)
         assert not dataclasses.is_dataclass(LayerForwardOutput) and not dataclasses.is_dataclass(DispatchTicket)
-        assert not dataclasses.is_dataclass(PreMLPStep) and "__slots__" in PreMLPStep.__dict__
+        assert not dataclasses.is_dataclass(MoEInput)
+        assert LayerForwardOutput._fields == ("hidden_states", "router_results", "next_carry", "tap_feature")
+        assert hasattr(BaseMoEDecoderLayer, "_before_mlp") and hasattr(BaseMoEDecoderLayer, "_after_mlp")
         backbone_src = (REPO_ROOT / "xtuner" / "v1" / "model_core" / "backbone.py").read_text(encoding="utf-8")
         assert "seq_ctx.inputs_embeds.clone()" in backbone_src
         assert "normalize_stage1" not in backbone_src and "_call_decoder_layer" not in backbone_src

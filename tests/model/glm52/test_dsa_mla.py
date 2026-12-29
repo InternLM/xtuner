@@ -350,7 +350,7 @@ class TestDSAAttention:
             hidden_states,
             position_embeddings,
             seq_ctx,
-            layer_ctx=dsa_topk_ids,
+            carry=dsa_topk_ids,
         )
 
         assert torch.isfinite(shared_outputs.projected_output).all()
@@ -380,14 +380,14 @@ class TestDSAAttention:
                 position_embeddings=position_embeddings,
                 seq_ctx=seq_ctx,
             )
-            source_ids = source_outputs.layer_extra
+            source_ids = source_outputs.next_carry
             shared_outputs = shared_block(
                 source_outputs.hidden_states,
                 position_embeddings=position_embeddings,
                 seq_ctx=seq_ctx,
-                layer_ctx=source_ids,
+                carry=source_ids,
             )
-            shared_ids = shared_outputs.layer_extra
+            shared_ids = shared_outputs.next_carry
             assert shared_ids.untyped_storage().data_ptr() == source_ids.untyped_storage().data_ptr()
             shared_outputs.hidden_states.square().mean().backward()
         finally:
@@ -407,7 +407,7 @@ class TestDSAAttention:
         hidden_ref = hidden_states.clone().requires_grad_()
         hidden_states.requires_grad_()
 
-        actual = attention(hidden_states, position_embeddings, seq_ctx, layer_ctx=topk_ids).projected_output
+        actual = attention(hidden_states, position_embeddings, seq_ctx, carry=topk_ids).projected_output
         expected = _unabsorbed_mla(attention, hidden_ref, position_embeddings, topk_ids)
         grad_output = torch.randn_like(expected)
 
@@ -427,8 +427,8 @@ class TestDSAAttention:
         hidden_eager = hidden_states.clone().requires_grad_()
         hidden_compiled = hidden_states.clone().requires_grad_()
 
-        expected = attention(hidden_eager, position_embeddings, seq_ctx, layer_ctx=topk_ids).projected_output
-        actual = torch.compile(attention)(hidden_compiled, position_embeddings, seq_ctx, layer_ctx=topk_ids)
+        expected = attention(hidden_eager, position_embeddings, seq_ctx, carry=topk_ids).projected_output
+        actual = torch.compile(attention)(hidden_compiled, position_embeddings, seq_ctx, carry=topk_ids)
         actual = actual.projected_output
         grad_output = torch.randn_like(expected)
 

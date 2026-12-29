@@ -11,19 +11,17 @@ Rank 3 纯血层与分布式原语，只依赖 `ops_core(1)`/`ops(2)`，上游�
 - 全部 `__init__.py` 静态导出、零模块级 `__getattr__`（`R12`）；公共文件顶层零裸可选加速器依赖（`R4`，`deep_ep`/
   `triton` 仅函数体懒导入）；旧 `module/**` 仅外部垫片（`R15`）。
 
-## 2. `StandardDecoderLayer`、`AttentionOutput` 与 `PlainResidual`
+## 2. `BaseMoEDecoderLayer`、`StandardDecoderLayer` 与 `PlainResidual`
 
-- 标准层唯一实现 `StandardDecoderLayer(DecoderLayerContract)`（`decoder_layer/standard_decoder_layer.py`），组合可选注意力、
-  残差槽 `attn_residual`/`mlp_residual`、`self.mlp`（`DenseMLP`/`MoEFFN`）与 post-subblock norm，只注册非 `None`
-  槽位；严禁恢复 `DenseDecoderLayer`/`MoEDecoderLayer`/旧 `*DecoderLayer`（`R6`）。
-- 层返回 `LayerForwardOutput`（`NamedTuple`：`hidden_states`/`router_results`/`layer_extra` 等，原生 PyTree 非
-  dataclass）；`DecoderLayerContract` 暴露 `supports_fullgraph_compile` 与 `activation_checkpoint_override`。
-- `AttentionOutput`（`NamedTuple`）：`projected_output`、`raw_output=None`、`softmax_lse=None`、
-  `attn_logits=None`、`layer_extra=None`（唯一注意力返回契约）。
-- `StandardDecoderLayerConfig` 组合 `attention`/`norm_cfg`/`mlp_cfg`/`moe_ffn_cfg`/`residual_cfg` 并 `.build(...)`；
-  `DenseMLPConfig`/`RMSNormConfig`/`MoEFFNConfig` 支持可选 `hidden_size`；`ResidualConnector`/`PlainResidual` 自拥
-  参数、`init_weights()`、`fp32_param_names`、`norm_eps`（禁 `attach_params`）；`PreMLPStep` 纯 `__slots__` 非
-  dataclass，字段直读零 `getattr`。
+- `BaseMoEDecoderLayer(DecoderLayerContract)`（`decoder_layer/standard_decoder_layer.py`）统一单批与无回调 Domino（保留
+  `_before_mlp`/`_after_mlp` 供编译）；`StandardDecoderLayer(BaseMoEDecoderLayer)` 组合注意力、`attn_residual`/
+  `mlp_residual`、`self.mlp` 与 post norm，仅注册非 `None` 槽位；禁旧 `*DecoderLayer`（`R6`）。
+- `LayerForwardOutput(NamedTuple)`（`hidden_states`/`router_results`/`next_carry`/`tap_feature`，定义于
+  `contract.py`，非 dataclass）；`MoEInput(NamedTuple)` 供 `_before_mlp`→`MoEFFN` 直读；`DecoderLayerContract` 暴露
+  `supports_fullgraph_compile`、`activation_checkpoint_override` 与 `fsdp_cast_forward_inputs`。
+- `AttentionOutput(NamedTuple)`：`projected_output`/`raw_output`/`softmax_lse`/`attn_logits`/`layer_extra`。
+- `StandardDecoderLayerConfig` 组合 `attention`/`norm_cfg`/`mlp_cfg`/`moe_ffn_cfg`/`residual_cfg` `.build(...)`；
+  `ResidualConnector`/`PlainResidual` 自拥参数、`init_weights()`、`fp32_param_names`、`norm_eps`（禁 `attach_params`）。
 
 ## 3. Rank-3 ABC、`MoEFFN` 与 `MoEBlock`
 
@@ -36,15 +34,15 @@ Rank 3 纯血层与分布式原语，只依赖 `ops_core(1)`/`ops(2)`，上游�
   `shared_experts`、`dispatcher` 与 mesh 参数，**零 `MoERuntime` 依赖**（在 Rank 5）。
 - `MoEBlock`（`grouped_linear/moe_block.py`）持 `fused_w1w3`/`fused_w1`/`fused_w2` 与专家激活，必须始终经
   `self.experts(...)` 调用以触发 FSDP2 `dp2ep` unshard/reshard；`forward` 内禁数据依赖 shape。
-- 单批在层 `forward` 内联 `self.mlp(ffn_in, seq_ctx, ...)` 返回 `(out, router_results)`；严禁回调反转
-  `MoEFFN.execute`/`PreMoEOutput`/`run_domino`（`R6`）。`_run_tickets` 同步每票 `combine` → `combine_postprocess` →
-  **`del combined`** → `shared_experts_forward`；异步先发射全部 `combine(async_op=True)` 与 `shared_experts_forward`
-  重叠；合并走 `_combine_epilogue(routed, shared)`。
+- 单批由 `BaseMoEDecoderLayer` 直调 `self.mlp(...)`；`MoEFFN` 只暴露 `supports_async_domino`/`pre_dispatch`/
+  `forward_domino`，禁回调反转及 `PreMLPStep`/`forward_domino_moe_layer`（`R6`/`CORE-DEEP-2`）。同步先 `combine`→
+  `combine_postprocess`→**`del combined`**→`shared_experts_forward`；异步重叠 `combine(async_op=True)` 与共享专家，
+  合并走 `_combine_epilogue`。
 
 ## 4. Domino、Dispatcher、Linear/FP8 与 `LMHead`
 
-- 微批 `list[Tensor]` 由 `forward_domino_moe_layer` 编排 Loop A 并直读 `PreMLPStep`；无 ETP 同步回退在编排器内处理；
-  `dispatcher/base.py` 各 TypedDict 键恒存在（未启用填 `None`，禁 optional-key）。
+- 微批 `list[Tensor]` 由 `BaseMoEDecoderLayer.forward` 无回调编排：`not supports_async_domino` 回退单批同步，否则
+  Loop A 交错 `_before_mlp` + `pre_dispatch(async_op=True)` → `forward_domino` → `_after_mlp`；dispatcher 键恒存在。
 - `router_weight_in_activation=True`：各 dispatcher 在专家激活内乘 `permuted_weights` 并以 FP32 归约只舍入一次；
   `AGRS` 权重走可微 `_WeightsAllToAll`；`TorchAll2All` 用 `all_to_all_single_autograd` 并对齐二次置换。
 - `build_linear` 对 TileWise FP8 构造期 fail-fast：`in_features % 128 == 0` 且仅收 3D `[1, seq, din]`，否则

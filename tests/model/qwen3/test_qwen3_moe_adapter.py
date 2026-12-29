@@ -261,11 +261,11 @@ def _qwen3vl_moe_cfg(**overrides) -> Qwen3VLTextMoE30BA3Config:
 
 
 def _run_stack_hooks(hooks: Qwen3VLDeepStackHooks, hidden: torch.Tensor, seq_ctx: SequenceContext) -> torch.Tensor:
-    h, meta, carry = hooks.before_stack(hidden, seq_ctx)
+    h, meta, carry, acc = hooks.before_stack(hidden, seq_ctx)
     from xtuner.v1.module_core.decoder_layer import LayerForwardOutput
 
     for layer_idx in range(2):
-        h, carry = hooks.after_layer(layer_idx, h, LayerForwardOutput(h), meta, carry)
+        h, carry = hooks.on_layer_end(layer_idx, h, LayerForwardOutput(h), meta, carry, acc)
     return h
 
 

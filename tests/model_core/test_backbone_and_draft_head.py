@@ -335,7 +335,7 @@ class TestBackboneCoreContracts:
             assert not hasattr(Glm53TextMoE, attr), attr
             assert not hasattr(GptOss, attr), attr
 
-        assert glm52_dsa_mod.DSAMultiLatentAttention.accepts_layer_ctx is True
+        assert glm52_dsa_mod.DSAMultiLatentAttention.accepts_carry is True
         assert not hasattr(glm52_dsa_mod, "GLM52AttnOutputs")
 
         configs = self._tiny_configs()
@@ -442,6 +442,11 @@ class TestBackboneDraftHeadAndMoERuntime:
         assert mb_out.loss is not None
         mb_out.loss.backward()
         assert draft_param.grad is not None and draft_param.grad.abs().sum() > 0
+        assert all(
+            p.grad is None
+            for m in (model.layers, model.embed_tokens, model.norm, model.lm_head)
+            for p in m.parameters()
+        )
         assert len(model._draft.grad_enabled_flags) == 2 and model._draft.grad_enabled_flags[-1] is True
         assert isinstance(model._draft.seen_contexts[-1], list) and len(model._draft.seen_contexts[-1]) == 2
 
@@ -637,7 +642,7 @@ class TestBackboneDraftHeadAndMoERuntime:
                 self.lin = nn.Linear(h, h, bias=False)
                 self.layer_idx = layer_idx
 
-            def forward(self, x, *, seq_ctx, position_embeddings=None, layer_ctx=None):
+            def forward(self, x, *, seq_ctx, position_embeddings=None, static_meta=None, carry=None):
                 return LayerForwardOutput(self.lin(x))
 
         class _Rt(EPExecutionRuntime):

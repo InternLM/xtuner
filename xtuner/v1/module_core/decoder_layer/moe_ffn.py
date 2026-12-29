@@ -1,16 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Standalone ``MoEFFN`` module (ADR-0002, Option 3B, Stage 1 PR 1.2).
+"""Standalone ``MoEFFN`` L3 DeepClass (ADR-0002, Option 3B).
 
 ``MoEFFN`` is a true ``nn.Module`` mounted at ``layer.mlp`` (symmetric with dense ``mlp``) owning
 ``gate``, ``experts`` (``MoEBlock``), ``shared_experts``, ``shared_expert_gate`` and ``dispatcher``.
-Single-batch forward calls standard ``self.mlp(ffn_input, seq_ctx)`` inline in the decoder layer;
-micro-batch Domino delegates to ``forward_domino_moe_layer`` without callback inversion.
+It exposes single-batch ``__call__`` plus Domino primitives ``supports_async_domino``, ``pre_dispatch``
+and ``forward_domino`` with zero knowledge of decoder layers or callback inversion.
 
 Import boundary: lives in ``xtuner/v1/module_core/`` and never imports ``xtuner/v1/module/`` or ``xtuner/v1/model/``.
 """
 
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Generic, Literal, NamedTuple, TypeVar, cast, overload
+from collections.abc import Callable
+from typing import Any, Literal, NamedTuple, cast, overload
 
 import torch
 import torch.nn as nn
@@ -32,40 +32,6 @@ from xtuner.v1.module_core.dispatcher import build_dispatcher
 from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher
 from xtuner.v1.module_core.linear import build_linear
 from xtuner.v1.ops_core.base import OpBackendConfig, resolve_backend_choice
-
-
-StateT = TypeVar("StateT")
-
-
-class LayerForwardOutput(NamedTuple):
-    """Explicit PyTree-native decoder-layer output (zero dict key guessing or collision)."""
-
-    hidden_states: torch.Tensor
-    router_results: RouterResults | None = None
-    layer_extra: Any = None
-
-
-class PreMLPStep(Generic[StateT]):
-    """Explicit typed handoff between ``_before_mlp``, ``MoEFFN``, and ``_after_mlp`` (zero ``getattr`` reflection)."""
-
-    __slots__ = ("ffn_input", "state", "shared_input", "route_step_idx", "router_kwargs")
-
-    def __init__(
-        self,
-        ffn_input: torch.Tensor,
-        state: StateT,
-        *,
-        shared_input: torch.Tensor | None = None,
-        route_step_idx: int | None = None,
-        router_kwargs: Mapping[str, Any] | None = None,
-    ) -> None:
-        self.ffn_input = ffn_input
-        self.state = state
-        # 预留给 Latent MoE 等 routed/shared 输入不同的模型在 Domino Loop 3 异步重叠；None 时默认复用 ffn_input
-        self.shared_input = shared_input
-        # 预留 route_step_idx：服务未来 Looped 层按执行步做 RL 路由回放；None 时默认沿用物理 layer_idx
-        self.route_step_idx = route_step_idx
-        self.router_kwargs: Mapping[str, Any] = router_kwargs if router_kwargs is not None else {}
 
 
 class DispatchTicket(NamedTuple):
@@ -278,6 +244,13 @@ class MoEFFN(nn.Module):
             router_weight_in_activation=resolved_cfg.router_weight_in_activation,
             moe_permute_backend=moe_permute_backend,
         )
+
+    @property
+    def supports_async_domino(self) -> bool:
+        """True when the dispatcher supports overlapped async Domino dispatch/combine."""
+        # 无 ETP 的 NaiveDispatcher 不支持 async_op=True，由上层 BaseMoEDecoderLayer 复用单批同步路径；
+        # 其他 dispatcher（如 TorchAll2All + RWA）保持显式 async_op=True 的 fail-fast 契约。
+        return not (isinstance(self.dispatcher, NaiveDispatcher) and self.dispatcher._expert_tp is None)
 
     def route(
         self,
@@ -535,63 +508,3 @@ class MoEFFN(nn.Module):
     def forward_domino(self, tickets: list[DispatchTicket], *, return_split: bool = False) -> list[Any]:
         """Run async Domino overlap over pre-dispatched tickets (Loops B, C, D)."""
         return self._run_tickets(tickets, async_op=True, return_split=return_split)
-
-
-def forward_domino_moe_layer(
-    mlp: MoEFFN,
-    hidden_states_list: list[torch.Tensor],
-    *,
-    seq_ctx_list: list[SequenceContext],
-    position_embeddings_list: Sequence[Any],
-    before_mlp: Callable[..., PreMLPStep[StateT]],
-    after_mlp: Callable[[Any, RouterResults, PreMLPStep[StateT]], LayerForwardOutput],
-    layer_ctx_list: Sequence[Any] | None = None,
-    return_split: bool = False,
-) -> list[LayerForwardOutput]:
-    """Layer-level Domino orchestrator (single-batch forward stays inline in each DecoderLayer).
-
-    When ``NaiveDispatcher`` runs without ETP (``_expert_tp is None``), ``async_op=True`` is unsupported,
-    so each micro-batch falls back to synchronous ``mlp(...)``. Other dispatchers (e.g. ``TorchAll2All``
-    with ``router_weight_in_activation=True``) keep their explicit ``async_op=True`` fail-fast contract.
-    """
-    ctxs = layer_ctx_list if layer_ctx_list is not None else [None] * len(hidden_states_list)
-    if isinstance(mlp.dispatcher, NaiveDispatcher) and mlp.dispatcher._expert_tp is None:
-        fallback_outs: list[LayerForwardOutput] = []
-        for h_i, s_ctx_i, pos_i, l_ctx_i in zip(
-            hidden_states_list, seq_ctx_list, position_embeddings_list, ctxs, strict=True
-        ):
-            step_i = before_mlp(h_i, seq_ctx=s_ctx_i, pos_emb=pos_i, layer_ctx=l_ctx_i)
-            out_i, rr_i = mlp(
-                step_i.ffn_input,
-                s_ctx_i,
-                shared_input=step_i.shared_input,
-                route_step_idx=step_i.route_step_idx,
-                return_split=return_split,
-                **step_i.router_kwargs,
-            )
-            fallback_outs.append(after_mlp(out_i, rr_i, step_i))
-        return fallback_outs
-
-    # Loop A：逐微批交错执行 before_mlp 与 pre_dispatch(async_op=True)，保持反向 Autograd sequence_nr_ 交错重叠
-    steps: list[PreMLPStep[StateT]] = []
-    tickets: list[DispatchTicket] = []
-    for h_i, s_ctx_i, pos_i, l_ctx_i in zip(
-        hidden_states_list, seq_ctx_list, position_embeddings_list, ctxs, strict=True
-    ):
-        step_i = before_mlp(h_i, seq_ctx=s_ctx_i, pos_emb=pos_i, layer_ctx=l_ctx_i)
-        tickets.append(
-            mlp.pre_dispatch(
-                step_i.ffn_input,
-                s_ctx_i,
-                shared_input=step_i.shared_input,
-                route_step_idx=step_i.route_step_idx,
-                async_op=True,
-                **step_i.router_kwargs,
-            )
-        )
-        steps.append(step_i)
-    mlp_outs = mlp.forward_domino(tickets, return_split=return_split)
-    return [
-        after_mlp(out_i, t_i.router_results, step_i)
-        for out_i, t_i, step_i in zip(mlp_outs, tickets, steps, strict=True)
-    ]
