@@ -6,6 +6,8 @@ training worker only holds a ``TrainBatch | None``; roles and consumers borrow i
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Hashable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Collection, Final, Iterator, Literal, Sequence, cast
 
@@ -71,17 +73,155 @@ _CRITIC_TARGET_LOSS_KEYS: Final = frozenset({"returns", "old_values"})
 _VALID_LOSS_KEYS: Final = frozenset((*_ALWAYS_PRESENT_LOSS_KEYS, *_BATCH_GATED_LOSS_KEYS, "trial_grad_tokens"))
 
 
-def _sample_has_visual(sample: TrainSample) -> bool:
+def _sample_has_video(sample: TrainSample) -> bool:
     ctx = sample.seq_ctx
-    if ctx.pixel_values is not None or ctx.pixel_values_videos is not None:
-        return True
-    if ctx.image_grid_thw is not None and ctx.image_grid_thw.numel() > 0:
-        return True
-    if ctx.video_grid_thw is not None and ctx.video_grid_thw.numel() > 0:
-        return True
-    if ctx.num_img_tokens is not None and any(sum(row) > 0 for row in ctx.num_img_tokens):
-        return True
-    return False
+    return ctx.pixel_values_videos is not None or (ctx.video_grid_thw is not None and ctx.video_grid_thw.numel() > 0)
+
+
+def _visual_token_spec(model_cfg: TransformerConfig | BaseComposeConfig | Any) -> tuple[int | None, int | None, int]:
+    image_token_id = getattr(model_cfg, "image_token_id", None)
+    video_token_id = getattr(model_cfg, "video_token_id", None)
+    vision_cfg = getattr(model_cfg, "vision_config", None)
+    merge_size = int(getattr(vision_cfg, "spatial_merge_size", 2)) if vision_cfg is not None else 2
+    return (
+        (int(image_token_id) if image_token_id is not None else None),
+        (int(video_token_id) if video_token_id is not None else None),
+        max(1, merge_size * merge_size),
+    )
+
+
+def _contiguous_mask_spans(mask: np.ndarray) -> list[tuple[int, int]]:
+    if not bool(mask.any()):
+        return []
+    padded = np.concatenate(([False], mask, [False]))
+    changes = np.flatnonzero(padded[1:] != padded[:-1])
+    return [(int(changes[i]), int(changes[i + 1])) for i in range(0, len(changes), 2)]
+
+
+def _hash_pixel_slice(pixels: torch.Tensor | np.ndarray, start: int, end: int) -> bytes:
+    arr = pixels.detach().cpu().numpy() if isinstance(pixels, torch.Tensor) else np.asarray(pixels)
+    part = np.ascontiguousarray(arr[start:end])
+    return hashlib.blake2b(part.view(np.uint8).tobytes(), digest_size=16).digest()
+
+
+def extract_image_spans_and_keys(
+    input_ids_shifted: Sequence[int] | np.ndarray | torch.Tensor,
+    *,
+    pixel_values: Any,
+    image_grid_thw: Any,
+    mm_token_type_ids: Any = None,
+    pixel_values_videos: Any = None,
+    video_grid_thw: Any = None,
+    image_token_id: int | None = None,
+    video_token_id: int | None = None,
+    merge_unit: int = 4,
+    num_img_tokens: Any = None,
+    prompt_length: int | None = None,
+) -> list[tuple[int, int, Hashable, int]] | None:
+    """Locate verified image placeholder spans and zero-I/O identity keys.
+
+    Returns ``[]`` for pure-text samples, ``[(start, end, img_key, patches), ...]`` for
+    image samples eligible for prefix-tree deduplication, or ``None`` when the sample
+    must stay on linear LPT (videos or unverifiable span/grid alignment).
+    """
+    if pixel_values_videos is not None or (video_grid_thw is not None and np.asarray(video_grid_thw).size > 0):
+        return None
+    ids_arr = (
+        input_ids_shifted.detach().cpu().numpy().reshape(-1)
+        if isinstance(input_ids_shifted, torch.Tensor)
+        else np.asarray(input_ids_shifted, dtype=np.int64).reshape(-1)
+    )
+    if mm_token_type_ids is None and video_token_id is not None and bool((ids_arr == video_token_id).any()):
+        return None
+    if pixel_values is None:
+        if image_grid_thw is not None and np.asarray(image_grid_thw).size > 0:
+            return None
+        if num_img_tokens is not None:
+            flat = [v for row in num_img_tokens for v in (row if isinstance(row, (list, tuple)) else [row])]
+            if any(int(v) > 0 for v in flat):
+                return None
+        return []
+    if image_grid_thw is None or merge_unit <= 0:
+        return None
+    grid = (
+        image_grid_thw.detach().cpu().numpy()
+        if isinstance(image_grid_thw, torch.Tensor)
+        else np.asarray(image_grid_thw)
+    )
+    grid = np.asarray(grid, dtype=np.int64).reshape(-1, 3)
+    num_imgs = int(grid.shape[0])
+    if num_imgs == 0:
+        return []
+
+    patches_per_img = [int(t * h * w) for t, h, w in grid.tolist()]
+    if any(p <= 0 or (p % merge_unit) != 0 for p in patches_per_img):
+        return None
+    expected_lens = [p // merge_unit for p in patches_per_img]
+
+    num_edges = int(ids_arr.shape[0])
+    if mm_token_type_ids is not None:
+        mm_arr = (
+            mm_token_type_ids.detach().cpu().numpy().reshape(-1)
+            if isinstance(mm_token_type_ids, torch.Tensor)
+            else np.asarray(mm_token_type_ids, dtype=np.int64).reshape(-1)
+        )
+        if mm_arr.shape[0] == num_edges:
+            mm_prefix = mm_arr
+        elif prompt_length is not None and 0 <= prompt_length <= num_edges and mm_arr.shape[0] == prompt_length:
+            mm_prefix = mm_arr
+        else:
+            return None
+        if bool((mm_prefix > 1).any()) or bool((mm_prefix < 0).any()):
+            return None
+        spans = _contiguous_mask_spans(mm_prefix == 1)
+    elif image_token_id is not None:
+        spans = _contiguous_mask_spans(ids_arr == image_token_id)
+    else:
+        return None
+
+    if len(spans) != num_imgs or [e - s for s, e in spans] != expected_lens:
+        return None
+
+    px_source = (
+        pixel_values[0] if isinstance(pixel_values, list) and len(pixel_values) == 1 and num_imgs > 1 else pixel_values
+    )
+    total_patches = sum(patches_per_img)
+    out: list[tuple[int, int, Hashable, int]] = []
+    patch_offset = 0
+    for m, ((start, end), patches) in enumerate(zip(spans, patches_per_img)):
+        grid_shape = tuple(int(v) for v in grid[m].tolist())
+        key: Hashable
+        if isinstance(px_source, list) and len(px_source) == num_imgs:
+            elem = px_source[m]
+            if hasattr(elem, "hex"):
+                key = ("img_ref", elem.hex(), grid_shape)
+            elif isinstance(elem, (torch.Tensor, np.ndarray)):
+                if int(elem.shape[0]) != patches:
+                    return None
+                key = ("bytes", _hash_pixel_slice(elem, 0, patches), grid_shape)
+            else:
+                key = ("private", id(elem), m, grid_shape)
+        elif hasattr(px_source, "hex"):
+            key = ("sample_ref", px_source.hex(), m, grid_shape)
+        elif isinstance(px_source, (torch.Tensor, np.ndarray)):
+            if int(px_source.shape[0]) != total_patches:
+                return None
+            key = ("bytes", _hash_pixel_slice(px_source, patch_offset, patch_offset + patches), grid_shape)
+        else:
+            return None
+        patch_offset += patches
+        out.append((start, end, key, patches))
+    return out
+
+
+@dataclass(frozen=True)
+class _SliceObjectRef:
+    """Zero-copy patch-range view into a multi-image single Ray
+    ``ObjectRef``."""
+
+    ref: ray.ObjectRef
+    patch_start: int
+    patch_end: int
 
 
 @dataclass(frozen=True)
@@ -230,7 +370,7 @@ class TrainBatch:
             self._build_sample(state, attrs["use_3d_position_ids"], teacher_adapter) for state in states
         ]
         if self.tree_packing:
-            self._validate_tree_packing_batch(states)
+            self._validate_tree_packing_batch()
 
         if "trial_supervised_tokens" in attrs:
             totals = attrs["trial_supervised_tokens"]
@@ -282,7 +422,7 @@ class TrainBatch:
         samples = [self._samples[index] for index in indices]
         lengths = tuple(sample.shifted_labels.shape[1] for sample in samples)
         total_tokens = sum(lengths)
-        if self.tree_packing and len(samples) >= 2 and not any(_sample_has_visual(sample) for sample in samples):
+        if self.tree_packing and len(samples) >= 2 and not any(_sample_has_video(sample) for sample in samples):
             target_length = self._validate_pad_to(total_tokens=0, pad_to=pad_to, is_empty=False)
             tree_pack = self._materialize_tree_pack(
                 indices,
@@ -1015,7 +1155,7 @@ class TrainBatch:
             route_block_hashes=state.route_block_hashes if has_routed_experts else None,
         )
 
-    def _validate_tree_packing_batch(self, states: list[RolloutState]) -> None:
+    def _validate_tree_packing_batch(self) -> None:
         loss_keys = self._loss_keys()
         if "returns" in loss_keys or "old_values" in loss_keys:
             raise NotImplementedError("pack_strategy='tree' does not support critic targets (returns/old_values)")
@@ -1163,6 +1303,42 @@ class TrainBatch:
             if resolved is not None:
                 routed_experts_list, storage_dtype = resolved
 
+        image_token_id, video_token_id, merge_unit = _visual_token_spec(self.model_cfg)
+        sample_img_specs: list[list[tuple[int, int, Hashable, int]]] = []
+        total_input_images = 0
+        for sample in samples:
+            spec_imgs = extract_image_spans_and_keys(
+                sample.seq_ctx.input_ids,
+                pixel_values=sample.seq_ctx.pixel_values,
+                image_grid_thw=sample.seq_ctx.image_grid_thw,
+                mm_token_type_ids=sample.seq_ctx.mm_token_type_ids,
+                pixel_values_videos=sample.seq_ctx.pixel_values_videos,
+                video_grid_thw=sample.seq_ctx.video_grid_thw,
+                image_token_id=image_token_id,
+                video_token_id=video_token_id,
+                merge_unit=merge_unit,
+                num_img_tokens=sample.seq_ctx.num_img_tokens,
+            )
+            if spec_imgs is None:
+                return None
+            sample_img_specs.append(spec_imgs)
+            total_input_images += len(spec_imgs)
+
+        has_images = total_input_images > 0
+        use_3d_pos = bool(self.attrs.get("use_3d_position_ids", False))
+        position_ids_list: list[torch.Tensor | None] | None = None
+        if use_3d_pos and has_images:
+            if any(sample.seq_ctx.position_ids is None or sample.seq_ctx.position_ids.ndim != 3 for sample in samples):
+                return None
+            position_ids_list = [sample.seq_ctx.position_ids for sample in samples]
+
+        has_mm_type = has_images and any(sample.seq_ctx.mm_token_type_ids is not None for sample in samples)
+        if has_mm_type and any(
+            sample_img_specs[i] and samples[i].seq_ctx.mm_token_type_ids is None for i in range(len(samples))
+        ):
+            raise ValueError("Cannot pack a visual sequence without mm_token_type_ids")
+        mm_token_type_ids_list = [sample.seq_ctx.mm_token_type_ids for sample in samples] if has_mm_type else None
+
         match_input_ids_list: list[tuple[int, ...] | torch.Tensor] | None = None
         folded_matches: list[tuple[int, ...] | torch.Tensor] = []
         key_to_neg: dict[tuple[str, int, int, int], int] = {}
@@ -1198,12 +1374,20 @@ class TrainBatch:
             rollout_logprobs_list=([sample.rollout_logprobs for sample in samples] if all_lp_present else None),
             routed_experts_list=routed_experts_list,
             match_input_ids_list=match_input_ids_list,
+            image_spans_list=[[(s, e, k) for s, e, k, _ in imgs] for imgs in sample_img_specs] if has_images else None,
+            position_ids_list=position_ids_list,
+            mm_token_type_ids_list=mm_token_type_ids_list,
             loss_reduction="token",
             index_kpool=index_kpool,
             pad_to_length_fn=pad_to_length_fn,
         )
         total_tokens = sum(lengths)
-        if total_tokens <= target_length and (out.suggest_fallback or out.num_real_tokens == total_tokens):
+        has_image_dedup = len(out.surviving_images) < total_input_images
+        if (
+            not has_image_dedup
+            and total_tokens <= target_length
+            and (out.suggest_fallback or out.num_real_tokens == total_tokens)
+        ):
             return None
         if out.num_real_tokens > target_length:
             raise ValueError(f"Tree pack tokens ({out.num_real_tokens}) exceed pack_max_length ({target_length})")
@@ -1219,8 +1403,74 @@ class TrainBatch:
         seg_lens = cu[1:] - cu[:-1]
         max_seg_len = int(seg_lens.max().item()) if seg_lens.numel() > 0 else 1
         position_ids = cast(torch.LongTensor, out.position_ids)
-        if self.attrs.get("use_3d_position_ids", False):
+        if use_3d_pos and position_ids.ndim == 2:
             position_ids = cast(torch.LongTensor, position_ids.unsqueeze(0).expand(3, -1, -1).contiguous())
+
+        pixel_values_out: Any = None
+        image_grid_thw_out: torch.Tensor | None = None
+        num_img_tokens_out: list[list[int]] | None = None
+        mm_token_type_ids_out = out.mm_token_type_ids
+        if out.surviving_images:
+            grids: list[torch.Tensor] = []
+            selected_refs: list[Any] = []
+            selected_tensors: list[torch.Tensor] = []
+            uses_refs = False
+            uses_tensors = False
+            for _, src_b, src_m in out.surviving_images:
+                src_ctx = samples[src_b].seq_ctx
+                assert src_ctx.image_grid_thw is not None
+                num_src_imgs = int(src_ctx.image_grid_thw.shape[0])
+                grid_row = src_ctx.image_grid_thw[src_m]
+                grids.append(grid_row)
+                raw_px = src_ctx.pixel_values
+                src_px = raw_px[0] if isinstance(raw_px, list) and len(raw_px) == 1 and num_src_imgs > 1 else raw_px
+                if isinstance(src_px, list):
+                    elem = src_px[src_m]
+                    if isinstance(elem, (torch.Tensor, np.ndarray)):
+                        uses_tensors = True
+                        selected_tensors.append(torch.as_tensor(elem))
+                    else:
+                        uses_refs = True
+                        selected_refs.append(elem)
+                elif isinstance(src_px, ray.ObjectRef):
+                    uses_refs = True
+                    if num_src_imgs == 1:
+                        selected_refs.append(src_px)
+                    else:
+                        row_patches = src_ctx.image_grid_thw.prod(dim=-1).tolist()
+                        p0 = int(sum(row_patches[:src_m]))
+                        p1 = p0 + int(row_patches[src_m])
+                        selected_refs.append(_SliceObjectRef(src_px, p0, p1))
+                elif isinstance(src_px, (torch.Tensor, np.ndarray)):
+                    uses_tensors = True
+                    px_tensor = torch.as_tensor(src_px)
+                    row_patches = src_ctx.image_grid_thw.prod(dim=-1).tolist()
+                    p0 = int(sum(row_patches[:src_m]))
+                    p1 = p0 + int(row_patches[src_m])
+                    selected_tensors.append(px_tensor[p0:p1])
+                else:
+                    raise TypeError(f"Unsupported pixel_values type in tree pack: {type(src_px)}")
+            if uses_refs and uses_tensors:
+                raise TypeError("Cannot mix Ray ObjectRef and Tensor pixel_values in one tree pack")
+            image_grid_thw_out = torch.stack(grids, dim=0)
+            num_img_tokens_out = [[int(g.prod().item()) for g in image_grid_thw_out]]
+            pixel_values_out = selected_refs if uses_refs else torch.cat(selected_tensors, dim=0)
+            # Fail loudly before model forward (prevents Qwen3VL's silent except swallow).
+            expected_vis_toks = int((image_grid_thw_out.prod(dim=-1) // merge_unit).sum().item())
+            if mm_token_type_ids_out is not None:
+                actual_vis_toks = int((mm_token_type_ids_out == 1).sum().item())
+            elif image_token_id is not None:
+                vis_mask = out.input_ids == image_token_id
+                if video_token_id is not None:
+                    vis_mask = vis_mask | (out.input_ids == video_token_id)
+                actual_vis_toks = int(vis_mask.sum().item())
+            else:
+                actual_vis_toks = expected_vis_toks
+            if actual_vis_toks != expected_vis_toks:
+                raise RuntimeError(
+                    f"Tree pack visual placeholder mismatch: actual={actual_vis_toks} != expected={expected_vis_toks}"
+                )
+
         seq_ctx = SequenceContext(
             input_ids=cast(torch.LongTensor, out.input_ids),
             cu_seq_lens_q=cu,
@@ -1230,6 +1480,10 @@ class TrainBatch:
             num_padding=out.num_padding,
             device="cpu",
             position_ids=position_ids,
+            pixel_values=pixel_values_out,
+            image_grid_thw=cast(torch.LongTensor | None, image_grid_thw_out),
+            num_img_tokens=num_img_tokens_out,
+            mm_token_type_ids=cast(torch.LongTensor | None, mm_token_type_ids_out),
             block_mask=None,
             tree_attn_area=out.visible_kv_area,
             tree_meta=meta,
@@ -1342,10 +1596,24 @@ def _get_sp_process_group(sp_mesh: DeviceMesh | None) -> dist.ProcessGroup | Non
     return group
 
 
-def _fetch_unique_mm_refs(refs: list[ray.ObjectRef]) -> tuple[list[torch.Tensor], list[int]]:
+def _fetch_unique_mm_refs(
+    entries: list[ray.ObjectRef | _SliceObjectRef],
+) -> tuple[list[torch.Tensor], list[int | tuple[int, int, int]]]:
     positions: dict[ray.ObjectRef, int] = {}
-    order = [positions.setdefault(ref, len(positions)) for ref in refs]
+    order: list[int | tuple[int, int, int]] = []
+    for entry in entries:
+        if isinstance(entry, _SliceObjectRef):
+            idx = positions.setdefault(entry.ref, len(positions))
+            order.append((idx, entry.patch_start, entry.patch_end))
+        else:
+            idx = positions.setdefault(entry, len(positions))
+            order.append(idx)
     return [torch.as_tensor(item) for item in ray.get(list(positions))], order
+
+
+def _reassemble_mm_slices(views: Sequence[torch.Tensor], order: Sequence[int | tuple[int, int, int]]) -> torch.Tensor:
+    parts = [views[item] if isinstance(item, int) else views[item[0]][item[1] : item[2]] for item in order]
+    return torch.cat(parts, dim=0)
 
 
 def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = None) -> None:
@@ -1359,21 +1627,22 @@ def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = 
         value = getattr(seq_ctx, name, None)
         if value is None or isinstance(value, torch.Tensor):
             continue
-        assert isinstance(value, list) and all(isinstance(ref, ray.ObjectRef) for ref in value), (
+        assert isinstance(value, list) and all(isinstance(ref, (ray.ObjectRef, _SliceObjectRef)) for ref in value), (
             f"{name} must be a list of Ray ObjectRef, got {type(value)}"
         )
         if sp_group is None:
             items, order = _fetch_unique_mm_refs(value)
-            setattr(seq_ctx, name, torch.cat([items[i] for i in order], dim=0))
+            setattr(seq_ctx, name, _reassemble_mm_slices(items, order))
             continue
         # 仅 SP rank 0 拉取并拼接；异常时广播错误文本（而非 tensor）唤醒 follower，防止通信死锁。
         leader_exc: Exception | None = None
-        payload: torch.Tensor | tuple[torch.Tensor, list[int], list[int]] | str | None = None
+        payload: torch.Tensor | tuple[torch.Tensor, list[int], list[int | tuple[int, int, int]]] | str | None = None
         if dist.get_rank(sp_group) == 0:
             try:
                 items, order = _fetch_unique_mm_refs(value)
                 packed = torch.cat(items, dim=0)
-                payload = (packed, [item.size(0) for item in items], order) if len(items) < len(order) else packed
+                needs_reassembly = len(items) < len(order) or any(not isinstance(item, int) for item in order)
+                payload = (packed, [item.size(0) for item in items], order) if needs_reassembly else packed
             except Exception as exc:
                 leader_exc = exc
                 payload = f"{type(exc).__name__}: {exc}"
@@ -1383,7 +1652,7 @@ def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = 
         if isinstance(resolved, tuple):
             unique_cat, row_counts, order = resolved
             views = torch.split(unique_cat, row_counts, dim=0)
-            resolved = torch.cat([views[i] for i in order], dim=0)
+            resolved = _reassemble_mm_slices(views, order)
         setattr(seq_ctx, name, resolved)
 
 

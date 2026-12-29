@@ -359,6 +359,33 @@ def _sp_resolve_worker(rank: int, world_size: int, store_file: str) -> None:
         else:
             assert fetched_mm_refs == []
 
+        # 1c) _SliceObjectRef（多图单 ObjectRef 按 surviving patch 切片）：仅 rank 0 拉取底层 ref 一次，按切片还原。
+        from xtuner.v1.rl.trainer.train_batch import _SliceObjectRef
+
+        captured_payloads.clear()
+        fetched_mm_refs.clear()
+        ctx_sliced = _make_seq_ctx(
+            4,
+            pixel_values=[
+                _SliceObjectRef(ref_img_a, 0, 3),
+                _SliceObjectRef(ref_img_b, 2, 6),
+                _SliceObjectRef(ref_img_a, 3, 7),
+            ],
+        )
+        with (
+            patch("xtuner.v1.rl.trainer.train_batch.ray.get", side_effect=fake_ray_get),
+            patch.object(tb, "broadcast_batch", side_effect=spy_broadcast),
+        ):
+            resolve_mm_inputs(ctx_sliced, sp_mesh=sp_mesh)
+        assert ctx_sliced.pixel_values.equal(torch.cat([img_a[0:3], img_b[2:6], img_a[3:7]], dim=0))
+        if sp_rank == 0:
+            assert fetched_mm_refs == [[ref_img_a, ref_img_b]]
+            unique_cat_s, row_counts_s, order_s = captured_payloads[0]  # type: ignore[misc]
+            assert row_counts_s == [7, 10] and order_s == [(0, 0, 3), (1, 2, 6), (0, 3, 7)]
+            assert unique_cat_s.equal(torch.cat([img_a, img_b], dim=0))
+        else:
+            assert fetched_mm_refs == []
+
         # 2) TrainBatch.iter_packs: 像素走 SP rank 0 广播，routed_experts 在 split 后按本地 SP 区间预分片。
         r0 = np.array([[[dp_rank, 32768], [40000, 65535]], [[10 + dp_rank, 32769], [50000, 65534]]], dtype=np.uint16)
         pix = torch.full((6, 4), float(dp_rank + 1), dtype=torch.bfloat16)
@@ -384,7 +411,7 @@ def _sp_resolve_worker(rank: int, world_size: int, store_file: str) -> None:
         spec = PackSpec(need_visual=True, need_routed_experts=True, sp_mesh=sp_mesh, device="cpu")
         with patch("xtuner.v1.rl.trainer.train_batch.ray.get", side_effect=fake_ray_get):
             ready_pack = next(batch.iter_packs([(0,)], spec))
-        assert mm_ray_get_calls == (4 if sp_rank == 0 else 0)
+        assert mm_ray_get_calls == (5 if sp_rank == 0 else 0)
         assert r3_ray_get_calls == (1 if sp_rank == 0 else 0)
         assert ready_pack.seq_ctx.pixel_values.equal(pix)
         assert ready_pack.seq_ctx.rollout_routed_experts.equal(torch.from_numpy(r0[sp_rank : sp_rank + 1]))

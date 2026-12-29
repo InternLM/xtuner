@@ -1606,7 +1606,7 @@ class TestFailFastGuards:
 
     def test_mixed_multimodal_glm53_2d_and_qwen35_3d_mrope_tier1(self):
         # 1. GLM-5.3-Flash VL style (2D NoPE): pure-text samples carry inert mm_info={"num_img_tokens": [0]},
-        #    mixed with real image samples carrying pixel_values + image_grid_thw + mm_token_type_ids.
+        #    mixed with real image samples carrying valid mm_token_type_ids == 1 at image placeholder positions.
         text_states = _make_grpo_states(n=4)
         for state in text_states:
             state.mm_info = {
@@ -1620,7 +1620,7 @@ class TestFailFastGuards:
             state.rollout_id = 100 + idx
             state.group_id = 99
             mm_type = np.zeros((1, len(state.input_ids) - 1), dtype=np.int64)
-            mm_type[0, 1] = 1
+            mm_type[0, 1] = 1  # 1x2x2 image -> 1 merged visual token (merge_size=2)
             state.mm_info = {
                 "pixel_values": torch.ones((4, 3), dtype=torch.float32) * (idx + 1),
                 "image_grid_thw": np.array([[1, 2, 2]], dtype=np.int64),
@@ -1661,15 +1661,20 @@ class TestFailFastGuards:
             for pack_indices in step
             if pack_indices
         ]
-        tree_packs = [p for p in packs if p.seq_ctx.tree_meta is not None]
-        mm_packs = [p for p in packs if p.seq_ctx.pixel_values is not None]
-        assert len(tree_packs) == 1
-        assert len(mm_packs) == 1
-        assert tree_packs[0].seq_ctx.position_ids.ndim == 2
-        assert tree_packs[0].seq_ctx.pixel_values is None
-        assert mm_packs[0].seq_ctx.tree_meta is None
-        assert mm_packs[0].seq_ctx.image_grid_thw is not None
-        assert int((mm_packs[0].seq_ctx.mm_token_type_ids == 1).sum().item()) == 2
+        # Distinct images on mm_states[0] vs mm_states[1] both survive with 1:1 mm_token_type_ids alignment!
+        assert any(p.seq_ctx.tree_meta is not None for p in packs)
+        total_vis_grids = sum(
+            int(p.seq_ctx.image_grid_thw.shape[0]) for p in packs if p.seq_ctx.image_grid_thw is not None
+        )
+        total_vis_marks = sum(
+            int((p.seq_ctx.mm_token_type_ids == 1).sum().item())
+            for p in packs
+            if p.seq_ctx.mm_token_type_ids is not None
+        )
+        assert total_vis_grids == 2
+        assert total_vis_marks == 2
+        for p in packs:
+            assert p.seq_ctx.position_ids.ndim == 2
 
         # 2. Qwen3.5-VL style (3D MRoPE): pure-text tree packs broadcast position_ids to (3, 1, L),
         #    and 2D consumers preserve non-root tree depths via drop_3d_position_ids.
@@ -1762,13 +1767,110 @@ class TestFailFastGuards:
         assert 1.0 <= plan_dp.metrics["tree_pack_count"] <= 4.0
         assert plan_dp.metrics["tree_compression_ratio"] > 1.0
 
-        # 3. Codex P1 regression: multi-segment mixed Trial (1 image + 1 text per session,
-        #    full packs, DP=2, optimizer_steps=2, loss_reduction="sample") stays in 1 step per Trial.
-        trial_states = []
+    def test_tier2_shared_image_vit_dedup_slice_ref_long_prompt_and_sample_trials(self, monkeypatch):
+        from xtuner.v1.rl.trainer import train_batch as tb_mod
+
+        IMG = 55
+        vlm_cfg = SimpleNamespace(
+            image_token_id=IMG,
+            vision_config=SimpleNamespace(spatial_merge_size=2),
+            text_config=MODEL_CFG,
+        )
+
+        # 1. K=4 rollouts sharing a 2-image prompt (16 tokens > pack_max_length // 3 = 16 -> tests Trap T2-3!),
+        #    with a single shared ObjectRef (Path B) where branches fork after Image 1 and carry distinct Image 2.
+        class _FakeRef:
+            def __init__(self, tag: str):
+                self._tag = tag
+
+            def hex(self) -> str:
+                return self._tag
+
+        monkeypatch.setattr(tb_mod.ray, "ObjectRef", _FakeRef)
+        ref_store: dict[_FakeRef, torch.Tensor] = {}
+        shared_img_ref = _FakeRef("aa11")
+        ref_store[shared_img_ref] = torch.arange(32, dtype=torch.float32).reshape(8, 4)  # 2x (1,2,2)=4 patches
+
+        def _fake_ray_get(refs):
+            return [ref_store[r] for r in refs]
+
+        monkeypatch.setattr(tb_mod.ray, "get", _fake_ray_get)
+
+        # Prompt has 2 images of 1 merged token each (4 patches each) + text = 18 tokens (> 48 // 3 = 16!).
+        prompt = [1, IMG, 2, 3, 4, 5, 6, 7, 8, 9, IMG, 10, 11, 12, 13, 14, 15, 16]
+        states = []
+        for i in range(4):
+            resp = [30 + i, 40 + i, 50 + i]
+            full_ids = prompt + resp
+            full_lbls = [IGNORE_IDX] * len(prompt) + resp
+            mm_type = np.zeros((1, len(full_ids) - 1), dtype=np.int64)
+            mm_type[0, 1] = 1
+            mm_type[0, 10] = 1
+            st = _make_state(
+                i,
+                prompt_ids=prompt,
+                response_ids=resp,
+                labels=full_lbls,
+                logprobs=[0.0] * len(prompt) + [-0.2] * len(resp),
+            )
+            st.group_id = 7
+            st.mm_info = {
+                "pixel_values": shared_img_ref,
+                "image_grid_thw": np.array([[1, 2, 2], [1, 2, 2]], dtype=np.int64),
+                "num_img_tokens": [4, 4],
+                "mm_token_type_ids": mm_type,
+            }
+            st.set_training_fields(input_ids=st.input_ids, labels=st.labels, logprobs=st.logprobs)
+            states.append(st)
+
+        plan = TrainingController(workers=[object()])._build_pack_plan(
+            states, 48, _worker_snapshot(model_cfg=vlm_cfg), data_replicate_size=1
+        )
+        # All 4 long-prompt siblings stay in 1 tree pack; ViT patches drop 4x (32 -> 8)!
+        assert plan.metrics["tree_pack_count"] == 1.0
+        assert plan.metrics["tree_linear_mm_patches"] == 32.0
+        assert plan.metrics["tree_packed_mm_patches"] == 8.0
+        attrs = {
+            "rollout_idx": 0,
+            "use_3d_position_ids": False,
+            "pack_loss_keys": ["rollout_logprobs"],
+            "has_routed_experts": False,
+            "tree_packing": True,
+        }
+        rp = plan.ranks[0]
+        batch = TrainBatch(
+            [states[i] for i in rp.global_indices],
+            rp,
+            attrs,
+            _distillation_adapter(),
+            pack_max_length=48,
+            model_cfg=vlm_cfg,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch.set_advantages([0.1, -0.1, 0.2, -0.2])
+        pack = batch.pack(rp.steps[0][0], PackSpec(need_visual=True, need_routed_experts=False, device="cpu"))
+        assert pack.seq_ctx.tree_meta is not None
+        assert pack.seq_ctx.image_grid_thw is not None and pack.seq_ctx.image_grid_thw.shape == (2, 3)
+        assert pack.seq_ctx.num_img_tokens == [[4, 4]]
+        assert isinstance(pack.seq_ctx.pixel_values, torch.Tensor)
+        assert pack.seq_ctx.pixel_values.shape == (8, 4)
+        assert torch.equal(pack.seq_ctx.pixel_values, ref_store[shared_img_ref])
+        assert int((pack.seq_ctx.mm_token_type_ids == 1).sum().item()) == 2
+
+        # 2. Codex P1 regression: multi-segment mixed Trial (1 image + 1 text per session, distinct text prefixes,
+        #    full packs, DP=2, optimizer_steps=2, loss_reduction='sample') MUST NOT split any Trial across steps!
+        mm_trial_states = []
         for sid in (0, 1):
-            img_p = [100 + sid * 10, 55, 102, 103, 104]
-            img_r = [105, 106, 107, 108]
-            s_img = _make_state(sid * 2, prompt_ids=img_p, response_ids=img_r, labels=[IGNORE_IDX] * len(img_p) + img_r)
+            # Image segment (full pack of 8 edges)
+            img_prompt = [100 + sid * 10, IMG, 102, 103, 104]
+            img_resp = [105, 106, 107, 108]
+            s_img = _make_state(
+                sid * 2,
+                prompt_ids=img_prompt,
+                response_ids=img_resp,
+                labels=[IGNORE_IDX] * len(img_prompt) + img_resp,
+            )
             s_img.session_id = sid
             s_img.group_id = 0
             mm_t = np.zeros((1, len(s_img.input_ids) - 1), dtype=np.int64)
@@ -1780,20 +1882,451 @@ class TestFailFastGuards:
                 "mm_token_type_ids": mm_t,
             }
             s_img.set_training_fields(input_ids=s_img.input_ids, labels=s_img.labels, logprobs=s_img.logprobs)
-            txt_p = [200 + sid * 10, 201, 202, 203, 204]
-            txt_r = [205, 206, 207, 208]
+            # Pure-text segment (full pack of 8 edges, distinct prefix)
+            txt_prompt = [200 + sid * 10, 201, 202, 203, 204]
+            txt_resp = [205, 206, 207, 208]
             s_txt = _make_state(
-                sid * 2 + 1, prompt_ids=txt_p, response_ids=txt_r, labels=[IGNORE_IDX] * len(txt_p) + txt_r
+                sid * 2 + 1,
+                prompt_ids=txt_prompt,
+                response_ids=txt_resp,
+                labels=[IGNORE_IDX] * len(txt_prompt) + txt_resp,
             )
             s_txt.session_id = sid
             s_txt.group_id = 0
             s_txt.set_training_fields(input_ids=s_txt.input_ids, labels=s_txt.labels, logprobs=s_txt.logprobs)
-            trial_states.extend([s_img, s_txt])
-        cfg_sample = _worker_snapshot(optimizer_steps=2, loss_cfg=_policy_cfg(loss_reduction="sample"))
-        plan_trials = TrainingController(workers=[object(), object()])._build_pack_plan(
-            trial_states, 8, cfg_sample, data_replicate_size=1
+            mm_trial_states.extend([s_img, s_txt])
+
+        cfg_sample = _worker_snapshot(
+            model_cfg=vlm_cfg,
+            optimizer_steps=2,
+            loss_cfg=_policy_cfg(loss_reduction="sample"),
         )
-        assert TrainingController._trial_supervised_tokens([trial_states], plan_trials) == [8, 8, 8, 8]
+        plan_trials = TrainingController(workers=[object(), object()])._build_pack_plan(
+            mm_trial_states, 8, cfg_sample, data_replicate_size=1
+        )
+        # Must NOT raise "All segments of a trial must be in the same optimizer step"!
+        totals = TrainingController._trial_supervised_tokens([mm_trial_states], plan_trials)
+        assert totals == [8, 8, 8, 8]
+
+    def test_tier2_real_glm53_splice_qwen3vl_mrope_path_a_refs_and_dp_dedup_balance(self, monkeypatch):
+        from xtuner.v1.model.compose.glm53.modeling_glm53 import Glm53ForConditionalGeneration
+        from xtuner.v1.model.compose.qwen3_vl.modeling_qwen3_vl import Qwen3VLForConditionalGeneration
+        from xtuner.v1.module.rope.rope import Qwen3VLTextRotaryEmbedding
+        from xtuner.v1.rl.trainer import train_batch as tb_mod
+
+        IMG = 55
+        vlm_cfg = SimpleNamespace(
+            image_token_id=IMG,
+            video_token_id=56,
+            vision_config=SimpleNamespace(spatial_merge_size=2),
+            text_config=MODEL_CFG,
+        )
+
+        class _FakeRef:
+            def __init__(self, tag: str):
+                self._tag = tag
+
+            def hex(self) -> str:
+                return self._tag
+
+        monkeypatch.setattr(tb_mod.ray, "ObjectRef", _FakeRef)
+        ref_shared = _FakeRef("img0")
+        ref_a = _FakeRef("img1a")
+        ref_b = _FakeRef("img1b")
+        ref_store = {
+            ref_shared: torch.full((4, 3), 10.0),
+            ref_a: torch.full((4, 3), 20.0),
+            ref_b: torch.full((4, 3), 30.0),
+        }
+        monkeypatch.setattr(tb_mod.ray, "get", lambda refs: [ref_store[r] for r in refs])
+
+        # 1. GLM-5.3 real prompt-only mm_token_type_ids + Path A list[ObjectRef] (shared img0 + distinct img1a/img1b):
+        #    verify real Glm53ForConditionalGeneration._splice writes BFS-ordered visual features cleanly!
+        glm_states = []
+        for idx, (second_ref, branch_tok) in enumerate(((ref_a, 71), (ref_b, 72))):
+            # Prompt has 2 images (1 merged token each) -> prompt-only mm_token_type_ids shape (1, len(prompt)).
+            prompt = [1, IMG, 2, branch_tok, IMG, 3]
+            resp = [80 + idx, 90 + idx]
+            st = _make_state(
+                idx,
+                prompt_ids=prompt,
+                response_ids=resp,
+                labels=[IGNORE_IDX] * len(prompt) + resp,
+                logprobs=[0.0] * len(prompt) + [-0.1] * len(resp),
+            )
+            st.group_id = 11
+            st.mm_info = {
+                "pixel_values": [ref_shared, second_ref],
+                "image_grid_thw": np.array([[1, 2, 2], [1, 2, 2]], dtype=np.int64),
+                "num_img_tokens": [4, 4],
+                "mm_token_type_ids": np.array([[0, 1, 0, 0, 1, 0]], dtype=np.int64),  # prompt-only!
+            }
+            st.set_training_fields(input_ids=st.input_ids, labels=st.labels, logprobs=st.logprobs)
+            glm_states.append(st)
+
+        plan_glm = TrainingController(workers=[object()])._build_pack_plan(
+            glm_states, 32, _worker_snapshot(model_cfg=vlm_cfg), data_replicate_size=1
+        )
+        assert plan_glm.metrics["tree_pack_count"] == 1.0
+        assert plan_glm.metrics["tree_linear_mm_patches"] == 16.0
+        assert plan_glm.metrics["tree_packed_mm_patches"] == 12.0  # shared img0 deduplicated!
+
+        rp_glm = plan_glm.ranks[0]
+        attrs_glm = {
+            "rollout_idx": 0,
+            "use_3d_position_ids": False,
+            "pack_loss_keys": ["rollout_logprobs"],
+            "has_routed_experts": False,
+            "tree_packing": True,
+        }
+        batch_glm = TrainBatch(
+            [glm_states[i] for i in rp_glm.global_indices],
+            rp_glm,
+            attrs_glm,
+            _distillation_adapter(),
+            pack_max_length=32,
+            model_cfg=vlm_cfg,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch_glm.set_advantages([0.2, -0.2])
+        pack_glm = batch_glm.pack(rp_glm.steps[0][0], PackSpec(need_visual=True, need_routed_experts=False, device="cpu"))
+        assert pack_glm.seq_ctx.tree_meta is not None
+        assert pack_glm.seq_ctx.pixel_values.shape == (12, 3)
+        # BFS order: [img0 (10.0), img1a (20.0), img1b (30.0)]
+        assert pack_glm.seq_ctx.pixel_values[:, 0].tolist() == [10.0] * 4 + [20.0] * 4 + [30.0] * 4
+        # Call real Glm53ForConditionalGeneration._splice!
+        fake_glm = SimpleNamespace()
+        inputs_embeds = torch.zeros((1, 32, 4), dtype=torch.float32)
+        vis_feats = torch.tensor([[10.0] * 4, [20.0] * 4, [30.0] * 4], dtype=torch.float32)
+        spliced = Glm53ForConditionalGeneration._splice(
+            fake_glm, inputs_embeds, pack_glm.seq_ctx.mm_token_type_ids, vis_feats, {1: 3}, sequence_parallel_mesh=None
+        )
+        vis_positions = (pack_glm.seq_ctx.mm_token_type_ids[0] == 1).nonzero(as_tuple=False).reshape(-1).tolist()
+        assert len(vis_positions) == 3
+        assert [float(spliced[0, pos, 0].item()) for pos in vis_positions] == [10.0, 20.0, 30.0]
+
+        # 2. Qwen3-VL real get_placeholder_mask + Qwen3VLTextRotaryEmbedding 3D MRoPE parity on Tier-2 tree pack:
+        qwen_states = []
+        pos_refs = []
+        for idx, (second_ref, branch_tok) in enumerate(((ref_a, 71), (ref_b, 72))):
+            prompt = [1, IMG, 2, branch_tok, IMG, 3]
+            resp = [80 + idx, 90 + idx]
+            full_len = len(prompt) + len(resp) - 1
+            pos3d = np.stack(
+                [
+                    np.arange(full_len, dtype=np.int64),
+                    np.array([0, 10, 2, 3, 20 + idx, 5, 6], dtype=np.int64),
+                    np.array([0, 11, 2, 3, 21 + idx, 5, 6], dtype=np.int64),
+                ],
+                axis=0,
+            )[:, None, :]
+            pos_refs.append(pos3d)
+            st = _make_state(
+                10 + idx,
+                prompt_ids=prompt,
+                response_ids=resp,
+                labels=[IGNORE_IDX] * len(prompt) + resp,
+                logprobs=[0.0] * len(prompt) + [-0.1] * len(resp),
+            )
+            st.group_id = 12
+            st.position_ids = pos3d
+            st.mm_info = {
+                "pixel_values": [ref_shared, second_ref],
+                "image_grid_thw": np.array([[1, 2, 2], [1, 2, 2]], dtype=np.int64),
+                "num_img_tokens": [4, 4],
+            }
+            st.set_training_fields(input_ids=st.input_ids, labels=st.labels, logprobs=st.logprobs)
+            qwen_states.append(st)
+
+        plan_q = TrainingController(workers=[object()])._build_pack_plan(
+            qwen_states, 32, _worker_snapshot(model_cfg=vlm_cfg), data_replicate_size=1
+        )
+        rp_q = plan_q.ranks[0]
+        batch_q = TrainBatch(
+            [qwen_states[i] for i in rp_q.global_indices],
+            rp_q,
+            {**attrs_glm, "use_3d_position_ids": True},
+            _distillation_adapter(),
+            pack_max_length=32,
+            model_cfg=vlm_cfg,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch_q.set_advantages([0.2, -0.2])
+        pack_q = batch_q.pack(
+            rp_q.steps[0][0],
+            PackSpec(need_visual=True, need_routed_experts=False, position_layout="mrope_3d", device="cpu"),
+        )
+        assert pack_q.seq_ctx.tree_meta is not None
+        assert pack_q.seq_ctx.position_ids.shape == (3, 1, 32)
+        fake_qwen = SimpleNamespace(config=vlm_cfg)
+        vis_mask_q, vis_out_q, ds_out_q = Qwen3VLForConditionalGeneration.get_placeholder_mask(
+            fake_qwen,
+            pack_q.seq_ctx.input_ids,
+            visual_features=vis_feats,
+            deepstack_visual_embeds=[vis_feats],
+            origin_pixel_len=12,
+            sequence_parallel_mesh=None,
+        )
+        assert int(vis_mask_q.sum().item()) == 3
+        assert torch.equal(vis_out_q, vis_feats) and torch.equal(ds_out_q[0], vis_feats)
+
+        rope_cfg = SimpleNamespace(
+            max_position_embeddings=128,
+            head_dim=24,
+            rope_theta=10000.0,
+            rope_parameters_cfg=SimpleNamespace(mrope_section=(4, 4, 4), rope_theta=10000.0),
+            rope_scaling_cfg=None,
+            partial_rotary_factor=1.0,
+        )
+        mrope = Qwen3VLTextRotaryEmbedding(rope_cfg, device="cpu")
+        x_dummy = torch.zeros((1, 32, 24), dtype=torch.float32)
+        cos_tree, sin_tree = mrope(x_dummy, pack_q.seq_ctx.position_ids)
+        # Verify shared root prefix (0..2) and forked branches match linear Qwen3VLTextRotaryEmbedding exactly.
+        cos_lin0, sin_lin0 = mrope(x_dummy[:, :7], torch.as_tensor(pos_refs[0]))
+        torch.testing.assert_close(cos_tree[:, :3], cos_lin0[:, :3])
+        torch.testing.assert_close(sin_tree[:, :3], sin_lin0[:, :3])
+
+        # 3. Deduplicated DP #2493 visual balance: K=8 rollouts sharing one 100-patch image (tree cost=100, NOT 800!)
+        #    plus 2 distinct 100-patch image samples across DP=2 must balance [200, 100], not [800, 200]!
+        dp2_states = []
+        shared_big_ref = _FakeRef("big_shared")
+        big_prompt = [1] + [IMG] * 25 + [2]  # 25 merged tokens = 100 patches (1x10x10)
+        for i in range(8):
+            resp = [30 + i, 40 + i]
+            st = _make_state(
+                i,
+                prompt_ids=big_prompt,
+                response_ids=resp,
+                labels=[IGNORE_IDX] * len(big_prompt) + resp,
+                logprobs=[0.0] * len(big_prompt) + [-0.1] * len(resp),
+            )
+            st.group_id = 0
+            st.mm_info = {
+                "pixel_values": shared_big_ref,
+                "image_grid_thw": np.array([[1, 10, 10]], dtype=np.int64),
+                "num_img_tokens": [100],
+            }
+            st.set_training_fields(input_ids=st.input_ids, labels=st.labels, logprobs=st.logprobs)
+            dp2_states.append(st)
+        for j in range(2):
+            uniq_ref = _FakeRef(f"uniq_{j}")
+            u_prompt = [500 + j] + [IMG] * 25 + [2]
+            resp = [60 + j, 70 + j]
+            st = _make_state(
+                100 + j,
+                prompt_ids=u_prompt,
+                response_ids=resp,
+                labels=[IGNORE_IDX] * len(u_prompt) + resp,
+                logprobs=[0.0] * len(u_prompt) + [-0.1] * len(resp),
+            )
+            st.group_id = 10 + j
+            st.mm_info = {
+                "pixel_values": uniq_ref,
+                "image_grid_thw": np.array([[1, 10, 10]], dtype=np.int64),
+                "num_img_tokens": [100],
+            }
+            st.set_training_fields(input_ids=st.input_ids, labels=st.labels, logprobs=st.logprobs)
+            dp2_states.append(st)
+        plan_dp2 = TrainingController(workers=[object(), object()])._build_pack_plan(
+            dp2_states, 64, _worker_snapshot(model_cfg=vlm_cfg), data_replicate_size=1
+        )
+        assert plan_dp2.metrics["tree_linear_mm_patches"] == 1000.0
+        assert plan_dp2.metrics["tree_packed_mm_patches"] == 300.0
+        # Deduplicated patch loads across the 2 DP ranks must be balanced (100 vs 200), never 800 vs 200!
+        per_rank_dedup_patches = []
+        for rank in plan_dp2.ranks:
+            # Each unique ref present on this rank is encoded once per tree pack.
+            rank_patches = 0
+            for step in rank.steps:
+                for p in step:
+                    if not p:
+                        continue
+                    refs_in_pack = {dp2_states[rank.global_indices[idx]].mm_info["pixel_values"] for idx in p}
+                    rank_patches += 100 * len(refs_in_pack)
+            per_rank_dedup_patches.append(rank_patches)
+        assert sorted(per_rank_dedup_patches) == [100, 200]
+
+    def test_tier2_blind_review_regressions_video_tok_mrope_fork_and_sample_video_metrics(self, monkeypatch):
+        from xtuner.v1.rl.trainer import train_batch as tb_mod
+
+        IMG = 55
+        VID = 56
+        vlm_cfg = SimpleNamespace(
+            image_token_id=IMG,
+            video_token_id=VID,
+            vision_config=SimpleNamespace(spatial_merge_size=2),
+            text_config=MODEL_CFG,
+        )
+
+        # 1. P0 regression: rogue video_token_id emitted inside response must not poison a Qwen3-VL tree pack
+        #    (would otherwise mismatch image|video mask in Qwen3VLForConditionalGeneration.get_placeholder_mask).
+        shared_px = torch.ones((4, 3), dtype=torch.float32)
+        s_clean = _make_state(
+            0,
+            prompt_ids=[1, IMG, 2],
+            response_ids=[10, 11, 12],
+            labels=[IGNORE_IDX, IGNORE_IDX, IGNORE_IDX, 10, 11, 12],
+            logprobs=[0.0, 0.0, 0.0, -0.1, -0.1, -0.1],
+        )
+        s_clean.group_id = 1
+        s_clean.mm_info = {
+            "pixel_values": shared_px,
+            "image_grid_thw": np.array([[1, 2, 2]], dtype=np.int64),
+            "num_img_tokens": [4],
+        }
+        s_clean.set_training_fields(input_ids=s_clean.input_ids, labels=s_clean.labels, logprobs=s_clean.logprobs)
+
+        s_rogue_vid = _make_state(
+            1,
+            prompt_ids=[1, IMG, 2],
+            response_ids=[10, VID, 12],  # non-final video_token_id in response!
+            labels=[IGNORE_IDX, IGNORE_IDX, IGNORE_IDX, 10, VID, 12],
+            logprobs=[0.0, 0.0, 0.0, -0.1, -0.1, -0.1],
+        )
+        s_rogue_vid.group_id = 1
+        s_rogue_vid.mm_info = {
+            "pixel_values": shared_px,
+            "image_grid_thw": np.array([[1, 2, 2]], dtype=np.int64),
+            "num_img_tokens": [4],
+        }
+        s_rogue_vid.set_training_fields(
+            input_ids=s_rogue_vid.input_ids, labels=s_rogue_vid.labels, logprobs=s_rogue_vid.logprobs
+        )
+        plan_vid = TrainingController(workers=[object()])._build_pack_plan(
+            [s_clean, s_rogue_vid], 16, _worker_snapshot(model_cfg=vlm_cfg), data_replicate_size=1
+        )
+        # Rogue video_token_id sample is isolated from s_clean (never merged into a shared tree pack!).
+        assert sorted(tuple(plan_vid.ranks[0].global_indices[i] for i in p) for p in plan_vid.ranks[0].steps[0]) == [
+            (0,),
+            (1,),
+        ]
+        assert plan_vid.metrics["tree_compression_ratio"] == 1.0
+
+        # Also verify the pre-forward hard guard in _materialize_tree_pack catches video_token_id directly.
+        orig_extract = tb_mod.extract_image_spans_and_keys
+        monkeypatch.setattr(
+            tb_mod,
+            "extract_image_spans_and_keys",
+            lambda *a, **kw: orig_extract(*a, **{**kw, "video_token_id": None}),
+        )
+        rp_force = RankPlan(global_indices=(0, 1), steps=(((0, 1),),))
+        attrs_force = {
+            "rollout_idx": 0,
+            "use_3d_position_ids": False,
+            "pack_loss_keys": ["rollout_logprobs"],
+            "has_routed_experts": False,
+            "tree_packing": True,
+        }
+        batch_force = TrainBatch(
+            [s_clean, s_rogue_vid],
+            rp_force,
+            attrs_force,
+            _distillation_adapter(),
+            pack_max_length=16,
+            model_cfg=vlm_cfg,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch_force.set_advantages([0.1, -0.1])
+        with pytest.raises(RuntimeError, match="visual placeholder mismatch"):
+            batch_force.pack((0, 1), PackSpec(need_visual=True, need_routed_experts=False, device="cpu"))
+        monkeypatch.setattr(tb_mod, "extract_image_spans_and_keys", orig_extract)
+
+        # 2. P1 regression: same image key with diverging intra-image 3D MRoPE axis (2x 7-edge samples,
+        #    atomic rewind -> 13 tokens) must not be over-packed into capacity 12.
+        px2 = torch.ones((8, 3), dtype=torch.float32)  # 1x2x4 -> 2 merged tokens
+        mrope_states = []
+        for idx, w_delta in enumerate((0, 1)):
+            prompt = [1, IMG, IMG, 2, 3, 4]
+            resp = [20 + idx, 30 + idx]
+            pos3d = np.stack(
+                [
+                    np.arange(7, dtype=np.int64),
+                    np.array([0, 1, 1, 2, 3, 4, 5], dtype=np.int64),
+                    np.array([0, 1, 2 + w_delta, 3, 4, 5, 6], dtype=np.int64),
+                ],
+                axis=0,
+            )[:, None, :]
+            st = _make_state(
+                idx,
+                prompt_ids=prompt,
+                response_ids=resp,
+                labels=[IGNORE_IDX] * len(prompt) + resp,
+                logprobs=[0.0] * len(prompt) + [-0.1] * len(resp),
+            )
+            st.group_id = 2
+            st.position_ids = pos3d
+            st.mm_info = {
+                "pixel_values": px2,
+                "image_grid_thw": np.array([[1, 2, 4]], dtype=np.int64),
+                "num_img_tokens": [8],
+            }
+            st.set_training_fields(input_ids=st.input_ids, labels=st.labels, logprobs=st.logprobs)
+            mrope_states.append(st)
+        plan_mrope = TrainingController(workers=[object()])._build_pack_plan(
+            mrope_states, 12, _worker_snapshot(model_cfg=vlm_cfg), data_replicate_size=1
+        )
+        rp_m = plan_mrope.ranks[0]
+        # 13 > 12 -> must split into 2 separate packs rather than overflowing capacity 12!
+        assert len(rp_m.steps[0]) == 2
+        batch_m = TrainBatch(
+            [mrope_states[i] for i in rp_m.global_indices],
+            rp_m,
+            {**attrs_force, "use_3d_position_ids": True},
+            _distillation_adapter(),
+            pack_max_length=12,
+            model_cfg=vlm_cfg,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch_m.set_advantages([0.1, -0.1])
+        for pack_idx in rp_m.steps[0]:
+            ready = batch_m.pack(
+                pack_idx, PackSpec(need_visual=True, need_routed_experts=False, position_layout="mrope_3d", device="cpu")
+            )
+            assert ready.seq_ctx.input_ids.shape[1] == 12
+
+        # 3. P1 regression: loss_reduction='sample' + optimizer_steps=2 retains linear video patch metrics (116 -> 108).
+        sv_states = []
+        for idx in range(2):
+            st = _make_state(
+                idx,
+                prompt_ids=[1, IMG, IMG, 2],
+                response_ids=[40 + idx, 50 + idx],
+                labels=[IGNORE_IDX] * 4 + [40 + idx, 50 + idx],
+                logprobs=[0.0] * 4 + [-0.1, -0.1],
+            )
+            st.session_id = 0
+            st.group_id = 0
+            st.mm_info = {
+                "pixel_values": px2,
+                "image_grid_thw": np.array([[1, 2, 4]], dtype=np.int64),
+                "num_img_tokens": [8],
+            }
+            st.set_training_fields(input_ids=st.input_ids, labels=st.labels, logprobs=st.logprobs)
+            sv_states.append(st)
+        s_vid = _make_state(
+            2,
+            prompt_ids=[90, 91, 92],
+            response_ids=[93, 94],
+            labels=[IGNORE_IDX, IGNORE_IDX, IGNORE_IDX, 93, 94],
+            logprobs=[0.0, 0.0, 0.0, -0.1, -0.1],
+        )
+        s_vid.session_id = 1
+        s_vid.group_id = 1
+        s_vid.mm_info = {
+            "pixel_values_videos": np.ones((100, 3), dtype=np.float32),
+            "video_grid_thw": np.array([[1, 10, 10]], dtype=np.int64),
+        }
+        s_vid.set_training_fields(input_ids=s_vid.input_ids, labels=s_vid.labels, logprobs=s_vid.logprobs)
+        sv_states.append(s_vid)
+        cfg_sv = _worker_snapshot(model_cfg=vlm_cfg, optimizer_steps=2, loss_cfg=_policy_cfg(loss_reduction="sample"))
+        plan_sv = TrainingController(workers=[object()])._build_pack_plan(sv_states, 32, cfg_sv, data_replicate_size=1)
+        assert plan_sv.metrics["tree_linear_mm_patches"] == 116.0
+        assert plan_sv.metrics["tree_packed_mm_patches"] == 108.0
+        assert TrainingController._trial_supervised_tokens([sv_states], plan_sv) == [4, 4, 2]
 
     def test_mtp_and_distillation_rejected(self):
         model_cfg = _real_worker_cfg().model_cfg

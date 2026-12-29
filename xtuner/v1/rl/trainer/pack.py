@@ -310,10 +310,14 @@ class TreePackSample:
         has_routed_experts (bool): Whether the sample carries R3 routed-expert routes.
         match_input_ids (tuple[int, ...] | None): Optional folded comparison tokens (same
             length as ``input_ids``, or ``num_tokens`` edges) carrying block-64 R3 digests at
-            block starts; None keeps raw ``input_ids`` comparison.
+            block starts and/or collision-free negative image IDs (``<= -2``) for image
+            placeholder runs; None keeps raw ``input_ids`` comparison.
         has_r3_digest (bool): Whether ``has_routed_experts`` is backed by an exact R3 block
             digest, unlocking tree-compressed (non-linear) capacity.
-        is_multimodal (bool): Whether the sample carries images/videos (routed to linear LPT).
+        is_multimodal (bool): Whether the sample must route to linear LPT (e.g. videos or
+            unverified visual layouts).
+        image_spans (tuple[tuple[int, int, int], ...]): Verified ``(start, end, patches)``
+            spans of images eligible for prefix-tree deduplication.
     """
 
     input_ids: tuple[int, ...]
@@ -323,6 +327,7 @@ class TreePackSample:
     match_input_ids: tuple[int, ...] | None = None
     has_r3_digest: bool = False
     is_multimodal: bool = False
+    image_spans: tuple[tuple[int, int, int], ...] = ()
 
 
 def fold_route_block_hashes_into_match_ids(
@@ -385,6 +390,7 @@ class _TreePackState:
     first_child: list[int] = field(default_factory=lambda: [-1])
     next_sibling: list[int] = field(default_factory=lambda: [-1])
     supervised: bytearray = field(default_factory=lambda: bytearray(1))
+    tree_patches: int = 0
 
     @property
     def next_node_id(self) -> int:
@@ -395,13 +401,17 @@ class _TreePackState:
         tokens: tuple[int, ...],
         labels: tuple[int, ...],
         pack_max_length: int,
+        image_spans: tuple[tuple[int, int, int], ...] = (),
     ) -> bool:
         start_len = len(self.token_ids)
+        start_patches = self.tree_patches
         changed_links: list[tuple[int, int]] = []
         changed_supervised: list[tuple[int, int]] = []
-        if self._apply_sample(tokens, labels, pack_max_length, start_len, changed_links, changed_supervised):
+        if self._apply_sample(
+            tokens, labels, pack_max_length, start_len, changed_links, changed_supervised, image_spans=image_spans
+        ):
             return True
-        self._rollback(start_len, changed_links, changed_supervised)
+        self._rollback(start_len, start_patches, changed_links, changed_supervised)
         return False
 
     def try_add_unit(
@@ -411,6 +421,7 @@ class _TreePackState:
         pack_max_length: int,
     ) -> bool:
         start_len = len(self.token_ids)
+        start_patches = self.tree_patches
         changed_links: list[tuple[int, int]] = []
         changed_supervised: list[tuple[int, int]] = []
         for index in unit_indices:
@@ -422,8 +433,9 @@ class _TreePackState:
                 start_len,
                 changed_links,
                 changed_supervised,
+                image_spans=sample.image_spans,
             ):
-                self._rollback(start_len, changed_links, changed_supervised)
+                self._rollback(start_len, start_patches, changed_links, changed_supervised)
                 return False
         return True
 
@@ -435,11 +447,15 @@ class _TreePackState:
         start_len: int,
         changed_links: list[tuple[int, int]],
         changed_supervised: list[tuple[int, int]],
+        *,
+        image_spans: tuple[tuple[int, int, int], ...] = (),
     ) -> bool:
         token_ids = self.token_ids
         first_child = self.first_child
         next_sibling = self.next_sibling
         supervised = self.supervised
+        span_patches = {start: patches for start, _, patches in image_spans} if image_spans else None
+        span_ends = {start: end for start, end, _ in image_spans} if image_spans else None
         parent = -1
         num_edges = len(tokens) - 1
         t = 0
@@ -448,7 +464,47 @@ class _TreePackState:
             is_supervised = labels[t + 1] != -100
             parent_idx = 0 if parent == -1 else parent
             chosen = -1
-            if is_supervised:
+            if span_ends is not None and t in span_ends:
+                # Atomic image span: only reuse an existing chain if the entire span [t, span_end)
+                # matches without dual-supervision, mirroring pack_samples_to_tree's atomic rewind.
+                span_end = span_ends[t]
+                child = first_child[parent_idx]
+                matched_path: list[int] | None = None
+                while child != -1:
+                    if token_ids[child] == tok_in and not (is_supervised and supervised[child]):
+                        path = [child]
+                        cur_p = child
+                        ok = True
+                        for pos in range(t + 1, span_end):
+                            want_tok = tokens[pos]
+                            want_sup = labels[pos + 1] != -100
+                            nxt = first_child[cur_p]
+                            found = -1
+                            while nxt != -1:
+                                if token_ids[nxt] == want_tok and not (want_sup and supervised[nxt]):
+                                    found = nxt
+                                    if not want_sup:
+                                        break
+                                nxt = next_sibling[nxt]
+                            if found == -1:
+                                ok = False
+                                break
+                            path.append(found)
+                            cur_p = found
+                        if ok:
+                            matched_path = path
+                            break
+                    child = next_sibling[child]
+                if matched_path is not None:
+                    for offset, node_id in enumerate(matched_path):
+                        if labels[t + offset + 1] != -100:
+                            if node_id < start_len:
+                                changed_supervised.append((node_id, supervised[node_id]))
+                            supervised[node_id] = 1
+                    parent = matched_path[-1]
+                    t = span_end
+                    continue
+            elif is_supervised:
                 # Sibling chains are newest-first; keep scanning so the oldest
                 # unsupervised matching sibling wins (bucket insertion order).
                 child = first_child[parent_idx]
@@ -491,6 +547,8 @@ class _TreePackState:
             if (len(token_ids) - 1) + 1 + remaining > pack_max_length:
                 return False
             while t < num_edges:
+                if span_patches is not None and t in span_patches:
+                    self.tree_patches += span_patches[t]
                 node_id = len(token_ids)
                 old_head = first_child[parent_idx]
                 if parent_idx < start_len:
@@ -508,9 +566,11 @@ class _TreePackState:
     def _rollback(
         self,
         start_len: int,
+        start_patches: int,
         changed_links: list[tuple[int, int]],
         changed_supervised: list[tuple[int, int]],
     ) -> None:
+        self.tree_patches = start_patches
         for node_id, previous in reversed(changed_links):
             self.first_child[node_id] = previous
         for node_id, previous in reversed(changed_supervised):
@@ -530,6 +590,8 @@ class _TreeUnit:
     linear_tokens: int
     has_unchecked_routed_experts: bool
     prefix_tokens: np.ndarray
+    tree_patches: int = 0
+    linear_patches: int = 0
     state: _TreePackState | None = None
 
 
@@ -587,6 +649,8 @@ def _merge_tree_unit(
     candidate.indices.extend(unit.indices)
     candidate.tree_tokens = candidate_state.next_node_id
     candidate.linear_tokens += unit.linear_tokens
+    candidate.tree_patches = candidate_state.tree_patches
+    candidate.linear_patches += unit.linear_patches
     candidate.has_unchecked_routed_experts = (
         candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts
     )
@@ -822,6 +886,7 @@ class RLDataPacker:
         """
         self._last_tree_metrics = {}
         self._last_tree_tokens = {}
+        self._last_tree_patches: dict[tuple[int, ...], int] = {}
         for name, values in (
             ("teacher_indices", teacher_indices),
             ("mm_patch_counts", mm_patch_counts),
@@ -921,16 +986,15 @@ class RLDataPacker:
         mm_patch_counts: Sequence[int] | None = None,
         trial_ids: Sequence[int] | None = None,
     ) -> PackedDataIndices:
-        """Two-stage prefix-forest LPT packing with mixed-batch visual
+        """Two-stage prefix-forest LPT packing with multimodal tree & linear
         fallback.
 
-        Pure-text samples go through Stage 1 (per-group first-fit tree units) and Stage 2
-        (cross-group best-fit forest packs). Visual samples (images or videos) are packed via
-        linear LPT and pooled with text tree packs before DP scheduling: pure-text batches use
-        2D-LPT on ``(effective_tokens, linear_tokens)``, while batches carrying visual patches
-        use visual-load snake assignment + ``_schedule_balanced_packs``. When ``trial_ids`` is
-        given with ``optimizer_steps > 1``, whole trials are partitioned across optimizer steps
-        first so multi-segment trials never split across parameter updates.
+        Pure-text and verified image samples go through Stage 1 (per-group first-fit tree
+        units) and Stage 2 (cross-group forest packs with prefix priority for image units).
+        Linear-only visual samples (e.g. videos) use linear LPT and are pooled before DP
+        scheduling. When ``trial_ids`` is given with ``optimizer_steps > 1``, whole trials
+        are partitioned across optimizer steps first so multi-segment trials never split
+        across parameter updates.
         """
         if tree_samples is None or len(tree_samples) != len(data_lengths):
             raise ValueError("pack_strategy='tree' requires one TreePackSample per sample")
@@ -972,9 +1036,12 @@ class RLDataPacker:
 
         per_rank_steps: list[list[OptimizerStepPackIndices]] = [[] for _ in range(self.dp_size)]
         agg_tokens: dict[tuple[int, ...], int] = {}
+        agg_patches: dict[tuple[int, ...], int] = {}
         total_text_packs = 0.0
         total_linear = 0.0
         total_packed = 0.0
+        total_lin_patches = 0.0
+        total_packed_patches = 0.0
         for bucket in step_buckets:
             if not bucket:
                 continue
@@ -982,19 +1049,26 @@ class RLDataPacker:
                 bucket, data_lengths, tree_samples, mm_patch_counts=mm_patch_counts, optimizer_steps=1
             )
             agg_tokens.update(self._last_tree_tokens)
+            agg_patches.update(self._last_tree_patches)
             total_text_packs += self._last_tree_metrics.get("tree_pack_count", 0.0)
             total_linear += self._last_tree_metrics.get("tree_linear_tokens", 0.0)
             total_packed += self._last_tree_metrics.get("tree_packed_tokens", 0.0)
+            total_lin_patches += self._last_tree_metrics.get("tree_linear_mm_patches", 0.0)
+            total_packed_patches += self._last_tree_metrics.get("tree_packed_mm_patches", 0.0)
             for dp_rank in range(self.dp_size):
                 per_rank_steps[dp_rank].append(step_plan[dp_rank][0])
 
         self._last_tree_tokens = agg_tokens
+        self._last_tree_patches = agg_patches
         self._last_tree_metrics = {
             "tree_pack_count": total_text_packs,
             "tree_linear_tokens": total_linear,
             "tree_packed_tokens": total_packed,
             "tree_compression_ratio": float(total_linear / total_packed) if total_packed > 0 else 0.0,
         }
+        if total_lin_patches > 0:
+            self._last_tree_metrics["tree_linear_mm_patches"] = total_lin_patches
+            self._last_tree_metrics["tree_packed_mm_patches"] = total_packed_patches
         return per_rank_steps
 
     def _tree_pack_subset(
@@ -1009,7 +1083,8 @@ class RLDataPacker:
         mm_indices = [
             index
             for index in data_indices
-            if tree_samples[index].is_multimodal or (mm_patch_counts is not None and mm_patch_counts[index] > 0)
+            if tree_samples[index].is_multimodal
+            or (mm_patch_counts is not None and mm_patch_counts[index] > 0 and not tree_samples[index].image_spans)
         ]
         mm_set = set(mm_indices)
         text_indices = [index for index in data_indices if index not in mm_set]
@@ -1017,14 +1092,17 @@ class RLDataPacker:
             text_indices,
             key=lambda index: (
                 tree_samples[index].group_id if tree_samples[index].group_id is not None else -1,
-                tree_samples[index].input_ids[0] if tree_samples[index].input_ids else -1,
-                tree_samples[index].input_ids,
+                (tree_samples[index].match_input_ids or tree_samples[index].input_ids)[0]
+                if tree_samples[index].input_ids
+                else -1,
+                tree_samples[index].match_input_ids or tree_samples[index].input_ids,
             ),
         )
 
-        # Stage 1: per-group first-fit into compact tree units. Units are capped at
-        # one third of the pack budget (unless a single sample is larger) so Stage 2
-        # keeps enough granularity to bin-pack different groups together.
+        # Stage 1: per-group first-fit into compact tree units. Pure-text units are capped at
+        # one third of the pack budget so Stage 2 keeps bin-packing granularity; image-bearing
+        # sibling groups allow merging up to pack_max_length so long multimodal prompts keep
+        # full ViT + LLM prefix sharing instead of scattering into singleton units.
         unit_cap = max(1, self.pack_max_length // 3)
         units: list[_TreeUnit] = []
         group_units: dict[int, list[_TreeUnit]] = {}
@@ -1034,6 +1112,7 @@ class RLDataPacker:
             length = data_lengths[index]
             tokens = _tree_sample_tokens(sample, index)
             labels = sample.labels
+            sample_patches = sum(patches for _, _, patches in sample.image_spans)
             if len(tokens) < 2 or len(labels) != len(tokens):
                 raise ValueError(f"Sample {index} needs at least 2 tokens and matching labels")
             if len(tokens) != length + 1:
@@ -1045,18 +1124,21 @@ class RLDataPacker:
             candidates = group_units.setdefault(group_key, [])
             placed = False
             for unit in candidates:
-                if unit.tree_tokens > unit_cap:
+                cap = self.pack_max_length if (sample_patches > 0 or unit.tree_patches > 0) else unit_cap
+                if unit.tree_tokens > cap:
                     continue
                 if (unchecked_routed_experts or unit.has_unchecked_routed_experts) and (
                     unit.linear_tokens + length > self.pack_max_length
                 ):
                     continue
                 state = _ensure_unit_state(unit, tree_samples, self.pack_max_length)
-                if not state.try_add_sample(tokens, labels, unit_cap):
+                if not state.try_add_sample(tokens, labels, cap, image_spans=sample.image_spans):
                     continue
                 unit.indices.append(index)
                 unit.tree_tokens = state.next_node_id
                 unit.linear_tokens += length
+                unit.tree_patches = state.tree_patches
+                unit.linear_patches += sample_patches
                 unit.has_unchecked_routed_experts = unit.has_unchecked_routed_experts or unchecked_routed_experts
                 placed = True
                 break
@@ -1069,17 +1151,18 @@ class RLDataPacker:
                 tree_tokens=length,
                 linear_tokens=length,
                 has_unchecked_routed_experts=unchecked_routed_experts,
-                prefix_tokens=np.asarray(tokens, dtype=np.int32),
+                prefix_tokens=np.asarray(tokens, dtype=np.int64),
+                tree_patches=sample_patches,
+                linear_patches=sample_patches,
                 state=None,
             )
             units.append(unit)
             candidates.append(unit)
 
-        # Stage 2: LPT forest bin packing across units (best-fit fast path + prefix trial),
-        # followed by DP wave balancing across the already-committed DP pack slots so
-        # multi-DP runs never leave idle ranks waiting on a single overloaded pack.
+        # Stage 2: LPT forest bin packing across units. For image-bearing units, prioritize
+        # prefix-sharing merges (maximizing ViT deduplication) before blind best-fit.
         final_packs: list[_TreeUnit] = []
-        ordered_units = sorted(units, key=lambda unit: (-unit.tree_tokens, -unit.linear_tokens))
+        ordered_units = sorted(units, key=lambda unit: (-unit.tree_patches, -unit.tree_tokens, -unit.linear_tokens))
         routed_flags = {tree_samples[index].has_routed_experts for index in data_indices}
         # Keep multi-step schedules (optimizer_steps > 1) on best-fit so we never split
         # multi-segment trials across optimizer steps under sample-level reduction; skip
@@ -1093,6 +1176,8 @@ class RLDataPacker:
                     linear_tokens=unit.linear_tokens,
                     has_unchecked_routed_experts=unit.has_unchecked_routed_experts,
                     prefix_tokens=unit.prefix_tokens,
+                    tree_patches=unit.tree_patches,
+                    linear_patches=unit.linear_patches,
                     state=None,
                 )
                 for unit in ordered_units
@@ -1108,6 +1193,38 @@ class RLDataPacker:
         )
         for unit in ordered_units:
             target: _TreeUnit | None = None
+            if unit.tree_patches > 0:
+                mm_trials: list[tuple[int, int, _TreeUnit]] = []
+                for candidate in final_packs:
+                    if (candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts) and (
+                        candidate.linear_tokens + unit.linear_tokens > self.pack_max_length
+                    ):
+                        continue
+                    shared = min(
+                        _lcp_len(candidate.prefix_tokens, unit.prefix_tokens),
+                        candidate.tree_tokens,
+                        unit.tree_tokens,
+                    )
+                    if shared > 0 and candidate.tree_tokens + unit.tree_tokens - shared <= self.pack_max_length:
+                        mm_trials.append((shared, candidate.tree_tokens, candidate))
+                mm_trials.sort(key=lambda item: (-item[0], -item[1]))
+                for _, _, candidate in mm_trials[:8]:
+                    candidate_state = _ensure_unit_state(candidate, tree_samples, self.pack_max_length)
+                    if candidate_state.try_add_unit(unit.indices, tree_samples, self.pack_max_length):
+                        candidate.indices.extend(unit.indices)
+                        candidate.tree_tokens = candidate_state.next_node_id
+                        candidate.linear_tokens += unit.linear_tokens
+                        candidate.tree_patches = candidate_state.tree_patches
+                        candidate.linear_patches += unit.linear_patches
+                        candidate.has_unchecked_routed_experts = (
+                            candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts
+                        )
+                        target = candidate
+                        break
+                if target is not None:
+                    unit.state = None
+                    continue
+
             best_fit_load = -1
             for candidate in final_packs:
                 if (candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts) and (
@@ -1147,18 +1264,19 @@ class RLDataPacker:
                 continue
             final_packs.append(unit)
 
-        has_mm_patches = mm_patch_counts is not None and any(mm_patch_counts)
-        active_mm_patches = mm_patch_counts if has_mm_patches else None
+        has_mm_patches = (mm_patch_counts is not None and any(mm_patch_counts)) or any(
+            unit.linear_patches > 0 for unit in final_packs
+        )
+        active_mm_patches = mm_patch_counts if (mm_patch_counts is not None and any(mm_patch_counts)) else None
         mm_packs: list[PackIndices] = []
         if mm_indices:
             mm_lengths = [data_lengths[index] for index in mm_indices]
             min_len_bins = max(1, math.ceil(sum(mm_lengths) / self.pack_max_length))
-            # Spread visual samples across at least min(len(mm_indices), dp_size) bins when
-            # visual-load balancing is active so short image samples don't clump into a few
-            # mega-ViT packs while peer DP ranks idle on dummy ViT passes.
+            # Spread linear-only visual samples (e.g. videos) across at least
+            # min(len(mm_indices), dp_size) bins when visual-load balancing is active.
             init_bins = (
                 min(len(mm_indices), max(min_len_bins, self.dp_size))
-                if active_mm_patches is not None and self.dp_size > 1
+                if has_mm_patches and self.dp_size > 1
                 else min_len_bins
             )
             mm_packs = [
@@ -1167,6 +1285,9 @@ class RLDataPacker:
                 if pack
             ]
         mm_linear_tokens = [sum(data_lengths[index] for index in pack) for pack in mm_packs]
+        mm_linear_patches = [
+            sum(mm_patch_counts[index] for index in pack) if mm_patch_counts is not None else 0 for pack in mm_packs
+        ]
 
         # Release Stage-1 / best-fit trie states before building any DP-balanced candidate so
         # planning never holds two full trie forests in memory simultaneously.
@@ -1174,7 +1295,7 @@ class RLDataPacker:
         for pack in final_packs:
             pack.state = None
 
-        if final_packs and stage1_units:
+        if final_packs and stage1_units and not any(unit.linear_patches > 0 for unit in final_packs):
             bf_info = [_effective_tree_pack_tokens(pack, self.pack_max_length) for pack in final_packs]
             bf_eff = [tok for tok, _ in bf_info]
             bf_falls_back = [fb for _, fb in bf_info]
@@ -1272,17 +1393,37 @@ class RLDataPacker:
                             final_packs = balanced
 
         text_packs = [pack.indices for pack in final_packs]
+        text_tree_tokens = [pack.tree_tokens for pack in final_packs]
         text_linear_tokens = [pack.linear_tokens for pack in final_packs]
-        text_effective_tokens = [_effective_tree_pack_tokens(pack, self.pack_max_length)[0] for pack in final_packs]
+        text_tree_patches = [pack.tree_patches for pack in final_packs]
+        text_linear_patches = [pack.linear_patches for pack in final_packs]
+        # Match TrainBatch._materialize_tree_pack fallback: packs that deduplicate images
+        # keep tree packing even below the token-only compression ratio threshold.
+        text_effective_tokens: list[int] = []
+        text_effective_patches: list[int] = []
+        for pack, tree, lin, t_patches, l_patches in zip(
+            text_packs, text_tree_tokens, text_linear_tokens, text_tree_patches, text_linear_patches
+        ):
+            has_img_dedup = t_patches < l_patches
+            falls_back = len(pack) < 2 or (
+                not has_img_dedup
+                and lin <= self.pack_max_length
+                and (tree == lin or lin / tree < DEFAULT_FALLBACK_COMPRESSION_RATIO)
+            )
+            text_effective_tokens.append(lin if falls_back else tree)
+            text_effective_patches.append(l_patches if falls_back else t_patches)
 
         packs = text_packs + mm_packs
         if not packs:
             raise RuntimeError("Tree packing produced no packs for non-empty input")
         effective_pack_tokens = text_effective_tokens + mm_linear_tokens
         pack_linear_tokens = text_linear_tokens + mm_linear_tokens
+        effective_pack_patches = text_effective_patches + mm_linear_patches
+        pack_linear_patches = text_linear_patches + mm_linear_patches
         self._last_tree_tokens = {tuple(pack): tokens for pack, tokens in zip(packs, effective_pack_tokens)}
+        self._last_tree_patches = {tuple(pack): patches for pack, patches in zip(packs, effective_pack_patches)}
 
-        if active_mm_patches is not None:
+        if has_mm_patches and (active_mm_patches is not None or any(effective_pack_patches)):
             all_packs: list[PackIndices] = list(packs)
             min_total = max(optimizer_steps, math.ceil(len(all_packs) / self.dp_size)) * self.dp_size
             all_packs.extend([] for _ in range(min_total - len(all_packs)))
@@ -1290,8 +1431,9 @@ class RLDataPacker:
             def hybrid_load_key(pack: PackIndices) -> tuple[int, int, int]:
                 if not pack:
                     return (0, 0, 0)
-                patch_sum = sum(active_mm_patches[index] for index in pack)
-                seq_tokens = self._last_tree_tokens[tuple(pack)]
+                key = tuple(pack)
+                patch_sum = self._last_tree_patches.get(key, 0)
+                seq_tokens = self._last_tree_tokens[key]
                 lin_tokens = sum(data_lengths[index] for index in pack)
                 return (patch_sum, seq_tokens, lin_tokens)
 
@@ -1301,8 +1443,13 @@ class RLDataPacker:
                 for i in range(0, len(all_packs), self.dp_size)
             ]
             per_dp = [list(col) for col in zip(*rows)]
+            spread_patches = (
+                active_mm_patches
+                if active_mm_patches is not None
+                else [sum(p for _, _, p in tree_samples[i].image_spans) for i in range(len(data_lengths))]
+            )
             if optimizer_steps == self.optimizer_steps:
-                packed_data_indices = self._schedule_balanced_packs(per_dp, data_lengths, active_mm_patches)
+                packed_data_indices = self._schedule_balanced_packs(per_dp, data_lengths, spread_patches)
             else:
                 packed_data_indices = [[rank_p] for rank_p in per_dp]
         else:
@@ -1320,12 +1467,17 @@ class RLDataPacker:
             raise RuntimeError("Tree packing plan must contain every data index exactly once")
         total_linear = sum(pack_linear_tokens)
         total_tree = sum(effective_pack_tokens)
+        total_linear_patches = sum(pack_linear_patches)
+        total_packed_patches = sum(effective_pack_patches)
         self._last_tree_metrics = {
             "tree_pack_count": float(len(text_packs)),
             "tree_linear_tokens": float(total_linear),
             "tree_packed_tokens": float(total_tree),
             "tree_compression_ratio": float(total_linear / total_tree) if total_tree > 0 else 0.0,
         }
+        if total_linear_patches > 0:
+            self._last_tree_metrics["tree_linear_mm_patches"] = float(total_linear_patches)
+            self._last_tree_metrics["tree_packed_mm_patches"] = float(total_packed_patches)
         return packed_data_indices
 
     def _count_tree_padding(self, packed_data_indices: PackedDataIndices) -> int:

@@ -5,6 +5,7 @@ import sys
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Iterator, Literal, Sequence, TypedDict, cast
 
+import numpy as np
 import ray
 import torch
 
@@ -25,6 +26,7 @@ from .pack import (
     fold_route_block_hashes_into_match_ids,
 )
 from .role_worker import resolve_dynamic_tree_pad_align
+from .train_batch import _visual_token_spec, extract_image_spans_and_keys
 from .worker import (
     TrainBatchAttr,
     TrainingWorker,
@@ -432,11 +434,49 @@ class TrainingController:
     def _fold_route_digest(
         input_ids: Sequence[int],
         route_block_hashes: Sequence[tuple[int, int]],
-        key_to_neg: dict[tuple[str, int, int, int], int],
+        key_to_neg: dict[Any, int],
         *,
         rollout_id: int | None = None,
+        match_ids: Sequence[int] | None = None,
+        image_spans: Sequence[tuple[int, int]] = (),
     ) -> tuple[tuple[int, ...], bool]:
-        return fold_route_block_hashes_into_match_ids(input_ids, route_block_hashes, key_to_neg, rollout_id=rollout_id)
+        num_edges = len(input_ids) - 1
+        if not route_block_hashes or sum(int(blk_len) for blk_len, _ in route_block_hashes) != num_edges:
+            raise ValueError(
+                f"Invalid route_block_hashes for rollout {rollout_id}: lengths must partition num_edges={num_edges}"
+            )
+        if match_ids is None:
+            match_input_ids = list(input_ids)
+        else:
+            if len(match_ids) != len(input_ids):
+                raise ValueError(
+                    f"match_ids length {len(match_ids)} must match input_ids length {len(input_ids)} "
+                    f"for rollout {rollout_id}"
+                )
+            match_input_ids = list(match_ids)
+        spans = list(image_spans)
+        span_blocks: dict[int, list[tuple[int, int, int]]] = {}
+        cursor = 0
+        for entry in route_block_hashes:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ValueError(f"Invalid route_block_hashes entry for rollout {rollout_id}: {entry!r}")
+            blk_len, blk_hash = entry
+            if type(blk_len) is not int or blk_len <= 0 or cursor + blk_len > num_edges:
+                raise ValueError(
+                    f"Invalid route_block_hashes block length for rollout {rollout_id}: "
+                    f"blk_len={blk_len!r}, cursor={cursor}, num_edges={num_edges}"
+                )
+            if spans:
+                for start, end in spans:
+                    if cursor < end and cursor + blk_len > start:
+                        span_blocks.setdefault(start, []).append((cursor - start, blk_len, blk_hash))
+            key = ("r3blk", match_input_ids[cursor], blk_len, blk_hash)
+            match_input_ids[cursor] = key_to_neg.setdefault(key, -(len(key_to_neg) + 2))
+            cursor += blk_len
+        for start, blocks in span_blocks.items():
+            span_key = ("img_r3", match_input_ids[start], tuple(blocks))
+            match_input_ids[start] = key_to_neg.setdefault(span_key, -(len(key_to_neg) + 2))
+        return tuple(match_input_ids), True
 
     def _build_pack_plan(
         self,
@@ -473,8 +513,9 @@ class TrainingController:
                 raise NotImplementedError("pack_strategy='tree' does not support an attached critic (has_critic=True)")
             if getattr(self.distillation, "config", None) is not None:
                 raise NotImplementedError("pack_strategy='tree' does not support distillation_config")
+            image_token_id, video_token_id, merge_unit = _visual_token_spec(getattr(worker_cfg, "model_cfg", None))
+            key_to_neg: dict[Any, int] = {}
             tree_samples = []
-            key_to_neg: dict[tuple[str, int, int, int], int] = {}
             for state in rollout_items:
                 if state.teacher_targets is not None:
                     raise NotImplementedError("pack_strategy='tree' does not support distillation teacher_targets")
@@ -485,29 +526,96 @@ class TrainingController:
                 has_routed_experts = state.routed_experts is not None or (
                     state.train_meta is not None and state.train_meta.has_routed_experts
                 )
-                match_input_ids: tuple[int, ...] | None = None
-                has_r3_digest = False
-                if has_routed_experts and state.route_block_hashes is not None:
-                    match_input_ids, has_r3_digest = self._fold_route_digest(
-                        state.input_ids, state.route_block_hashes, key_to_neg, rollout_id=state.rollout_id
-                    )
-                is_mm = bool(
-                    state.mm_info
-                    and (
-                        state.mm_info.get("pixel_values") is not None
-                        or state.mm_info.get("pixel_values_videos") is not None
-                        or count_mm_patches(state.mm_info) > 0
-                    )
+                mm = state.mm_info or {}
+                prompt_ids = state.extra_fields.get("train_prompt_ids") or state.prompt_ids
+                prompt_length = (
+                    state.train_meta.prompt_length if state.train_meta is not None else len(prompt_ids or [])
                 )
+                spans = extract_image_spans_and_keys(
+                    state.input_ids[:-1],
+                    pixel_values=mm.get("pixel_values"),
+                    image_grid_thw=mm.get("image_grid_thw"),
+                    mm_token_type_ids=mm.get("mm_token_type_ids"),
+                    pixel_values_videos=mm.get("pixel_values_videos"),
+                    video_grid_thw=mm.get("video_grid_thw"),
+                    image_token_id=image_token_id,
+                    video_token_id=video_token_id,
+                    merge_unit=merge_unit,
+                    num_img_tokens=mm.get("num_img_tokens"),
+                    prompt_length=prompt_length,
+                )
+                if spans is None:
+                    is_mm = True
+                    match_ids: tuple[int, ...] | None = None
+                    has_r3_digest = False
+                    img_spans_meta: tuple[tuple[int, int, int], ...] = ()
+                else:
+                    is_mm = False
+                    match_list: list[int] | None = None
+                    image_spans: list[tuple[int, int]] = []
+                    span_records: list[tuple[int, int, int]] = []
+                    if spans:
+                        match_list = list(state.input_ids)
+                        for start, end, img_key, patches in spans:
+                            neg_id = key_to_neg.setdefault(img_key, -(len(key_to_neg) + 2))
+                            match_list[start:end] = [neg_id] * (end - start)
+                            image_spans.append((start, end))
+                            span_records.append((start, end, patches))
+                    has_r3_digest = False
+                    if has_routed_experts and state.route_block_hashes is not None:
+                        folded, has_r3_digest = self._fold_route_digest(
+                            state.input_ids,
+                            state.route_block_hashes,
+                            key_to_neg,
+                            rollout_id=state.rollout_id,
+                            match_ids=match_list if match_list is not None else state.input_ids,
+                            image_spans=image_spans,
+                        )
+                        match_list = list(folded)
+                    if state.position_ids is not None and state.position_ids.ndim == 3:
+                        num_edges = len(state.input_ids) - 1
+                        pos_arr = np.asarray(state.position_ids, dtype=np.int64)
+                        if pos_arr.shape[0] != 3 or pos_arr.shape[1] != 1:
+                            is_mm = True
+                            match_list = None
+                            has_r3_digest = False
+                            span_records = []
+                        else:
+                            p3 = pos_arr[:, 0, :]
+                            if p3.shape[1] < num_edges:
+                                max_v = int(p3.max()) if p3.size else -1
+                                ext = np.arange(1, num_edges - p3.shape[1] + 1, dtype=np.int64) + max_v
+                                p3 = np.concatenate([p3, np.broadcast_to(ext, (3, ext.shape[0]))], axis=1)
+                            else:
+                                p3 = p3[:, :num_edges]
+                            ar = np.arange(num_edges, dtype=np.int64)
+                            diff_pos = np.flatnonzero((p3[0] != ar) | (p3[1] != ar) | (p3[2] != ar))
+                            if diff_pos.size:
+                                if match_list is None:
+                                    match_list = list(state.input_ids)
+                                for pos_idx in diff_pos.tolist():
+                                    pos_key = (
+                                        "mrope",
+                                        match_list[pos_idx],
+                                        int(p3[0, pos_idx]),
+                                        int(p3[1, pos_idx]),
+                                        int(p3[2, pos_idx]),
+                                    )
+                                    match_list[pos_idx] = key_to_neg.setdefault(
+                                        pos_key, -(len(key_to_neg) + 2)
+                                    )
+                    match_ids = tuple(match_list) if match_list is not None else None
+                    img_spans_meta = tuple(span_records)
                 tree_samples.append(
                     TreePackSample(
                         input_ids=tuple(state.input_ids),
                         labels=tuple(state.labels),
                         group_id=state.group_id,
                         has_routed_experts=has_routed_experts,
-                        is_multimodal=is_mm,
-                        match_input_ids=match_input_ids,
+                        match_input_ids=match_ids,
                         has_r3_digest=has_r3_digest,
+                        is_multimodal=is_mm,
+                        image_spans=img_spans_meta,
                     )
                 )
         tree_pad_align = (
