@@ -314,8 +314,12 @@ class RLDataPacker:
                 Teacher index balanced across DP ranks under ``lpt``.
             mm_patch_counts (Sequence[int] | None): Optional per-sample non-negative
                 integer visual patch count balanced across DP ranks under ``lpt``.
-                Load balancing is heuristic (hard guarantees are capacity, full coverage,
-                cross-DP alignment, and zero Student pack inflation) and is not trial-atomic.
+                Load balancing is heuristic and is not trial-atomic; hard guarantees are
+                capacity, full coverage, and cross-DP alignment. When multiple training
+                Teachers are active, grouping prioritizes Teacher-round and visual load
+                balance without enforcing zero Student pack inflation over global LPT,
+                whereas single/no-Teacher text and pure-visual paths preserve global LPT
+                pack counts.
 
         Returns:
             tuple[PackedDataIndices, int]: The packed plan and the total padding tokens
@@ -537,54 +541,39 @@ class RLDataPacker:
             patch_sum = sum(active_mm_patches[index] for index in pack) if active_mm_patches is not None else 0
             return (patch_sum, sum(data_lengths[index] for index in pack))
 
-        def run_global_lpt() -> list[PackIndices]:
-            return get_lpt_pack_infos(
-                data_indices, data_lengths, self.pack_max_length, min_per_dp * self.dp_size, self.dp_size
-            )
-
         # 1. Multi-teacher heuristic: assign per-teacher samples across DP ranks and pack each rank
-        # locally with LPT; if visual-aware grouping exceeds global LPT's Student pack budget,
-        # retry pure multi-teacher packing before falling back to global LPT.
-        global_packs: list[PackIndices] | None = None
+        # locally with LPT, prioritizing cross-DP Teacher round and visual load balance.
         if self.dp_size > 1 and teacher_indices is not None and len(set(teacher_indices)) > 1:
+            per_dp: list[list[PackIndices]] = []
+            for samples in self._assign_grouped_samples_to_dp(
+                data_indices, data_lengths, teacher_indices, active_mm_patches
+            ):
+                sample_lengths = [data_lengths[index] for index in samples]
+                init_bins = max(self.optimizer_steps, math.ceil(sum(sample_lengths) / self.pack_max_length))
+                per_dp.append(get_lpt_pack_infos(samples, sample_lengths, self.pack_max_length, init_bins, dp_size=1))
 
-            def pack_grouped(patches: Sequence[int] | None) -> list[list[PackIndices]]:
-                result: list[list[PackIndices]] = []
-                for samples in self._assign_grouped_samples_to_dp(
-                    data_indices, data_lengths, teacher_indices, patches
-                ):
-                    s_lens = [data_lengths[index] for index in samples]
-                    init_bins = max(self.optimizer_steps, math.ceil(sum(s_lens) / self.pack_max_length))
-                    result.append(get_lpt_pack_infos(samples, s_lens, self.pack_max_length, init_bins, dp_size=1))
-                return result
-
-            per_dp = pack_grouped(active_mm_patches)
             target_packs = max(len(packs) for packs in per_dp)
-            if target_packs > min_per_dp:
-                global_packs = run_global_lpt()
-                if active_mm_patches is not None and target_packs > len(global_packs) // self.dp_size:
-                    per_dp = pack_grouped(None)
-                    target_packs = max(len(packs) for packs in per_dp)
-            if global_packs is None or target_packs <= len(global_packs) // self.dp_size:
-                for dp_rank, packs in enumerate(per_dp):
-                    non_empty = sorted((p for p in packs if p), key=pack_load_key, reverse=True)
-                    ordered: list[PackIndices] = []
-                    for _, run_iter in itertools.groupby(non_empty, key=pack_load_key):
-                        run = list(run_iter)
-                        if len(run) > 1:
-                            if XTUNER_DETERMINISTIC:
-                                shift = dp_rank % len(run)
-                                run = run[shift:] + run[:shift]
-                            else:
-                                random.shuffle(run)
-                        ordered.extend(run)
-                    ordered.extend([] for _ in range(target_packs - len(ordered)))
-                    per_dp[dp_rank] = ordered
-                return self._schedule_balanced_packs(per_dp)
+            for dp_rank, packs in enumerate(per_dp):
+                non_empty = sorted((p for p in packs if p), key=pack_load_key, reverse=True)
+                ordered: list[PackIndices] = []
+                for _, run_iter in itertools.groupby(non_empty, key=pack_load_key):
+                    run = list(run_iter)
+                    if len(run) > 1:
+                        if XTUNER_DETERMINISTIC:
+                            shift = dp_rank % len(run)
+                            run = run[shift:] + run[:shift]
+                        else:
+                            random.shuffle(run)
+                    ordered.extend(run)
+                ordered.extend([] for _ in range(target_packs - len(ordered)))
+                per_dp[dp_rank] = ordered
+            return self._schedule_balanced_packs(per_dp)
 
-        # 2. Global LPT path (baseline or over-budget fallback).
-        packs = global_packs if global_packs is not None else run_global_lpt()
-        if self.dp_size <= 1 or (not has_mm_patches and (global_packs is None or all(packs))):
+        # 2. Global LPT path (baseline or visual-load balanced).
+        packs = get_lpt_pack_infos(
+            data_indices, data_lengths, self.pack_max_length, min_per_dp * self.dp_size, self.dp_size
+        )
+        if self.dp_size <= 1 or not has_mm_patches:
             # Length-sorted assignment correlates pack order with sequence length. Shuffle finished
             # packs so optimizer steps are not length-stratified.
             if not XTUNER_DETERMINISTIC:

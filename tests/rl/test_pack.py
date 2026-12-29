@@ -344,7 +344,9 @@ class TestBalancedLPTPacker(unittest.TestCase):
         _assert_plan_invariants(
             self, plan, lengths, cap, steps, padding=pad, check_non_empty_steps=check_non_empty_steps
         )
-        self.assertLessEqual(pad, base_pad)
+        is_multi_teacher = dp > 1 and teacher_indices is not None and len(set(teacher_indices)) > 1
+        if not is_multi_teacher:
+            self.assertLessEqual(pad, base_pad)
         return plan, base_plan, pad, base_pad
 
     def test_asymmetric_multi_teacher_reduces_teacher_dummies(self):
@@ -380,33 +382,21 @@ class TestBalancedLPTPacker(unittest.TestCase):
                     mixed_seen = True
             self.assertTrue(mixed_seen)
 
-    def test_zero_student_pack_inflation_and_aux_balance(self):
-        # 多 Teacher 超预算回退（含无视觉无空包、有视觉、含空包三路径）零包数膨胀；纯多模态蛇形均衡副负载。
-        fallback_cases = [
-            (10, 2, 1, [4, 4, 6, 6], [0, 0, 0, 1], None, True),
-            (8192, 4, 1, [5120] * 4 + [3072] * 4, [0] * 4 + [1] * 4, [4096, 4096, 0, 0] + [256] * 4, False),
-            (10, 3, 5, [10, 10, 6, 6] * 3, [0] * 4 + [1] * 4 + [2] * 4, None, False),
-        ]
-        for cap, dp, steps, lengths, gids, aux, exact_baseline in fallback_cases:
-            with self.subTest(cap=cap, has_aux=aux is not None, exact_baseline=exact_baseline):
-                new_plan, base_plan, _, _ = self._assert_balanced(
-                    cap, dp, steps, lengths, teacher_indices=gids, mm_patch_counts=aux
-                )
-                if exact_baseline:
-                    self.assertEqual(new_plan, base_plan)
-
-        # 多 Teacher+视觉超预算时先降级为纯多 Teacher，保住 Teacher dummy 收益且零 Student 包数膨胀
-        deg_lengths = [13, 9, 11, 2, 16, 9, 12, 5, 7, 3, 9, 8]
-        deg_gids = [1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0]
-        deg_aux = [1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0]
-        deg_plan, deg_base, deg_pad, deg_base_pad = self._assert_balanced(
-            16, 4, 1, deg_lengths, teacher_indices=deg_gids, mm_patch_counts=deg_aux
+    def test_multi_teacher_direct_and_pure_mm_zero_inflation(self):
+        # 多 Teacher+视觉直通路径即使局部 LPT 比全局 LPT 每 DP 多 1 包，仍稳定降低 Teacher 轮数与 dummy；
+        # 纯多模态蛇形路径保持零包数膨胀且均衡视觉副负载。
+        mt_lengths = [16, 4, 5, 6, 14, 6, 16, 14, 10, 13, 5, 10]
+        mt_gids = [1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1]
+        mt_aux = [0, 100, 0, 0, 100, 0, 0, 100, 0, 0, 100, 100]
+        mt_plan, mt_base, mt_pad, mt_base_pad = self._assert_balanced(
+            16, 4, 1, mt_lengths, teacher_indices=mt_gids, mm_patch_counts=mt_aux
         )
-        self.assertEqual(deg_pad, deg_base_pad)
-        self.assertLess(
-            _teacher_repack_stats(deg_plan, deg_lengths, deg_gids, 16)[1],
-            _teacher_repack_stats(deg_base, deg_lengths, deg_gids, 16)[1],
-        )
+        self.assertEqual((mt_pad - mt_base_pad) // 16, 4)
+        base_rounds, base_dummies = _teacher_repack_stats(mt_base, mt_lengths, mt_gids, 16)
+        new_rounds, new_dummies = _teacher_repack_stats(mt_plan, mt_lengths, mt_gids, 16)
+        self.assertLess(new_rounds, base_rounds)
+        self.assertLess(new_dummies, base_dummies)
+        self.assertEqual(new_dummies, 0)
 
         # 纯多模态路径：零包数膨胀且蛇形配对使各 DP 副负载极差 <= 50
         mm_lengths, aux = [10] * 8, [400, 350, 300, 250, 100, 50, 0, 0]
@@ -416,7 +406,7 @@ class TestBalancedLPTPacker(unittest.TestCase):
         self.assertLessEqual(max(dp_aux) - min(dp_aux), 50)
 
     def test_counterexamples_and_random_alignment(self):
-        # 覆盖历史 P0 反例与固定随机种子组合，断言跨 DP/step 严格对齐、零包数膨胀且无全局空 step。
+        # 覆盖历史 P0 反例与固定随机种子组合，断言跨 DP/step 严格对齐、无全局空 step，且非多 Teacher 路径零包数膨胀。
         rng = random.Random(20261218)
         trials: list[tuple[int, int, int, list[int], list[int] | None, list[int] | None, bool]] = [
             (
