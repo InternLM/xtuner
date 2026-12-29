@@ -735,14 +735,12 @@ def _select_seq_indices(
         torch.arange(batch, device=tensor.device, dtype=torch.long).unsqueeze(1) * local_length
         + indices.to(device=tensor.device, dtype=torch.long)
     ).reshape(-1)
-    selected = (
-        tensor.reshape(batch * local_length, -1).index_select(0, flat_indices).reshape(batch, num_indices, *trailing)
-    )
+    selected = tensor.reshape(batch * local_length, -1).index_select(0, flat_indices)
     if valid_mask is not None:
-        mask = valid_mask.to(device=tensor.device, dtype=torch.bool).view(batch, num_indices, *([1] * len(trailing)))
-        # index_select already allocated a private buffer for these rows.
+        mask = valid_mask.to(device=tensor.device, dtype=torch.bool).reshape(-1, 1)
+        # index_select already allocated a private 2D buffer; fill before reshape to avoid CopySlices.
         selected.masked_fill_(~mask, 0)
-    return selected
+    return selected.reshape(batch, num_indices, *trailing)
 
 
 class _GatherSPIndices(torch.autograd.Function):

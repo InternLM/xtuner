@@ -1788,7 +1788,10 @@ def _sp8_window_worker(rank: int, store_path: str) -> None:
         local = full.chunk(8, dim=1)[rank].contiguous().requires_grad_()
         actual = gather_sp_indices(local, rows, mesh, valid_mask=valid)
         upstream = torch.arange(actual.numel(), device="cuda").view_as(actual).remainder(3).bfloat16()
-        actual.backward(upstream + rank)
+        grad_out = upstream + rank
+        grad_before = grad_out.clone()
+        actual.backward(grad_out)
+        assert torch.equal(grad_out, grad_before)
 
         # Independent dense reference, with exact integer replica sums in BF16.
         full.requires_grad_()
@@ -1808,7 +1811,27 @@ class TestDSparkGPU:
     @pytest.mark.skipif(torch.cuda.device_count() < 8, reason="requires 8 GPUs")
     def test_sp8_window_gather_gradients(self, tmp_path: Path) -> None:
         # 各卡梯度不同，跨分片及重复窗口的前反向都须与稠密参考逐元素一致。
-        torch.multiprocessing.spawn(_sp8_window_worker, args=(str(tmp_path / "sp8_store"),), nprocs=8)
+        world_size = 8
+        store_path = str(tmp_path / "sp8_store")
+        repo_root = str(Path(__file__).resolve().parents[2])
+        worker_env = {**os.environ, "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")}
+        procs = [
+            subprocess.Popen(
+                [sys.executable, __file__, "sp8_window_worker", str(rank), store_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=worker_env,
+            )
+            for rank in range(world_size)
+        ]
+        try:
+            stderrs = [p.communicate(timeout=180)[1] for p in procs]
+        except subprocess.TimeoutExpired:
+            for p in procs:
+                p.kill()
+            raise
+        assert [p.returncode for p in procs] == [0] * world_size, stderrs
 
     @pytest.mark.gpu
     @needs_gpu
@@ -1993,5 +2016,7 @@ class TestDSparkExpertParallel:
         assert not unloaded and not missing
 
 
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "sp8_window_worker":
+    _sp8_window_worker(int(sys.argv[2]), sys.argv[3])
 if __name__ == "__main__" and len(sys.argv) == 6 and sys.argv[1] == "ep_gpu_worker":
     _ep_fsdp_muon_gpu_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5])
