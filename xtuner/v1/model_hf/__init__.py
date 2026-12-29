@@ -27,12 +27,16 @@ from .adapter import (
 )
 from .checkpoint_io import (
     CheckpointIO,
-    ComposeCheckpointIO,
-    _apply_scoped_quantization_cleanup,
     assert_dcp_dir_not_pre_3b_legacy,
     assert_dcp_not_pre_3b_legacy,
-    bind_compose_checkpoint_io,
     bind_hf_checkpoint_io,
+)
+from .compose_io import (
+    ComposeCheckpointIO,
+    bind_compose_checkpoint_io,
+)
+from .save_buckets import (
+    _apply_scoped_quantization_cleanup,
     export_hf_config_dict,
     update_weight_map_from_safetensors_index,
 )
