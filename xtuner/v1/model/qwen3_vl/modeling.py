@@ -20,14 +20,12 @@ from xtuner.v1.model_core import (
     TowerSpec,
 )
 from xtuner.v1.model_hf import bind_compose_checkpoint_io
-from xtuner.v1.utils import get_logger, log_rank0
+from xtuner.v1.utils import log_rank0
 
 from .config import Qwen3VLBaseConfig
 from .projector import Qwen3VLProjector
 from .vision import Qwen3VLVisionLayer
 
-
-logger = get_logger()
 
 if Version(torch.__version__) >= Version("2.9.1"):
     QWEN3VL_COMPILE_CFG: dict[str, TorchCompileOption] = CompileResolver.normalize_compile_cfg(
@@ -185,25 +183,18 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
             visual_embeds, deepstack_visual_embeds = self.get_visual_features(
                 pixel_values, image_grid_thw, sequence_parallel_mesh
             )
-            try:
-                # To simplify and facilitate the processing of deepstack_visual_embeds inside language_model,
-                # we all-gather visual_embeds, and then split them based on the input_ids,
-                # then non-uniformly split them based on the input_ids
-                visual_pos_masks, visual_features, deepstack_visual_embeds = self.get_placeholder_mask(
-                    input_ids,
-                    visual_features=visual_embeds,
-                    deepstack_visual_embeds=deepstack_visual_embeds,
-                    sequence_parallel_mesh=sequence_parallel_mesh,
-                    origin_pixel_len=pixel_values.size(0),
-                )
-                inputs_embeds[visual_pos_masks] = inputs_embeds[visual_pos_masks] * 0.0 + visual_features
-            except Exception as e:
-                logger.error(f"!!!Warning: {e}, but continue anyway!!!!")
-                inputs_embeds = inputs_embeds + visual_embeds.sum() * 0.0
-                for deepstack_visual_embed in deepstack_visual_embeds:
-                    inputs_embeds = inputs_embeds + deepstack_visual_embed.sum() * 0.0
-                deepstack_visual_embeds = None
-                visual_pos_masks = None
+            # 脏样本与截断残片已在 Collator (ACL 3) 过滤回退；此处计数不匹配必为上游或模型契约缺陷，直接 fail-fast 抛 ValueError。
+            # To simplify and facilitate the processing of deepstack_visual_embeds inside language_model,
+            # we all-gather visual_embeds, and then split them based on the input_ids,
+            # then non-uniformly split them based on the input_ids
+            visual_pos_masks, visual_features, deepstack_visual_embeds = self.get_placeholder_mask(
+                input_ids,
+                visual_features=visual_embeds,
+                deepstack_visual_embeds=deepstack_visual_embeds,
+                sequence_parallel_mesh=sequence_parallel_mesh,
+                origin_pixel_len=pixel_values.size(0),
+            )
+            inputs_embeds[visual_pos_masks] = inputs_embeds[visual_pos_masks] * 0.0 + visual_features
         else:
             if not self.only_llm_forward:
                 pixel_values_dump = torch.randn(4, 1536, device=inputs_embeds.device, dtype=inputs_embeds.dtype)

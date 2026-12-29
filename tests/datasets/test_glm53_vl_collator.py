@@ -14,6 +14,8 @@ TestGlm53VlSftCollator
     test_surviving_visual_item_without_mm_token_type_ids_raises  幸存带图样本缺 mm_token_type_ids 报错
     test_mm_token_type_ids_shape_checked_before_truncation  截断前校验幸存项 mm_token_type_ids 为 (1, L)
     test_pure_text_item_without_mm_token_type_ids_defaults_to_zero  纯文本幸存项缺 mm_token_type_ids 默认补 0
+    test_pack_max_length_splitting_visual_span_falls_back_without_crashing  pack_max_length 切半视觉段时干净回退占位不触发 AssertionError
+    test_post_shift_dropping_trailing_visual_placeholder_recovers_pack  [:, :-1] 切掉末尾视觉占位符时剔除受损项并保留幸存项或回退占位
 TestGlm53VlCollatorCastsMediaToBf16
     test_image_media_is_bf16_after_collate            图像媒体 collate 后为 bf16、grid 仍 int64
     test_video_media_is_bf16_after_collate            视频媒体同型
@@ -313,6 +315,92 @@ class TestGlm53VlSftCollator:
         # 只补 dataloader 自己会传的那几个参数，额外参数必须已经绑好。
         result = collator([[item]], pack_max_length=32, padding_token_idx=0)
         assert result[0]["seq_ctx"].pixel_values.shape == (16, 8)
+
+    def test_pack_max_length_splitting_visual_span_falls_back_without_crashing(self):
+        # pack_max_length 切半视觉占位符 span 时干净回退无 loss 占位项，不再触发 AssertionError，也不改写原 item
+        # 示例:
+        #   item: len=14, 4 个 <|image|> 落在索引 6..9, pack_max_length=8 -> 截断后仅剩 1 个占位符 != 4
+        #   改前: collator.py 抛 AssertionError 中断多卡训练
+        #   改后: 回退 no_loss_placeholder (pixel_values=None, labels 全 IGNORE, mm_token_type_ids 全 0)
+        item = _glm53_item(text_len=14, image_token_id=self.IMAGE_TOKEN_ID, num_placeholders=0)
+        for idx in range(6, 10):
+            item["input_ids"][idx] = self.IMAGE_TOKEN_ID
+        item["labels"] = list(item["input_ids"])
+        item["mm_token_type_ids"][0, 6:10] = 1
+        item["num_imgs"] = [1]
+        item["num_img_tokens"] = [4 * self.MERGE_UNIT]
+        item["pixel_values"] = torch.randn(4 * self.MERGE_UNIT, 8)
+        item["image_grid_thw"] = torch.tensor([[1, 2, 8]])
+
+        (batch,) = glm53_vl_sft_collator(
+            [[item]],
+            pack_max_length=8,
+            padding_token_idx=0,
+            image_token_id=self.IMAGE_TOKEN_ID,
+            merge_unit=self.MERGE_UNIT,
+        )
+        seq_ctx = batch["seq_ctx"]
+        assert seq_ctx.pixel_values is None
+        assert seq_ctx.image_grid_thw is None
+        assert seq_ctx.num_img_tokens == [[0]]
+        assert seq_ctx.input_ids is not None and seq_ctx.input_ids.shape == (1, 8)
+        assert seq_ctx.mm_token_type_ids is not None and seq_ctx.mm_token_type_ids.shape == (1, 8)
+        assert (seq_ctx.mm_token_type_ids == 0).all()
+        assert (batch["shifted_labels"] == IGNORE_INDEX).all()
+        assert len(item["input_ids"]) == item["num_tokens"] == 14
+
+    def test_post_shift_dropping_trailing_visual_placeholder_recovers_pack(self):
+        # 全局 [:, :-1] 丢弃最后一个视觉占位符时：单样本包回退无 loss 占位，多样本包只剔除受损末项并保住前序好样本
+        # 示例:
+        #   单样本: len=8, 4 个 <|image|> 在 4..7, pack_max_length=8 -> [:, :-1] 丢索引 7 后仅剩 3 个 != 4 -> 回退占位
+        #   双样本: [good(2 图 token 在 0..1), tail(2 图 token 在 4..5)] -> 剔除受损 tail，保留 good 的 8 patches 媒体
+        trailing = _glm53_item(text_len=8, image_token_id=self.IMAGE_TOKEN_ID, num_placeholders=0)
+        for idx in range(4, 8):
+            trailing["input_ids"][idx] = self.IMAGE_TOKEN_ID
+        trailing["labels"] = list(trailing["input_ids"])
+        trailing["mm_token_type_ids"][0, 4:8] = 1
+        trailing["num_imgs"] = [1]
+        trailing["num_img_tokens"] = [4 * self.MERGE_UNIT]
+        trailing["pixel_values"] = torch.randn(4 * self.MERGE_UNIT, 8)
+        trailing["image_grid_thw"] = torch.tensor([[1, 2, 8]])
+
+        (single_batch,) = glm53_vl_sft_collator(
+            [[trailing]],
+            pack_max_length=8,
+            padding_token_idx=0,
+            image_token_id=self.IMAGE_TOKEN_ID,
+            merge_unit=self.MERGE_UNIT,
+        )
+        single_ctx = single_batch["seq_ctx"]
+        assert single_ctx.pixel_values is None
+        assert single_ctx.image_grid_thw is None
+        assert (single_batch["shifted_labels"] == IGNORE_INDEX).all()
+
+        good = _glm53_item(text_len=6, image_token_id=self.IMAGE_TOKEN_ID, num_placeholders=2)
+        tail_split = _glm53_item(text_len=6, image_token_id=self.IMAGE_TOKEN_ID, num_placeholders=0)
+        for idx in (4, 5):
+            tail_split["input_ids"][idx] = self.IMAGE_TOKEN_ID
+        tail_split["labels"] = list(tail_split["input_ids"])
+        tail_split["mm_token_type_ids"][0, 4:6] = 1
+        tail_split["num_imgs"] = [1]
+        tail_split["num_img_tokens"] = [2 * self.MERGE_UNIT]
+        tail_split["pixel_values"] = torch.randn(2 * self.MERGE_UNIT, 8)
+        tail_split["image_grid_thw"] = torch.tensor([[1, 2, 4]])
+
+        (mixed_batch,) = glm53_vl_sft_collator(
+            [[good, tail_split]],
+            pack_max_length=16,
+            padding_token_idx=0,
+            image_token_id=self.IMAGE_TOKEN_ID,
+            merge_unit=self.MERGE_UNIT,
+            media_dtype=torch.float32,
+        )
+        mixed_ctx = mixed_batch["seq_ctx"]
+        assert mixed_ctx.pixel_values is good["pixel_values"]
+        assert mixed_ctx.num_img_tokens == [[2 * self.MERGE_UNIT]]
+        assert mixed_ctx.input_ids is not None
+        assert int((mixed_ctx.input_ids == self.IMAGE_TOKEN_ID).sum().item()) == 2
+        assert (mixed_batch["shifted_labels"] != IGNORE_INDEX).any().item()
 
 
 class TestGlm53VlCollatorCastsMediaToBf16:

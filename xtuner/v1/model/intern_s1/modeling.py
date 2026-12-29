@@ -1,30 +1,22 @@
-from typing import Any, Self, cast
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
 import torch.distributed.nn.functional as distF
-from torch.distributed.fsdp import (
-    CPUOffloadPolicy,
-    MixedPrecisionPolicy,
-)
 from typing_extensions import override
 
-from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss import CELossContext
 from xtuner.v1.loss.utils import sp_split
 from xtuner.v1.model_core import DEFAULT_FLOAT8_CFG, CompileResolver, MoEModelOutputs, TorchCompileOption, TowerSpec
 from xtuner.v1.model_core.compose import BaseComposeModel
 from xtuner.v1.model_hf import bind_compose_checkpoint_io
-from xtuner.v1.utils import get_device, get_logger, get_padding_length
+from xtuner.v1.utils import get_padding_length
 
 from .config import InternS1BaseConfig
 from .projector import InternS1MultiModalProjector
-from .vision import InternS1VisionLayer, init_world_mesh
+from .vision import InternS1VisionLayer
 
-
-DEVICE = get_device()
-logger = get_logger()
 
 INTERNS1_COMPILE_CFG: dict[Any, TorchCompileOption] = {
     InternS1MultiModalProjector.forward: TorchCompileOption(fullgraph=True),
@@ -62,49 +54,6 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
 
         self.img_context_token_id = config.image_token_id
         self.image_size = config.vision_config.image_size[0]
-
-    @override
-    def fully_shard(
-        self,
-        fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
-    ) -> Self:
-        self.fsdp_config = fsdp_config
-        self.language_model.fully_shard(self.fsdp_config, materialize_device=materialize_device)
-        self.vision_tower.fully_shard(self.fsdp_config, materialize_device=materialize_device)
-        self.multi_modal_projector.fully_shard(self.fsdp_config, materialize_device=materialize_device)
-        # TODO: 判断其余模块是否已经被 fsdp 切分了
-
-        # NOTE: 暂时只能在这个地方进行 checkpoint_wrapper
-        # TODO: 当只训练某个部分时候，不能开启 checkpoint，否则 grad 是 None, 后续有需要再支持。
-        # self.multi_modal_projector = checkpoint_wrapper(self.multi_modal_projector,  # type: ignore
-        #                                                     checkpoint_impl=CheckpointImpl.REENTRANT)
-
-        mp_policy = MixedPrecisionPolicy(param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype)
-        self.precision.set_default_mp_policy(mp_policy)
-
-        self.fsdp_mesh = init_world_mesh()
-        # Note: 非常关键，不能删除这个 assert
-        assert self.fsdp_mesh is not None
-
-        self._fsdp.shard_module(
-            mesh=self.fsdp_mesh,
-            reshard_after_forward=fsdp_config.reshard_after_forward,
-            offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
-        )
-
-        self.language_model.embed_tokens.set_modules_to_forward_prefetch(  # type: ignore
-            [self.vision_tower.encoder.layer[0]]
-        )
-        self.vision_tower.encoder.layer[-1].set_modules_to_forward_prefetch(  # type: ignore
-            [self.multi_modal_projector]
-        )
-        self.multi_modal_projector.set_modules_to_forward_prefetch([self.language_model])  # type: ignore
-        self.language_model.set_modules_to_forward_prefetch([self.language_model.layers["0"]])  # type: ignore
-
-        self._fsdp.materialize_meta(materialize_device)
-        return self
 
     def extract_feature(self, pixel_values):
         if self.select_layer == -1:
@@ -172,16 +121,15 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
             input_ids = cast(torch.LongTensor, input_ids.reshape(B * N))
 
             selected = input_ids == self.img_context_token_id
-
-            try:
-                inputs_embeds[selected] = inputs_embeds[selected] * 0.0 + vit_embeds.reshape(-1, C)
-            except Exception as e:
-                vit_embeds = vit_embeds.reshape(-1, C)
-                print(
-                    f"warning: {e}, inputs_embeds[selected].shape={inputs_embeds[selected].shape}, "
-                    f"vit_embeds.shape={vit_embeds.shape}"
+            flat_vit_embeds = vit_embeds.reshape(-1, C)
+            n_visual_tokens = int(selected.sum().item())
+            # 脏样本已在 Collator (ACL 3) 过滤；特征写入前显式校验占位符计数，不匹配立即 fail-fast 抛 ValueError。
+            if n_visual_tokens != flat_vit_embeds.shape[0]:
+                raise ValueError(
+                    f"Visual features and image placeholder tokens do not match: "
+                    f"tokens={n_visual_tokens}, features={flat_vit_embeds.shape[0]}"
                 )
-                inputs_embeds[selected] = inputs_embeds[selected] * 0.0 + vit_embeds.sum() * 0
+            inputs_embeds[selected] = inputs_embeds[selected] * 0.0 + flat_vit_embeds
 
             inputs_embeds = inputs_embeds.reshape(B, N, C)
 

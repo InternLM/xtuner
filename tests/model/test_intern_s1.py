@@ -8,6 +8,9 @@ TestInternVisionForward
 TestInternS1VisionContracts
     test_iter_fsdp_blocks_returns_encoder_layers  InternS1VisionModel 声明 encoder.layer 为 FSDP 单元
     test_attention_caches_production_op_and_dispatches_live_oracle  生产算子构造期缓存且前向实时响应 XTUNER_HF_IMPL
+TestInternComposeFailFastAndFullyShard
+    test_inherits_base_compose_fully_shard_and_prefetch_chain  InternS1 复用 BaseComposeModel.fully_shard 并生成 4 条跨塔预取边
+    test_placeholder_mismatch_raises_value_error_instead_of_swallowing  视觉占位符与特征计数不匹配直接抛 ValueError 不再乘零吞错
 """
 
 import json
@@ -528,3 +531,118 @@ class TestInternS1VisionContracts:
         monkeypatch.setenv("XTUNER_HF_IMPL", "true")
         out_oracle = attn(hidden_states)
         torch.testing.assert_close(out_oracle["raw_output"], torch.full((1, 4, 2, 8), 2.0))
+
+
+class TestInternComposeFailFastAndFullyShard:
+    """InternS1ForConditionalGeneration 的 BaseComposeModel.fully_shard 复用与占位符 fail-fast 行为。"""
+
+    IMAGE_TOKEN_ID = 99
+
+    def _build_tiny_intern_s1(self):
+        from xtuner.v1.model.intern_s1 import (
+            InternS1BaseConfig,
+            InternS1ProjectorConfig,
+            InternS1VisionConfig,
+        )
+        from xtuner.v1.model.qwen3 import Qwen3DenseConfig
+        from xtuner.v1.module.attention import MHAConfig
+        from xtuner.v1.module_core.rms_norm import RMSNormConfig
+
+        cfg = InternS1BaseConfig(
+            vision_config=InternS1VisionConfig(
+                image_size=(4, 4),
+                patch_size=(2, 2),
+                num_hidden_layers=2,
+                hidden_size=32,
+                intermediate_size=64,
+                num_attention_heads=4,
+                attn_impl="eager_attention",
+                attention_bias=False,
+                use_qk_norm=False,
+            ),
+            projector_config=InternS1ProjectorConfig(
+                vision_hidden_size=32,
+                text_hidden_size=32,
+                downsample_ratio=0.5,
+            ),
+            text_config=Qwen3DenseConfig(
+                vocab_size=128,
+                max_position_embeddings=64,
+                bos_token_id=1,
+                eos_token_id=2,
+                num_hidden_layers=1,
+                hidden_size=32,
+                intermediate_size=64,
+                norm_cfg=RMSNormConfig(eps=1e-6, op_backend="torch"),
+                hidden_act="silu",
+                attention=MHAConfig(
+                    num_attention_heads=4,
+                    num_key_value_heads=4,
+                    head_dim=8,
+                    qk_norm=True,
+                    attn_impl="eager_attention",
+                ),
+                compile_cfg=False,
+            ),
+            image_token_id=self.IMAGE_TOKEN_ID,
+            downsample_ratio=0.5,
+            compile_cfg=False,
+        )
+        torch.manual_seed(0)
+        return cfg.build().eval()
+
+    def test_inherits_base_compose_fully_shard_and_prefetch_chain(self) -> None:
+        # 验证 InternS1ForConditionalGeneration 直接继承 BaseComposeModel.fully_shard，且自动推导的 4 条预取边完整对齐
+        from xtuner.v1.model.intern_s1.modeling import InternS1ForConditionalGeneration
+        from xtuner.v1.model_core.compose import BaseComposeModel
+
+        assert InternS1ForConditionalGeneration.fully_shard is BaseComposeModel.fully_shard
+
+        model = self._build_tiny_intern_s1()
+        assert [(s.name, s.config_scope) for s in model.named_towers()] == [
+            ("language_model", "text_config"),
+            ("vision_tower", "vision_config"),
+            ("multi_modal_projector", "root"),
+        ]
+        chain = model.prefetch_chain()
+        assert chain == [
+            (model.language_model.embed_tokens, [model.vision_tower.encoder.layer[0]]),
+            (model.vision_tower.encoder.layer[-1], [model.multi_modal_projector]),
+            (model.multi_modal_projector, [model.language_model]),
+            (model.language_model, [model.language_model.layers["0"]]),
+        ]
+
+    @pytest.mark.parametrize(
+        "token_ids",
+        [
+            [10, 99, 11, 12, 13],  # 1 个占位符 vs 2 个视觉特征
+            [10, 99, 99, 99, 11],  # 3 个占位符 vs 2 个视觉特征
+            [10, 11, 12, 13, 14],  # 0 个占位符 vs 2 个视觉特征
+        ],
+    )
+    def test_placeholder_mismatch_raises_value_error_instead_of_swallowing(self, token_ids: list[int]) -> None:
+        # 合法计数正常产出有限 logits；占位符与视觉特征数量不匹配时立即抛 ValueError 不再打印 warning 乘零吞错
+        # 示例:
+        #   pixel_values=(2, 3, 4, 4) -> 2 个视觉特征, input_ids 仅含 1 个 image_token_id
+        #   改前: except Exception 打印 warning 并用 vit_embeds.sum()*0 覆盖占位符继续前向
+        #   改后: 立即抛 ValueError("Visual features and image placeholder tokens do not match...")
+        from typing import cast
+
+        model = self._build_tiny_intern_s1()
+        pixel_values = cast(torch.FloatTensor, torch.randn(2, 3, 4, 4, dtype=torch.float32))
+
+        ok_ctx = SequenceContext.from_input_ids(
+            (cast(torch.LongTensor, torch.tensor([[10, 99, 99, 11, 12]], dtype=torch.long)),), device="cpu"
+        )
+        ok_ctx.pixel_values = pixel_values
+        with torch.no_grad():
+            ok_out = model(seq_ctx=ok_ctx, loss_ctx=None)
+        assert ok_out["logits"].shape == (1, 5, 128)
+        assert torch.isfinite(ok_out["logits"]).all()
+
+        bad_ctx = SequenceContext.from_input_ids(
+            (cast(torch.LongTensor, torch.tensor([token_ids], dtype=torch.long)),), device="cpu"
+        )
+        bad_ctx.pixel_values = pixel_values
+        with torch.no_grad(), pytest.raises(ValueError, match="do not match"):
+            model(seq_ctx=bad_ctx, loss_ctx=None)
