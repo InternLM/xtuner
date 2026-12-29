@@ -476,24 +476,8 @@ class TrainingController:
             tree_samples = []
             key_to_neg: dict[tuple[str, int, int, int], int] = {}
             for state in rollout_items:
-                if state.mm_info and (
-                    state.mm_info.get("pixel_values") is not None
-                    or state.mm_info.get("pixel_values_videos") is not None
-                    or count_mm_patches(state.mm_info) > 0
-                ):
-                    raise NotImplementedError(
-                        "pack_strategy='tree' does not support multimodal samples (pixel_values/pixel_values_videos)"
-                    )
                 if state.teacher_targets is not None:
                     raise NotImplementedError("pack_strategy='tree' does not support distillation teacher_targets")
-                if state.position_ids is not None and getattr(state.position_ids, "ndim", 1) > 2:
-                    raise NotImplementedError(
-                        "pack_strategy='tree' does not support 3D MRoPE position_ids (use_3d_position_ids=True)"
-                    )
-                if state.train_meta is not None and state.train_meta.position_layout == "mrope_3d":
-                    raise NotImplementedError(
-                        "pack_strategy='tree' does not support 3D MRoPE position layout (use_3d_position_ids=True)"
-                    )
                 if state.input_ids is None or state.labels is None:
                     raise ValueError(
                         "pack_strategy='tree' requires input_ids and labels published by set_training_fields"
@@ -507,12 +491,21 @@ class TrainingController:
                     match_input_ids, has_r3_digest = self._fold_route_digest(
                         state.input_ids, state.route_block_hashes, key_to_neg, rollout_id=state.rollout_id
                     )
+                is_mm = bool(
+                    state.mm_info
+                    and (
+                        state.mm_info.get("pixel_values") is not None
+                        or state.mm_info.get("pixel_values_videos") is not None
+                        or count_mm_patches(state.mm_info) > 0
+                    )
+                )
                 tree_samples.append(
                     TreePackSample(
                         input_ids=tuple(state.input_ids),
                         labels=tuple(state.labels),
                         group_id=state.group_id,
                         has_routed_experts=has_routed_experts,
+                        is_multimodal=is_mm,
                         match_input_ids=match_input_ids,
                         has_r3_digest=has_r3_digest,
                     )
@@ -530,13 +523,31 @@ class TrainingController:
             pack_extra_buffer_size=worker_cfg.pack_extra_buffer_size,
             tree_pad_align=tree_pad_align,
         )
+        # Bypass balanced multimodal scheduling for multi-step sample reduction and group
+        # segments by trial so every segment of a Trial lands in the same optimizer step.
+        loss_cfg = getattr(worker_cfg, "loss_cfg", None)
+        bypass_balance = worker_cfg.optimizer_steps > 1 and getattr(loss_cfg, "loss_reduction", None) == "sample"
         if strategy == "tree":
-            return data_packer.plan(lengths, tree_samples=tree_samples)
-        # Bypass balanced LPT for multi-step sample reduction to avoid introducing new
-        # Trial-splitting regressions relative to baseline LPT.
-        if not data_packer.supports_load_balance or (
-            worker_cfg.optimizer_steps > 1 and worker_cfg.loss_cfg.loss_reduction == "sample"
-        ):
+            loads = [count_mm_patches(state.mm_info) for state in rollout_items]
+            trial_ids: list[int] | None = None
+            if bypass_balance:
+                key_to_tid: dict[tuple[str, int], int] = {}
+                trial_ids = []
+                for idx, state in enumerate(rollout_items):
+                    if state.session_id is not None:
+                        tkey = ("session", state.session_id)
+                    elif state.rollout_id is not None:
+                        tkey = ("rollout", state.rollout_id)
+                    else:
+                        tkey = ("index", idx)
+                    trial_ids.append(key_to_tid.setdefault(tkey, len(key_to_tid)))
+            return data_packer.plan(
+                lengths,
+                mm_patch_counts=loads if any(loads) else None,
+                tree_samples=tree_samples,
+                trial_ids=trial_ids,
+            )
+        if not data_packer.supports_load_balance or bypass_balance:
             return data_packer.plan(lengths)
         loads = [count_mm_patches(state.mm_info) for state in rollout_items]
         return data_packer.plan(
