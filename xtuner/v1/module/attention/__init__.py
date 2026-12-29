@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from .attn_outputs import AttnOutputs
+from .attn_outputs import AttentionOutput, AttnOutputs
 from .csa2 import CSA2Attention, CSA2Config
 from .gated_deltanet import GatedDeltaNet, GatedDeltaNetConfig
 from .kda import KDAConfig, KimiDeltaAttention
@@ -12,6 +12,7 @@ __all__ = [
     "MultiHeadAttention",
     "MHAConfig",
     "MLAConfig",
+    "AttentionOutput",
     "CSA2Attention",
     "CSA2Config",
     "AttnOutputs",

@@ -22,159 +22,160 @@ from typing import Annotated, Any, Literal, cast
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from cyclopts import Parameter
 from einops import rearrange
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config
-from xtuner.v1.ops.comm.all_to_all import ulysses_all_to_all
+from xtuner.v1.module_core.decoder_layer.contract import AttentionConfig
+from xtuner.v1.module_core.linear import build_linear
+from xtuner.v1.ops import CausalConv1dOp, resolve_causal_conv1d_op
 from xtuner.v1.ops.fp32_linear import fp32_linear
-from xtuner.v1.ops.kda import get_causal_conv1d_fn, get_chunk_kda_fn, get_fused_kda_gate_fn
+from xtuner.v1.ops.kda import get_chunk_kda_fn, get_fused_kda_gate_fn
+from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
 
-from ..linear import build_linear
-from .attn_outputs import AttnOutputs
+from .attn_outputs import AttentionOutput
+from .causal_conv import active_causal_conv1d_op, run_causal_conv1d
 
 
-# Separate call-site wrappers so Dynamo caches each SP collective independently.
-def _all_to_all_conv_pre_q(x, scatter_dim, gather_dim, mesh):
-    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+class FusedRMSNormGated(nn.Module):
+    """Local gated RMSNorm matching FLA's parameter layout without importing `fla` at module load."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        elementwise_affine: bool = True,
+        eps: float = 1e-5,
+        activation: str = "swish",
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.elementwise_affine = elementwise_affine
+        self.eps = eps
+        self.activation = activation
+        if self.activation not in ["swish", "silu", "sigmoid"]:
+            raise ValueError(f"Unsupported activation: {self.activation}")
+        if elementwise_affine:
+            self.weight = nn.Parameter(torch.empty(hidden_size, device=device, dtype=dtype))
+        else:
+            self.register_parameter("weight", None)
+        self.register_parameter("bias", None)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        if self.elementwise_affine:
+            assert self.weight is not None
+            nn.init.ones_(self.weight)
+
+    def forward(  # type: ignore[override]
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        weight = self.weight
+        assert weight is not None
+        bias = self.bias
+        if use_hf_oracle() and residual is None and not prenorm and bias is None:
+            dtype = x.dtype
+            xf = x.float()
+            xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+            xf = materialize_full(weight).float() * xf
+            gf = g.float()
+            act = torch.sigmoid(gf) if self.activation == "sigmoid" else F.silu(gf)
+            return (xf * act).to(dtype)
+        from xtuner.v1.ops.gated_deltanet._rms_norm_gated import rms_norm_gated
+
+        return rms_norm_gated(
+            x,
+            g,
+            materialize_full(weight),
+            materialize_full(bias) if isinstance(bias, torch.Tensor) else None,
+            self.activation,
+            residual=residual,
+            eps=self.eps,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
+        )
 
 
-def _all_to_all_conv_pre_k(x, scatter_dim, gather_dim, mesh):
-    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+class KDAShortConvolution(nn.Conv1d):
+    """Depthwise causal conv parameter holder with an explicit weight/bias override for SP."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        kernel_size: int,
+        bias: bool = False,
+        activation: str | None = "silu",
+        backend: str = "triton",
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+        **kwargs: Any,
+    ) -> None:
+        del kwargs
+        super().__init__(
+            hidden_size,
+            hidden_size,
+            kernel_size=kernel_size,
+            groups=hidden_size,
+            bias=bias,
+            padding=kernel_size - 1,
+            device=device,
+            dtype=dtype,
+        )
+        self.hidden_size = hidden_size
+        self.activation: Literal["silu", "swish"] | None = None
+        if activation == "silu":
+            self.activation = "silu"
+        elif activation == "swish":
+            self.activation = "swish"
+        elif activation is not None:
+            raise ValueError(f"Activation `{activation}` not supported yet.")
+        self.backend = backend
+
+    def materialize_weight_bias(self) -> tuple[torch.Tensor, torch.Tensor | None]:
+        weight = rearrange(materialize_full(self.weight), "d 1 w -> d w")
+        bias = materialize_full(self.bias) if self.bias is not None else None
+        return weight, bias
+
+    def forward(  # type: ignore[override]
+        self,
+        x: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        weight: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if weight is None:
+            weight, bias = self.materialize_weight_bias()
+        if cu_seqlens is None:
+            cu_seqlens = torch.tensor([0, x.size(1)], dtype=torch.int32, device=x.device)
+        op = resolve_causal_conv1d_op(
+            "auto", kernel_size=weight.shape[-1], device=x.device.type, respect_hf_oracle=False
+        )
+        active = active_causal_conv1d_op(op, x.device.type)
+        out = active(
+            x,
+            weight,
+            cu_seqlens=cu_seqlens,
+            bias=bias,
+            activation=self.activation,
+            cu_seqlens_cpu=kwargs.get("cu_seqlens_cpu"),
+        )
+        return out, None
 
 
-def _all_to_all_conv_pre_v(x, scatter_dim, gather_dim, mesh):
-    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
-
-
-def _all_to_all_g(x, scatter_dim, gather_dim, mesh):
-    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
-
-
-def _all_to_all_beta(x, scatter_dim, gather_dim, mesh):
-    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
-
-
-# At 512Ki/SP16, tensor_split/cat backward creates offsets beyond int32. Keep this
-# redistribution outside compiled regions so Inductor cannot fuse its slice backward.
-@torch._dynamo.disable
-def _all_to_all_out(x, scatter_dim, gather_dim, mesh):
-    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
-
-
-def _gate_param(param: torch.Tensor) -> torch.Tensor:
-    """Unshard a forget-gate parameter and pin it to fp32 for the kernel.
-
-    `KimiDeltaAttention.fp32_param_names` normally keeps `A_log`/`dt_bias` out of FSDP's
-    mixed-precision cast, but a module built outside FSDP would otherwise feed bf16 into
-    `fused_kda_gate`, where the exponentiated decay is precision-sensitive. `GatedDeltaNet`
-    casts for the same reason.
-    """
-    return materialize_full(param).float()
-
-
-# Custom ops keep the chunk, convolution, and forget-gate kernels traceable.
-# XTUNER_HF_IMPL retains FLA's reference entrypoints for parity diagnostics.
-# Only explicit short-sequence inference uses the untraceable recurrent kernel.
-@torch._dynamo.disable
-def _run_recurrent_kda(**kwargs):
-    return fused_recurrent_kda(**kwargs)
-
-
-# Explicit eval-mode inference at or below this length uses the recurrent kernel.
-_CHUNK_KERNEL_MIN_SEQ_LEN = 64
-
-_fla_kda_import_error: BaseException | None = None
-
-try:
-    from fla.modules import FusedRMSNormGated as _FLAFusedRMSNormGated
-    from fla.modules import ShortConvolution as _FLAShortConvolution
-    from fla.ops.kda import fused_recurrent_kda as _fused_recurrent_kda
-
-    class FusedRMSNormGated(_FLAFusedRMSNormGated):
-        """Overrides ``forward`` to unshard ``weight`` first.
-
-        Unlike ``A_log``/``dt_bias``/the conv weight (all explicitly unsharded via
-        ``materialize_full`` before use), this class's base ``forward`` reads ``self.weight``
-        directly inside FLA's own code, so under EP it stays a DTensor with a null
-        ``data_ptr()`` and the Triton kernel segfaults. Same fix, applied here instead.
-        """
-
-        def forward(  # type: ignore[override]
-            self,
-            x: torch.Tensor,
-            g: torch.Tensor,
-            residual: torch.Tensor | None = None,
-            prenorm: bool = False,
-            residual_in_fp32: bool = False,
-        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-            from xtuner.v1.ops.gated_deltanet.rms_norm_gated import rms_norm_gated
-
-            return rms_norm_gated(
-                x,
-                g,
-                materialize_full(self.weight),
-                materialize_full(self.bias) if self.bias is not None else None,
-                self.activation,
-                residual=residual,
-                eps=self.eps,
-                prenorm=prenorm,
-                residual_in_fp32=residual_in_fp32,
-            )
-
-    class KDAShortConvolution(_FLAShortConvolution):
-        """Adds an explicit ``weight``/``bias`` override so SP can run the same
-        conv entry with a per-rank channel slice instead of this module's own
-        (full) parameters."""
-
-        def materialize_weight_bias(self) -> tuple[torch.Tensor, torch.Tensor | None]:
-            weight = rearrange(materialize_full(self.weight), "d 1 w -> d w")
-            bias = materialize_full(self.bias) if self.bias is not None else None
-            return weight, bias
-
-        def forward(  # type: ignore[override]
-            self,
-            x: torch.Tensor,
-            cu_seqlens: torch.Tensor | None = None,
-            weight: torch.Tensor | None = None,
-            bias: torch.Tensor | None = None,
-            **kwargs: Any,
-        ) -> tuple[torch.Tensor, torch.Tensor | None]:
-            if weight is None:
-                weight, bias = self.materialize_weight_bias()
-            return causal_conv1d(
-                x=x,
-                weight=weight,
-                bias=bias,
-                activation=self.activation,
-                backend=self.backend,
-                cu_seqlens=cu_seqlens,
-                **kwargs,
-            )
-
-    chunk_kda = get_chunk_kda_fn()
-    causal_conv1d = get_causal_conv1d_fn()
-    fused_recurrent_kda = _fused_recurrent_kda
-    fused_kda_gate = get_fused_kda_gate_fn()
-except (ImportError, ModuleNotFoundError) as e:
-    has_fla_kda = False
-    chunk_kda = None  # type: ignore[assignment]
-    causal_conv1d = None  # type: ignore[assignment]
-    fused_recurrent_kda = None  # type: ignore[assignment]
-    fused_kda_gate = None  # type: ignore[assignment]
-    FusedRMSNormGated = None  # type: ignore[assignment,misc]
-    KDAShortConvolution = None  # type: ignore[assignment,misc]
-    _fla_kda_import_error = e
-else:
-    has_fla_kda = True
-    _fla_kda_import_error = None
-
-
-class KDAConfig(BaseModel):
+class KDAConfig(AttentionConfig):
     """Kimi Delta Attention config.
 
     Field names match the published checkpoint 1:1.
@@ -225,6 +226,9 @@ class KimiDeltaAttention(nn.Module):
     section 3.1).
     """
 
+    # FLA/Triton 核含动态分支与不可编译算子，告知 CompileResolver 对本层实例自动降级 fullgraph=False
+    supports_fullgraph_compile: bool = False
+
     def __init__(
         self,
         *,
@@ -241,14 +245,15 @@ class KimiDeltaAttention(nn.Module):
         float8_cfg: Float8Config | None = None,
     ) -> None:
         super().__init__()
-        if not has_fla_kda:
-            assert _fla_kda_import_error is not None
-            raise ImportError("Please install fla (`pip install -U fla-core`)") from _fla_kda_import_error
-        assert KDAShortConvolution is not None
-        assert FusedRMSNormGated is not None
-        assert chunk_kda is not None
-        assert fused_recurrent_kda is not None
-        assert fused_kda_gate is not None
+        try:
+            resolved_chunk_kda = get_chunk_kda_fn()
+            resolved_fused_kda_gate = get_fused_kda_gate_fn()
+        except (ImportError, ModuleNotFoundError) as exc:
+            raise ImportError("Please install fla (`pip install -U fla-core`)") from exc
+        self._chunk_kda = chunk_kda if chunk_kda is not _lazy_chunk_kda else resolved_chunk_kda
+        self._fused_kda_gate = (
+            fused_kda_gate if fused_kda_gate is not _lazy_fused_kda_gate else resolved_fused_kda_gate
+        )
 
         self.name = f"layers.{layer_idx}.self_attn"
         self.hidden_size = hidden_size
@@ -280,16 +285,18 @@ class KimiDeltaAttention(nn.Module):
         self.v_conv1d = KDAShortConvolution(
             hidden_size=projection_size, kernel_size=conv_kernel_size, activation="silu"
         )
+        self.causal_conv1d_op: CausalConv1dOp = resolve_causal_conv1d_op(
+            "auto", kernel_size=conv_kernel_size, respect_hf_oracle=False
+        )
 
         self.f_a_proj = build_linear(hidden_size, head_dim, bias=False, float8_cfg=gate_float8_cfg)
         self.f_b_proj = build_linear(head_dim, projection_size, bias=False, float8_cfg=gate_float8_cfg)
         self.A_log = nn.Parameter(torch.empty(num_heads, dtype=torch.float32))
         self.dt_bias = nn.Parameter(torch.empty(projection_size, dtype=torch.float32))
-        # Keep the forget gate and the convolution masters in fp32 *compute*: `fused_kda_gate`'s
-        # exponentiated decay is bf16-unstable, and fp32 convolution masters keep their gradients from
-        # being rounded before the replicated-parameter reduction. The convolution forward still runs in
-        # the activation dtype. Read by `BaseModel.precision`; see `PrecisionPolicy`.
-        self.fp32_param_names = ("A_log", "dt_bias", "q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight")
+        # Keep the forget gate in fp32 *compute*: `fused_kda_gate`'s exponentiated decay is bf16-unstable.
+        # Convolution weights stay native dtype (matching the mounted GLM-5.3 checkpoint) while their kernels
+        # still run in fp32. Read by `BaseModel.precision`; see `PrecisionPolicy`.
+        self.fp32_param_names = ("A_log", "dt_bias")
         if not self.A_log.is_meta:
             self._init_forget_gate_params()
         self.b_proj = build_linear(hidden_size, num_heads, bias=False, float8_cfg=float8_cfg)
@@ -302,6 +309,30 @@ class KimiDeltaAttention(nn.Module):
 
         self.o_norm = FusedRMSNormGated(head_dim, eps=rms_norm_eps, activation="sigmoid")
         self.o_proj = build_linear(projection_size, hidden_size, bias=False, float8_cfg=float8_cfg)
+
+    def _conv1d(
+        self,
+        conv: KDAShortConvolution,
+        x: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        cu_seqlens_cpu: torch.Tensor | None,
+        sp_mesh=None,
+        shard_start: int = 0,
+    ) -> torch.Tensor:
+        weight, bias = conv.materialize_weight_bias()
+        op = active_causal_conv1d_op(self.causal_conv1d_op, x.device.type)
+        return run_causal_conv1d(
+            op,
+            x,
+            weight,
+            cu_seqlens=cu_seqlens,
+            bias=bias,
+            activation=conv.activation,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            sp_mesh=sp_mesh,
+            shard_start=shard_start,
+        )
 
     def init_weights(self) -> None:
         """Initialize the parameters ``default_init_weights`` cannot reach by
@@ -333,7 +364,7 @@ class KimiDeltaAttention(nn.Module):
             or cp_context is not None
             or seq_len > _CHUNK_KERNEL_MIN_SEQ_LEN
         ):
-            return chunk_kda
+            return self._chunk_kda
         return _run_recurrent_kda
 
     def _project_gate(self, layer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -347,7 +378,7 @@ class KimiDeltaAttention(nn.Module):
         g_raw = self._project_gate(self.f_b_proj, self._project_gate(self.f_a_proj, hidden_states)).view(
             batch_size, seq_len, self.num_heads, self.head_dim
         )
-        gate = fused_kda_gate(
+        gate = self._fused_kda_gate(
             g_raw,
             _gate_param(self.A_log),
             dt_bias=_gate_param(self.dt_bias),
@@ -366,7 +397,7 @@ class KimiDeltaAttention(nn.Module):
         hidden_states: torch.Tensor,
         seq_ctx: SequenceContext,
         **kwargs: Any,
-    ) -> AttnOutputs:
+    ) -> AttentionOutput:
         # Decoder layers may still pass rotary kwargs used by MLA; KDA is NoPE and ignores them.
         del kwargs
         if seq_ctx.sequence_parallel_mesh is not None and seq_ctx.sequence_parallel_mesh.size() > 1:
@@ -377,9 +408,15 @@ class KimiDeltaAttention(nn.Module):
 
         cu_seqlens = seq_ctx.cu_seq_lens_q
         cu_seqlens_cpu = seq_ctx.cu_seq_lens_q_cpu
-        q, _ = self.q_conv1d(x=self.q_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
-        k, _ = self.k_conv1d(x=self.k_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
-        v, _ = self.v_conv1d(x=self.v_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
+        q = self._conv1d(
+            self.q_conv1d, self.q_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu
+        )
+        k = self._conv1d(
+            self.k_conv1d, self.k_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu
+        )
+        v = self._conv1d(
+            self.v_conv1d, self.v_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu
+        )
         q = q.view(batch_size, seq_len, self.num_heads, self.head_dim)
         k = k.view(batch_size, seq_len, self.num_heads, self.head_dim)
         v = v.view(batch_size, seq_len, self.num_heads, self.head_dim)
@@ -394,8 +431,8 @@ class KimiDeltaAttention(nn.Module):
             g=gate,
             beta=beta,
             use_qk_l2norm_in_kernel=True,
-            transpose_state_layout=True,
-            safe_gate=(self.gate_lower_bound is not None),
+            transpose_state_layout=not use_hf_oracle(),
+            safe_gate=self.gate_lower_bound is not None and not use_hf_oracle(),
             cu_seqlens=cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
         )
@@ -403,21 +440,21 @@ class KimiDeltaAttention(nn.Module):
         gate_out = self._gate_output(hidden_states).view(batch_size, seq_len, self.num_heads, self.head_dim)
         raw_output = self.o_norm(o, gate_out).reshape(batch_size, seq_len, -1)
         projected_output = self.o_proj(raw_output)
-        return {"raw_output": raw_output, "projected_output": projected_output, "softmax_lse": None}
+        return AttentionOutput(projected_output=projected_output, raw_output=raw_output)
 
-    def forward_for_sp(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext) -> AttnOutputs:
+    def forward_for_sp(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext) -> AttentionOutput:
         if self.sp_impl == "fla":
             return self._forward_for_fla_sp(hidden_states, seq_ctx)
         return self._forward_for_ulysses_sp(hidden_states, seq_ctx)
 
-    def _forward_for_fla_sp(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext) -> AttnOutputs:
+    def _forward_for_fla_sp(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext) -> AttentionOutput:
         """Keep all heads on the local sequence shard and exchange FLA boundary
         states.
 
         Convolution histories and recurrent states, including their backward gradients, use the existing SP process
         group. Global packed offsets delimit independent documents.
         """
-        from xtuner.v1.ops.kda.sequence_parallel import sequence_causal_conv1d, sequence_chunk_kda
+        from xtuner.v1.ops.kda._sequence_parallel import sequence_chunk_kda
 
         batch_size, seq_len, _ = hidden_states.shape
         assert batch_size == 1, "KDA currently supports packed batch size 1"
@@ -428,14 +465,19 @@ class KimiDeltaAttention(nn.Module):
                 "KDA FLA SP requires a nonempty local shard with at least conv_kernel_size - 1 "
                 f"tokens; got {seq_len} tokens and kernel size {self.conv_kernel_size}."
             )
-        if seq_ctx._shard_start != seq_ctx.sp_rank * seq_len or seq_ctx._shard_size != seq_len:
-            raise ValueError("KDA FLA SP requires equal contiguous shards from SequenceContext.split().")
+        seq_ctx.validate_equal_contiguous_sp_shard(seq_len)
         group_name = sp_mesh.get_group().group_name
         cu_seqlens = seq_ctx.cu_seq_lens_q
         qkv = []
         for conv, proj in ((self.q_conv1d, self.q_proj), (self.k_conv1d, self.k_proj), (self.v_conv1d, self.v_proj)):
-            weight, bias = conv.materialize_weight_bias()
-            x = sequence_causal_conv1d(proj(hidden_states), weight, bias, conv.activation, cu_seqlens, group_name)
+            x = self._conv1d(
+                conv,
+                proj(hidden_states),
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_cpu=seq_ctx.cu_seq_lens_q_cpu,
+                sp_mesh=sp_mesh,
+                shard_start=seq_ctx.shard_start,
+            )
             qkv.append(x.view(batch_size, seq_len, self.num_heads, self.head_dim))
         gate, beta = self._compute_gate_and_beta(hidden_states)
         o = sequence_chunk_kda(
@@ -446,15 +488,15 @@ class KimiDeltaAttention(nn.Module):
             beta=beta,
             cu_seqlens=cu_seqlens,
             group_name=group_name,
-            safe_gate=self.gate_lower_bound is not None,
-            transpose_state_layout=True,
+            safe_gate=self.gate_lower_bound is not None and not use_hf_oracle(),
+            transpose_state_layout=not use_hf_oracle(),
         )
         gate_out = self._gate_output(hidden_states).view(batch_size, seq_len, self.num_heads, self.head_dim)
         raw_output = self.o_norm(o, gate_out).reshape(batch_size, seq_len, -1)
         projected_output = self.o_proj(raw_output)
-        return {"raw_output": raw_output, "projected_output": projected_output, "softmax_lse": None}
+        return AttentionOutput(projected_output=projected_output, raw_output=raw_output)
 
-    def _forward_for_ulysses_sp(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext) -> AttnOutputs:
+    def _forward_for_ulysses_sp(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext) -> AttentionOutput:
         """Ulysses SP: local-seq/all-heads -> all-to-all -> full-seq/head-shard, run KDA
         rank-local (no cross-rank recurrent state needed), then all-to-all back.
 
@@ -525,7 +567,7 @@ class KimiDeltaAttention(nn.Module):
         dt_bias = (
             _gate_param(self.dt_bias).view(self.num_heads, self.head_dim).chunk(sp_size, dim=0)[sp_rank].reshape(-1)
         )
-        gate = fused_kda_gate(g_raw, a_log, dt_bias=dt_bias, lower_bound=self.gate_lower_bound)
+        gate = self._fused_kda_gate(g_raw, a_log, dt_bias=dt_bias, lower_bound=self.gate_lower_bound)
 
         kernel = self._select_kernel(seq_len * sp_size, cp_context=None)
         o, _ = kernel(
@@ -535,8 +577,8 @@ class KimiDeltaAttention(nn.Module):
             g=gate,
             beta=beta,
             use_qk_l2norm_in_kernel=True,
-            transpose_state_layout=True,
-            safe_gate=(self.gate_lower_bound is not None),
+            transpose_state_layout=not use_hf_oracle(),
+            safe_gate=self.gate_lower_bound is not None and not use_hf_oracle(),
             cu_seqlens=cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
         )
@@ -547,7 +589,7 @@ class KimiDeltaAttention(nn.Module):
         gate_out = self._gate_output(hidden_states).view(batch_size, seq_len, self.num_heads, self.head_dim)
         raw_output = self.o_norm(o, gate_out).reshape(batch_size, seq_len, -1)
         projected_output = self.o_proj(raw_output)
-        return {"raw_output": raw_output, "projected_output": projected_output, "softmax_lse": None}
+        return AttentionOutput(projected_output=projected_output, raw_output=raw_output)
 
     def _sp_short_conv(
         self,
@@ -578,9 +620,83 @@ class KimiDeltaAttention(nn.Module):
         """
         x = all_to_all_fn(x_local, scatter_dim=2, gather_dim=1, mesh=sp_mesh)
 
+        assert cu_seqlens is not None
         weight, bias = conv.materialize_weight_bias()
         weight = weight.chunk(sp_size, dim=0)[sp_rank]
         if bias is not None:
             bias = bias.chunk(sp_size, dim=0)[sp_rank]
-        out, _ = conv(x, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, weight=weight, bias=bias)
-        return out
+        op = active_causal_conv1d_op(self.causal_conv1d_op, x.device.type)
+        return run_causal_conv1d(
+            op,
+            x,
+            weight,
+            cu_seqlens=cu_seqlens,
+            bias=bias,
+            activation=conv.activation,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+        )
+
+
+# Separate call-site wrappers so Dynamo caches each SP collective independently.
+def _all_to_all_conv_pre_q(x, scatter_dim, gather_dim, mesh):
+    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+
+
+def _all_to_all_conv_pre_k(x, scatter_dim, gather_dim, mesh):
+    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+
+
+def _all_to_all_conv_pre_v(x, scatter_dim, gather_dim, mesh):
+    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+
+
+def _all_to_all_g(x, scatter_dim, gather_dim, mesh):
+    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+
+
+def _all_to_all_beta(x, scatter_dim, gather_dim, mesh):
+    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+
+
+# At 512Ki/SP16, tensor_split/cat backward creates offsets beyond int32. Keep this
+# redistribution outside compiled regions so Inductor cannot fuse its slice backward.
+@torch._dynamo.disable
+def _all_to_all_out(x, scatter_dim, gather_dim, mesh):
+    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+
+
+def _gate_param(param: torch.Tensor) -> torch.Tensor:
+    """Unshard a forget-gate parameter and pin it to fp32 for the kernel.
+
+    `KimiDeltaAttention.fp32_param_names` normally keeps `A_log`/`dt_bias` out of FSDP's
+    mixed-precision cast, but a module built outside FSDP would otherwise feed bf16 into
+    `fused_kda_gate`, where the exponentiated decay is precision-sensitive. `GatedDeltaNet`
+    casts for the same reason.
+    """
+    return materialize_full(param).float()
+
+
+# Custom ops keep the chunk, convolution, and forget-gate kernels traceable.
+# XTUNER_HF_IMPL retains FLA's reference entrypoints for parity diagnostics.
+# Only explicit short-sequence inference uses the untraceable recurrent kernel.
+@torch._dynamo.disable
+def _run_recurrent_kda(**kwargs):
+    from fla.ops.kda import fused_recurrent_kda
+
+    return fused_recurrent_kda(**kwargs)
+
+
+# Explicit eval-mode inference at or below this length uses the recurrent kernel.
+_CHUNK_KERNEL_MIN_SEQ_LEN = 64
+
+
+def _lazy_chunk_kda(*args: Any, **kwargs: Any) -> Any:
+    return get_chunk_kda_fn()(*args, **kwargs)
+
+
+def _lazy_fused_kda_gate(*args: Any, **kwargs: Any) -> Any:
+    return get_fused_kda_gate_fn()(*args, **kwargs)
+
+
+chunk_kda = _lazy_chunk_kda
+fused_kda_gate = _lazy_fused_kda_gate

@@ -4,7 +4,7 @@ from typing import Annotated, Literal, cast
 
 import torch
 from cyclopts import Parameter
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
@@ -14,18 +14,28 @@ from xtuner.v1.config import GenerateConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config
 from xtuner.v1.module.rope import RopeScalingConfig
-from xtuner.v1.ops import flash_attn_varlen_func
+from xtuner.v1.module_core.decoder_layer.contract import SelfAttentionConfig
+from xtuner.v1.module_core.linear import build_linear
+from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.ops import (
+    AttnOp,
+    RoPEOp,
+    flash_attn_varlen_func,
+    resolve_attn_op,
+    resolve_rope_op,
+    use_hf_oracle,
+)
+from xtuner.v1.ops_core.base import AttnBackendName
+from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_logger
 
-from ..linear import build_linear
-from ..rms_norm import RMSNorm
-from .attn_outputs import AttnOutputs
+from .attn_outputs import AttentionOutput
 
 
 logger = get_logger()
 
 
-class MLAConfig(BaseModel):
+class MLAConfig(SelfAttentionConfig):
     """Base attention configuration for transformer attention mechanisms.
 
     This class defines the fundamental parameters for attention configurations
@@ -58,6 +68,10 @@ class MLAConfig(BaseModel):
     qk_rope_head_dim: int
     qk_nope_head_dim: int
     v_head_dim: int
+    qk_norm: bool = False
+    rms_norm_eps: float = 1e-6
+    sliding_window: int | None = -1
+    op_backend: AttnBackendName = "auto"
 
     def build(
         self,
@@ -67,15 +81,17 @@ class MLAConfig(BaseModel):
         rope_scaling_cfg: RopeScalingConfig | None = None,
         generate_config: GenerateConfig | None = None,
         float8_cfg: Float8Config | None = None,
+        op_backend: AttnBackendName | None = None,
     ) -> "MultiLatentAttention":
         return MultiLatentAttention(
-            **self.model_dump(),
+            self,
             hidden_size=hidden_size,
             layer_type=layer_type,
             layer_idx=layer_idx,
             rope_scaling_cfg=rope_scaling_cfg,
             generate_config=generate_config,
             float8_cfg=float8_cfg,
+            op_backend=self.op_backend if op_backend is None else op_backend,
         )
 
 
@@ -121,15 +137,27 @@ def flash_mla_decoding_fake(
     return query_states.new_empty(b, s, h, head_dim_v)
 
 
-# Copied from transformers.models.llama.modeling_llama.rotate_half
-def rotate_half(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
+def _mla_apply_rotary_pos_emb(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    unsqueeze_dim: int = 1,
+    rope_op: RoPEOp | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """HF MLA interleaved-pair RoPE expressed through the resolved ``split_half`` RoPEOp."""
+    b, h, s, d = q.shape
+    q_perm = q.view(b, h, s, d // 2, 2).transpose(4, 3).reshape(b, h, s, d)
+    bk, hk, sk, dk = k.shape
+    k_perm = k.view(bk, hk, sk, dk // 2, 2).transpose(4, 3).reshape(bk, hk, sk, dk)
+    op = resolve_rope_op("split_half") if rope_op is None else rope_op
+    active = op.oracle_op() if use_hf_oracle() else op
+    q_embed, k_embed = active(q_perm, k_perm, cos, sin, unsqueeze_dim=unsqueeze_dim)
+    assert k_embed is not None
+    return q_embed, k_embed
 
 
-# Copied from transformers.models.llama.modeling_llama.apply_rotary_pos_emb
 def mla_apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     """Applies Rotary Position Embedding to the query and key tensors.
 
@@ -138,31 +166,12 @@ def mla_apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
         k (`torch.Tensor`): The key tensor.
         cos (`torch.Tensor`): The cosine part of the rotary embedding.
         sin (`torch.Tensor`): The sine part of the rotary embedding.
-        position_ids (`torch.Tensor`):
-            The position indices of the tokens corresponding to the query and key tensors. For example, this can be
-            used to pass offsetted position ids when working with a KV-cache.
         unsqueeze_dim (`int`, *optional*, defaults to 1):
-            The 'unsqueeze_dim' argument specifies the dimension along which to unsqueeze cos[position_ids] and
-            sin[position_ids] so that they can be properly broadcasted to the dimensions of q and k. For example, note
-            that cos[position_ids] and sin[position_ids] have the shape [batch_size, seq_len, head_dim]. Then, if q and
-            k have the shape [batch_size, heads, seq_len, head_dim], then setting unsqueeze_dim=1 makes
-            cos[position_ids] and sin[position_ids] broadcastable to the shapes of q and k. Similarly, if q and k have
-            the shape [batch_size, seq_len, heads, head_dim], then set unsqueeze_dim=2.
+            Broadcast dimension for ``cos``/``sin``.
     Returns:
-        `tuple(torch.Tensor)` comprising of the query and key tensors rotated using the Rotary Position Embedding.
+        Query and key tensors rotated with the interleaved-pair MLA RoPE layout.
     """
-    cos = cos.unsqueeze(unsqueeze_dim)
-    sin = sin.unsqueeze(unsqueeze_dim)
-
-    b, h, s, d = q.shape
-    q = q.view(b, h, s, d // 2, 2).transpose(4, 3).reshape(b, h, s, d)
-
-    b, h, s, d = k.shape
-    k = k.view(b, h, s, d // 2, 2).transpose(4, 3).reshape(b, h, s, d)
-
-    q_embed = (q * cos) + (rotate_half(q) * sin)
-    k_embed = (k * cos) + (rotate_half(k) * sin)
-    return q_embed, k_embed
+    return _mla_apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
 
 def yarn_get_mscale(scale=1.0, mscale=1.0):
@@ -176,29 +185,30 @@ class MultiLatentAttention(nn.Module):
 
     def __init__(
         self,
+        config: MLAConfig,
         *,
-        head_dim: int,
         hidden_size: int,
-        num_attention_heads: int = 1,
-        kv_lora_rank: int,
-        qk_rope_head_dim: int,
-        qk_nope_head_dim: int,
-        v_head_dim: int,
-        q_lora_rank: int | None = None,
-        dropout: float = 0.0,
-        # casual: bool = True,
-        qkv_bias: bool = False,
-        qk_norm: bool = False,
-        o_bias: bool = False,
+        layer_idx: int = 0,
+        layer_type: Literal["full_attention", "sliding_attention"] | None = None,
         rope_scaling_cfg: RopeScalingConfig | None = None,
         float8_cfg: Float8Config | None = None,
         generate_config: GenerateConfig | None = None,
-        layer_type: Literal["full_attention", "sliding_attention"] | None = None,
-        sliding_window: int = -1,
-        layer_idx: int = 0,
-        rms_norm_eps: float = 1e-6,
+        op_backend: AttnBackendName | None = None,
     ):
         super().__init__()
+        head_dim = config.head_dim
+        num_attention_heads = config.num_attention_heads
+        kv_lora_rank = config.kv_lora_rank
+        q_lora_rank = config.q_lora_rank
+        qk_rope_head_dim = config.qk_rope_head_dim
+        qk_nope_head_dim = config.qk_nope_head_dim
+        v_head_dim = config.v_head_dim
+        dropout = config.dropout
+        qkv_bias = config.qkv_bias
+        qk_norm = config.qk_norm
+        o_bias = config.o_bias
+        rms_norm_eps = config.rms_norm_eps
+        sliding_window = config.sliding_window if config.sliding_window is not None else -1
         self.name = f"layers.{layer_idx}.self_attn"
         self.head_dim = head_dim
         self.hidden_size = hidden_size
@@ -267,6 +277,12 @@ class MultiLatentAttention(nn.Module):
         )
 
         self.softmax_scale = self.q_head_dim ** (-0.5)
+        # 构造期解析生产 RoPE 算子；HF MLA 相邻对交织布局等价于偶数/奇数重排后的 split_half
+        self.rope_op: RoPEOp = resolve_rope_op("split_half", respect_hf_oracle=False)
+        # 构造期解析并预热生产注意力算子；XTUNER_HF_IMPL 仅在前向实时切回 oracle_op
+        resolved_op_backend = config.op_backend if op_backend is None else op_backend
+        self.op_backend: AttnBackendName = resolved_op_backend
+        self.attn_op: AttnOp = resolve_attn_op(resolved_op_backend, respect_hf_oracle=False)
 
         if rope_scaling_cfg is not None:
             mscale_all_dim = rope_scaling_cfg.mscale_all_dim if rope_scaling_cfg.mscale_all_dim is not None else 0.0
@@ -278,6 +294,16 @@ class MultiLatentAttention(nn.Module):
         self.window_size = (-1, -1)
         if layer_type == "sliding_attention":
             self.window_size = (sliding_window, sliding_window)
+
+    def _apply_rotary_pos_emb(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        unsqueeze_dim: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _mla_apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim, rope_op=self.rope_op)
 
     def forward_training(
         self,
@@ -309,7 +335,7 @@ class MultiLatentAttention(nn.Module):
         k_nope, value_states = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
 
         cos, sin = position_embeddings
-        q_pe, k_pe = mla_apply_rotary_pos_emb(q_pe, k_pe, cos, sin)
+        q_pe, k_pe = self._apply_rotary_pos_emb(q_pe, k_pe, cos, sin)
 
         query_states = k_pe.new_empty(bsz, self.num_attention_heads, q_len, self.q_head_dim)
         query_states[:, :, :, : self.qk_nope_head_dim] = q_nope
@@ -388,14 +414,14 @@ class MultiLatentAttention(nn.Module):
         cos, sin = position_embeddings
         q_pe = q_pe.transpose(1, 2)
         k_pe = k_pe.transpose(1, 2)
-        q_pe, k_pe = mla_apply_rotary_pos_emb(q_pe, k_pe, cos, sin)
+        q_pe, k_pe = self._apply_rotary_pos_emb(q_pe, k_pe, cos, sin)
         q_pe = q_pe.transpose(1, 2)
         k_pe = k_pe.transpose(1, 2)
 
         if isinstance(self.kv_b_proj.weight, DTensor):
             wkv_b = self.kv_b_proj.weight.to_local()
         else:
-            wkv_b = self.kv_b_proj.weight
+            wkv_b = cast(torch.Tensor, self.kv_b_proj.weight)
 
         wkv_b = wkv_b.view(self.num_attention_heads, -1, self.kv_lora_rank)
 
@@ -507,14 +533,14 @@ class MultiLatentAttention(nn.Module):
         q_pe = q_pe.transpose(1, 2)
         k_pe = k_pe.transpose(1, 2)
 
-        q_pe, k_pe = mla_apply_rotary_pos_emb(q_pe, k_pe, cos, sin)
+        q_pe, k_pe = self._apply_rotary_pos_emb(q_pe, k_pe, cos, sin)
         q_pe = q_pe.transpose(1, 2)
         k_pe = k_pe.transpose(1, 2)
 
         if isinstance(self.kv_b_proj.weight, DTensor):
             wkv_b = self.kv_b_proj.weight.to_local()
         else:
-            wkv_b = self.kv_b_proj.weight
+            wkv_b = cast(torch.Tensor, self.kv_b_proj.weight)
 
         wkv_b = wkv_b.view(self.num_attention_heads, -1, self.kv_lora_rank)
 
@@ -564,7 +590,7 @@ class MultiLatentAttention(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         seq_ctx: SequenceContext,
-    ) -> AttnOutputs:
+    ) -> AttentionOutput:
         bsz, q_len, _ = hidden_states.size()
 
         if self.q_lora_rank is None:
@@ -591,7 +617,7 @@ class MultiLatentAttention(nn.Module):
         cos, sin = position_embeddings
         # cos = torch.load('cos.pth').cuda()
         # sin = torch.load('sin.pth').cuda()
-        q_pe, k_pe = mla_apply_rotary_pos_emb(q_pe, k_pe, cos, sin)
+        q_pe, k_pe = self._apply_rotary_pos_emb(q_pe, k_pe, cos, sin)
 
         query_states = k_pe.new_empty(bsz, self.num_attention_heads, q_len, self.q_head_dim)
         query_states[:, :, :, : self.qk_nope_head_dim] = q_nope
@@ -608,44 +634,58 @@ class MultiLatentAttention(nn.Module):
         assert key_states.size(0) == 1
         assert value_states.size(0) == 1
 
+        sp_mesh = seq_ctx.sequence_parallel_mesh
+        sp_size = sp_mesh.size() if sp_mesh is not None else 1
+        if sp_mesh is not None and sp_size > 1:
+            if self.num_attention_heads % sp_size != 0:
+                raise ValueError(
+                    f"num_attention_heads ({self.num_attention_heads}) must be divisible by sp_size ({sp_size})"
+                )
+            query_states = ulysses_all_to_all(query_states, scatter_dim=1, gather_dim=2, mesh=sp_mesh)
+            key_states = ulysses_all_to_all(key_states, scatter_dim=1, gather_dim=2, mesh=sp_mesh)
+            value_states = ulysses_all_to_all(value_states, scatter_dim=1, gather_dim=2, mesh=sp_mesh)
+
         raw_output: torch.Tensor
         softmax_lse: torch.Tensor | None = None
-
-        fla_outputs = flash_attn_varlen_func(
-            query_states.transpose(1, 2).squeeze(0),
-            key_states.transpose(1, 2).squeeze(0),
-            value_states.transpose(1, 2).squeeze(0),
+        active_op = self.attn_op.oracle_op() if use_hf_oracle() else self.attn_op
+        if hidden_states.device.type == "cpu" and not active_op.is_available("cpu"):
+            active_op = active_op.oracle_op()
+        attn_op_outputs = active_op(
+            query_states,
+            key_states,
+            value_states,
             cu_seqlens_q=seq_ctx.cu_seq_lens_q,
             cu_seqlens_k=seq_ctx.cu_seq_lens_k,
             max_seqlen_q=seq_ctx.max_length_q,
             max_seqlen_k=seq_ctx.max_length_k,
+            window_size=self.window_size,
             dropout_p=self.dropout,
             softmax_scale=self.softmax_scale,
             causal=True,
             deterministic=XTUNER_DETERMINISTIC,
-            return_attn_probs=True,
         )
-
-        if isinstance(fla_outputs, tuple):
-            raw_output = fla_outputs[0]
-            softmax_lse = fla_outputs[1].detach()
-        else:  # npu fused attn doesn't support softmax_lse
-            raw_output = fla_outputs
+        raw_output = attn_op_outputs["raw_output"]
+        softmax_lse = attn_op_outputs["softmax_lse"]
+        if softmax_lse is not None:
+            softmax_lse = softmax_lse.detach()
+        elif attn_op_outputs["attn_logits"] is not None:
+            softmax_lse = torch.logsumexp(attn_op_outputs["attn_logits"], dim=-1).detach()
 
         if self.q_head_dim != self.v_head_dim:
-            raw_output = raw_output[:, :, : self.v_head_dim]
+            raw_output = raw_output[..., : self.v_head_dim]
+
+        if sp_mesh is not None and sp_size > 1:
+            raw_output = ulysses_all_to_all(raw_output, scatter_dim=1, gather_dim=2, mesh=sp_mesh)
 
         raw_output = raw_output.reshape(bsz, q_len, self.num_attention_heads * self.v_head_dim).contiguous()
         projected_output = self.o_proj(raw_output)
 
-        attn_outputs: AttnOutputs = {
-            "raw_output": raw_output,
-            "projected_output": projected_output,
-            "softmax_lse": softmax_lse,
-        }  # type: ignore
         # TODO: Apply the same output interface to decoding @nil0x9
-
-        return attn_outputs
+        return AttentionOutput(
+            projected_output=projected_output,
+            raw_output=raw_output,
+            softmax_lse=softmax_lse,
+        )
 
     def build_kv_cache(
         self, max_batch_size: int | None = None, max_length: int | None = None, block_size: int | None = None
@@ -678,6 +718,6 @@ class MultiLatentAttention(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         seq_ctx: SequenceContext,
-    ) -> AttnOutputs: ...
+    ) -> AttentionOutput: ...
 
     __call__ = nn.Module.__call__

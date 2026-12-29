@@ -1,12 +1,16 @@
 """Configuration for Multi-Token Prediction (MTP)."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Callable, Literal, Sequence
 
 from cyclopts import Parameter
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
+from torch import nn
+
+from xtuner.v1.float8.config import Float8Config
+from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead, DraftHeadConfig
 
 
-class MTPConfig(BaseModel):
+class MTPConfig(DraftHeadConfig):
     """Configuration for Multi-Token Prediction (MTP).
 
     MTP extends the prediction scope to multiple future tokens at each position,
@@ -67,3 +71,72 @@ class MTPConfig(BaseModel):
     loss_type: Annotated[Literal["ce", "e2e_tv"], Parameter(group="model")] = "ce"
     tv_loss_chunk_size: Annotated[int, Parameter(group="model")] = 128
     use_local_future_embeddings: Annotated[bool, Parameter(group="model")] = True
+
+    def build(
+        self,
+        config: Any = None,
+        *,
+        build_decoder_layer: Callable[[int], nn.Module] | None = None,
+        mtp_layers: Sequence[nn.Module] | None = None,
+        hidden_size: int | None = None,
+        rms_norm_eps: float | None = None,
+        rms_norm_type: Literal["default", "zero_centered"] | None = None,
+        float8_cfg: Float8Config | None = None,
+        mtp_layer_cls: type[nn.Module] | None = None,
+        mtp_block_cls: type[nn.Module] | None = None,
+        **kwargs: Any,
+    ) -> DraftHead:
+        """Build an MTP block over decoder layers supplied by the backbone.
+
+        The backbone owns decoder-layer construction (model overrides, layer type, MoE flag), so this
+        config only assembles the physical MTP layers and mounts them on ``mtp_block_cls``. ``mtp_layer_cls``
+        and ``mtp_block_cls`` keep model-specific overrides (e.g. GLM-5.2 DSA top-k sharing) intact.
+        """
+        from .mtp_block import MTPBlock
+        from .mtp_layer import MTPLayer
+
+        layer_cls = MTPLayer if mtp_layer_cls is None else mtp_layer_cls
+        block_cls = MTPBlock if mtp_block_cls is None else mtp_block_cls
+        resolved_hidden_size = hidden_size if hidden_size is not None else getattr(config, "hidden_size", None)
+        resolved_rms_norm_eps = rms_norm_eps if rms_norm_eps is not None else getattr(config, "rms_norm_eps", 1e-6)
+        resolved_rms_norm_type = (
+            rms_norm_type if rms_norm_type is not None else getattr(config, "rms_norm_type", "default")
+        )
+        resolved_float8_cfg = float8_cfg if float8_cfg is not None else getattr(config, "float8_cfg", None)
+        if resolved_hidden_size is None:
+            raise ValueError("MTPConfig.build requires hidden_size or a config with hidden_size")
+
+        resolved_layers: list[nn.Module] | None = list(mtp_layers) if mtp_layers is not None else None
+        decoder_layers = kwargs.pop("decoder_layers", None)
+        if resolved_layers is None and decoder_layers is not None:
+            resolved_layers = [
+                layer_cls(
+                    hidden_size=resolved_hidden_size,
+                    rms_norm_eps=resolved_rms_norm_eps,
+                    rms_norm_type=resolved_rms_norm_type,
+                    decoder_layer=decoder_layer,
+                    float8_cfg=resolved_float8_cfg,
+                )
+                for decoder_layer in decoder_layers
+            ]
+        if resolved_layers is None:
+            if build_decoder_layer is None:
+                for alias in ("decoder_layer_builder", "layer_builder", "build_layer", "decoder_layer_factory"):
+                    candidate = kwargs.get(alias)
+                    if candidate is not None:
+                        build_decoder_layer = candidate
+                        break
+            if build_decoder_layer is None:
+                raise ValueError("MTPConfig.build requires build_decoder_layer or prebuilt mtp_layers")
+            num_physical_layers = 1 if self.share_weights else self.num_layers
+            resolved_layers = [
+                layer_cls(
+                    hidden_size=resolved_hidden_size,
+                    rms_norm_eps=resolved_rms_norm_eps,
+                    rms_norm_type=resolved_rms_norm_type,
+                    decoder_layer=build_decoder_layer(i),
+                    float8_cfg=resolved_float8_cfg,
+                )
+                for i in range(num_physical_layers)
+            ]
+        return block_cls(mtp_config=self, mtp_layers=resolved_layers)  # type: ignore[return-value]

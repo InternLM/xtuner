@@ -1,17 +1,28 @@
 """Multi-Token Prediction (MTP) Layer implementation."""
 
-from typing import Literal
+from typing import Literal, TypedDict
 
 import torch
 import torch.nn as nn
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module import RMSNorm
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import (
-    MoEDecoderLayerMicroBatchOutput,
-    MoEDecoderLayerOutput,
-)
-from xtuner.v1.module.linear import build_linear
+from xtuner.v1.module_core.decoder_layer.moe_ffn import LayerForwardOutput
+from xtuner.v1.module_core.linear import build_linear
+from xtuner.v1.module_core.rms_norm import RMSNorm
+
+
+class MTPOutput(TypedDict):
+    hidden_states: torch.Tensor
+    router_logits: torch.Tensor | None
+    router_weights: torch.Tensor | None
+    router_topk_ids: torch.Tensor | None
+
+
+class MTPMicroBatchOutput(TypedDict):
+    hidden_states: list[torch.Tensor]
+    router_logits: list[torch.Tensor | None] | None
+    router_weights: list[torch.Tensor | None] | None
+    router_topk_ids: list[torch.Tensor | None] | None
 
 
 class MTPLayer(nn.Module):
@@ -36,17 +47,13 @@ class MTPLayer(nn.Module):
         rms_norm_eps (float): Epsilon for RMSNorm.
         rms_norm_type (str): Type of RMSNorm ("default" or "zero_centered").
         decoder_layer (nn.Module): A fully constructed decoder layer instance.
-            This can be DenseDecoderLayer, MoEDecoderLayer, or any custom decoder layer
+            This is typically a StandardDecoderLayer or any custom decoder layer
             that implements the standard forward signature.
         float8_cfg: Float8 configuration for the projection layer.
 
     Example:
-        >>> from xtuner.v1.module.decoder_layer import DenseDecoderLayer
-        >>> decoder_layer = DenseDecoderLayer(
-        ...     hidden_size=512,
-        ...     intermediate_size=2048,
-        ...     ...
-        ... )
+        >>> from xtuner.v1.module_core.decoder_layer import StandardDecoderLayer
+        >>> decoder_layer: StandardDecoderLayer = build_decoder_layer(...)
         >>> mtp_layer = MTPLayer(
         ...     hidden_size=512,
         ...     rms_norm_eps=1e-6,
@@ -88,12 +95,12 @@ class MTPLayer(nn.Module):
         hidden_states: torch.Tensor | list[torch.Tensor],
         *,
         future_embeddings: torch.Tensor | list[torch.Tensor],
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]] | None,
         seq_ctx: SequenceContext | list[SequenceContext],
-    ) -> MoEDecoderLayerOutput | MoEDecoderLayerMicroBatchOutput:
+    ) -> MTPOutput | MTPMicroBatchOutput:
         """Forward pass through the MTP layer.
 
-        Mirrors :meth:`MoEDecoderLayer.forward`: passing lists runs ``N`` micro-batches together
+        Passing lists runs ``N`` micro-batches together
         (intra-layer micro-batching / domino EP). The per-microbatch preprocessing
         (enorm/hnorm/eh_proj) is run independently and a single underlying decoder forward is
         issued, so the inner MoE EP communication can be overlapped across micro-batches.
@@ -108,7 +115,7 @@ class MTPLayer(nn.Module):
             seq_ctx (SequenceContext | list[SequenceContext]): Sequence context, aligned with
                 ``hidden_states``.
         Returns:
-            MoEDecoderLayerOutput | MoEDecoderLayerMicroBatchOutput: The wrapped decoder layer's
+            MTPOutput | MTPMicroBatchOutput: The wrapped decoder layer's
             outputs with the MTP final layernorm applied to the hidden states.
         """
         if not isinstance(hidden_states, list):
@@ -118,9 +125,9 @@ class MTPLayer(nn.Module):
             assert isinstance(seq_ctx, SequenceContext), (
                 "seq_ctx should be a SequenceContext instance in single-microbatch mode"
             )
-            assert isinstance(position_embeddings, tuple) and len(position_embeddings) == 2, (
-                "position_embeddings should be a (cos, sin) tuple in single-microbatch mode"
-            )
+            assert position_embeddings is None or (
+                isinstance(position_embeddings, tuple) and len(position_embeddings) == 2
+            ), "position_embeddings should be a (cos, sin) tuple or None in single-microbatch mode"
             return self._forward(
                 hidden_states=hidden_states,
                 future_embeddings=future_embeddings,
@@ -134,9 +141,9 @@ class MTPLayer(nn.Module):
         assert isinstance(seq_ctx, list), (
             "seq_ctx should be a list aligned with hidden_states in multi-microbatch mode"
         )
-        assert isinstance(position_embeddings, list), (
-            "position_embeddings should be a list aligned with hidden_states in multi-microbatch mode"
-        )
+        assert position_embeddings is None or (
+            isinstance(position_embeddings, list) and len(position_embeddings) == len(seq_ctx)
+        ), "position_embeddings should be None or a list aligned with hidden_states in multi-microbatch mode"
         return self._micro_batch_forward(
             hidden_states_list=hidden_states,
             future_embeddings_list=future_embeddings,
@@ -148,21 +155,25 @@ class MTPLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         future_embeddings: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
         seq_ctx: SequenceContext,
-    ) -> MoEDecoderLayerOutput:
+    ) -> MTPOutput:
         projected = self._preprocess(hidden_states=hidden_states, future_embeddings=future_embeddings)
-
-        layer_results: MoEDecoderLayerOutput = self.decoder_layer(
+        layer_results = self.decoder_layer(
             projected,
             position_embeddings=position_embeddings,
             seq_ctx=seq_ctx,
         )
+        assert isinstance(layer_results, LayerForwardOutput)
+        rr = layer_results.router_results
+        r_logits = rr["logits"] if rr is not None else None
+        r_weights = rr["router_weights"] if rr is not None else None
+        r_topk_ids = rr["topk_ids"] if rr is not None else None
         return {
-            "hidden_states": self.final_layernorm(layer_results["hidden_states"]),
-            "router_logits": layer_results["router_logits"],
-            "router_weights": layer_results["router_weights"],
-            "router_topk_ids": layer_results["router_topk_ids"],
+            "hidden_states": self.final_layernorm(layer_results.hidden_states),
+            "router_logits": r_logits,
+            "router_weights": r_weights,
+            "router_topk_ids": r_topk_ids,
         }
 
     def _micro_batch_forward(
@@ -170,12 +181,15 @@ class MTPLayer(nn.Module):
         *,
         hidden_states_list: list[torch.Tensor],
         future_embeddings_list: list[torch.Tensor],
-        position_embeddings_list: list[tuple[torch.Tensor, torch.Tensor]],
+        position_embeddings_list: list[tuple[torch.Tensor, torch.Tensor]] | None,
         seq_ctx_list: list[SequenceContext],
-    ) -> MoEDecoderLayerMicroBatchOutput:
+    ) -> MTPMicroBatchOutput:
         n = len(hidden_states_list)
-        assert len(future_embeddings_list) == n and len(position_embeddings_list) == n and len(seq_ctx_list) == n, (
+        assert len(future_embeddings_list) == n and len(seq_ctx_list) == n, (
             "All per-microbatch inputs must share the same length"
+        )
+        assert position_embeddings_list is None or len(position_embeddings_list) == n, (
+            "position_embeddings_list must be None or match micro-batch count"
         )
 
         # Run MTP preprocessing eagerly across all micro-batches so the underlying decoder
@@ -184,16 +198,24 @@ class MTPLayer(nn.Module):
             self._preprocess(hidden_states=h, future_embeddings=e)
             for h, e in zip(hidden_states_list, future_embeddings_list)
         ]
-        layer_results: MoEDecoderLayerMicroBatchOutput = self.decoder_layer(
+        layer_results = self.decoder_layer(
             projected_list,
             position_embeddings=position_embeddings_list,
             seq_ctx=seq_ctx_list,
         )
+        assert isinstance(layer_results, list) and all(isinstance(item, LayerForwardOutput) for item in layer_results)
+        normed_list = [self.final_layernorm(item.hidden_states) for item in layer_results]
+        rrs = [item.router_results for item in layer_results]
+        logits_list = weights_list = ids_list = None
+        if not all(rr is None for rr in rrs):
+            logits_list = [rr["logits"] if rr is not None else None for rr in rrs]
+            weights_list = [rr["router_weights"] if rr is not None else None for rr in rrs]
+            ids_list = [rr["topk_ids"] if rr is not None else None for rr in rrs]
         return {
-            "hidden_states": [self.final_layernorm(hidden) for hidden in layer_results["hidden_states"]],
-            "router_logits": layer_results["router_logits"],
-            "router_weights": layer_results["router_weights"],
-            "router_topk_ids": layer_results["router_topk_ids"],
+            "hidden_states": normed_list,
+            "router_logits": logits_list,
+            "router_weights": weights_list,
+            "router_topk_ids": ids_list,
         }
 
     def _preprocess(

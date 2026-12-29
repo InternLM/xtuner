@@ -1,101 +1,106 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
-from typing import Annotated, cast
+from typing import Annotated, Any, Literal, cast
 
 import torch
 import torch.nn.functional as F
 from cyclopts import Parameter
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 from torch import nn
 from torch.distributed.tensor import DTensor
 from typing_extensions import overload
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config
-from xtuner.v1.ops.comm.all_to_all import ulysses_all_to_all
+from xtuner.v1.module_core.decoder_layer.contract import AttentionConfig
+from xtuner.v1.module_core.linear import build_linear
+from xtuner.v1.ops import CausalConv1dOp, resolve_causal_conv1d_op, use_hf_oracle
+from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import get_logger
 
-from ...ops.gated_deltanet import _hf_impl_enabled, get_causal_conv1d_fn, get_chunk_gated_delta_rule_fn
-from ...ops.gated_deltanet.gen_seq_idx import gen_seq_idx
-from ..linear import build_linear
-from .attn_outputs import AttnOutputs
+from ...ops.gated_deltanet import get_chunk_gated_delta_rule_fn
+from .attn_outputs import AttentionOutput
+from .causal_conv import active_causal_conv1d_op, run_causal_conv1d
 
 
-# Temporary solution: use separate function objects for each call site, Dynamo will cache them separately
-def _all_to_all_conv_pre_qk(x, scatter_dim, gather_dim, mesh):
-    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+class FusedRMSNormGated(nn.Module):
+    """Local gated RMSNorm matching FLA's parameter layout without importing `fla` at module load."""
 
+    def __init__(
+        self,
+        hidden_size: int,
+        elementwise_affine: bool = True,
+        eps: float = 1e-5,
+        activation: str = "swish",
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.elementwise_affine = elementwise_affine
+        self.eps = eps
+        self.activation = activation
+        if self.activation not in ["swish", "silu", "sigmoid"]:
+            raise ValueError(f"Unsupported activation: {self.activation}")
+        if elementwise_affine:
+            self.weight = nn.Parameter(torch.empty(hidden_size, device=device, dtype=dtype))
+        else:
+            self.register_parameter("weight", None)
+        self.register_parameter("bias", None)
+        self.reset_parameters()
 
-def _all_to_all_conv_pre_v(x, scatter_dim, gather_dim, mesh):
-    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+    def reset_parameters(self) -> None:
+        if self.elementwise_affine:
+            assert self.weight is not None
+            nn.init.ones_(self.weight)
 
+    def forward(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        weight: torch.Tensor = self.weight
+        assert weight is not None
+        if isinstance(weight, DTensor):
+            weight = weight.to_local()
 
-def _all_to_all_gb(x, scatter_dim, gather_dim, mesh):
-    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+        if (
+            use_hf_oracle()
+            and self.activation in ("silu", "swish")
+            and self.bias is None
+            and residual is None
+            and not prenorm
+        ):
+            # HF rounds the normalized value to the input dtype before multiplying by weight and gate.
+            input_dtype = x.dtype
+            x = x.float()
+            x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+            x = weight * x.to(input_dtype)
+            return (x * F.silu(g.float())).to(input_dtype)
 
+        from ...ops.gated_deltanet._rms_norm_gated import rms_norm_gated
 
-def _all_to_all_out(x, scatter_dim, gather_dim, mesh):
-    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+        bias = self.bias
+        return rms_norm_gated(
+            x,
+            g,
+            weight,
+            bias if isinstance(bias, torch.Tensor) else None,
+            self.activation,
+            residual=residual,
+            eps=self.eps,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
+        )
 
-
-_fused_rms_norm_gated_import_error: ImportError | None = None
-
-try:
-    from fla.modules import FusedRMSNormGated as FLA_FusedRMSNormGated
-
-    class FusedRMSNormGated(FLA_FusedRMSNormGated):
-        def forward(
-            self,
-            x: torch.Tensor,
-            g: torch.Tensor,
-            residual: torch.Tensor | None = None,
-            prenorm: bool = False,
-            residual_in_fp32: bool = False,
-        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-            from ...ops.gated_deltanet.rms_norm_gated import rms_norm_gated
-
-            weight = self.weight
-            if isinstance(weight, DTensor):
-                weight = weight.to_local()
-
-            if (
-                _hf_impl_enabled()
-                and self.activation in ("silu", "swish")
-                and self.bias is None
-                and residual is None
-                and not prenorm
-            ):
-                # HF rounds the normalized value to the input dtype before multiplying by weight and gate.
-                input_dtype = x.dtype
-                x = x.float()
-                x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-                x = weight * x.to(input_dtype)
-                return (x * F.silu(g.float())).to(input_dtype)
-
-            return rms_norm_gated(
-                x,
-                g,
-                weight,
-                self.bias,
-                self.activation,
-                residual=residual,
-                eps=self.eps,
-                prenorm=prenorm,
-                residual_in_fp32=residual_in_fp32,
-            )
-
-except (ImportError, ModuleNotFoundError) as e:
-    has_fused_rms_norm_gated = False
-    FusedRMSNormGated = None  # type: ignore
-    _fused_rms_norm_gated_import_error = e
-else:
-    has_fused_rms_norm_gated = True
-    _fused_rms_norm_gated_import_error = None
 
 logger = get_logger()
 
 
-class GatedDeltaNetConfig(BaseModel):
+class GatedDeltaNetConfig(AttentionConfig):
     model_config = ConfigDict(title="Base attention config for xtuner", extra="forbid")
     num_value_heads: Annotated[int, Parameter(group="attention")]
     num_key_heads: Annotated[int, Parameter(group="attention")]
@@ -109,16 +114,22 @@ class GatedDeltaNetConfig(BaseModel):
         self,
         hidden_size: int,
         float8_cfg: Float8Config | None = None,
-        **kwargs,
+        layer_idx: int = 0,
+        **kwargs: Any,
     ) -> "GatedDeltaNet":
+        del kwargs
         return GatedDeltaNet(
             **self.model_dump(),
             hidden_size=hidden_size,
             float8_cfg=float8_cfg,
+            layer_idx=layer_idx,
         )
 
 
 class GatedDeltaNet(nn.Module):
+    # FLA/Triton 核含动态分支与不可编译算子，告知 CompileResolver 对本层实例自动降级 fullgraph=False
+    supports_fullgraph_compile: bool = False
+
     def __init__(
         self,
         hidden_size: int,
@@ -148,6 +159,13 @@ class GatedDeltaNet(nn.Module):
         self.layer_idx = layer_idx
         self.activation = hidden_act
         self.rms_norm_eps = rms_norm_eps
+        if hidden_act == "silu":
+            conv_activation: Literal["silu", "swish"] = "silu"
+        elif hidden_act == "swish":
+            conv_activation = "swish"
+        else:
+            raise ValueError(f"Unsupported GatedDeltaNet activation: {hidden_act!r}")
+        self._conv_activation: Literal["silu", "swish"] = conv_activation
 
         # QKV
         self.conv_dim = self.key_dim * 2 + self.value_dim
@@ -171,13 +189,11 @@ class GatedDeltaNet(nn.Module):
         # namespace this module maps to on save.
         self.fp32_param_names = ("A_log", "norm.weight")
 
-        # Resolved at build time so `XTUNER_HF_IMPL` selects the HF-native fla call patterns
-        # (same convention as `get_attn_impl_fn`).
-        if not has_fused_rms_norm_gated:
-            assert _fused_rms_norm_gated_import_error is not None
-            raise _fused_rms_norm_gated_import_error
-        assert FusedRMSNormGated is not None
-        self.causal_conv1d_fn = get_causal_conv1d_fn()
+        # 构造期解析生产卷积与递归内核；XTUNER_HF_IMPL 前向实时切回 oracle
+        self.causal_conv1d_op: CausalConv1dOp = resolve_causal_conv1d_op(
+            "auto", kernel_size=conv_kernel_dim, respect_hf_oracle=False
+        )
+        self.causal_conv1d_fn = self._causal_conv1d_forward
         self.chunk_gated_delta_rule = get_chunk_gated_delta_rule_fn()
         self.norm = FusedRMSNormGated(self.head_v_dim, eps=self.rms_norm_eps, activation=self.activation)
 
@@ -213,12 +229,37 @@ class GatedDeltaNet(nn.Module):
             )
         }
 
+    def _causal_conv1d_forward(
+        self,
+        *,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        activation: Literal["silu", "swish"] | None = None,
+        cu_seqlens: torch.Tensor,
+        cu_seqlens_cpu: torch.Tensor | None = None,
+        sp_mesh=None,
+        shard_start: int = 0,
+    ) -> torch.Tensor:
+        op = active_causal_conv1d_op(self.causal_conv1d_op, x.device.type)
+        return run_causal_conv1d(
+            op,
+            x,
+            weight,
+            cu_seqlens=cu_seqlens,
+            bias=bias,
+            activation=self._conv_activation if activation is None else activation,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            sp_mesh=sp_mesh,
+            shard_start=shard_start,
+        )
+
     def forward_for_sp(
         self,
         hidden_states: torch.Tensor,
         seq_ctx: SequenceContext,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,  # not used
-    ) -> AttnOutputs:
+    ) -> AttentionOutput:
         batch_size, seq_len, _ = hidden_states.shape
         assert batch_size == 1, "Only batch size of 1 is supported for now in GateDeltaNet"
         mixed_qkv = self.in_proj_qkv(hidden_states)
@@ -233,26 +274,29 @@ class GatedDeltaNet(nn.Module):
         bias = self.conv1d.bias
         if isinstance(weight, DTensor):
             weight = weight.to_local()
-        if bias and isinstance(bias, DTensor):
+        if isinstance(bias, DTensor):
             bias = bias.to_local()
 
         assert seq_ctx.sequence_parallel_mesh is not None, "sequence_parallel_mesh is required for forward_for_sp"
-        sp_rank = seq_ctx.sp_rank
-        sp_size = seq_ctx.sequence_parallel_mesh.size()
-        if seq_ctx.seq_idx is None:
-            # SP restores the full packed sequence before convolution, so seq_idx uses the global length.
-            seq_idx = gen_seq_idx(seq_len * sp_size, seq_ctx.cu_seq_lens_q)
-            seq_ctx.seq_idx = cast(torch.IntTensor, seq_idx)
-        else:
-            seq_idx = seq_ctx.seq_idx
+        sp_mesh = seq_ctx.sequence_parallel_mesh
+        sp_size = sp_mesh.size()
+
+        # Local-shard causal conv with differentiable halo exchange, then Ulysses all-to-all
+        # redistributes channel shards over the full sequence for the recurrent kernel.
+        mixed_qkv = self.causal_conv1d_fn(
+            x=mixed_qkv,
+            weight=weight,
+            bias=bias,
+            activation=self._conv_activation,
+            cu_seqlens=seq_ctx.cu_seq_lens_q,
+            cu_seqlens_cpu=seq_ctx.cu_seq_lens_q_cpu,
+            sp_mesh=sp_mesh,
+            shard_start=seq_ctx.shard_start,
+        )
 
         query, key, value = torch.split(
             mixed_qkv,  # (1, L/sp_size, 8192)
-            [
-                self.key_dim,
-                self.key_dim,
-                self.value_dim,
-            ],
+            [self.key_dim, self.key_dim, self.value_dim],
             dim=-1,
         )
         query = query.transpose(1, 2)  # (1, dim, L/sp_size)
@@ -263,66 +307,25 @@ class GatedDeltaNet(nn.Module):
             query,
             scatter_dim=1,
             gather_dim=2,
-            mesh=seq_ctx.sequence_parallel_mesh,
+            mesh=sp_mesh,
         )
         key = _all_to_all_conv_pre_qk(
             key,
             scatter_dim=1,
             gather_dim=2,
-            mesh=seq_ctx.sequence_parallel_mesh,
+            mesh=sp_mesh,
         )
         value = _all_to_all_conv_pre_v(
             value,
             scatter_dim=1,
             gather_dim=2,
-            mesh=seq_ctx.sequence_parallel_mesh,
-        )
-
-        query_weight, key_weight, value_weight = torch.split(
-            weight,  # (8192, 4)
-            [
-                self.key_dim,
-                self.key_dim,
-                self.value_dim,
-            ],
-            dim=0,
-        )
-        query_weight = query_weight.chunk(sp_size, dim=0)[sp_rank]
-        key_weight = key_weight.chunk(sp_size, dim=0)[sp_rank]
-        value_weight = value_weight.chunk(sp_size, dim=0)[sp_rank]
-        if bias is not None:
-            bias = bias.chunk(sp_size, dim=0)[sp_rank]
-
-        # The local causal-conv custom op consumes channel-last tensors when seq_idx is set.
-        query = query.transpose(1, 2).contiguous()
-        key = key.transpose(1, 2).contiguous()
-        value = value.transpose(1, 2).contiguous()
-        query = self.causal_conv1d_fn(
-            x=query,
-            weight=query_weight,
-            bias=bias,
-            activation=self.activation,
-            seq_idx=seq_idx,
-        )
-        key = self.causal_conv1d_fn(
-            x=key,
-            weight=key_weight,
-            bias=bias,
-            activation=self.activation,
-            seq_idx=seq_idx,
-        )
-        value = self.causal_conv1d_fn(
-            x=value,
-            weight=value_weight,
-            bias=bias,
-            activation=self.activation,
-            seq_idx=seq_idx,
+            mesh=sp_mesh,
         )
 
         beta = b.sigmoid()
         # If the model is loaded in fp16, without the .float() here, A might be -inf
-        A_log = self.A_log
-        dt_bias = self.dt_bias
+        A_log: torch.Tensor = self.A_log
+        dt_bias: torch.Tensor = self.dt_bias
         if isinstance(A_log, DTensor):
             A_log = A_log.to_local()
         if isinstance(dt_bias, DTensor):
@@ -330,9 +333,9 @@ class GatedDeltaNet(nn.Module):
 
         g = -A_log.float().exp() * F.softplus(a.float() + dt_bias)
 
-        query = query.reshape(batch_size, seq_len * sp_size, -1, self.head_k_dim)
-        key = key.reshape(batch_size, seq_len * sp_size, -1, self.head_k_dim)
-        value = value.reshape(batch_size, seq_len * sp_size, -1, self.head_v_dim)
+        query = query.transpose(1, 2).reshape(batch_size, seq_len * sp_size, -1, self.head_k_dim)
+        key = key.transpose(1, 2).reshape(batch_size, seq_len * sp_size, -1, self.head_k_dim)
+        value = value.transpose(1, 2).reshape(batch_size, seq_len * sp_size, -1, self.head_v_dim)
 
         if self.num_v_heads // self.num_k_heads > 1:
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
@@ -385,17 +388,14 @@ class GatedDeltaNet(nn.Module):
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
 
         output = self.out_proj(core_attn_out)
-        attn_outputs: AttnOutputs = {
-            "projected_output": output,
-        }
-        return attn_outputs
+        return AttentionOutput(projected_output=output)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         seq_ctx: SequenceContext,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,  # not used
-    ) -> AttnOutputs:
+    ) -> AttentionOutput:
         if seq_ctx.sequence_parallel_mesh and seq_ctx.sequence_parallel_mesh.size() > 1:
             return self.forward_for_sp(hidden_states, seq_ctx, position_embeddings)
 
@@ -413,22 +413,16 @@ class GatedDeltaNet(nn.Module):
         bias = self.conv1d.bias
         if isinstance(weight, DTensor):
             weight = weight.to_local()
-        if bias and isinstance(bias, DTensor):
+        if isinstance(bias, DTensor):
             bias = bias.to_local()
 
-        if seq_ctx.seq_idx is None:
-            # Keep seq_idx generation in a custom op so full-graph compile avoids Python tensor construction.
-            seq_idx = gen_seq_idx(seq_len, seq_ctx.cu_seq_lens_q)
-            seq_ctx.seq_idx = cast(torch.IntTensor, seq_idx)
-        else:
-            seq_idx = seq_ctx.seq_idx
-
         mixed_qkv = self.causal_conv1d_fn(
-            x=mixed_qkv,  # need non contiguous
+            x=mixed_qkv,
             weight=weight,
             bias=bias,
-            activation=self.activation,
-            seq_idx=seq_idx,
+            activation=self._conv_activation,
+            cu_seqlens=seq_ctx.cu_seq_lens_q,
+            cu_seqlens_cpu=seq_ctx.cu_seq_lens_q_cpu,
         )
         # mixed_qkv = mixed_qkv.transpose(1, 2)
         query, key, value = torch.split(
@@ -446,8 +440,8 @@ class GatedDeltaNet(nn.Module):
 
         beta = b.sigmoid()
         # If the model is loaded in fp16, without the .float() here, A might be -inf
-        A_log = self.A_log
-        dt_bias = self.dt_bias
+        A_log: torch.Tensor = self.A_log
+        dt_bias: torch.Tensor = self.dt_bias
         if isinstance(A_log, DTensor):
             A_log = A_log.to_local()
         if isinstance(dt_bias, DTensor):
@@ -478,17 +472,34 @@ class GatedDeltaNet(nn.Module):
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
 
         output = self.out_proj(core_attn_out)
-        attn_outputs: AttnOutputs = {
-            "projected_output": output,
-        }
-        return attn_outputs
+        return AttentionOutput(projected_output=output)
 
     @overload  # type: ignore
     def __call__(  # type: ignore
         self,
         hidden_states: torch.Tensor,
         seq_ctx: SequenceContext,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-    ) -> AttnOutputs: ...
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> AttentionOutput: ...
 
     __call__ = nn.Module.__call__
+
+
+# Temporary solution: use separate function objects for each call site, Dynamo will cache them separately
+def _all_to_all_conv_pre_qk(x, scatter_dim, gather_dim, mesh):
+    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+
+
+def _all_to_all_conv_pre_v(x, scatter_dim, gather_dim, mesh):
+    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+
+
+def _all_to_all_gb(x, scatter_dim, gather_dim, mesh):
+    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+
+
+def _all_to_all_out(x, scatter_dim, gather_dim, mesh):
+    return ulysses_all_to_all(x, scatter_dim=scatter_dim, gather_dim=gather_dim, mesh=mesh)
+
+
+has_fused_rms_norm_gated = True

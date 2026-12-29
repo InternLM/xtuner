@@ -138,9 +138,6 @@ def roll_sequence_context(
         Original input_ids:  [1, 2, 3, 4, 5, 6]
         Rolled input_ids:    [2, 3, 0, 5, 6, 0]
     """
-    sp_mesh = seq_ctx.sequence_parallel_mesh
-    is_sp = sp_mesh is not None and sp_mesh.size() > 1
-
     overrides: dict = {}
 
     # 当 inputs_embeds 已存在时，MTP 的未来 token 输入直接取滚动后的 inputs_embeds（见 MTPBlock._embed_future），
@@ -150,11 +147,7 @@ def roll_sequence_context(
         if raw_input_ids is not None:
             rolled = roll_packed_tensor(tensor=raw_input_ids, cu_seq_lens=seq_ctx.cu_seq_lens_q, shifts=shifts, dim=-1)
             overrides["raw_input_ids"] = rolled
-            if is_sp:
-                s = seq_ctx._shard_start
-                overrides["input_ids"] = rolled[:, s : s + seq_ctx._shard_size]
-            else:
-                overrides["input_ids"] = rolled
+            overrides["input_ids"] = seq_ctx.slice_sp_tokens(rolled, seq_dim=1)
 
     raw_inputs_embeds = seq_ctx.raw_inputs_embeds
     if raw_inputs_embeds is not None:
@@ -162,10 +155,6 @@ def roll_sequence_context(
             tensor=raw_inputs_embeds, cu_seq_lens=seq_ctx.cu_seq_lens_q, shifts=shifts, dim=-2
         )
         overrides["raw_inputs_embeds"] = rolled_e
-        if is_sp:
-            s = seq_ctx._shard_start
-            overrides["inputs_embeds"] = rolled_e[:, s : s + seq_ctx._shard_size]
-        else:
-            overrides["inputs_embeds"] = rolled_e
+        overrides["inputs_embeds"] = seq_ctx.slice_sp_tokens(rolled_e, seq_dim=1)
 
     return seq_ctx.copy(**overrides)

@@ -3,7 +3,7 @@ from .rope import (
     RopeParametersConfig,
     RopeScalingConfig,
     RotaryEmbedding,
-    RotaryEmbeddingProtocol,
+    apply_rotary_pos_emb,
     get_rope_embedding,
 )
 
@@ -14,5 +14,5 @@ __all__ = [
     "RotaryEmbedding",
     "Qwen3VLTextRotaryEmbedding",
     "get_rope_embedding",
-    "RotaryEmbeddingProtocol",
+    "apply_rotary_pos_emb",
 ]

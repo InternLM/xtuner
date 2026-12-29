@@ -1,4 +1,9 @@
+from xtuner.v1.module_core.dispatcher import NaiveDispatcher, TorchAll2AllDispatcher, build_dispatcher
+from xtuner.v1.module_core.head import LMHead, ValueHead
+from xtuner.v1.module_core.rms_norm import RMSNorm, RMSNormConfig
+
 from .attention import (
+    AttentionOutput,
     AttnOutputs,
     GatedDeltaNet,
     GatedDeltaNetConfig,
@@ -9,14 +14,10 @@ from .attention import (
     MultiHeadAttention,
     MultiLatentAttention,
 )
-from .dispatcher import NaiveDispatcher, TorchAll2AllDispatcher, build_dispatcher
-from .head import LMHead, ValueHead
-from .rms_norm import RMSNorm
 from .rope import (
     Qwen3VLTextRotaryEmbedding,
     RopeScalingConfig,
     RotaryEmbedding,
-    RotaryEmbeddingProtocol,
     get_rope_embedding,
 )
 from .router import GreedyRouter, GreedyRouterConfig, NoAuxRouter, NoAuxRouterConfig, RouterResults
@@ -26,6 +27,7 @@ from .router import GreedyRouter, GreedyRouterConfig, NoAuxRouter, NoAuxRouterCo
 
 __all__ = [
     "RMSNorm",
+    "RMSNormConfig",
     "MultiHeadAttention",
     "MultiLatentAttention",
     "MHAConfig",
@@ -34,6 +36,7 @@ __all__ = [
     "GatedDeltaNet",
     "KDAConfig",
     "KimiDeltaAttention",
+    "AttentionOutput",
     "AttnOutputs",
     "RopeScalingConfig",
     "RotaryEmbedding",
@@ -49,5 +52,4 @@ __all__ = [
     "ValueHead",
     "Qwen3VLTextRotaryEmbedding",
     "get_rope_embedding",
-    "RotaryEmbeddingProtocol",
 ]
