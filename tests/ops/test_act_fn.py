@@ -7,6 +7,8 @@ TestClampedSwigluFP32
     test_differs_from_the_native_formula_in_bfloat16                 bfloat16 下与原实现不同
     test_router_weights_go_into_the_float32_product                  路由权重乘在 float32 的乘积里，梯度流到权重
     test_without_router_weights_nothing_changes                      不给路由权重时结果不变
+    test_triton_clamped_swiglu_fp32_kernels_on_cpu_interpreter       Triton CPU 解释器校验融合/非融合前后向核
+    test_triton_custom_ops_fake_and_compile_contracts                校验 custom_op register_fake、0 行与 fullgraph 编译
 
 TestActFnSelection
     test_gated_act_fn_in_fp32_matches_the_fused_function             分开的两路投影与拼接版本逐位相同
@@ -16,12 +18,19 @@ TestActFnSelection
     test_gated_act_fn_fp32_needs_the_limit                           分开投影的入口缺 clip_limit 时同样报错
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 import torch
 import torch.nn.functional as F
 from pydantic import ValidationError
 
+import xtuner
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
+from xtuner.v1.ops import act_fn as act_fn_ops
 from xtuner.v1.ops.act_fn import get_gated_act_fn, native_clamped_swiglu, native_clamped_swiglu_fp32
 
 
@@ -90,6 +99,229 @@ class TestClampedSwigluFP32:
         torch.testing.assert_close(
             native_clamped_swiglu_fp32(fused_x, limit=LIMIT, router_weights=None), without, rtol=0, atol=0
         )
+
+    def test_triton_clamped_swiglu_fp32_kernels_on_cpu_interpreter(self):
+        # 通过 Triton CPU 解释器直接跑前/反向两枚 Triton kernel，覆盖跨行列瓦片、限幅边界、
+        # 有无 router_weights、仅求 grad_w 以及融合/非融合布局的数值与梯度对齐。
+        if not getattr(act_fn_ops, "_HAS_TRITON", False):
+            pytest.skip("triton clamped_swiglu_fp32 kernels are unavailable")
+        repo_root = Path(xtuner.__file__).resolve().parent.parent
+        script = """
+import torch
+import triton
+from xtuner.v1.ops.act_fn import (
+    _CLAMPED_SWIGLU_COLS,
+    _CLAMPED_SWIGLU_ROWS,
+    _clamped_swiglu_fp32_bwd_kernel,
+    _clamped_swiglu_fp32_fwd_kernel,
+    get_gated_act_fn,
+    native_clamped_swiglu_fp32,
+)
+
+torch.manual_seed(29)
+rows, width, limit = 7, 520, 10.0  # 跨 2 行瓦片 (4) 与 2 列瓦片 (512)
+fwd_grid = (triton.cdiv(rows, _CLAMPED_SWIGLU_ROWS), triton.cdiv(width, _CLAMPED_SWIGLU_COLS))
+bwd_grid = (triton.cdiv(rows, _CLAMPED_SWIGLU_ROWS),)
+
+# 1) 融合布局 + router_weights（含限幅上/下界与严格越界值）
+x_f32 = torch.randn(rows, 2 * width, dtype=torch.float32) * 8.0
+x_f32[0, 0] = limit          # gate == limit（梯度放行）
+x_f32[0, 1] = limit + 5.0    # gate > limit（梯度归零）
+x_f32[0, width + 0] = limit  # up == limit（梯度放行）
+x_f32[0, width + 1] = -limit # up == -limit（梯度放行）
+x_f32[0, width + 2] = limit + 4.0   # up > limit（梯度归零）
+x_f32[0, width + 3] = -limit - 4.0  # up < -limit（梯度归零）
+w_f32 = torch.rand(rows, dtype=torch.float32) * 1.5
+grad_out = torch.randn(rows, width, dtype=torch.float32)
+
+ref_x = x_f32.clone().requires_grad_(True)
+ref_w = w_f32.clone().requires_grad_(True)
+ref_out = native_clamped_swiglu_fp32(ref_x, limit=limit, router_weights=ref_w)
+ref_out.backward(grad_out)
+
+out_triton = torch.empty(rows, width, dtype=torch.float32)
+_clamped_swiglu_fp32_fwd_kernel[fwd_grid](
+    x_f32, x_f32, w_f32, out_triton,
+    2 * width, 2 * width, width, width,
+    rows, width, limit,
+    HAS_WEIGHTS=True, ROWS=_CLAMPED_SWIGLU_ROWS, COLS=_CLAMPED_SWIGLU_COLS,
+)
+torch.testing.assert_close(out_triton, ref_out.detach(), rtol=1e-6, atol=1e-6)
+
+dx_triton = torch.empty_like(x_f32)
+dw_triton = torch.empty_like(w_f32)
+_clamped_swiglu_fp32_bwd_kernel[bwd_grid](
+    x_f32, x_f32, w_f32, grad_out, dx_triton, dx_triton, dw_triton,
+    2 * width, 2 * width, width, width,
+    rows, limit, width=width,
+    HAS_WEIGHTS=True, WRITE_GATE_GRAD=True, WRITE_UP_GRAD=True, WRITE_W_GRAD=True,
+    ROWS=_CLAMPED_SWIGLU_ROWS, COLS=_CLAMPED_SWIGLU_COLS,
+)
+torch.testing.assert_close(dx_triton, ref_x.grad, rtol=1e-5, atol=1e-5)
+torch.testing.assert_close(dw_triton, ref_w.grad, rtol=1e-5, atol=1e-4)
+assert dx_triton[0, 1].item() == 0.0
+assert dx_triton[0, width + 2].item() == 0.0
+assert dx_triton[0, width + 3].item() == 0.0
+
+# 1b) 仅求 grad_w（WRITE_GATE_GRAD=False, WRITE_UP_GRAD=False）
+dw_only = torch.empty_like(w_f32)
+_clamped_swiglu_fp32_bwd_kernel[bwd_grid](
+    x_f32, x_f32, w_f32, grad_out, grad_out, grad_out, dw_only,
+    2 * width, 2 * width, width, width,
+    rows, limit, width=width,
+    HAS_WEIGHTS=True, WRITE_GATE_GRAD=False, WRITE_UP_GRAD=False, WRITE_W_GRAD=True,
+    ROWS=_CLAMPED_SWIGLU_ROWS, COLS=_CLAMPED_SWIGLU_COLS,
+)
+assert torch.equal(dw_only, dw_triton)
+
+# 2) 融合布局 BF16 + router_weights（CPU 解释器 fp32->bf16 按截断舍入，容差放宽至 1 ULP）
+x_bf16 = x_f32.to(torch.bfloat16)
+grad_bf16 = grad_out.to(torch.bfloat16)
+ref_xb = x_bf16.clone().requires_grad_(True)
+ref_wb = w_f32.clone().requires_grad_(True)
+ref_ob = native_clamped_swiglu_fp32(ref_xb, limit=limit, router_weights=ref_wb)
+ref_ob.backward(grad_bf16)
+
+out_bf16 = torch.empty(rows, width, dtype=torch.bfloat16)
+_clamped_swiglu_fp32_fwd_kernel[fwd_grid](
+    x_bf16, x_bf16, w_f32, out_bf16,
+    2 * width, 2 * width, width, width,
+    rows, width, limit,
+    HAS_WEIGHTS=True, ROWS=_CLAMPED_SWIGLU_ROWS, COLS=_CLAMPED_SWIGLU_COLS,
+)
+torch.testing.assert_close(out_bf16.float(), ref_ob.detach().float(), rtol=2**-7, atol=1e-2)
+
+dx_bf16 = torch.empty_like(x_bf16)
+dw_bf16 = torch.empty_like(w_f32)
+_clamped_swiglu_fp32_bwd_kernel[bwd_grid](
+    x_bf16, x_bf16, w_f32, grad_bf16, dx_bf16, dx_bf16, dw_bf16,
+    2 * width, 2 * width, width, width,
+    rows, limit, width=width,
+    HAS_WEIGHTS=True, WRITE_GATE_GRAD=True, WRITE_UP_GRAD=True, WRITE_W_GRAD=True,
+    ROWS=_CLAMPED_SWIGLU_ROWS, COLS=_CLAMPED_SWIGLU_COLS,
+)
+torch.testing.assert_close(dx_bf16.float(), ref_xb.grad.float(), rtol=2**-7, atol=1e-2)
+torch.testing.assert_close(dw_bf16, ref_wb.grad, rtol=1e-4, atol=1e-3)
+assert dx_bf16[0, 1].item() == 0.0 and dx_bf16[0, width + 2].item() == 0.0
+
+# 3) 非融合布局（shared experts / MoEMLP，HAS_WEIGHTS=False）
+gate_f32 = x_f32[:, :width].contiguous()
+up_f32 = x_f32[:, width:].contiguous()
+ref_g = gate_f32.clone().requires_grad_(True)
+ref_u = up_f32.clone().requires_grad_(True)
+ref_unfused = get_gated_act_fn("silu", limit, act_in_fp32=True)(ref_g, ref_u)
+ref_unfused.backward(grad_out)
+
+out_unfused = torch.empty(rows, width, dtype=torch.float32)
+_clamped_swiglu_fp32_fwd_kernel[fwd_grid](
+    gate_f32, up_f32, gate_f32, out_unfused,
+    width, width, width, 0,
+    rows, width, limit,
+    HAS_WEIGHTS=False, ROWS=_CLAMPED_SWIGLU_ROWS, COLS=_CLAMPED_SWIGLU_COLS,
+)
+torch.testing.assert_close(out_unfused, ref_unfused.detach(), rtol=1e-6, atol=1e-6)
+
+dg_triton = torch.empty_like(gate_f32)
+du_triton = torch.empty_like(up_f32)
+_clamped_swiglu_fp32_bwd_kernel[bwd_grid](
+    gate_f32, up_f32, gate_f32, grad_out, dg_triton, du_triton, grad_out,
+    width, width, width, 0,
+    rows, limit, width=width,
+    HAS_WEIGHTS=False, WRITE_GATE_GRAD=True, WRITE_UP_GRAD=True, WRITE_W_GRAD=False,
+    ROWS=_CLAMPED_SWIGLU_ROWS, COLS=_CLAMPED_SWIGLU_COLS,
+)
+torch.testing.assert_close(dg_triton, ref_g.grad, rtol=1e-5, atol=1e-5)
+torch.testing.assert_close(du_triton, ref_u.grad, rtol=1e-5, atol=1e-5)
+print("OK")
+"""
+        env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
+        env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "OK" in result.stdout
+
+    def test_triton_custom_ops_fake_and_compile_contracts(self):
+        # 校验 custom_op 的 Meta(register_fake) / register_autograd 契约（含 0 行、3D、1D+标量权重、可选 grad）
+        # 以及 fullgraph=True 动态编译无 graph break。
+        if not getattr(act_fn_ops, "_HAS_TRITON", False):
+            pytest.skip("triton clamped_swiglu_fp32 custom ops are unavailable")
+
+        fused_op = act_fn_ops._clamped_swiglu_fp32_cuda
+        unfused_op = act_fn_ops._clamped_swiglu_fp32_unfused_cuda
+
+        # 2D + router_weights
+        fx = torch.empty((12, 32), dtype=torch.bfloat16, device="meta", requires_grad=True)
+        fw = torch.empty((12,), dtype=torch.float32, device="meta", requires_grad=True)
+        out = fused_op(fx, fw, LIMIT)
+        assert out.shape == (12, 16) and out.dtype == torch.bfloat16 and out.is_meta
+        out.sum().backward()
+        assert fx.grad is not None and fx.grad.shape == (12, 32)
+        assert fw.grad is not None and fw.grad.shape == (12,)
+
+        # 0 行输入（EP 空分片）
+        fx0 = torch.empty((0, 32), dtype=torch.bfloat16, device="meta", requires_grad=True)
+        fw0 = torch.empty((0,), dtype=torch.float32, device="meta", requires_grad=True)
+        out0 = fused_op(fx0, fw0, LIMIT)
+        assert out0.shape == (0, 16) and out0.grad_fn is not None
+        out0.sum().backward()
+        assert fx0.grad is not None and fx0.grad.shape == (0, 32)
+        assert fw0.grad is not None and fw0.grad.shape == (0,)
+
+        # 仅 router_weights.requires_grad=True & 无 router_weights
+        fx_ng = torch.empty((6, 16), dtype=torch.bfloat16, device="meta", requires_grad=False)
+        fw_g = torch.empty((6,), dtype=torch.float32, device="meta", requires_grad=True)
+        out_w = fused_op(fx_ng, fw_g, LIMIT)
+        out_w.sum().backward()
+        assert fx_ng.grad is None and fw_g.grad is not None and fw_g.grad.shape == (6,)
+
+        fx_nw = torch.empty((2, 5, 16), dtype=torch.bfloat16, device="meta", requires_grad=True)
+        out_nw = fused_op(fx_nw, None, LIMIT)
+        assert out_nw.shape == (2, 5, 8)
+        out_nw.sum().backward()
+        assert fx_nw.grad is not None and fx_nw.grad.shape == (2, 5, 16)
+
+        # 1D + 0-d 标量权重
+        fx1 = torch.empty((16,), dtype=torch.bfloat16, device="meta", requires_grad=True)
+        fw1 = torch.empty((), dtype=torch.float32, device="meta", requires_grad=True)
+        out1 = fused_op(fx1, fw1, LIMIT)
+        assert out1.shape == (8,)
+        out1.sum().backward()
+        assert fx1.grad is not None and fw1.grad is not None and fw1.grad.shape == ()
+
+        # 非融合（shared experts）及仅单路 requires_grad
+        fg = torch.empty((2, 5, 16), dtype=torch.bfloat16, device="meta", requires_grad=True)
+        fu = torch.empty((2, 5, 16), dtype=torch.bfloat16, device="meta", requires_grad=True)
+        out_u = unfused_op(fg, fu, LIMIT)
+        assert out_u.shape == (2, 5, 16) and out_u.dtype == torch.bfloat16
+        out_u.sum().backward()
+        assert fg.grad is not None and fg.grad.shape == (2, 5, 16)
+        assert fu.grad is not None and fu.grad.shape == (2, 5, 16)
+
+        fg_only = torch.empty((4, 16), dtype=torch.bfloat16, device="meta", requires_grad=True)
+        fu_ng = torch.empty((4, 16), dtype=torch.bfloat16, device="meta", requires_grad=False)
+        out_u2 = unfused_op(fg_only, fu_ng, LIMIT)
+        out_u2.sum().backward()
+        assert fg_only.grad is not None and fu_ng.grad is None
+
+        compiled_fused = torch.compile(native_clamped_swiglu_fp32, fullgraph=True, dynamic=True)
+        cx = torch.randn(8, 32, dtype=torch.float32, requires_grad=True)
+        cw = torch.rand(8, dtype=torch.float32, requires_grad=True)
+        out_c = compiled_fused(cx, limit=LIMIT, router_weights=cw)
+        torch.testing.assert_close(
+            out_c, native_clamped_swiglu_fp32(cx, limit=LIMIT, router_weights=cw), rtol=1e-6, atol=1e-6
+        )
+        out_c.sum().backward()
+
+        compiled_unfused = torch.compile(get_gated_act_fn("silu", LIMIT, act_in_fp32=True), fullgraph=True, dynamic=True)
+        cg = torch.randn(4, 16, dtype=torch.float32, requires_grad=True)
+        cu = torch.randn(4, 16, dtype=torch.float32, requires_grad=True)
+        out_cu = compiled_unfused(cg, cu)
+        torch.testing.assert_close(
+            out_cu, get_gated_act_fn("silu", LIMIT, act_in_fp32=True)(cg, cu), rtol=1e-6, atol=1e-6
+        )
+        out_cu.sum().backward()
 
 
 class TestActFnSelection:
