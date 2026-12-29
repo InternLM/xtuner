@@ -1277,43 +1277,196 @@ class TestFailFastGuards:
                 _worker_snapshot(model_cfg=SimpleNamespace(attention=cfg, mtp_config=None))
             )
 
-    def test_3d_mrope_and_vlm_rejected(self):
-        states = _make_grpo_states(n=2)
-        states[0].position_ids = np.zeros((3, 1, 4), dtype=np.int64)
-        states[0].set_training_fields(input_ids=states[0].input_ids, labels=states[0].labels, logprobs=states[0].logprobs)
-        with pytest.raises(NotImplementedError, match="MRoPE"):
-            TrainingController(workers=[object()])._build_pack_plan(
-                states, 128, _worker_snapshot(), data_replicate_size=1
-            )
+    def test_mixed_multimodal_glm53_2d_and_qwen35_3d_mrope_tier1(self):
+        # 1. GLM-5.3-Flash VL style (2D NoPE): pure-text samples carry inert mm_info={"num_img_tokens": [0]},
+        #    mixed with real image samples carrying pixel_values + image_grid_thw + mm_token_type_ids.
+        text_states = _make_grpo_states(n=4)
+        for state in text_states:
+            state.mm_info = {
+                "num_img_tokens": [0],
+                "mm_token_type_ids": np.zeros((1, len(state.input_ids) - 1), dtype=np.int64),
+            }
+            state.set_training_fields(input_ids=state.input_ids, labels=state.labels, logprobs=state.logprobs)
 
-        states = _make_grpo_states(n=2)
-        states[0].mm_info = {"pixel_values": np.ones((1, 2, 3), dtype=np.float32)}
-        states[0].set_training_fields(input_ids=states[0].input_ids, labels=states[0].labels, logprobs=states[0].logprobs)
-        with pytest.raises(NotImplementedError, match="multimodal"):
-            TrainingController(workers=[object()])._build_pack_plan(
-                states, 128, _worker_snapshot(), data_replicate_size=1
-            )
+        mm_states = _make_grpo_states(n=2)
+        for idx, state in enumerate(mm_states):
+            state.rollout_id = 100 + idx
+            state.group_id = 99
+            mm_type = np.zeros((1, len(state.input_ids) - 1), dtype=np.int64)
+            mm_type[0, 1] = 1
+            state.mm_info = {
+                "pixel_values": torch.ones((4, 3), dtype=torch.float32) * (idx + 1),
+                "image_grid_thw": np.array([[1, 2, 2]], dtype=np.int64),
+                "num_img_tokens": [4],
+                "mm_token_type_ids": mm_type,
+            }
+            state.set_training_fields(input_ids=state.input_ids, labels=state.labels, logprobs=state.logprobs)
 
-        states = _make_grpo_states(n=2)
-        plan, _, _ = _make_tree_batch(states, pack_max_length=128)
+        mixed = text_states + mm_states
+        plan = TrainingController(workers=[object()])._build_pack_plan(
+            mixed, 64, _worker_snapshot(), data_replicate_size=1
+        )
+        assert plan.metrics["tree_pack_count"] >= 1.0
+        assert plan.metrics["tree_compression_ratio"] > 1.0
         attrs = {
             "rollout_idx": 0,
-            "use_3d_position_ids": True,
+            "use_3d_position_ids": False,
             "pack_loss_keys": ["rollout_logprobs"],
             "has_routed_experts": False,
             "tree_packing": True,
         }
-        with pytest.raises(NotImplementedError, match="3D MRoPE"):
-            TrainBatch(
-                states,
-                plan.ranks[0],
-                attrs,
-                _distillation_adapter(),
-                pack_max_length=128,
-                model_cfg=MODEL_CFG,
-                teacher_loss_keys=[],
-                distillation_config=None,
+        rank_plan = plan.ranks[0]
+        local_states = [mixed[i] for i in rank_plan.global_indices]
+        batch = TrainBatch(
+            local_states,
+            rank_plan,
+            attrs,
+            _distillation_adapter(),
+            pack_max_length=64,
+            model_cfg=MODEL_CFG,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch.set_advantages([0.1 * i for i in range(len(local_states))])
+        packs = [
+            batch.pack(pack_indices, PackSpec(need_visual=True, need_routed_experts=False, device="cpu"))
+            for step in rank_plan.steps
+            for pack_indices in step
+            if pack_indices
+        ]
+        tree_packs = [p for p in packs if p.seq_ctx.tree_meta is not None]
+        mm_packs = [p for p in packs if p.seq_ctx.pixel_values is not None]
+        assert len(tree_packs) == 1
+        assert len(mm_packs) == 1
+        assert tree_packs[0].seq_ctx.position_ids.ndim == 2
+        assert tree_packs[0].seq_ctx.pixel_values is None
+        assert mm_packs[0].seq_ctx.tree_meta is None
+        assert mm_packs[0].seq_ctx.image_grid_thw is not None
+        assert int((mm_packs[0].seq_ctx.mm_token_type_ids == 1).sum().item()) == 2
+
+        # 2. Qwen3.5-VL style (3D MRoPE): pure-text tree packs broadcast position_ids to (3, 1, L),
+        #    and 2D consumers preserve non-root tree depths via drop_3d_position_ids.
+        qwen_states = _make_grpo_states(n=4)
+        for state in qwen_states:
+            seq_len = len(state.input_ids) - 1
+            state.position_ids = np.broadcast_to(np.arange(seq_len, dtype=np.int64)[None, None, :], (3, 1, seq_len)).copy()
+            state.set_training_fields(input_ids=state.input_ids, labels=state.labels, logprobs=state.logprobs)
+        plan_3d = TrainingController(workers=[object()])._build_pack_plan(
+            qwen_states, 64, _worker_snapshot(), data_replicate_size=1
+        )
+        attrs_3d = {**attrs, "use_3d_position_ids": True}
+        rp_3d = plan_3d.ranks[0]
+        batch_3d = TrainBatch(
+            [qwen_states[i] for i in rp_3d.global_indices],
+            rp_3d,
+            attrs_3d,
+            _distillation_adapter(),
+            pack_max_length=64,
+            model_cfg=MODEL_CFG,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch_3d.set_advantages([0.1, -0.1, 0.2, -0.2])
+        pack_3d = batch_3d.pack(
+            rp_3d.steps[0][0],
+            PackSpec(need_visual=True, need_routed_experts=False, position_layout="mrope_3d", device="cpu"),
+        )
+        assert pack_3d.seq_ctx.tree_meta is not None
+        assert pack_3d.seq_ctx.position_ids.shape == (3, 1, 64)
+        pack_2d = batch_3d.pack(
+            rp_3d.steps[0][0],
+            PackSpec(need_visual=False, need_routed_experts=False, position_layout="2d", device="cpu"),
+        )
+        assert pack_2d.seq_ctx.position_ids.shape == (1, 64)
+        assert torch.equal(pack_2d.seq_ctx.position_ids, pack_3d.seq_ctx.position_ids[0])
+
+    def test_100pct_multimodal_and_video_and_dp_snake_balance(self):
+        # 1. 100% multimodal batch (including videos) routes cleanly to linear LPT with 0 tree packs.
+        mm_only = _make_grpo_states(n=4)
+        for idx, state in enumerate(mm_only):
+            state.rollout_id = idx
+            state.group_id = idx
+            if idx == 0:
+                state.mm_info = {
+                    "pixel_values_videos": np.ones((8, 3), dtype=np.float32),
+                    "video_grid_thw": np.array([[2, 2, 2]], dtype=np.int64),
+                }
+            else:
+                state.mm_info = {
+                    "pixel_values": np.ones((16 * (idx + 1), 3), dtype=np.float32),
+                    "image_grid_thw": np.array([[1, 4, 4 * (idx + 1)]], dtype=np.int64),
+                    "num_img_tokens": [16 * (idx + 1)],
+                }
+            state.set_training_fields(input_ids=state.input_ids, labels=state.labels, logprobs=state.logprobs)
+        plan_mm = TrainingController(workers=[object()])._build_pack_plan(
+            mm_only, 64, _worker_snapshot(), data_replicate_size=1
+        )
+        assert plan_mm.metrics["tree_pack_count"] == 0.0
+        assert plan_mm.metrics["tree_compression_ratio"] == 1.0
+        assert sum(len(r.global_indices) for r in plan_mm.ranks) == 4
+
+        # 2. Multi-DP (#2493) snake balance spreads visual patch load evenly across 4 DP ranks.
+        dp_states = []
+        for g in range(4):
+            for s in _make_grpo_states(n=4):
+                s.rollout_id = len(dp_states)
+                s.group_id = g
+                dp_states.append(s)
+        for m in range(4):
+            s = _make_grpo_states(n=1)[0]
+            s.rollout_id = len(dp_states)
+            s.group_id = 100 + m
+            patches = (m + 1) * 100
+            s.mm_info = {
+                "pixel_values": np.ones((patches, 3), dtype=np.float32),
+                "image_grid_thw": np.array([[1, 10, patches // 10]], dtype=np.int64),
+                "num_img_tokens": [patches],
+            }
+            s.set_training_fields(input_ids=s.input_ids, labels=s.labels, logprobs=s.logprobs)
+            dp_states.append(s)
+        plan_dp = TrainingController(workers=[object()] * 4)._build_pack_plan(
+            dp_states, 64, _worker_snapshot(optimizer_steps=2), data_replicate_size=1
+        )
+        assert len(plan_dp.ranks) == 4
+        # Each DP rank receives exactly 1 of the 4 visual samples (no clumping onto 1 rank).
+        mm_ids = {len(dp_states) - 4 + m for m in range(4)}
+        per_rank_mm = [sum(1 for gid in r.global_indices if gid in mm_ids) for r in plan_dp.ranks]
+        assert per_rank_mm == [1, 1, 1, 1]
+        assert 1.0 <= plan_dp.metrics["tree_pack_count"] <= 4.0
+        assert plan_dp.metrics["tree_compression_ratio"] > 1.0
+
+        # 3. Codex P1 regression: multi-segment mixed Trial (1 image + 1 text per session,
+        #    full packs, DP=2, optimizer_steps=2, loss_reduction="sample") stays in 1 step per Trial.
+        trial_states = []
+        for sid in (0, 1):
+            img_p = [100 + sid * 10, 55, 102, 103, 104]
+            img_r = [105, 106, 107, 108]
+            s_img = _make_state(sid * 2, prompt_ids=img_p, response_ids=img_r, labels=[IGNORE_IDX] * len(img_p) + img_r)
+            s_img.session_id = sid
+            s_img.group_id = 0
+            mm_t = np.zeros((1, len(s_img.input_ids) - 1), dtype=np.int64)
+            mm_t[0, 1] = 1
+            s_img.mm_info = {
+                "pixel_values": torch.ones((4, 3), dtype=torch.float32) * (sid + 1),
+                "image_grid_thw": np.array([[1, 2, 2]], dtype=np.int64),
+                "num_img_tokens": [4],
+                "mm_token_type_ids": mm_t,
+            }
+            s_img.set_training_fields(input_ids=s_img.input_ids, labels=s_img.labels, logprobs=s_img.logprobs)
+            txt_p = [200 + sid * 10, 201, 202, 203, 204]
+            txt_r = [205, 206, 207, 208]
+            s_txt = _make_state(
+                sid * 2 + 1, prompt_ids=txt_p, response_ids=txt_r, labels=[IGNORE_IDX] * len(txt_p) + txt_r
             )
+            s_txt.session_id = sid
+            s_txt.group_id = 0
+            s_txt.set_training_fields(input_ids=s_txt.input_ids, labels=s_txt.labels, logprobs=s_txt.logprobs)
+            trial_states.extend([s_img, s_txt])
+        cfg_sample = _worker_snapshot(optimizer_steps=2, loss_cfg=_policy_cfg(loss_reduction="sample"))
+        plan_trials = TrainingController(workers=[object(), object()])._build_pack_plan(
+            trial_states, 8, cfg_sample, data_replicate_size=1
+        )
+        assert TrainingController._trial_supervised_tokens([trial_states], plan_trials) == [8, 8, 8, 8]
 
     def test_mtp_and_distillation_rejected(self):
         model_cfg = _real_worker_cfg().model_cfg

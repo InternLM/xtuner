@@ -14,7 +14,7 @@ import ray
 import torch
 import torch.distributed as dist
 
-from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState, count_mm_patches
+from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.base import TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
@@ -114,6 +114,19 @@ def select_tree_pack_length(num_real_tokens: int, *, pack_max_length: int, align
     if floor_aligned >= num_real_tokens:
         return floor_aligned
     return pack_max_length
+
+
+def _sample_has_visual(sample: TrainSample) -> bool:
+    ctx = sample.seq_ctx
+    if ctx.pixel_values is not None or ctx.pixel_values_videos is not None:
+        return True
+    if ctx.image_grid_thw is not None and ctx.image_grid_thw.numel() > 0:
+        return True
+    if ctx.video_grid_thw is not None and ctx.video_grid_thw.numel() > 0:
+        return True
+    if ctx.num_img_tokens is not None and any(sum(row) > 0 for row in ctx.num_img_tokens):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -314,7 +327,7 @@ class TrainBatch:
         samples = [self._samples[index] for index in indices]
         lengths = tuple(sample.shifted_labels.shape[1] for sample in samples)
         total_tokens = sum(lengths)
-        if self.tree_packing and len(samples) >= 2:
+        if self.tree_packing and len(samples) >= 2 and not any(_sample_has_visual(sample) for sample in samples):
             target_length = self._validate_pad_to(total_tokens=0, pad_to=pad_to, is_empty=False)
             tree_pack = self._materialize_tree_pack(
                 indices,
@@ -1048,33 +1061,12 @@ class TrainBatch:
         )
 
     def _validate_tree_packing_batch(self, states: list[RolloutState]) -> None:
-        if self.attrs.get("use_3d_position_ids", False):
-            raise NotImplementedError(
-                "pack_strategy='tree' does not support 3D MRoPE position_ids (use_3d_position_ids=True)"
-            )
         loss_keys = self._loss_keys()
         if "returns" in loss_keys or "old_values" in loss_keys:
             raise NotImplementedError("pack_strategy='tree' does not support critic targets (returns/old_values)")
         if self.teacher_loss_keys or self.distillation_config is not None:
             raise NotImplementedError("pack_strategy='tree' does not support distillation teacher loss fields")
-        for state in states:
-            if state.mm_info and (
-                state.mm_info.get("pixel_values") is not None
-                or state.mm_info.get("pixel_values_videos") is not None
-                or count_mm_patches(state.mm_info) > 0
-            ):
-                raise NotImplementedError(
-                    "pack_strategy='tree' does not support multimodal samples (pixel_values/pixel_values_videos)"
-                )
         for sample in self._samples:
-            if sample.seq_ctx.pixel_values is not None or sample.seq_ctx.pixel_values_videos is not None:
-                raise NotImplementedError(
-                    "pack_strategy='tree' does not support multimodal samples (pixel_values/pixel_values_videos)"
-                )
-            if sample.seq_ctx.position_ids is not None and sample.seq_ctx.position_ids.ndim > 2:
-                raise NotImplementedError(
-                    "pack_strategy='tree' does not support 3D MRoPE position_ids (use_3d_position_ids=True)"
-                )
             if (
                 sample.teacher_targets is not None
                 or sample.teacher_index is not None
@@ -1271,6 +1263,9 @@ class TrainBatch:
         cu = cast(torch.IntTensor, meta.all_seg_cu_seqlens.clone())
         seg_lens = cu[1:] - cu[:-1]
         max_seg_len = int(seg_lens.max().item()) if seg_lens.numel() > 0 else 1
+        position_ids = cast(torch.LongTensor, out.position_ids)
+        if self.attrs.get("use_3d_position_ids", False):
+            position_ids = cast(torch.LongTensor, position_ids.unsqueeze(0).expand(3, -1, -1).contiguous())
         seq_ctx = SequenceContext(
             input_ids=cast(torch.LongTensor, out.input_ids),
             cu_seq_lens_q=cu,
@@ -1279,7 +1274,7 @@ class TrainBatch:
             max_length_k=max_seg_len,
             num_padding=out.num_padding,
             device="cpu",
-            position_ids=cast(torch.LongTensor, out.position_ids),
+            position_ids=position_ids,
             block_mask=None,
             tree_attn_area=out.visible_kv_area,
             tree_meta=meta,
