@@ -242,8 +242,22 @@ def _encode_literal_text(tokenizer: PreTrainedTokenizerBase, text: str) -> list[
     if hasattr(tokenizer, "backend_tokenizer"):
         prefix_ids, _ = _encode_glm_text(tokenizer, text, [(0, len(text))])
         return prefix_ids
+
+    # 慢速 tokenizer 无 backend_tokenizer：仅允许通过 split_special_tokens=True 做字面编码，
+    # 且校验产物未泄漏任何已注册 added/special token ID，绝不静默回退到普通编码。
     try:
         encoded = tokenizer(text, add_special_tokens=False, split_special_tokens=True)
-    except TypeError:
-        encoded = tokenizer(text, add_special_tokens=False)
-    return list(encoded["input_ids"])
+    except TypeError as exc:
+        raise ValueError(
+            "Teacher prefix literal encoding requires a fast tokenizer or one supporting split_special_tokens=True."
+        ) from exc
+
+    prefix_ids = list(encoded["input_ids"])
+    added_ids = set(tokenizer.get_added_vocab().values()) if hasattr(tokenizer, "get_added_vocab") else set()
+    leaked_ids = added_ids.intersection(prefix_ids)
+    if leaked_ids:
+        raise ValueError(
+            f"Teacher prefix literal encoding leaked added/special token IDs {sorted(leaked_ids)}; "
+            "use a tokenizer that splits special tokens into literal text."
+        )
+    return prefix_ids

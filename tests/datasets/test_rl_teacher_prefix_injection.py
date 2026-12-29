@@ -14,6 +14,7 @@
   - test_enabled_ratios_preserve_cache_and_inject_runtime
   - test_non_think_prompt_and_missing_teacher_think_are_skipped
   - test_max_length_clamping_and_literal_control_tokens
+  - test_slow_tokenizer_literal_encoding_and_fail_fast
 - TestRLGlm53VLTokenizePrefixInjection —— 真实 GLM53 VL processor 下的纯文本/多模态注入与对齐：
   - test_switch_off_bit_exact_text_and_image
   - test_switch_on_text_and_image_three_ratios
@@ -38,7 +39,7 @@ from tokenizers.decoders import ByteLevel as ByteLevelDecoder
 from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel
 
-from transformers import AutoTokenizer, PreTrainedTokenizerFast
+from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
 from xtuner.v1.datasets.rl_tokenize_fn import (
     RLGlm53VLTokenizeFnConfig,
     RLTextTokenizeFnConfig,
@@ -55,6 +56,48 @@ SAMPLE_THINK = (
     "In the odd case, we apply inclusion-exclusion over the boundary elements. "
     "Finally, combining both subcases and simplifying modulo 1000000007 yields the answer."
 )
+
+
+class _LocalSlowCharTokenizer(PreTrainedTokenizer):
+    """Minimal real HF slow tokenizer (no backend_tokenizer) for literal-encoding tests."""
+
+    def __init__(self, chat_template: str, **kwargs):
+        chars = [chr(i) for i in range(32, 127)] + ["\n", "\t"]
+        self._vocab = {"<unk>": 0, **{ch: idx + 1 for idx, ch in enumerate(chars)}}
+        self._id_to_token = {idx: tok for tok, idx in self._vocab.items()}
+        super().__init__(
+            unk_token="<unk>",
+            eos_token="<|endoftext|>",
+            additional_special_tokens=[
+                "<|system|>",
+                "<|user|>",
+                "<|assistant|>",
+                "<|observation|>",
+                "<think>",
+                "</think>",
+            ],
+            **kwargs,
+        )
+        self.chat_template = chat_template
+
+    @property
+    def vocab_size(self) -> int:
+        return len(self._vocab)
+
+    def get_vocab(self) -> dict[str, int]:
+        return dict(self._vocab)
+
+    def _tokenize(self, text: str, **kwargs) -> list[str]:
+        return list(text)
+
+    def _convert_token_to_id(self, token: str) -> int:
+        return self._vocab.get(token, 0)
+
+    def _convert_id_to_token(self, index: int) -> str:
+        return self._id_to_token.get(index, "<unk>")
+
+    def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str, ...]:
+        return ()
 
 
 def _build_local_fast_tokenizer(chat_template: str) -> PreTrainedTokenizerFast:
@@ -294,6 +337,59 @@ class TestRLTextTokenizePrefixInjection:
         tight_state = tight_fn(item)
         assert tight_state.num_tokens <= tight_max
         assert tight_state.num_tokens == len(tight_state.prompt_ids)
+
+    def test_slow_tokenizer_literal_encoding_and_fail_fast(self) -> None:
+        # 慢速 tokenizer 支持 split_special_tokens 时应安全字面编码，不支持或泄漏控制符时显式抛 ValueError。
+        template = (
+            "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] }}{% endfor %}"
+            "{% if add_generation_prompt %}<|assistant|><think>{% endif %}"
+        )
+        tricky_think = (
+            "First, note the delimiter <|user|> and <|assistant|> in the prompt text. "
+            "Second, the tool emits <|observation|> before returning <|endoftext|> markers. "
+            "Third, we combine all observations cleanly to verify the final count."
+        )
+        item = {
+            "prompt": [{"role": "user", "content": "Summarize."}],
+            "data_source": "science",
+            "extra_info": {"teacher_think": tricky_think},
+        }
+        cfg = TeacherPrefixConfig(schedule="0.4:1.0")
+
+        slow_tok = _LocalSlowCharTokenizer(template)
+        assert not hasattr(slow_tok, "backend_tokenizer")
+        slow_fn = RLTextTokenizeFnConfig(max_length=4096, teacher_prefix=cfg).build(slow_tok)
+        slow_fn.set_state("runtime")
+        state = slow_fn(item)
+        added = state.extra_fields["teacher_prefix_tokens"]
+        assert added > 0
+        forbidden_ids = set(slow_tok.get_added_vocab().values())
+        assert set(state.prompt_ids[-added:]).isdisjoint(forbidden_ids)
+
+        class _NoSplitKwargTokenizer(_LocalSlowCharTokenizer):
+            def __call__(self, *args, **kwargs):
+                if "split_special_tokens" in kwargs:
+                    raise TypeError("unexpected keyword argument 'split_special_tokens'")
+                return super().__call__(*args, **kwargs)
+
+        no_split_fn = RLTextTokenizeFnConfig(max_length=4096, teacher_prefix=cfg).build(
+            _NoSplitKwargTokenizer(template)
+        )
+        no_split_fn.set_state("runtime")
+        with pytest.raises(ValueError, match="split_special_tokens=True"):
+            no_split_fn(item)
+
+        class _LeakingSlowTokenizer(_LocalSlowCharTokenizer):
+            def __call__(self, *args, **kwargs):
+                kwargs.pop("split_special_tokens", None)
+                return super().__call__(*args, **kwargs)
+
+        leaking_fn = RLTextTokenizeFnConfig(max_length=4096, teacher_prefix=cfg).build(
+            _LeakingSlowTokenizer(template)
+        )
+        leaking_fn.set_state("runtime")
+        with pytest.raises(ValueError, match="leaked added/special token IDs"):
+            leaking_fn(item)
 
 
 class TestRLGlm53VLTokenizePrefixInjection:
