@@ -1,7 +1,13 @@
 """真实进程下的梯度归约与裁剪，可通过 torchrun 补充 NCCL 检查。
 
 TestCalTotalNormDistributed
-    test_real_gloo_norm_clipping_and_adam 检查分片范数、副本均值、裁剪和 Adam 更新。
+    test_real_gloo_norm_clipping_and_adam               检查分片范数、副本均值、裁剪和 Adam 更新。
+    test_chunked_distributed_norm_and_clip_1d_and_2d    检查超 SAFE_FOREACH_NUMEL 分块范数与裁剪（1D 与 2D）。
+
+TestChunkedForeachNormAndScaling
+    test_needs_chunked_foreach_single_and_cumulative    单张量或总元素超限时触发分块判定。
+    test_chunked_l2_norm_matches_dense_and_strided      连续、非连续与空张量的分块 L2 范数与稠密参考一致。
+    test_scale_local_tensors_bitwise_parity_with_foreach 分块缩放与 foreach 缩放逐位一致。
 """
 
 from __future__ import annotations
@@ -20,8 +26,87 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from torch.distributed.tensor.placement_types import Placement, _StridedShard
 
-from xtuner.v1.utils.dtensor import cal_total_norm
+from xtuner.v1.utils import dtensor as dtensor_utils
+from xtuner.v1.utils.dtensor import (
+    SAFE_FOREACH_NUMEL,
+    cal_total_norm,
+    chunked_l2_norm,
+    needs_chunked_foreach,
+    scale_local_tensors_,
+)
 from xtuner.v1.utils.grad_norm import cal_grad_norm
+
+
+def _run_spawn(fn, args: tuple, nprocs: int, timeout_s: int = 180) -> None:
+    context = mp.spawn(fn, args=args, nprocs=nprocs, join=False)
+    deadline = time.monotonic() + timeout_s
+    try:
+        while time.monotonic() < deadline:
+            if context.join(timeout=1):
+                return
+        raise TimeoutError(f"Distributed norm regression exceeded {timeout_s} seconds")
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.terminate()
+        for process in context.processes:
+            process.join(timeout=10)
+
+
+class TestChunkedForeachNormAndScaling:
+    """超 SAFE_FOREACH_NUMEL 阈值的本地分块范数与原位缩放行为测试。"""
+
+    def test_needs_chunked_foreach_single_and_cumulative(self) -> None:
+        # 单张量元素数超限或批次元素总和超限时返回 True，等于阈值返回 False。
+        # 示例:
+        #   limit=16, [Tensor(16)]       -> False
+        #   limit=16, [Tensor(17)]       -> True
+        #   limit=16, [Tensor(10), (7)]  -> True (总和 17 > 16)
+        assert SAFE_FOREACH_NUMEL == (1 << 30)
+        assert not needs_chunked_foreach([], limit=16)
+        assert not needs_chunked_foreach([torch.zeros(4, 4)], limit=16)
+        assert needs_chunked_foreach([torch.zeros(17)], limit=16)
+        assert needs_chunked_foreach([torch.zeros(2, 5), torch.zeros(7)], limit=16)
+
+    def test_chunked_l2_norm_matches_dense_and_strided(self) -> None:
+        # 连续、转置非连续及空张量在小阈值分块下，L2 范数应与整张量参考一致。
+        torch.manual_seed(0)
+        dense = torch.randn(13, 11, dtype=torch.float32)
+        strided = dense.t()
+        assert not strided.is_contiguous()
+
+        for dtype, rtol in ((torch.float32, 1e-5), (torch.float64, 1e-13)):
+            expected = torch.linalg.vector_norm(dense, ord=2.0, dtype=dtype)
+            torch.testing.assert_close(chunked_l2_norm(dense, dtype=dtype, limit=17), expected, rtol=rtol, atol=0.0)
+            torch.testing.assert_close(chunked_l2_norm(strided, dtype=dtype, limit=17), expected, rtol=rtol, atol=0.0)
+
+        empty = torch.empty(0, 8, dtype=torch.float32)
+        zero_norm = chunked_l2_norm(empty, dtype=torch.float64, limit=4)
+        assert zero_norm.shape == ()
+        assert zero_norm.dtype == torch.float64
+        assert zero_norm.item() == 0.0
+
+    def test_scale_local_tensors_bitwise_parity_with_foreach(self) -> None:
+        # 小阈值触发最大维二分递归缩放后，结果应与 torch._foreach_mul_ 逐位一致。
+        # 示例:
+        #   shapes=[(7, 5), (3, 4, 3)], limit=8, scale=0.375
+        #   scale_local_tensors_ 结果 == torch._foreach_mul_ (torch.equal)
+        torch.manual_seed(1)
+        originals = [
+            torch.randn(7, 5, dtype=torch.float32),
+            torch.randn(3, 4, 3, dtype=torch.bfloat16),
+            torch.randn(9, 6, dtype=torch.float32).t(),  # non-contiguous view
+        ]
+        scale = torch.tensor(0.375, dtype=torch.float32)
+
+        ref = [t.clone() for t in originals]
+        torch._foreach_mul_(ref, scale)
+
+        chunked = [t.clone() for t in originals]
+        scale_local_tensors_(chunked, scale, limit=8)
+
+        for got, expected in zip(chunked, ref, strict=True):
+            assert torch.equal(got, expected)
 
 
 class TestCalTotalNormDistributed:
@@ -34,19 +119,12 @@ class TestCalTotalNormDistributed:
             tmp_path (Path): Directory for the temporary Gloo rendezvous.
         """
         # 在真实 Gloo 进程上检查分片和副本，确保精度选择能传到裁剪之前。
-        context = mp.spawn(_worker, args=(4, f"file://{tmp_path / 'store'}", "cpu", 2), nprocs=4, join=False)
-        deadline = time.monotonic() + 180
-        try:
-            while time.monotonic() < deadline:
-                if context.join(timeout=1):
-                    return
-            raise TimeoutError("Distributed norm regression exceeded 180 seconds")
-        finally:
-            for process in context.processes:
-                if process.is_alive():
-                    process.terminate()
-            for process in context.processes:
-                process.join(timeout=10)
+        _run_spawn(_worker, args=(4, f"file://{tmp_path / 'store'}", "cpu", 2), nprocs=4)
+
+    def test_chunked_distributed_norm_and_clip_1d_and_2d(self, tmp_path: Path) -> None:
+        # 缩小 SAFE_FOREACH_NUMEL 触发分块路径后，1D 不均分 Shard(0) 与 2D (_StridedShard, Shard)
+        # 的 cal_total_norm(foreach=True) 及 TrainEngine._clip_gradients 均与未分块参考逐位一致。
+        _run_spawn(_chunked_worker, args=(4, f"file://{tmp_path / 'chunked_store'}"), nprocs=4)
 
 
 def _wrap(full: torch.Tensor, local: torch.Tensor, mesh: DeviceMesh, placements: tuple[Placement, ...]) -> DTensor:
@@ -168,6 +246,75 @@ def _worker(rank: int, world_size: int, init_method: str, device_type: str, ep_s
         _check_norms(device_type, ep_size)
     finally:
         dist.destroy_process_group()
+
+
+def _chunked_worker(rank: int, world_size: int, init_method: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=180),
+    )
+    orig_limit = dtensor_utils.SAFE_FOREACH_NUMEL
+    try:
+        from xtuner.v1.engine.train_engine import TrainEngine
+
+        mesh_2d = init_device_mesh("cpu", (2, 2), mesh_dim_names=("fsdp", "owner"))
+        fsdp_rank, owner_rank = mesh_2d.get_coordinate()
+        mesh_1d = init_device_mesh("cpu", (world_size,), mesh_dim_names=("shard",))
+
+        # 2D (_StridedShard(0, split_factor=2), Shard(0)): local shard has 24 elements (> shrunk limit 7).
+        full_2d = (torch.arange(16 * 6, dtype=torch.float32).reshape(16, 6) - 31) / 13
+        local_2d = full_2d.chunk(2)[owner_rank].chunk(2)[fsdp_rank]
+        strided_placements = (_StridedShard(0, split_factor=2), Shard(0))
+
+        # 1D uneven Shard(0) with 11 rows across 4 ranks -> row counts [3, 3, 3, 2], elements [12, 12, 12, 8].
+        full_1d = (torch.arange(11 * 4, dtype=torch.float32).reshape(11, 4) - 19) / 11
+        chunk_rows = (11 + world_size - 1) // world_size
+        start = min(rank * chunk_rows, 11)
+        end = min(start + chunk_rows, 11)
+        local_1d = full_1d[start:end]
+
+        # Shrink threshold so ranks straddle/exceed limit and force chunked norm + chunked clip.
+        dtensor_utils.SAFE_FOREACH_NUMEL = 9
+        grad_2d = _wrap(full_2d, local_2d, mesh_2d, strided_placements)
+        grad_1d = _wrap(full_1d, local_1d, mesh_1d, (Shard(0),))
+
+        # Even with foreach=True, chunked path triggers cleanly without RuntimeError.
+        torch.testing.assert_close(cal_total_norm([grad_2d], foreach=True), full_2d.norm())
+        torch.testing.assert_close(
+            cal_total_norm([grad_2d], foreach=True, dtype=torch.float64),
+            full_2d.double().norm(),
+            rtol=1e-13,
+            atol=0.0,
+        )
+        torch.testing.assert_close(cal_total_norm([grad_1d], foreach=True), full_1d.norm())
+
+        # Clip via production TrainEngine._clip_gradients and verify bitwise parity vs unchunked scale.
+        ref_2d = _wrap(full_2d, local_2d, mesh_2d, strided_placements)
+        ref_1d = _wrap(full_1d, local_1d, mesh_1d, (Shard(0),))
+        norm_2d, grouped_2d = cal_grad_norm([grad_2d])
+        norm_1d, grouped_1d = cal_grad_norm([grad_1d])
+
+        TrainEngine._clip_gradients([grad_2d], 0.5, torch.float32, (norm_2d, grouped_2d))
+        TrainEngine._clip_gradients([grad_1d], 0.5, torch.float32, (norm_1d, grouped_1d))
+
+        dtensor_utils.SAFE_FOREACH_NUMEL = orig_limit
+        TrainEngine._clip_gradients([ref_2d], 0.5, torch.float32, (norm_2d, group_tensors(ref_2d)))
+        TrainEngine._clip_gradients([ref_1d], 0.5, torch.float32, (norm_1d, group_tensors(ref_1d)))
+
+        assert torch.equal(grad_2d.to_local(), ref_2d.to_local())
+        assert torch.equal(grad_1d.to_local(), ref_1d.to_local())
+        dist.barrier()
+    finally:
+        dtensor_utils.SAFE_FOREACH_NUMEL = orig_limit
+        dist.destroy_process_group()
+
+
+def group_tensors(grad: DTensor) -> dict:
+    return {(grad.device_mesh, grad.placements): [grad]}
 
 
 if __name__ == "__main__":

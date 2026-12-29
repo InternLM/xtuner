@@ -24,9 +24,6 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.tensor import DTensor
 from torch.nn.utils.clip_grad import _no_grad
-from torch.utils._foreach_utils import (
-    _device_has_foreach_support,
-)
 
 from xtuner.v1.config import FSDPConfig, OptimConfig
 from xtuner.v1.data_proto.sequence_context import SequenceContext
@@ -39,6 +36,7 @@ from xtuner.v1.model_core import (
     ModelOutputs,
     XTunerBaseModelConfig,
 )
+from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn
 from xtuner.v1.model_hf import assert_dcp_dir_not_pre_3b_legacy
 from xtuner.v1.optim import Muon, Optimizer
 from xtuner.v1.patch import InterleavedShardLoadPlanner, InterleavedShardSavePlanner
@@ -52,7 +50,9 @@ from xtuner.v1.utils import (
     profile_time_and_memory,
 )
 from xtuner.v1.utils.activation_offload import OffloadManager
+from xtuner.v1.utils.dtensor import scale_local_tensors_
 from xtuner.v1.utils.grad_norm import cal_grad_norm
+from xtuner.v1.utils.interleaved_shard import HasLogicalRows
 
 
 class TrainStepInfo(DataBatchInfo, BatchForwardInfo):
@@ -319,11 +319,7 @@ class TrainEngine:
         for device_grads in grouped_grads.values():
             device = device_grads[0].device
             device_clip_coef = clip_coef.to(device)
-            if _device_has_foreach_support(device):
-                torch._foreach_mul_(cast(list[torch.Tensor], device_grads), device_clip_coef)
-            else:
-                for grad in device_grads:
-                    grad.mul_(device_clip_coef)
+            scale_local_tensors_(device_grads, device_clip_coef)
 
     def step_optimizer(self, grad_norm) -> bool:
         """Step the optimizer to update the model parameters.
@@ -402,6 +398,27 @@ class TrainEngine:
 
         return state_dict
 
+    def _collect_dcp_logical_rows(self) -> dict[str, int]:
+        logical_rows: dict[str, int] = {}
+        for module_name, module in self.model.named_modules():
+            if not isinstance(module, HasLogicalRows):
+                continue
+            for rel_name, num_rows in module.dcp_logical_rows().items():
+                if not isinstance(num_rows, int) or isinstance(num_rows, bool) or num_rows <= 0:
+                    raise ValueError(
+                        f"HasLogicalRows module {module_name!r} returned invalid logical row count "
+                        f"{num_rows!r} for {rel_name!r}"
+                    )
+                raw_fqn = f"{module_name}.{rel_name}" if module_name else rel_name
+                clean_fqn = clean_checkpoint_fqn(raw_fqn)
+                if clean_fqn in logical_rows:
+                    raise ValueError(
+                        f"Conflicting logical row declarations for {clean_fqn!r}: "
+                        f"{logical_rows[clean_fqn]} vs {num_rows}"
+                    )
+                logical_rows[clean_fqn] = num_rows
+        return logical_rows
+
     def save_dcp(
         self,
         weights_dir: Path,
@@ -411,12 +428,13 @@ class TrainEngine:
             weights_dir.mkdir(parents=True, exist_ok=True)
 
         state_dict = self._get_dcp_state_dict(cpu_offload=True, save_optimizer=save_optimizer)
+        logical_row_layouts = self._collect_dcp_logical_rows()
 
         with profile_time_and_memory(f"[DCP save for {weights_dir}]"):
             dcp.save(
                 state_dict,
                 checkpoint_id=weights_dir,
-                planner=InterleavedShardSavePlanner(),
+                planner=InterleavedShardSavePlanner(logical_row_layouts=logical_row_layouts),
             )
 
     def _get_async_checkpoint_pg(self) -> dist.ProcessGroup:
@@ -451,6 +469,7 @@ class TrainEngine:
         # checkpoint process, avoiding PSS amplification.
         # The shm cache is reused across checkpoints via self._async_state_dict_cache.
         state_dict = self._get_dcp_state_dict(cpu_offload=False, save_optimizer=save_optimizer)
+        logical_row_layouts = self._collect_dcp_logical_rows()
         storage_writer = self._build_async_storage_writer(incomplete_dir, save_optimizer=save_optimizer)
 
         if dist.get_rank() == 0:
@@ -469,7 +488,7 @@ class TrainEngine:
                 return cast(Any, dcp.async_save)(
                     state_dict,
                     checkpoint_id=incomplete_dir,
-                    planner=InterleavedShardSavePlanner(),
+                    planner=InterleavedShardSavePlanner(logical_row_layouts=logical_row_layouts),
                     storage_writer=storage_writer,
                     process_group=async_checkpoint_pg,
                     **async_save_kwargs,
@@ -570,12 +589,13 @@ class TrainEngine:
         state_dict = self._get_dcp_state_dict(cpu_offload=not direct, save_optimizer=load_optimizer)
 
         set_options = StateDictOptions(cpu_offload=not direct, strict=not self.has_freeze_params)
+        logical_row_layouts = self._collect_dcp_logical_rows()
 
         with profile_time_and_memory(f"[Load DCP from {weights_dir}]"):
             dcp.load(
                 state_dict=state_dict,
                 checkpoint_id=weights_dir,
-                planner=InterleavedShardLoadPlanner(),
+                planner=InterleavedShardLoadPlanner(logical_row_layouts=logical_row_layouts),
             )
 
             set_model_state_dict(self.model, state_dict["model"], options=set_options)

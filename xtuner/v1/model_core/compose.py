@@ -1,4 +1,4 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self, cast
@@ -47,6 +47,14 @@ class BaseComposeConfig(XTunerBaseModelConfig):
     freeze_vision: bool = False
     freeze_projector: bool = False
     freeze_language: bool = False
+
+    def validate_resume_compatibility(self, saved_model_cfg: Mapping[str, Any]) -> None:
+        """Delegate resume compatibility validation to each configured sub-tower config."""
+        for field in ("text_config", "vision_config", "projector_config"):
+            sub_cfg = getattr(self, field, None)
+            saved_sub = saved_model_cfg.get(field)
+            if isinstance(sub_cfg, XTunerBaseModelConfig) and isinstance(saved_sub, Mapping):
+                sub_cfg.validate_resume_compatibility(saved_sub)
 
 
 @dataclass(frozen=True)

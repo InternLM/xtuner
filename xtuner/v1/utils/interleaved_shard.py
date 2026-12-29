@@ -28,8 +28,9 @@ The reconstruction algorithm and its rationale are documented inline on
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import torch
 import torch.distributed as dist
@@ -38,12 +39,20 @@ from torch.distributed.tensor.placement_types import _StridedShard
 
 
 __all__ = [
+    "HasLogicalRows",
     "InterleavedShard",
     "Run",
     "RuntimeLayout",
     "RuntimeShard",
     "reconstruct_full_tensor",
 ]
+
+
+@runtime_checkable
+class HasLogicalRows(Protocol):
+    def dcp_logical_rows(self) -> Mapping[str, int]:
+        """Return relative param name -> logical row count for padded dim-0 sharded tables."""
+        ...
 
 
 class Run(NamedTuple):
@@ -81,13 +90,18 @@ class RuntimeShard:
     rank: int
     interleave_factor: int = 1
 
-    def local_indices(self, dim_size: int) -> list[int]:
-        """Return positions owned by this rank in the current shard input."""
+    def local_intervals(self, dim_size: int) -> list[tuple[int, int]]:
+        """Return half-open ``(start, end)`` intervals owned by this rank."""
+        if dim_size < 0:
+            raise ValueError(f"dim_size must be non-negative, got {dim_size}")
         if self.interleave_factor == 1:
-            base_size, remainder = divmod(dim_size, self.world_size)
-            local_size = base_size + int(self.rank < remainder)
-            offset = self.rank * base_size + min(self.rank, remainder)
-            return list(range(offset, offset + local_size))
+            if dim_size == 0:
+                return []
+            # Match PyTorch Shard(0)._local_shard_size_and_offset ceiling chunking.
+            chunk = (dim_size + self.world_size - 1) // self.world_size
+            start = min(self.rank * chunk, dim_size)
+            end = min(start + chunk, dim_size)
+            return [(start, end)] if start < end else []
 
         total_split = self.world_size * self.interleave_factor
         run_size, remainder = divmod(dim_size, total_split)
@@ -97,10 +111,21 @@ class RuntimeShard:
                 f"world_size * interleave_factor, got {dim_size} % "
                 f"({self.world_size} * {self.interleave_factor}) != 0"
             )
+        if run_size == 0:
+            return []
+        return [
+            (
+                (run_index * self.world_size + self.rank) * run_size,
+                (run_index * self.world_size + self.rank + 1) * run_size,
+            )
+            for run_index in range(self.interleave_factor)
+        ]
+
+    def local_indices(self, dim_size: int) -> list[int]:
+        """Return positions owned by this rank in the current shard input."""
         indices: list[int] = []
-        for run_index in range(self.interleave_factor):
-            run_start = (run_index * self.world_size + self.rank) * run_size
-            indices.extend(range(run_start, run_start + run_size))
+        for start, end in self.local_intervals(dim_size):
+            indices.extend(range(start, end))
         return indices
 
 
@@ -190,50 +215,56 @@ class RuntimeLayout:
         return shard_size
 
     def owned_runs(self) -> list[Run]:
-        """Return this rank's contiguous runs in global coordinates."""
-        dim_indices: dict[int, list[int]] = {}
-        for shard in self.ordered_shards:
-            previous = dim_indices.get(shard.dim)
-            current_size = len(previous) if previous is not None else self.global_shape[shard.dim]
-            local_indices = shard.local_indices(current_size)
-            dim_indices[shard.dim] = local_indices if previous is None else [previous[i] for i in local_indices]
+        """Return this rank's contiguous runs in global coordinates in O(runs) time."""
+        if not self.global_shape:
+            raise ValueError("RuntimeLayout.owned_runs requires at least 1 tensor dimension")
 
-        sharded_dims = sorted(dim_indices)
-        assert sharded_dims == [0], (
+        sharded_dims = sorted({shard.dim for shard in self.ordered_shards})
+        assert not sharded_dims or sharded_dims == [0], (
             f"RuntimeLayout.owned_runs currently handles dim-0 sharding only, got {sharded_dims}"
         )
-        indices = dim_indices[0]
-        if not indices:
+
+        dim0 = self.global_shape[0]
+        segments: list[tuple[int, int]] = [(0, dim0)] if dim0 > 0 else []
+        for shard in self.ordered_shards:
+            current_size = sum(length for _, length in segments)
+            selected_intervals = shard.local_intervals(current_size)
+            next_segments: list[tuple[int, int]] = []
+            for selected_start, selected_end in selected_intervals:
+                local_start = 0
+                for global_start, seg_len in segments:
+                    local_end = local_start + seg_len
+                    overlap_start = max(selected_start, local_start)
+                    overlap_end = min(selected_end, local_end)
+                    if overlap_start < overlap_end:
+                        mapped_start = global_start + (overlap_start - local_start)
+                        mapped_len = overlap_end - overlap_start
+                        if next_segments and next_segments[-1][0] + next_segments[-1][1] == mapped_start:
+                            prev_start, prev_len = next_segments[-1]
+                            next_segments[-1] = (prev_start, prev_len + mapped_len)
+                        else:
+                            next_segments.append((mapped_start, mapped_len))
+                    local_start = local_end
+            segments = next_segments
+
+        if not segments:
             return []
 
         ndim = len(self.global_shape)
+        tail_zeros = (0,) * (ndim - 1)
+        tail_shape = self.global_shape[1:]
         runs: list[Run] = []
-        run_start = indices[0]
-        run_len = 1
         local_start = 0
-        for index, previous_index in zip(indices[1:], indices):
-            if index == previous_index + 1:
-                run_len += 1
-                continue
+        for global_start, run_len in segments:
             runs.append(
                 Run(
-                    global_offset=(run_start,) + (0,) * (ndim - 1),
-                    sizes=(run_len,) + self.global_shape[1:],
+                    global_offset=(global_start,) + tail_zeros,
+                    sizes=(run_len,) + tail_shape,
                     local_start=local_start,
                     local_size=run_len,
                 )
             )
             local_start += run_len
-            run_start = index
-            run_len = 1
-        runs.append(
-            Run(
-                global_offset=(run_start,) + (0,) * (ndim - 1),
-                sizes=(run_len,) + self.global_shape[1:],
-                local_start=local_start,
-                local_size=run_len,
-            )
-        )
         return runs
 
 

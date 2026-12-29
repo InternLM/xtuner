@@ -22,6 +22,7 @@ from xtuner.v1.model_core.types import DEVICE_MODULE
 from xtuner.v1.module_core.grouped_linear import MoEBlock
 from xtuner.v1.utils import get_device, get_logger, is_sharded_placement, log_rank0
 from xtuner.v1.utils.dist_utils import get_device_mesh
+from xtuner.v1.utils.dtensor import chunked_l2_norm
 
 
 if TYPE_CHECKING:
@@ -674,7 +675,7 @@ class FSDPTopology:
                 continue
 
             local_grad = grad.to_local() if isinstance(grad, DTensor) else grad
-            local_norm_squared = torch.linalg.vector_norm(local_grad, ord=2.0, dtype=dtype) ** 2
+            local_norm_squared = chunked_l2_norm(local_grad, dtype=dtype) ** 2
             if isinstance(grad, DTensor):
                 for i, placement in enumerate(grad.placements):
                     if is_sharded_placement(placement):
@@ -694,7 +695,7 @@ class FSDPTopology:
         model_ref = self._model
         target = model_ref if model is None else model
         memo: dict[int, nn.Parameter] = {}
-        # 已在其他 mesh 上分片的参数（如 default.engram 上的 Engram 表）或 FSDP 忽略参数不能再次 distribute。
+        # 已在其他 mesh 上分片的参数（如自定义 mesh 上的分片大表）或 FSDP 忽略参数不能再次 distribute。
         ignored_ids = {id(param) for param in model_ref._fsdp_ignored_params(target)}
 
         def traverse(module: nn.Module) -> None:

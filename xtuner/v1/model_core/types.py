@@ -146,6 +146,10 @@ class XTunerBaseModelConfig(PydanticBaseModel):
         """Align an exported HF config dict in memory with the exported weights (default no-op)."""
         return None
 
+    def validate_resume_compatibility(self, saved_model_cfg: Mapping[str, Any]) -> None:
+        """Fail fast before DCP load when incompatible model config fields drifted across resume."""
+        return None
+
     @classmethod
     def from_hf(cls, hf_path: str | Path) -> Self:
         """Build a config from a pre-trained HuggingFace checkpoint directory.

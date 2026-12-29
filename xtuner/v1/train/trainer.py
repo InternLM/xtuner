@@ -8,6 +8,7 @@ import pickle
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -15,6 +16,7 @@ from pathlib import Path
 from shutil import rmtree
 from typing import (
     Annotated,
+    Any,
     Callable,
     Literal,
     Protocol,
@@ -610,6 +612,7 @@ class Trainer:
         self._cur_step = 0
 
         self._trainer_cfg = trainer_cfg
+        self._model_cfg = model_cfg
 
         self._micro_batch_size: int | None = None
         if skip_checkpoint_validation:
@@ -1385,16 +1388,24 @@ class Trainer:
             lr_scheduler_state = self._lr_scheduler.state_dict()
             torch.save(lr_scheduler_state, scheduler_path)
 
-        # Save trainer config
-        if self._trainer_cfg is not None and self.rank == 0:
-            # TODO: Maybe we need a better way to serialize and deserialize config, rather than using pickle
-            config_path = checkpoint_path / "trainer_config.json"
-            config_bin = checkpoint_path / "trainer_config.bin"
-            with config_path.open("w") as config_file:
-                config_file.write(self._trainer_cfg.model_dump_json(indent=2))
+        # Save trainer config (or model_config.json fallback when Trainer was instantiated directly)
+        if self.rank == 0:
+            if self._trainer_cfg is not None:
+                # TODO: Maybe we need a better way to serialize and deserialize config, rather than using pickle
+                config_path = checkpoint_path / "trainer_config.json"
+                config_bin = checkpoint_path / "trainer_config.bin"
+                with config_path.open("w") as config_file:
+                    # serialize_as_any=True preserves concrete subclass fields of polymorphic model_cfg / sub-tower configs.
+                    config_file.write(self._trainer_cfg.model_dump_json(indent=2, serialize_as_any=True))
 
-            with config_bin.open("wb") as config_bin_file:
-                pickle.dump(self._trainer_cfg, config_bin_file)
+                with config_bin.open("wb") as config_bin_file:
+                    pickle.dump(self._trainer_cfg, config_bin_file)
+            else:
+                model_cfg = self._current_model_cfg()
+                if model_cfg is not None:
+                    model_config_path = checkpoint_path / "model_config.json"
+                    with model_config_path.open("w") as model_config_file:
+                        model_config_file.write(model_cfg.model_dump_json(indent=2, serialize_as_any=True))
 
         dist.barrier()
 
@@ -2173,6 +2184,9 @@ class Trainer:
         if not weights_path.exists():
             raise FileNotFoundError(f"Checkpoint at {resume_from} has no '{self._SAVE_WEIGHTS_DIR}/' directory.")
 
+        # Validate saved model config invariants before launching DCP I/O.
+        self._validate_resume_model_config(resume_from)
+
         self._engine.load_dcp(
             weights_dir=weights_path,
             load_states=load_checkpoint_cfg.load_optimizer_states,
@@ -2204,6 +2218,32 @@ class Trainer:
             assert self.total_step > self._cur_step
             scheduler_step = self.total_step - self._cur_step
             self._lr_scheduler = self.build_lr_scheduler(self._lr_cfg, scheduler_step)
+
+    def _current_model_cfg(self) -> XTunerBaseModelConfig | None:
+        return getattr(self._engine, "model_cfg", None) or getattr(self, "_model_cfg", None)
+
+    def _validate_resume_model_config(self, resume_from: Path) -> None:
+        saved_model_cfg: Any = None
+        trainer_cfg_path = resume_from / "trainer_config.json"
+        model_cfg_path = resume_from / "model_config.json"
+        if trainer_cfg_path.is_file():
+            with trainer_cfg_path.open("r", encoding="utf-8") as f:
+                trainer_cfg_data = json.load(f)
+            if isinstance(trainer_cfg_data, Mapping):
+                saved_model_cfg = trainer_cfg_data.get("model_cfg")
+        if saved_model_cfg is None and model_cfg_path.is_file():
+            with model_cfg_path.open("r", encoding="utf-8") as f:
+                saved_model_cfg = json.load(f)
+
+        model_cfg = self._current_model_cfg()
+        if isinstance(saved_model_cfg, Mapping) and model_cfg is not None:
+            model_cfg.validate_resume_compatibility(saved_model_cfg)
+        else:
+            log_rank0.warning(
+                f"No saved model config found under {resume_from} "
+                "(checked trainer_config.json and model_config.json); "
+                "skipping resume model config compatibility check."
+            )
 
     def _resume_dataloader(self, dataloader_path: Path):
         if not dataloader_path.exists():
