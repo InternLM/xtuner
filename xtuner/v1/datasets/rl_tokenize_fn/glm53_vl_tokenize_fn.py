@@ -338,6 +338,7 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
         ):
             if value is not None:
                 info[name] = value.detach().cpu().numpy()
+        # 若注入了 teacher prefix，则通过参数覆盖为补 0 后的模态标记，避免原地修改 sample 并保持与 train_prompt_ids 等长。
         effective_mm_token_type_ids = sample.mm_token_type_ids if mm_token_type_ids is None else mm_token_type_ids
         info["mm_token_type_ids"] = torch.tensor(effective_mm_token_type_ids, dtype=torch.long).unsqueeze(0).numpy()
         return cast(MultimodalInfo, info)
