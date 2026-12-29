@@ -136,6 +136,17 @@ forward):
 Both read the env var live so a test can toggle it per model instance. `mha.py`
 selects its attention op through `get_attn_impl_fn`.
 
+### 5.2 Optional fused vision RoPE
+
+Set `XTUNER_USE_FUSED_VISION_ROPE=1` before building the Qwen3-VL or Qwen3.5
+vision tower on CUDA. This requires `flash_attn.layers.rotary.apply_rotary_emb_qkv_`.
+The default, non-CUDA devices and `XTUNER_HF_IMPL=true` use the original PyTorch
+rotation without importing that kernel.
+
+The fused path shares half-width FP32 cosine and sine tables across vision blocks.
+It rotates Q and K in the local packed QKV tensor before any Ulysses exchange,
+leaving V unchanged. The attention backend is selected independently.
+
 ## 6. Tests — `tests/model/test_qwen3_5_dense.py`
 
 - Decoder-layer bitwise parity: one linear + one full layer vs HF.

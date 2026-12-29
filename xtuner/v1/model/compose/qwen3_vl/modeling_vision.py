@@ -128,6 +128,11 @@ def apply_rotary_pos_emb_vision(
     return q_embed, k_embed
 
 
+def _fused_vision_rope_enabled() -> bool:
+    hf_impl = os.getenv("XTUNER_HF_IMPL", "").strip().lower() in ("true", "1", "yes", "on")
+    return DEVICE == "cuda" and os.getenv("XTUNER_USE_FUSED_VISION_ROPE") == "1" and not hf_impl
+
+
 class Qwen3VLVisionAttention(nn.Module):
     def __init__(self, config: Qwen3VLVisionConfig) -> None:
         super().__init__()
@@ -140,6 +145,7 @@ class Qwen3VLVisionAttention(nn.Module):
         self.scale = self.head_dim ** -0.5
         self.config = config
         self.attention_dropout = 0.0
+        self.use_fused_vision_rope = _fused_vision_rope_enabled()
         self.attn_impl_func: Callable[..., AttnOpOutputs] = get_attn_impl_fn(config.attn_impl)  # type: ignore[assignment]
 
     def get_muon_split_sizes(self) -> dict[nn.Parameter, tuple[int, ...]]:
@@ -155,12 +161,18 @@ class Qwen3VLVisionAttention(nn.Module):
         sequence_parallel_mesh: DeviceMesh | None = None,
     ):
         seq_length = hidden_states.shape[0]  # s, d
-        query_states, key_states, value_states = (
-            self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
-        )
+        qkv = self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, self.head_dim)
         cos, sin = position_embeddings
-        query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
-        
+        if self.use_fused_vision_rope:
+            from flash_attn.layers.rotary import apply_rotary_emb_qkv_
+
+            # Rotate local Q and K together before Ulysses redistributes the heads. V is unchanged.
+            qkv = apply_rotary_emb_qkv_(qkv.unsqueeze(0), cos, sin, interleaved=False)[0]
+            query_states, key_states, value_states = qkv.unbind(1)
+        else:
+            query_states, key_states, value_states = qkv.unbind(1)
+            query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
+
         query_states = query_states.transpose(0, 1).unsqueeze(0)
         key_states = key_states.transpose(0, 1).unsqueeze(0)
         value_states = value_states.transpose(0, 1).unsqueeze(0)
@@ -271,6 +283,7 @@ class Qwen3VLVisionModel(BaseModel):
         self.offload_stream = torch.cuda.Stream()
 
         self.deepstack_visual_indexes = config.deepstack_visual_indexes
+        self.use_fused_vision_rope = _fused_vision_rope_enabled()
 
         self._hf_prefix = "model.visual."
         self._init_load_spec()
@@ -541,8 +554,10 @@ class Qwen3VLVisionModel(BaseModel):
 
         seq_len, _ = hidden_states.size()
         hidden_states = hidden_states.reshape(seq_len, -1)
-        rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
-        emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1).to(hidden_states.device)
+        emb = rotary_pos_emb.reshape(seq_len, -1).to(hidden_states.device)
+        # FlashAttention takes one angle per pair; the reference path broadcasts over both halves.
+        if not self.use_fused_vision_rope:
+            emb = torch.cat((emb, emb), dim=-1)
         position_embeddings = (emb.cos(), emb.sin())
 
         deepstack_feature_lists = []
