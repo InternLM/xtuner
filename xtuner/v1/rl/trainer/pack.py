@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import heapq
+import itertools
 import math
 import random
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, TypeAlias, cast
 
@@ -255,7 +256,8 @@ class RLDataPacker:
     Ordering is a per-strategy decision: ``legacy`` and ``greedy`` shuffle the visit
     order before packing unless ``XTUNER_DETERMINISTIC`` is set, ``balance`` performs
     its own seeded length grouping, ``native`` keeps the input order, and ``lpt`` shuffles
-    finished packs unless ``XTUNER_DETERMINISTIC`` is set.
+    finished packs on the baseline path (or shuffles equal-load tie runs and shared
+    step/slot orders on the balanced path) unless ``XTUNER_DETERMINISTIC`` is set.
     """
 
     def __init__(
@@ -278,7 +280,7 @@ class RLDataPacker:
         self.pack_extra_buffer_size = pack_extra_buffer_size
         self.pack_seed = pack_seed
         self.split_size = 1024
-        strategy_map = {
+        strategy_map: dict[str, Callable[[list[int], Sequence[int]], PackedDataIndices]] = {
             "legacy": self._legacy_pack,
             "greedy": self._greedy_pack,
             "balance": self._balance_pack,
@@ -287,22 +289,52 @@ class RLDataPacker:
         }
         if pack_strategy not in strategy_map:
             raise ValueError(f"Unknown packing strategy: {pack_strategy}")
+        self.pack_strategy = pack_strategy
         self._impl = strategy_map[pack_strategy]
 
-    def pack(self, data_lengths: Sequence[int]) -> tuple[PackedDataIndices, int]:
+    @property
+    def supports_load_balance(self) -> bool:
+        """Whether this packer consumes ``teacher_indices`` /
+        ``mm_patch_counts`` for cross-DP load balancing."""
+        return self.pack_strategy == "lpt" and self.dp_size > 1
+
+    def pack(
+        self,
+        data_lengths: Sequence[int],
+        *,
+        teacher_indices: Sequence[int] | None = None,
+        mm_patch_counts: Sequence[int] | None = None,
+    ) -> tuple[PackedDataIndices, int]:
         """Return the packed plan ``[dp][optimizer_step][pack][sample_index]``
         and the padding token count.
 
         Args:
             data_lengths (Sequence[int]): Training token length of every sample.
+            teacher_indices (Sequence[int] | None): Optional per-sample training
+                Teacher index balanced across DP ranks under ``lpt``.
+            mm_patch_counts (Sequence[int] | None): Optional per-sample non-negative
+                integer visual patch count balanced across DP ranks under ``lpt``.
+                Load balancing is heuristic and is not trial-atomic; hard guarantees are
+                capacity, full coverage, and cross-DP alignment. When multiple training
+                Teachers are active, grouping prioritizes Teacher-round and visual load
+                balance without enforcing zero Student pack inflation over global LPT,
+                whereas single/no-Teacher text and pure-visual paths preserve global LPT
+                pack counts.
 
         Returns:
             tuple[PackedDataIndices, int]: The packed plan and the total padding tokens
             across all packs (including empty all-padding packs).
 
         Raises:
-            ValueError: A single sample exceeds ``pack_max_length``.
+            ValueError: A single sample exceeds ``pack_max_length``, or
+                ``teacher_indices`` / ``mm_patch_counts`` have mismatched lengths or
+                invalid values.
         """
+        for name, values in (("teacher_indices", teacher_indices), ("mm_patch_counts", mm_patch_counts)):
+            if values is not None and len(values) != len(data_lengths):
+                raise ValueError(f"{name} length {len(values)} must match data_lengths length {len(data_lengths)}")
+        if mm_patch_counts is not None and any(count < 0 for count in mm_patch_counts):
+            raise ValueError("mm_patch_counts must be non-negative")
         if not data_lengths:
             return [], 0
         for data_index, data_length in enumerate(data_lengths):
@@ -312,21 +344,30 @@ class RLDataPacker:
                 )
 
         data_indices = list(range(len(data_lengths)))
-        packed_data_indices = self._impl(data_indices, data_lengths)
+        if self.supports_load_balance and (teacher_indices is not None or mm_patch_counts is not None):
+            packed_data_indices = self._lpt_pack(
+                data_indices, data_lengths, teacher_indices=teacher_indices, mm_patch_counts=mm_patch_counts
+            )
+        else:
+            packed_data_indices = self._impl(data_indices, data_lengths)
         padding_tokens = self._count_padding_tokens(packed_data_indices, data_lengths)
         return packed_data_indices, padding_tokens
 
-    def plan(self, data_lengths: Sequence[int]) -> PackPlan:
+    def plan(
+        self,
+        data_lengths: Sequence[int],
+        *,
+        teacher_indices: Sequence[int] | None = None,
+        mm_patch_counts: Sequence[int] | None = None,
+    ) -> PackPlan:
         """Build the per-rank plan with global mapping and packing metrics.
 
-        Args:
-            data_lengths (Sequence[int]): Training token length of every sample.
-
-        Returns:
-            PackPlan: One ``RankPlan`` per DP rank plus packing statistics.
+        See ``pack`` for ``data_lengths``, ``teacher_indices``, and ``mm_patch_counts``.
         """
         plan_begin = time.perf_counter()
-        packed_plan, padding_tokens = self.pack(data_lengths)
+        packed_plan, padding_tokens = self.pack(
+            data_lengths, teacher_indices=teacher_indices, mm_patch_counts=mm_patch_counts
+        )
         ranks: list[RankPlan] = []
         for dp_plan in packed_plan:
             global_indices = tuple(sorted({index for step in dp_plan for pack in step for index in pack}))
@@ -488,24 +529,215 @@ class RLDataPacker:
         self,
         data_indices: list[int],
         data_lengths: Sequence[int],
+        *,
+        teacher_indices: Sequence[int] | None = None,
+        mm_patch_counts: Sequence[int] | None = None,
     ) -> PackedDataIndices:
-        num_tokens = [data_lengths[index] for index in data_indices]
-        min_bins = self.optimizer_steps * self.dp_size
-        cap_bins = math.ceil(math.ceil(sum(num_tokens) / self.pack_max_length) / self.dp_size) * self.dp_size
+        min_per_dp = max(self.optimizer_steps, math.ceil(sum(data_lengths) / (self.pack_max_length * self.dp_size)))
+        has_mm_patches = mm_patch_counts is not None and any(mm_patch_counts)
+        active_mm_patches = mm_patch_counts if has_mm_patches else None
+
+        def pack_load_key(pack: PackIndices) -> tuple[int, int]:
+            patch_sum = sum(active_mm_patches[index] for index in pack) if active_mm_patches is not None else 0
+            return (patch_sum, sum(data_lengths[index] for index in pack))
+
+        # 1. Multi-teacher heuristic: assign per-teacher samples across DP ranks and pack each rank
+        # locally with LPT, prioritizing cross-DP Teacher round and visual load balance.
+        if self.dp_size > 1 and teacher_indices is not None and len(set(teacher_indices)) > 1:
+            per_dp: list[list[PackIndices]] = []
+            for samples in self._assign_grouped_samples_to_dp(
+                data_indices, data_lengths, teacher_indices, active_mm_patches
+            ):
+                sample_lengths = [data_lengths[index] for index in samples]
+                init_bins = max(self.optimizer_steps, math.ceil(sum(sample_lengths) / self.pack_max_length))
+                per_dp.append(get_lpt_pack_infos(samples, sample_lengths, self.pack_max_length, init_bins, dp_size=1))
+
+            target_packs = max(len(packs) for packs in per_dp)
+            for dp_rank, packs in enumerate(per_dp):
+                non_empty = sorted((p for p in packs if p), key=pack_load_key, reverse=True)
+                ordered: list[PackIndices] = []
+                for _, run_iter in itertools.groupby(non_empty, key=pack_load_key):
+                    run = list(run_iter)
+                    if len(run) > 1:
+                        if XTUNER_DETERMINISTIC:
+                            shift = dp_rank % len(run)
+                            run = run[shift:] + run[:shift]
+                        else:
+                            random.shuffle(run)
+                    ordered.extend(run)
+                ordered.extend([] for _ in range(target_packs - len(ordered)))
+                per_dp[dp_rank] = ordered
+            return self._schedule_balanced_packs(per_dp, data_lengths, active_mm_patches)
+
+        # 2. Global LPT path (baseline or visual-load balanced).
         packs = get_lpt_pack_infos(
-            data_indices,
-            num_tokens,
-            self.pack_max_length,
-            max(min_bins, cap_bins),
-            self.dp_size,
+            data_indices, data_lengths, self.pack_max_length, min_per_dp * self.dp_size, self.dp_size
         )
-        # Length-sorted assignment correlates pack order with sequence length. Shuffle finished
-        # packs so optimizer steps are not length-stratified.
-        if not XTUNER_DETERMINISTIC:
-            random.shuffle(packs)
-        return [
-            _partition_packs(packs[dp_rank :: self.dp_size], self.optimizer_steps) for dp_rank in range(self.dp_size)
+        if self.dp_size <= 1 or not has_mm_patches:
+            # Length-sorted assignment correlates pack order with sequence length. Shuffle finished
+            # packs so optimizer steps are not length-stratified.
+            if not XTUNER_DETERMINISTIC:
+                random.shuffle(packs)
+            return [
+                _partition_packs(packs[dp_rank :: self.dp_size], self.optimizer_steps)
+                for dp_rank in range(self.dp_size)
+            ]
+
+        # 3. Visual-load balanced global path: row-wise snake assignment preserves global pack
+        # count (zero Student pack inflation) and aligns per-micro-step visual loads across DP.
+        packs.sort(key=pack_load_key, reverse=True)
+        rows = [
+            packs[i : i + self.dp_size][::-1] if (i // self.dp_size) % 2 else packs[i : i + self.dp_size]
+            for i in range(0, len(packs), self.dp_size)
         ]
+        return self._schedule_balanced_packs([list(col) for col in zip(*rows)], data_lengths, active_mm_patches)
+
+    def _assign_grouped_samples_to_dp(
+        self,
+        data_indices: list[int],
+        data_lengths: Sequence[int],
+        teacher_indices: Sequence[int],
+        mm_patch_counts: Sequence[int] | None,
+    ) -> list[list[int]]:
+        grouped: dict[int, list[int]] = {}
+        for index in data_indices:
+            grouped.setdefault(teacher_indices[index], []).append(index)
+
+        ordered_groups = sorted(
+            grouped.items(),
+            key=lambda item: (-sum(data_lengths[index] for index in item[1]), item[0]),
+        )
+        dp_samples: list[list[int]] = [[] for _ in range(self.dp_size)]
+        dp_total_tokens = [0] * self.dp_size
+        dp_total_patches = [0] * self.dp_size
+
+        for _, group_indices in ordered_groups:
+            group_indices.sort(
+                key=lambda index: (data_lengths[index], mm_patch_counts[index] if mm_patch_counts is not None else 0),
+                reverse=True,
+            )
+            # Each DP keeps a min-heap of per-teacher bin token loads so checking whether a sample
+            # fits into the least-loaded bin is O(1) and updating it is O(log B).
+            group_bins: list[list[int]] = [[] for _ in range(self.dp_size)]
+            group_tokens = [0] * self.dp_size
+            group_patches = [0] * self.dp_size
+
+            for index in group_indices:
+                length = data_lengths[index]
+                patches = mm_patch_counts[index] if mm_patch_counts is not None else 0
+                best_dp = min(
+                    range(self.dp_size),
+                    key=lambda dp: (
+                        len(group_bins[dp])
+                        + (0 if group_bins[dp] and group_bins[dp][0] + length <= self.pack_max_length else 1),
+                        dp_total_patches[dp] if patches > 0 else 0,
+                        group_patches[dp] if patches > 0 else 0,
+                        group_tokens[dp],
+                        dp_total_tokens[dp],
+                        dp,
+                    ),
+                )
+                bins = group_bins[best_dp]
+                if bins and bins[0] + length <= self.pack_max_length:
+                    heapq.heapreplace(bins, bins[0] + length)
+                else:
+                    heapq.heappush(bins, length)
+                dp_samples[best_dp].append(index)
+                group_tokens[best_dp] += length
+                dp_total_tokens[best_dp] += length
+                group_patches[best_dp] += patches
+                dp_total_patches[best_dp] += patches
+
+        return dp_samples
+
+    def _schedule_balanced_packs(
+        self,
+        per_dp: list[list[PackIndices]],
+        data_lengths: Sequence[int],
+        mm_patch_counts: Sequence[int] | None = None,
+    ) -> PackedDataIndices:
+        """Schedule per-DP sorted packs across optimizer steps.
+
+        Slots are interleaved by ``slot % num_steps`` so multi-pack steps mix heavy and light
+        packs while keeping each micro-batch slot aligned across DP ranks. When any step still
+        has zero visual packs, intra-DP swaps spread visual packs across optimizer steps while
+        preserving cross-DP slot counts.
+        """
+        width = len(per_dp[0])
+        num_steps = self.optimizer_steps
+        slots = [list(range(step, width, num_steps)) for step in range(num_steps)]
+        if not XTUNER_DETERMINISTIC:
+            random.shuffle(slots)
+            for row in slots:
+                random.shuffle(row)
+        partitioned: PackedDataIndices = [[[packs[i] for i in row] for row in slots] for packs in per_dp]
+
+        # Drop globally empty steps synchronously across all DP ranks to prevent zero-gradient optimizer steps.
+        valid_steps = [step for step in range(num_steps) if any(pack for rank in partitioned for pack in rank[step])]
+        result = (
+            partitioned
+            if len(valid_steps) == num_steps
+            else [[rank[step] for step in valid_steps] for rank in partitioned]
+        )
+        if mm_patch_counts is not None:
+            self._spread_sparse_mm_across_steps(result, data_lengths, mm_patch_counts)
+        return result
+
+    def _spread_sparse_mm_across_steps(
+        self,
+        partitioned: PackedDataIndices,
+        data_lengths: Sequence[int],
+        mm_patch_counts: Sequence[int],
+    ) -> None:
+        num_steps = len(partitioned[0])
+        if num_steps <= 1:
+            return
+
+        def is_mm(pack: PackIndices) -> bool:
+            return any(mm_patch_counts[index] > 0 for index in pack)
+
+        def pack_len(pack: PackIndices) -> int:
+            return sum(data_lengths[index] for index in pack)
+
+        step_mm = [sum(1 for rank in partitioned for pack in rank[step] if is_mm(pack)) for step in range(num_steps)]
+        if min(step_mm) > 0 or max(step_mm) <= 1:
+            return
+
+        while True:
+            src = max(range(num_steps), key=step_mm.__getitem__)
+            dst = min(range(num_steps), key=step_mm.__getitem__)
+            if step_mm[src] - step_mm[dst] <= 1:
+                break
+
+            src_mm = [sum(1 for pack in rank[src] if is_mm(pack)) for rank in partitioned]
+            dst_mm = [sum(1 for pack in rank[dst] if is_mm(pack)) for rank in partitioned]
+            slot_dst_mm = [
+                sum(1 for rank in partitioned if is_mm(rank[dst][di])) for di in range(len(partitioned[0][dst]))
+            ]
+            candidates = [
+                (
+                    not dst_pack,
+                    dst_mm[dp],
+                    -src_mm[dp],
+                    -slot_dst_mm[di],
+                    abs(pack_len(src_pack) - pack_len(dst_pack)),
+                    dp,
+                    si,
+                    di,
+                )
+                for dp, rank in enumerate(partitioned)
+                for si, src_pack in enumerate(rank[src])
+                if is_mm(src_pack)
+                for di, dst_pack in enumerate(rank[dst])
+                if not is_mm(dst_pack)
+            ]
+            if not candidates:
+                break
+
+            _, _, _, _, _, dp, si, di = min(candidates)
+            partitioned[dp][src][si], partitioned[dp][dst][di] = partitioned[dp][dst][di], partitioned[dp][src][si]
+            step_mm[src] -= 1
+            step_mm[dst] += 1
 
     def _pack_indices(self, data_indices: Sequence[int], data_lengths: Sequence[int]) -> OptimizerStepPackIndices:
         scheduled_lengths = [self._get_scheduled_length(data_index, data_lengths) for data_index in data_indices]
@@ -531,10 +763,21 @@ class RLDataPacker:
         packed_data_indices: PackedDataIndices,
         data_lengths: Sequence[int],
     ) -> int:
+        if len(packed_data_indices) != self.dp_size:
+            raise RuntimeError(
+                f"Packing plan DP rank count {len(packed_data_indices)} does not match dp_size {self.dp_size}"
+            )
+        expected_step_pack_counts = [len(step_indices) for step_indices in packed_data_indices[0]]
         total_packs = 0
         scheduled_tokens = 0
         seen_indices: list[int] = []
-        for dp_rank_indices in packed_data_indices:
+        for dp_rank, dp_rank_indices in enumerate(packed_data_indices):
+            step_pack_counts = [len(step_indices) for step_indices in dp_rank_indices]
+            if step_pack_counts != expected_step_pack_counts:
+                raise RuntimeError(
+                    "Packing plan pack counts per step mismatch across DP ranks: "
+                    f"rank 0 has {expected_step_pack_counts}, rank {dp_rank} has {step_pack_counts}"
+                )
             for step_indices in dp_rank_indices:
                 total_packs += len(step_indices)
                 for pack_indices in step_indices:

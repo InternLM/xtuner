@@ -74,6 +74,30 @@ MMPixelField: TypeAlias = Literal["pixel_values", "pixel_values_videos"]
 MM_PIXEL_FIELDS: tuple[MMPixelField, ...] = ("pixel_values", "pixel_values_videos")
 
 
+def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
+    """Count visual patches from ``mm_info`` metadata without resolving pixel
+    payloads."""
+    if not mm_info:
+        return 0
+    patches = 0
+    has_grid = False
+    for key in ("image_grid_thw", "video_grid_thw"):
+        grid = mm_info.get(key)
+        if grid is None:
+            continue
+        arr = np.asarray(grid)
+        if arr.size == 0:
+            continue
+        has_grid = True
+        patches += sum(int(t) * int(h) * int(w) for t, h, w in arr.reshape(-1, 3).tolist())
+    if has_grid:
+        return max(0, patches)
+    values = mm_info.get("num_img_tokens")
+    if values is None:
+        return 0
+    return max(0, sum(int(v) for v in np.asarray(values).reshape(-1).tolist()))
+
+
 class RolloutFunctionCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
