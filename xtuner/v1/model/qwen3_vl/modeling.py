@@ -198,7 +198,8 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
         else:
             if not self.only_llm_forward:
                 pixel_values_dump = torch.randn(4, 1536, device=inputs_embeds.device, dtype=inputs_embeds.dtype)
-                image_grid_thw = torch.tensor([[1, 2, 2]], device=inputs_embeds.device)
+                # 网格留 CPU，与 SequenceContext CPU 网格契约一致。
+                image_grid_thw = torch.tensor([[1, 2, 2]], device="cpu")
                 viusal_embeds, deepstack_visual_embeds = self.get_visual_features(pixel_values_dump, image_grid_thw)
                 inputs_embeds = inputs_embeds + viusal_embeds.sum() * 0.0
                 for deepstack_visual_embed in deepstack_visual_embeds:

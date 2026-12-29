@@ -36,7 +36,9 @@ def check_image_grid(num_patches: int, grid_thw: torch.Tensor) -> list[tuple[int
     """
     if grid_thw.ndim != 2 or grid_thw.shape[1] != 3:
         raise ValueError(f"DeepSeek-V4.1 image grids come as [images, 3] rows, got {tuple(grid_thw.shape)}")
-    rows = grid_thw.detach().cpu().tolist()
+    # CPU 网格直接读取（0 次 D2H 同步），同时兼容单测直接传入 CUDA grid。
+    grid_cpu = grid_thw if grid_thw.device.type == "cpu" else grid_thw.detach().cpu()
+    rows = grid_cpu.tolist()
     grids = [(int(height), int(width)) for _, height, width in rows]
     if not grids:
         raise ValueError("A DeepSeek-V4.1 pack with images needs the grid of at least one image")

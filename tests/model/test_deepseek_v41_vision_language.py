@@ -15,6 +15,7 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -1413,3 +1414,164 @@ class TestCollatorIntegration:
                 assert len(grads) == sum(1 for _ in model.vision_tower.parameters())
                 vision_loss_sums.append(float(sum(g.abs().sum() for g in grads)))
         assert vision_loss_sums[0] > 0.0 and vision_loss_sums[1] == 0.0
+
+
+class TestZeroHostSyncAndReplayCompat:
+    """DeepSeek-V4.1 视觉拼接热路径零主机同步（无 .item()/.tolist()/nonzero）及 vl_replay_stage2 构造路径兼容。"""
+
+    def test_merge_images_zero_host_sync_and_sp_bitwise_equivalence(self, monkeypatch):
+        # SP=1 多图/纯文本与 SP=2 分片热路径执行 _merge_images 时零 .item()/.tolist()/nonzero 同步，且 SP=2 与 SP=1 数值和梯度逐位一致
+        # 示例:
+        #   WITH_TWO_IMAGES (SP=1) vs split(SP=2) rank0/rank1 -> cat(merged_r0, merged_r1)[:, :L] == merged_sp1 (rtol=0, atol=0)
+        #   纯文本行 whole_image_count=0, has_non_text=False -> 直接跳过 scatter，零同步
+        monkeypatch.setattr("xtuner.v1.data_proto.utils.dist.get_rank", lambda group: group.get_local_rank())
+
+        class _FakeSPMesh:
+            def __init__(self, size: int, rank: int) -> None:
+                self._size, self._rank = size, rank
+
+            def size(self) -> int:
+                return self._size
+
+            def get_local_rank(self) -> int:
+                return self._rank
+
+            def get_group(self):
+                return self
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            model = build().to(dev)
+            ctx = image_row([WITH_TWO_IMAGES]).to(dev)
+            assert ctx.image_grid_thw is not None and ctx.image_grid_thw.device.type == "cpu"
+            assert ctx.pixel_values is not None and ctx.pixel_values.device.type == "cpu"
+
+            width = model.config.text_config.hidden_size
+            seq_len = _local_markers(ctx).shape[1]
+            torch.manual_seed(7)
+            hidden_base = torch.randn(1, seq_len, width, device=dev)
+            images_base = crafted_images(ctx, width)
+
+            hidden_sp1 = hidden_base.clone().requires_grad_(True)
+            images_sp1 = AlignedImages(
+                features=images_base.features.to(dev).clone().requires_grad_(True),
+                image_start=images_base.image_start.to(dev).clone().requires_grad_(True),
+                image_end=images_base.image_end.to(dev).clone().requires_grad_(True),
+                image_newline=images_base.image_newline.to(dev).clone().requires_grad_(True),
+            )
+            text_ctx = image_row([[("text", 8)]]).to(dev)
+            text_hidden = torch.randn(1, 8, width, device=dev)
+            empty_images = AlignedImages(
+                features=torch.empty(0, width, device=dev),
+                image_start=images_base.image_start.to(dev),
+                image_end=images_base.image_end.to(dev),
+                image_newline=images_base.image_newline.to(dev),
+            )
+
+            ctx_r0 = ctx.split(_FakeSPMesh(2, 0))  # type: ignore[arg-type]
+            ctx_r1 = ctx.split(_FakeSPMesh(2, 1))  # type: ignore[arg-type]
+            pad_len = (-seq_len) % 2
+            padded_hidden = F.pad(hidden_base, (0, 0, 0, pad_len))
+            shard_len = padded_hidden.shape[1] // 2
+            h_r0 = padded_hidden[:, :shard_len].clone().requires_grad_(True)
+            h_r1 = padded_hidden[:, shard_len:].clone().requires_grad_(True)
+            images_sp2 = AlignedImages(
+                features=images_base.features.to(dev).clone().requires_grad_(True),
+                image_start=images_base.image_start.to(dev).clone().requires_grad_(True),
+                image_end=images_base.image_end.to(dev).clone().requires_grad_(True),
+                image_newline=images_base.image_newline.to(dev).clone().requires_grad_(True),
+            )
+
+            with (
+                patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected .item() sync")),
+                patch.object(torch.Tensor, "tolist", side_effect=AssertionError("unexpected .tolist() sync")),
+                patch.object(torch, "nonzero", side_effect=AssertionError("unexpected torch.nonzero() sync")),
+            ):
+                merged_sp1 = model._merge_images(hidden_sp1, ctx, images_sp1)
+                merged_text = model._merge_images(text_hidden, text_ctx, empty_images)
+                merged_r0 = model._merge_images(h_r0, ctx_r0, images_sp2)
+                merged_r1 = model._merge_images(h_r1, ctx_r1, images_sp2)
+
+                # 缺失 v41_image_markers 但携带 mm_token_type_ids 时同样零 .item() 同步立即报错
+                no_extra_ctx = text_ctx.copy(extras={})
+                with pytest.raises(ValueError, match="v41_image_markers"):
+                    model._merge_images(text_hidden, no_extra_ctx, empty_images)
+
+            torch.testing.assert_close(merged_text, text_hidden, rtol=0, atol=0)
+            merged_sp2 = torch.cat([merged_r0, merged_r1], dim=1)[:, :seq_len]
+            torch.testing.assert_close(merged_sp2, merged_sp1, rtol=0, atol=0)
+
+            grad_w = torch.randn_like(merged_sp1)
+            (merged_sp1 * grad_w).sum().backward()
+            grad_w_pad = F.pad(grad_w, (0, 0, 0, pad_len))
+            ((merged_r0 * grad_w_pad[:, :shard_len]).sum() + (merged_r1 * grad_w_pad[:, shard_len:]).sum()).backward()
+            assert hidden_sp1.grad is not None and h_r0.grad is not None and h_r1.grad is not None
+            torch.testing.assert_close(
+                torch.cat([h_r0.grad, h_r1.grad], dim=1)[:, :seq_len], hidden_sp1.grad, rtol=0, atol=0
+            )
+            torch.testing.assert_close(images_sp2.features.grad, images_sp1.features.grad, rtol=0, atol=0)
+            # 边界符在多个位置被广播求和，SP=1 整行归约与 SP=2 分片再求和存在浮点加法结合律 1 ULP 舍入差。
+            for field in ("image_start", "image_end", "image_newline"):
+                torch.testing.assert_close(
+                    getattr(images_sp2, field).grad, getattr(images_sp1, field).grad, rtol=1e-6, atol=1e-6
+                )
+
+    def test_vl_replay_stage2_construction_path_and_cuda_prepare_zero_sync(self):
+        # 复现 vl_replay_stage2 构造路径（默认 V41ImageMarkersExtra(markers=...) + CPU image_grid_thw），
+        # 验证 .to(device) 后 grid 留 CPU 且 _prepare_llm_inputs 在目标设备上零 GPU->CPU 同步。
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        model = build().to(dev)
+        model.train()
+
+        # 按 vl_replay_stage2.py:86-119 方式构造：未显式传 whole_image_count/has_non_text，纯 CPU grid/pixels。
+        row = image_row([WITH_TWO_IMAGES])
+        assert row.input_ids is not None and row.pixel_values is not None and row.image_grid_thw is not None
+        markers = _local_markers(row).clone()
+        mm_token_type_ids = torch.full_like(markers, int(ModalityId.TEXT))
+        mm_token_type_ids[markers != TEXT] = int(ModalityId.IMAGE)
+        grids_before = row.image_grid_thw.tolist()
+        replay_ctx = SequenceContext(
+            input_ids=row.input_ids.clone(),
+            cu_seq_lens_q=row.cu_seq_lens_q.clone(),
+            cu_seq_lens_k=row.cu_seq_lens_k.clone(),
+            max_length_q=int(row.max_length_q.item()),
+            max_length_k=int(row.max_length_k.item()),
+            num_padding=row.num_padding,
+            image_grid_thw=row.image_grid_thw.clone(),
+            pixel_values=row.pixel_values.clone(),
+            num_img_tokens=[[rows * cols] for _, rows, cols in grids_before],
+            mm_token_type_ids=mm_token_type_ids,
+            extras={"v41_image_markers": V41ImageMarkersExtra(markers=markers)},
+        )
+        grid_ref = replay_ctx.image_grid_thw
+        extra_cpu = replay_ctx.get_extra("v41_image_markers", V41ImageMarkersExtra)
+        assert extra_cpu is not None and extra_cpu.whole_image_count > 0 and extra_cpu.has_non_text is True
+
+        replay_ctx.to(dev)
+        assert replay_ctx.image_grid_thw is grid_ref and replay_ctx.image_grid_thw.device.type == "cpu"
+        assert replay_ctx.pixel_values is not None and replay_ctx.pixel_values.device.type == "cpu"
+        assert replay_ctx.image_grid_thw.tolist() == grids_before
+
+        real_item = torch.Tensor.item
+        real_tolist = torch.Tensor.tolist
+        real_cpu = torch.Tensor.cpu
+
+        def _guard_cuda(op_name: str, orig):
+            def _wrapped(self: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+                if self.device.type != "cpu":
+                    raise AssertionError(f"unexpected {op_name} on non-CPU tensor ({self.device})")
+                return orig(self, *args, **kwargs)
+
+            return _wrapped
+
+        with (
+            patch.object(torch.Tensor, "item", _guard_cuda("Tensor.item", real_item)),
+            patch.object(torch.Tensor, "tolist", _guard_cuda("Tensor.tolist", real_tolist)),
+            patch.object(torch.Tensor, "cpu", _guard_cuda("Tensor.cpu", real_cpu)),
+        ):
+            embedded = model._prepare_llm_inputs(replay_ctx)
+
+        assert embedded.device.type == dev and torch.isfinite(embedded).all()
+        embedded.square().mean().backward()
+        assert all(p.grad is not None for p in model.vision_tower.parameters())
+        assert sum(float(p.grad.abs().sum()) for p in model.vision_tower.parameters() if p.grad is not None) > 0.0

@@ -446,8 +446,11 @@ class Qwen3VLVisionModel(BaseModel):
         hidden_dim = self.pos_embed.embedding_dim
         device = self.pos_embed.weight.device
 
+        # 网格在 CPU 时零拷贝转为纯 Python 整数三元组，消除逐图多次隐式 .item() 同步。
+        grid_cpu = grid_thw if grid_thw.device.type == "cpu" else grid_thw.detach().cpu()
         outputs = []
-        for t, h, w in grid_thw:
+        for t, h, w in grid_cpu.tolist():
+            t, h, w = int(t), int(h), int(w)
             h_idxs = torch.linspace(0, num_grid_per_side - 1, h, dtype=torch.float32, device=device)
             w_idxs = torch.linspace(0, num_grid_per_side - 1, w, dtype=torch.float32, device=device)
 
@@ -497,16 +500,18 @@ class Qwen3VLVisionModel(BaseModel):
 
     def rot_pos_emb(self, grid_thw: torch.Tensor) -> torch.Tensor:
         merge_size = self.spatial_merge_size
+        grid_cpu = grid_thw if grid_thw.device.type == "cpu" else grid_thw.detach().cpu()
+        grid_rows = [(int(t), int(h), int(w)) for t, h, w in grid_cpu.tolist()]
 
-        max_hw = int(grid_thw[:, 1:].max().item())
+        max_hw = max((max(h, w) for _, h, w in grid_rows), default=0)
         freq_table = self.rotary_pos_emb(max_hw)  # (max_hw, dim // 2)
         device = freq_table.device
 
-        total_tokens = int(torch.prod(grid_thw, dim=1).sum().item())
+        total_tokens = sum(t * h * w for t, h, w in grid_rows)
         pos_ids = torch.empty((total_tokens, 2), dtype=torch.long, device=device)
 
         offset = 0
-        for num_frames, height, width in grid_thw:
+        for num_frames, height, width in grid_rows:
             merged_h, merged_w = height // merge_size, width // merge_size
 
             block_rows = torch.arange(merged_h, device=device)  # block row indices
@@ -537,6 +542,8 @@ class Qwen3VLVisionModel(BaseModel):
     def forward(
         self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, sequence_parallel_mesh: DeviceMesh | None = None
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        # 网格元数据统一保留在 CPU（CPU 时零拷贝），避免 CUDA FA 收到 CPU cu_seqlens 或触发 max_seqlen.item() 同步。
+        grid_thw_cpu = grid_thw if grid_thw.device.type == "cpu" else grid_thw.detach().cpu()
         if sequence_parallel_mesh and sequence_parallel_mesh.size() > 1:
             # To ensure that the sequence length after sp split is divisible by 4,
             # we require that the sequence length before sp split is also divisible by 4.
@@ -547,10 +554,10 @@ class Qwen3VLVisionModel(BaseModel):
             if hidden_states.size(0) % div_num != 0:
                 pad_num = div_num - (hidden_states.size(0) % div_num)
                 assert pad_num % 2 == 0, f"pad_num {pad_num} must be divisible by 2."
-                pad_grid_thw = torch.tensor([[1, 2, pad_num // 2]], device=grid_thw.device, dtype=grid_thw.dtype)
-                grid_thw = torch.cat((grid_thw, pad_grid_thw), dim=0)  # b, 3
+                pad_grid_thw = torch.tensor([[1, 2, pad_num // 2]], device="cpu", dtype=grid_thw_cpu.dtype)
+                grid_thw_cpu = torch.cat((grid_thw_cpu, pad_grid_thw), dim=0)  # b, 3
             split_size = ceil(hidden_states.shape[0] / div_num) * div_num // sequence_parallel_mesh.size()
-            total_pixels = torch.prod(grid_thw, dim=1).sum()
+            total_pixels = sum(int(t) * int(h) * int(w) for t, h, w in grid_thw_cpu.tolist())
             assert split_size * sequence_parallel_mesh.size() == total_pixels, (
                 f"total_pixels {total_pixels} must be equal to hidden_states seqlen {hidden_states.size(0)}. "
             )
@@ -567,14 +574,15 @@ class Qwen3VLVisionModel(BaseModel):
             hidden_states = hidden_states.to(self.patch_embed.proj.weight.device)
         hidden_states = hidden_states.to(self.patch_embed.proj.weight.dtype)
 
-        pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
-        rotary_pos_emb = self.rot_pos_emb(grid_thw)
-        cu_seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cumsum(
+        pos_embeds = self.fast_pos_embed_interpolate(grid_thw_cpu)
+        rotary_pos_emb = self.rot_pos_emb(grid_thw_cpu)
+        seqlens_list = [int(h) * int(w) for t, h, w in grid_thw_cpu.tolist() for _ in range(int(t))]
+        cu_seqlens_cpu = torch.tensor([0, *seqlens_list], dtype=torch.int32, device="cpu").cumsum(
             dim=0,
             dtype=torch.int32,
         )
-        cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
-        max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+        max_seqlen = max(seqlens_list, default=0)
+        cu_seqlens = cu_seqlens_cpu.to(hidden_states.device)
 
         if sequence_parallel_mesh and sequence_parallel_mesh.size() > 1:
             div_num = sequence_parallel_mesh.size() * 4

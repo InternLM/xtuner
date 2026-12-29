@@ -194,11 +194,12 @@ class SequenceContext:
         _FieldSpec("sequence_parallel_mesh", "meta"),
         _FieldSpec("block_table", "eager"),
         _FieldSpec("device", "meta"),
-        _FieldSpec("image_grid_thw", "eager", "cat0"),
-        # pixel_values / pixel_values_videos 在 Vision SP 切分前是整批大图，.to(device) 必须留 CPU 防 4-5GB H2D。
+        # image_grid_thw / video_grid_thw 与 pixel_values* 均留 CPU：
+        # 像素供 Vision SP 切分防 4-5GB H2D，网格留 CPU 避免视觉塔与特征拼接反向 D2H 同步。
+        _FieldSpec("image_grid_thw", "keep_cpu_for_sp", "cat0"),
         _FieldSpec("pixel_values", "keep_cpu_for_sp", "cat0"),
         _FieldSpec("pixel_values_videos", "keep_cpu_for_sp", "cat0"),
-        _FieldSpec("video_grid_thw", "eager", "cat0"),
+        _FieldSpec("video_grid_thw", "keep_cpu_for_sp", "cat0"),
         _FieldSpec("num_img_tokens", "meta", "extend"),
         _FieldSpec("mm_token_type_ids", "eager", "mm"),
         _FieldSpec("rollout_routed_experts", "unless_offloaded", "list"),
@@ -946,8 +947,9 @@ class SequenceContext:
     def to(self, device: torch.device | str) -> Self:
         """Move tensors to ``device`` in place according to each field's transfer policy.
 
-        ``pixel_values`` and ``pixel_values_videos`` intentionally stay on CPU so Vision SP sharding can slice
-        full-batch media before paying H2D cost; NPU keeps ``cu_seq_lens_q/k`` on CPU with shared identity.
+        ``pixel_values``, ``pixel_values_videos``, ``image_grid_thw``, and ``video_grid_thw`` intentionally stay on
+        CPU so Vision SP sharding can slice full-batch media before paying H2D cost and vision towers/splicers can
+        read grid metadata without D2H syncs; NPU keeps ``cu_seq_lens_q/k`` on CPU with shared identity.
 
         Args:
             device (torch.device | str): The target device to move tensors to.

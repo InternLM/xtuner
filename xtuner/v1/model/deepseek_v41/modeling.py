@@ -12,7 +12,7 @@ import torch
 from torch.distributed.device_mesh import DeviceMesh
 from typing_extensions import override
 
-from xtuner.v1.data_proto import ModalityId, SequenceContext
+from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     IMAGE,
     IMAGE_END,
@@ -23,6 +23,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
 from xtuner.v1.model_core import TorchCompileOption, TowerSpec
 from xtuner.v1.model_core.compose import BaseComposeModel
 from xtuner.v1.model_core.moe import MoELossContextDict, MoEModelOutputs
+from xtuner.v1.model_core.vision_sp import splice_sharded_visual_features
 from xtuner.v1.model_hf import ComposeCheckpointIO, bind_compose_checkpoint_io
 
 from .aligner import AlignedImages, DeepseekV41Aligner
@@ -115,10 +116,9 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         """
         extra = seq_ctx.get_extra("v41_image_markers", V41ImageMarkersExtra)
         if extra is None:
-            if images.features.shape[0] > 0 or (
-                seq_ctx.mm_token_type_ids is not None
-                and bool((seq_ctx.mm_token_type_ids > ModalityId.TEXT).any().item())
-            ):
+            # 缺 v41_image_markers 时不再对 GPU mm_token_type_ids 触发 .any().item() 同步；
+            # 只要带视觉特征或模态张量即要求显式携带 V41ImageMarkersExtra（纯文本行两者皆为 None）。
+            if images.features.shape[0] > 0 or seq_ctx.mm_token_type_ids is not None:
                 raise ValueError(
                     "Images and image spans in mm_token_type_ids need `v41_image_markers` in SequenceContext extras"
                 )
@@ -129,7 +129,7 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         if markers.shape[0] != embedded.shape[1]:
             raise ValueError(f"`v41_image_markers` length {markers.shape[0]} != token length {embedded.shape[1]}")
 
-        whole_image_count = int((unsharded == IMAGE).sum().item())
+        whole_image_count = extra.whole_image_count
         if whole_image_count > 0 and seq_ctx.mm_token_type_ids is None:
             raise ValueError("Images need mm_token_type_ids on the row")
         if images.features.shape[0] != whole_image_count:
@@ -137,21 +137,37 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
                 f"The row marks {whole_image_count} image tokens in v41_image_markers / mm_token_type_ids, "
                 f"the images of the row make {images.features.shape[0]}"
             )
+        if whole_image_count == 0 and not extra.has_non_text:
+            # 纯文本行直接跳过特征 scatter 与边界符覆盖，零主机同步。
+            return _linked(embedded, images)
 
         local_types = markers.to(device=embedded.device)
-        global_cum = (unsharded.to(device=embedded.device) == IMAGE).long().cumsum(dim=0)
-        local_image = torch.nonzero(local_types == IMAGE, as_tuple=True)[0]
-        positions = seq_ctx.shard_start + local_image
-        feature_indices = global_cum[positions] - 1
-        features = images.features[feature_indices].to(device=embedded.device, dtype=embedded.dtype)
-        merged = embedded[0].index_copy(0, local_image, features)
+        merged = embedded[0]
+        if whole_image_count > 0:
+            # 定长无分支 cumsum + torch.where 替代 torch.nonzero，彻底消除 CUDA 动态形状 D2H 同步。
+            is_image = local_types == IMAGE
+            global_is_image = (
+                is_image if extra.raw_markers is None else (unsharded.to(device=embedded.device) == IMAGE)
+            )
+            merged = splice_sharded_visual_features(
+                merged,
+                is_image,
+                global_is_image,
+                images.features,
+                shard_start=seq_ctx.shard_start,
+                expected_count=whole_image_count,
+            )
 
         for marker, delimiter in (
             (IMAGE_START, images.image_start),
             (IMAGE_NEW_LINE, images.image_newline),
             (IMAGE_END, images.image_end),
         ):
-            merged = torch.where((local_types == marker).unsqueeze(-1), delimiter.to(merged.dtype), merged)
+            merged = torch.where(
+                (local_types == marker).unsqueeze(-1),
+                delimiter.to(device=merged.device, dtype=merged.dtype),
+                merged,
+            )
         return _linked(merged.unsqueeze(0), images)
 
     def forward(

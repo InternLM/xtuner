@@ -3,7 +3,8 @@
 - ``ImageFrameSharder`` (InternS1 / DeepSeek-V4.1): whole-image CPU-balanced sharding with zero
   intra-ViT communication, empty-rank dummy visual forward and differentiable variable-length gather.
 - ``PatchSequenceSharder`` (Qwen3-VL / GLM-5.3): merge-aligned 1D patch sharding + merged-feature gather.
-- ``splice_visual_features``: vectorized placeholder splice without hot-path ``.item()`` syncs.
+- ``splice_visual_features`` / ``splice_sharded_visual_features``: vectorized placeholder splices
+  without hot-path ``.item()`` or dynamic-shape ``nonzero`` syncs.
 """
 
 from __future__ import annotations
@@ -13,12 +14,14 @@ from collections.abc import Callable, Sequence
 import torch
 import torch.distributed as dist
 import torch.distributed.nn.functional as distF
+import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh
 
 
 __all__ = [
     "ImageFrameSharder",
     "PatchSequenceSharder",
+    "splice_sharded_visual_features",
     "splice_visual_features",
 ]
 
@@ -268,6 +271,75 @@ def splice_visual_features(
         raise ValueError(f"Boolean mask shape {tuple(mask.shape)} != token shape {tuple(out.shape[:-1])}")
     out[mask] = features.to(device=out.device, dtype=out.dtype)
     return out
+
+
+def splice_sharded_visual_features(
+    inputs_embeds: torch.Tensor,
+    local_mask: torch.Tensor,
+    global_mask: torch.Tensor,
+    features: torch.Tensor,
+    *,
+    shard_start: int = 0,
+    expected_count: int | None = None,
+) -> torch.Tensor:
+    """Fixed-shape, zero-sync SP visual splice using ``cumsum`` + ``torch.where``.
+
+    Avoids both ``.item()`` count queries and dynamic-shape ``torch.nonzero`` / boolean ``index_put``
+    CUDA host syncs by mapping each local placeholder position to its 0-based global index via
+    ``global_mask.long().cumsum(-1)``.
+
+    Contract boundary:
+        This primitive intentionally performs zero device-to-host syncs and therefore only validates
+        host-side shape metadata (``features.shape[0] == expected_count``). Callers / upstream ACL 3
+        collators must guarantee that the global ``True`` count in ``global_mask`` matches
+        ``features.shape[0]``; cumulative indices are clamped to ``[0, features.shape[0] - 1]`` for
+        safe fixed-shape indexing instead of raising on a device-side mismatch.
+
+    Args:
+        inputs_embeds (torch.Tensor): Local rank text embeddings ``[..., local_seq, hidden]``.
+        local_mask (torch.Tensor): Local boolean placeholder mask ``[..., local_seq]``.
+        global_mask (torch.Tensor): Full (unsharded) boolean placeholder mask ``[..., global_seq]``.
+        features (torch.Tensor): Global visual features ``[total_placeholders, hidden]``.
+        shard_start (int): Global sequence offset of this rank's first local token.
+        expected_count (int | None): Optional CPU-known expected ``features.shape[0]``.
+
+    Returns:
+        torch.Tensor: Spliced local embeddings (differentiable, never mutates ``inputs_embeds`` in place).
+    """
+    if local_mask.dtype != torch.bool or global_mask.dtype != torch.bool:
+        raise TypeError(f"local_mask and global_mask must be torch.bool, got {local_mask.dtype} / {global_mask.dtype}")
+    if shard_start < 0:
+        raise ValueError(f"shard_start must be >= 0, got {shard_start}")
+    if expected_count is not None and features.shape[0] != expected_count:
+        raise ValueError(f"Visual feature count {features.shape[0]} != expected_count {expected_count}")
+    if local_mask.shape != inputs_embeds.shape[:-1]:
+        raise ValueError(
+            f"Boolean local_mask shape {tuple(local_mask.shape)} != token shape {tuple(inputs_embeds.shape[:-1])}"
+        )
+    if global_mask.ndim != local_mask.ndim or global_mask.shape[:-1] != local_mask.shape[:-1]:
+        raise ValueError(
+            f"global_mask leading shape {tuple(global_mask.shape[:-1])} != local_mask {tuple(local_mask.shape[:-1])}"
+        )
+    if features.shape[0] == 0:
+        return inputs_embeds + features.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype).sum() * 0.0
+
+    local_len = local_mask.shape[-1]
+    if global_mask.ndim > 1 and global_mask.numel() != global_mask.shape[-1]:
+        flat_global = global_mask.reshape(-1, global_mask.shape[-1]).long()
+        row_totals = flat_global.sum(dim=-1, keepdim=True)
+        row_offsets = row_totals.cumsum(dim=0) - row_totals
+        global_cum = (flat_global.cumsum(dim=-1) + row_offsets).reshape(global_mask.shape)
+    else:
+        global_cum = global_mask.long().cumsum(dim=-1)
+
+    local_cum = global_cum[..., shard_start : shard_start + local_len]
+    if local_cum.shape[-1] < local_len:
+        # 兼容调用方在尾部额外 pad 超出 global_mask 长度的切片：超出部分 local_mask 为 False，补 0 不参与写入。
+        local_cum = F.pad(local_cum, (0, local_len - local_cum.shape[-1]), value=0)
+    safe_idx = (local_cum - 1).clamp(min=0, max=features.shape[0] - 1)
+    feats = features.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
+    gathered = feats[safe_idx]
+    return torch.where(local_mask.unsqueeze(-1), gathered, inputs_embeds)
 
 
 def _normalize_grids(image_grids_cpu: Sequence[tuple[int, int, int]] | torch.Tensor) -> list[tuple[int, int, int]]:

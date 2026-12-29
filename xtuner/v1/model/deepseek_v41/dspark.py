@@ -29,7 +29,7 @@ from torch.utils.checkpoint import checkpoint
 from typing_extensions import Self
 
 from xtuner.v1.data_proto import ModalityId, SequenceContext
-from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT, V41ImageMarkersExtra
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import V41ImageMarkersExtra
 from xtuner.v1.loss.base_loss_ctx import BaseLossConfig, BaseLossContext, BaseLossKwargs
 from xtuner.v1.model_core.backbone import DTensorEmbedding
 from xtuner.v1.model_hf import CheckpointIO
@@ -930,7 +930,7 @@ class DeepseekV41DSparkLossConfig(BaseLossConfig):
                 raise ValueError("DSpark needs one mm_token_type_ids entry per input token")
         else:
             markers_extra = seq_ctx.get_extra("v41_image_markers", V41ImageMarkersExtra)
-            has_image_markers = markers_extra is not None and bool((markers_extra.unsharded_markers != TEXT).any())
+            has_image_markers = markers_extra is not None and markers_extra.has_non_text
             if seq_ctx.pixel_values is not None or seq_ctx.image_grid_thw is not None or has_image_markers:
                 raise ValueError("DSpark needs mm_token_type_ids on an image-carrying row to exclude image tokens")
         # Padding 的 mm_token_type_ids 也是 TEXT，须按 doc_ids 剔除尾部 padding，保证显式 anchor/loss_mask 同样不越界。

@@ -4,6 +4,8 @@ Tiny synthetic config (mirrors test_glm53_text_moe.py / test_glm53_vision.py fix
 required: KDA's Triton kernel has no CPU backend.
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from torch.testing._internal.common_distributed import DistributedTestBase
@@ -325,6 +327,48 @@ class TestGlm53ComposeForward:
         reference = model.language_model(ref_ctx, None).logits
 
         torch.testing.assert_close(logits, reference, rtol=0, atol=0)
+
+    def test_prepare_llm_inputs_and_splice_zero_hot_path_item_sync(self):
+        # 网格经 .to("cuda") 保留在 CPU，图+视频 _prepare_llm_inputs 与 _splice 热路径零 .item() 同步且零 CUDA .tolist()/.cpu() 同步
+        model = _build_model()
+        input_ids = torch.randint(2, 200, (1, SEQ_LEN))
+        mm_type = torch.zeros(1, SEQ_LEN, dtype=torch.long)
+        mm_type[0, 10:14] = 1
+        mm_type[0, 60:62] = 2
+        img_grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        vid_grid = torch.tensor([[2, 2, 2]], dtype=torch.long)
+
+        seq_ctx = SequenceContext.from_input_ids((input_ids,), device="cpu")
+        seq_ctx.mm_token_type_ids = mm_type
+        seq_ctx.pixel_values = torch.randn(16, _patch_dim(model), dtype=torch.bfloat16)
+        seq_ctx.image_grid_thw = img_grid
+        seq_ctx.pixel_values_videos = torch.randn(8, _patch_dim(model), dtype=torch.bfloat16)
+        seq_ctx.video_grid_thw = vid_grid
+
+        seq_ctx.to("cuda")
+        assert seq_ctx.image_grid_thw is img_grid and seq_ctx.image_grid_thw.device.type == "cpu"
+        assert seq_ctx.video_grid_thw is vid_grid and seq_ctx.video_grid_thw.device.type == "cpu"
+
+        real_tolist = torch.Tensor.tolist
+        real_cpu = torch.Tensor.cpu
+
+        def _guard_cuda(op_name: str, orig):
+            def _wrapped(self: torch.Tensor, *args, **kwargs):
+                if self.device.type != "cpu":
+                    raise AssertionError(f"unexpected {op_name} on non-CPU tensor ({self.device})")
+                return orig(self, *args, **kwargs)
+
+            return _wrapped
+
+        with (
+            patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected .item() sync")),
+            patch.object(torch.Tensor, "tolist", _guard_cuda("Tensor.tolist", real_tolist)),
+            patch.object(torch.Tensor, "cpu", _guard_cuda("Tensor.cpu", real_cpu)),
+        ):
+            embeds = model._prepare_llm_inputs(seq_ctx)
+
+        assert embeds.shape == (1, SEQ_LEN, HIDDEN) and embeds.device.type == "cuda"
+        assert torch.isfinite(embeds).all()
 
 
 @pytest.mark.gpu

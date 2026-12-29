@@ -3,9 +3,12 @@
 
 Splice uses ``mm_token_type_ids`` (1=image, 2=video) to place visual features, never
 ``input_ids == video_token_id`` -- that token is only a pre-expansion chat-template marker and
-never appears in the tokenized sequence (design doc F1.b). A placeholder-count mismatch raises
-immediately; this module never swallows the mismatch with a bare ``except Exception: continue``
-the way the Qwen3-VL compose path does (design doc §16.2 explicitly forbids copying that).
+never appears in the tokenized sequence (design doc F1.b). Contract boundary:
+- SP=1 raises ``ValueError`` immediately on any placeholder-count mismatch (including ``count == 1``);
+  this module never swallows mismatches with a bare ``except Exception: continue`` (design doc §16.2).
+- SP>1 uses the fixed-shape zero-sync primitive ``splice_sharded_visual_features`` to avoid all CUDA
+  host syncs, relying on the upstream ACL 3 collator (``Glm53VLPackAdapter``) to enforce global
+  placeholder/feature count alignment on CPU and checking only host-side ``expected_count`` shape metadata.
 """
 
 from typing import Any
@@ -20,6 +23,7 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss import CELossContext
 from xtuner.v1.model_core import MoEModelOutputs, TorchCompileOption, TowerSpec
 from xtuner.v1.model_core.compose import BaseComposeModel
+from xtuner.v1.model_core.vision_sp import splice_sharded_visual_features, splice_visual_features
 from xtuner.v1.model_hf import bind_compose_checkpoint_io
 from xtuner.v1.utils import log_rank0
 
@@ -29,6 +33,12 @@ from .vision_utils import flatten_video_grid_thw
 
 
 GLM53_COMPILE_CFG: dict[str, TorchCompileOption] = {}
+
+
+def _count_grid_features(grid_thw: torch.Tensor, merge_unit: int) -> int:
+    """Count merged visual tokens from ``[N, 3]`` grids on host (0 D2H syncs for CPU grids)."""
+    grid_cpu = grid_thw if grid_thw.device.type == "cpu" else grid_thw.detach().cpu()
+    return sum((int(t) * int(h) * int(w)) // merge_unit for t, h, w in grid_cpu.tolist())
 
 
 class Glm53ForConditionalGeneration(BaseComposeModel):
@@ -107,15 +117,17 @@ class Glm53ForConditionalGeneration(BaseComposeModel):
         num_features: dict[int, int],
         sequence_parallel_mesh: DeviceMesh | None = None,
     ) -> torch.Tensor:
-        """Write the pack's visual features over their placeholder positions.
+        """Write the pack's visual features over their placeholder positions without hot-path ``.item()`` syncs.
 
         ``features`` comes from a single tower call over ``[image patches; video patches]``, so its
-        rows are the modalities in that order, ``num_features`` of each. Under SP ``inputs_embeds``
-        and ``mm_token_type_ids`` are this rank's shard (split with ``input_ids``) and ``features``
-        is this rank's merge-aligned shard of the tower output: the mask is gathered once to learn
-        where each modality's placeholders fall globally, and the features are gathered back to
-        global order before each modality takes its slice. Every count check compares *global*
-        totals, so a corrupted sample is caught identically with and without SP.
+        rows are the modalities in that order, ``num_features`` of each. Contract boundary:
+        - SP=1 calls ``splice_visual_features`` directly with zero ``.item()`` syncs on normal
+          ``count >= 2`` hot paths (and guards ``count == 1`` explicitly against PyTorch dim-0 broadcast),
+          raising ``ValueError`` with the exact placeholder count on any mismatch.
+        - SP>1 gathers ``mm_token_type_ids`` and ``features`` once and calls fixed-shape zero-sync
+          ``splice_sharded_visual_features`` (``cumsum`` + ``torch.where``), eliminating all CUDA host
+          syncs; global placeholder count parity is enforced upstream by the ACL 3 collator
+          (``Glm53VLPackAdapter``), and only host-side ``expected_count`` shape metadata is checked here.
         """
         # 在 SP gather 前检查本 rank 的 token / 模态标记分片，避免落入底层布尔索引异常。
         if mm_token_type_ids.shape != inputs_embeds.shape[:-1]:
@@ -125,35 +137,55 @@ class Glm53ForConditionalGeneration(BaseComposeModel):
                 "(see SequenceContext.cat / split)"
             )
         sp_size = sequence_parallel_mesh.size() if sequence_parallel_mesh is not None else 1
+        out = inputs_embeds
+        offset = 0
         if sp_size > 1:
             assert sequence_parallel_mesh is not None
             gathered = [torch.empty_like(mm_token_type_ids) for _ in range(sp_size)]
             dist.all_gather(gathered, mm_token_type_ids.contiguous(), group=sequence_parallel_mesh.get_group())
             global_mm_token_type_ids = torch.cat(gathered, dim=-1)
             features = self._gather_visual_features(features, sum(num_features.values()), sequence_parallel_mesh)
-            local_len = mm_token_type_ids.shape[-1]
-            preceding = global_mm_token_type_ids[..., : sequence_parallel_mesh.get_local_rank() * local_len]
-        else:
-            global_mm_token_type_ids = mm_token_type_ids
-
-        offset = 0
-        for modality, count in num_features.items():
-            n_tokens = int((global_mm_token_type_ids == modality).sum().item())
-            if n_tokens != count:
-                raise ValueError(
-                    f"GLM-5.3-Flash modality={modality} placeholder count {n_tokens} != visual feature "
-                    f"count {count}. Refusing to continue training on a corrupted splice (design doc "
-                    "§16.2 -- unlike Qwen3-VL, this is not caught and skipped)."
+            shard_start = sequence_parallel_mesh.get_local_rank() * mm_token_type_ids.shape[-1]
+            for modality, count in num_features.items():
+                modality_features = features[offset : offset + count]
+                offset += count
+                # 定长 cumsum + torch.where 消除全部 CUDA 主机同步；全局占位符计数由上游 ACL 3 Collator 保证。
+                out = splice_sharded_visual_features(
+                    out,
+                    mm_token_type_ids == modality,
+                    global_mm_token_type_ids == modality,
+                    modality_features,
+                    shard_start=shard_start,
+                    expected_count=count,
                 )
+            return out
+
+        def _mismatch_error(mod: int, n_tokens: int, expected: int) -> ValueError:
+            return ValueError(
+                f"GLM-5.3-Flash modality={mod} placeholder count {n_tokens} != visual feature "
+                f"count {expected}. Refusing to continue training on a corrupted splice (design doc "
+                "§16.2 -- unlike Qwen3-VL, this is not caught and skipped)."
+            )
+
+        for modality, count in num_features.items():
             modality_features = features[offset : offset + count]
             offset += count
             mask = mm_token_type_ids == modality
-            if sp_size > 1:
-                # This rank's slice starts after the same-modality placeholders on preceding ranks.
-                start = int((preceding == modality).sum().item())
-                modality_features = modality_features[start : start + int(mask.sum().item())]
-            inputs_embeds[mask] = inputs_embeds[mask] * 0.0 + modality_features.to(inputs_embeds.dtype)
-        return inputs_embeds
+            if count == 1:
+                # PyTorch boolean index_put 会把 (1, hidden) 静默广播到任意 n_tokens（含 0 或 >=2）；
+                # 仅对 count==1 显式校验，真实训练图像 count>=2 热路径仍保持 0 次 .item() 同步。
+                n_tokens = int(mask.sum().item())
+                if n_tokens != 1:
+                    raise _mismatch_error(modality, n_tokens, count)
+            try:
+                out = splice_visual_features(out, mask, modality_features, expected_count=count)
+            except RuntimeError as exc:
+                # 正常路径（count >= 2）0 次 .item() 同步；仅在占位符数量不匹配抛出 RuntimeError 时回读真实计数转抛 ValueError。
+                n_tokens = int(mask.sum().item())
+                if n_tokens != count:
+                    raise _mismatch_error(modality, n_tokens, count) from exc
+                raise
+        return out
 
     def _prepare_llm_inputs(self, seq_ctx: SequenceContext) -> torch.Tensor:
         # Under SP every rank holds the same sample, split along the sequence: `input_ids` and
@@ -213,13 +245,13 @@ class Glm53ForConditionalGeneration(BaseComposeModel):
             assert seq_ctx.image_grid_thw is not None
             pixel_values.append(seq_ctx.pixel_values)  # type: ignore[arg-type]
             grid_thw.append(seq_ctx.image_grid_thw)
-            num_features[1] = int((seq_ctx.image_grid_thw.prod(-1) // merge_unit).sum().item())
+            num_features[1] = _count_grid_features(seq_ctx.image_grid_thw, merge_unit)
         if has_video:
             assert seq_ctx.video_grid_thw is not None
             flat_grid_thw = flatten_video_grid_thw(seq_ctx.video_grid_thw)
             pixel_values.append(seq_ctx.pixel_values_videos)  # type: ignore[arg-type]
             grid_thw.append(flat_grid_thw)
-            num_features[2] = int((flat_grid_thw.prod(-1) // merge_unit).sum().item())
+            num_features[2] = _count_grid_features(flat_grid_thw, merge_unit)
         # A single-modality pack (the common case) already holds the final tensor; reuse it
         # instead of paying a full torch.cat copy of every patch. Reuse shares storage with the
         # pack/dataset source, so the tower path must stay read-only: any in-place op on the media
