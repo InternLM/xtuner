@@ -1058,16 +1058,27 @@ class DeepseekV41(MoE):
         if self.engram_tables_split:
             return
         config = self.config.engram
-        tables = self._engram_tables() if config is not None and config.shard_rows else []
+        if config is None:
+            return
+        lanes = config.lookup_group_size
         world_size = dist.get_world_size() if dist.is_initialized() else 1
+        if lanes is not None and (not config.shard_rows or not 1 < lanes < world_size or world_size % lanes):
+            raise ValueError(
+                "engram.lookup_group_size requires shard_rows=True and must divide the world size "
+                f"into at least two groups of at least two ranks (got {lanes} for {world_size} ranks)."
+            )
+        tables = self._engram_tables() if config.shard_rows else []
         if not tables or world_size == 1:
             return
         self.engram_mesh = init_device_mesh(
             device, (world_size,), mesh_dim_names=(f"{self.config.mesh_prefix}.engram",)
         )
+        # Only lookups use the two-dimensional mesh. All tables share the same process groups.
+        lookup_mesh = init_device_mesh(device, (world_size // lanes, lanes)) if lanes is not None else None
         frozen_dtype = self.fsdp_config.param_dtype if self.fsdp_config is not None else None
         for table in tables:
             table.shard_rows(self.engram_mesh, dtype=frozen_dtype)
+            table.lookup_mesh = lookup_mesh
         # Keep the mesh actually attached to the weights: repeated names reuse the existing mesh.
         self.engram_mesh = cast(DTensor, tables[0].weight).device_mesh
         self.engram_tables_split = True

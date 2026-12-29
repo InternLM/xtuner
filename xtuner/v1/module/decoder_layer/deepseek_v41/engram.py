@@ -3,13 +3,13 @@
 memory lookup."""
 
 import math
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 from torch.nn import functional as F
@@ -47,6 +47,9 @@ class EngramConfig(BaseModel):
             next to the model. ``False`` keeps a whole copy of each table wherever the parameters of
             the model are kept whole: where FSDP splits them, the first lookup of such a table is
             refused.
+        lookup_group_size (int | None): Ranks per contiguous group for two-hop row lookup.
+            Set to the number of GPUs per host when ranks are host contiguous. Requires
+            row sharding and at least two groups. By default requests go directly to owners.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -63,6 +66,7 @@ class EngramConfig(BaseModel):
     tokenizer_path: str | None = None
     token_map: list[int] | None = None
     shard_rows: bool = True
+    lookup_group_size: int | None = Field(default=None, ge=2)
 
 
 def compressed_token_map(tokenizer: Any) -> tuple[tuple[int, ...], int]:
@@ -314,13 +318,52 @@ def shard_row_range(rank: int, num_embeddings: int, world_size: int) -> tuple[in
     return start, min(start + rows_per_rank, num_embeddings)
 
 
-class _OwnerShardedEmbedding(torch.autograd.Function):
-    """Look up rows of an embedding table that a group of ranks has split by
-    rows.
+class _RowRoute(NamedTuple):
+    """Variable splits for one hop, shared by requests, replies and
+    gradients."""
 
-    Every rank asks for the rows its own tokens need. The forward sends the row numbers to the owners, each owner
-    gathers the rows it was asked for, and the rows travel back. The backward routes the row gradients the same way and
-    leaves every owner the mean over the ranks, which is the reduction FSDP gives to the parameters it shards.
+    group: dist.ProcessGroup
+    send: list[int]
+    recv: list[int]
+
+    def exchange(self, data: torch.Tensor, *, reverse: bool = False) -> torch.Tensor:
+        send, recv = (self.recv, self.send) if reverse else (self.send, self.recv)
+        output = data.new_empty((sum(recv), *data.shape[1:]))
+        dist.all_to_all_single(output, data, recv, send, group=self.group)
+        return output
+
+
+def _route_rows(
+    requests: torch.Tensor, destination: torch.Tensor, group: dist.ProcessGroup, *, gather_counts: bool
+) -> tuple[torch.Tensor, torch.Tensor, _RowRoute]:
+    size = dist.get_world_size(group)
+    order = torch.argsort(destination, stable=True)
+    asked = torch.bincount(destination, minlength=size)
+    if gather_counts:
+        # Flat concatenation is supported by NCCL and Gloo. Each row is one sender.
+        counts = asked.new_empty(size * size)
+        dist.all_gather_into_tensor(counts, asked, group=group)
+        incoming = counts.view(size, size)[:, dist.get_rank(group)].contiguous()
+    else:
+        incoming = torch.empty_like(asked)
+        dist.all_to_all_single(incoming, asked, group=group)
+    route = _RowRoute(group, asked.tolist(), incoming.tolist())
+    return route.exchange(requests[order]), order, route
+
+
+def _return_rows(values: torch.Tensor, order: torch.Tensor, route: _RowRoute) -> torch.Tensor:
+    received = route.exchange(values, reverse=True)
+    result = torch.empty_like(received)
+    result[order] = received
+    return result
+
+
+class _OwnerShardedEmbedding(torch.autograd.Function):
+    """Exchange requests, return embeddings on the inverse route and replay
+    requests for gradients.
+
+    With a two-dimensional lookup mesh, route to the destination lane inside the source node first, then to the owner
+    node within that lane. Table ownership stays one-dimensional.
     """
 
     @staticmethod
@@ -330,48 +373,49 @@ class _OwnerShardedEmbedding(torch.autograd.Function):
         rows: torch.Tensor,
         rows_per_rank: int,
         dtype: torch.dtype,
-        group: dist.ProcessGroup,
+        group: dist.ProcessGroup | DeviceMesh,
     ) -> torch.Tensor:
-        world_size, rank = dist.get_world_size(group), dist.get_rank(group)
         requests = rows.reshape(-1).long()
-        owner = torch.div(requests, rows_per_rank, rounding_mode="floor").clamp_(max=world_size - 1)
-        # Rows grouped by owner; `order` puts the request of this rank's token at its place.
-        order = torch.argsort(owner, stable=True)
-        asked = torch.bincount(owner, minlength=world_size)
-        incoming = torch.empty_like(asked)
-        dist.all_to_all_single(incoming, asked, group=group)
-        asked_sizes, incoming_sizes = asked.tolist(), incoming.tolist()
-        incoming_rows = torch.empty(sum(incoming_sizes), dtype=torch.int64, device=rows.device)
-        dist.all_to_all_single(incoming_rows, requests[order], incoming_sizes, asked_sizes, group=group)
-        values = F.embedding(incoming_rows - rank * rows_per_rank, weight).to(dtype)
-        outgoing = torch.empty((requests.numel(), values.shape[1]), dtype=values.dtype, device=values.device)
-        dist.all_to_all_single(outgoing, values, asked_sizes, incoming_sizes, group=group)
-        looked_up = torch.empty_like(outgoing)
-        looked_up[order] = outgoing
-        ctx.save_for_backward(order, incoming_rows)
-        ctx.group = group
-        ctx.asked_sizes = asked_sizes
-        ctx.incoming_sizes = incoming_sizes
+        routes: list[_RowRoute] = []
+        orders: list[torch.Tensor] = []
+        if isinstance(group, DeviceMesh):
+            nodes, lanes = group.shape
+            node, lane = group.get_local_rank(0), group.get_local_rank(1)
+            rank, world_size = node * lanes + lane, nodes * lanes
+            owner = torch.div(requests, rows_per_rank, rounding_mode="floor").clamp_(max=world_size - 1)
+            requests, order, route = _route_rows(requests, owner % lanes, group.get_group(1), gather_counts=True)
+            routes.append(route)
+            orders.append(order)
+            destination = torch.div(requests, rows_per_rank * lanes, rounding_mode="floor").clamp_(max=nodes - 1)
+            incoming_rows, order, route = _route_rows(requests, destination, group.get_group(0), gather_counts=True)
+        else:
+            world_size, rank = dist.get_world_size(group), dist.get_rank(group)
+            owner = torch.div(requests, rows_per_rank, rounding_mode="floor").clamp_(max=world_size - 1)
+            incoming_rows, order, route = _route_rows(requests, owner, group, gather_counts=False)
+        routes.append(route)
+        orders.append(order)
         ctx.local_rows = rank * rows_per_rank
+        values = F.embedding(incoming_rows - ctx.local_rows, weight).to(dtype)
+        for order, route in zip(reversed(orders), reversed(routes), strict=True):
+            values = _return_rows(values, order, route)
+        ctx.save_for_backward(incoming_rows, *orders)
+        ctx.routes = routes
+        ctx.world_size = world_size
         ctx.weight_shape = tuple(weight.shape)
         ctx.weight_dtype = weight.dtype
-        return looked_up.reshape(*rows.shape, -1)
+        return values.reshape(*rows.shape, weight.shape[1])
 
     @staticmethod
     def backward(ctx, gradient: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:
-        order, incoming_rows = ctx.saved_tensors
-        # Back to the asking rank, in the order it asked in: this rank sends `asked_sizes` rows to
-        # each rank and receives the gradients of the `incoming_sizes` rows each rank asked of it.
-        row_gradients = gradient.reshape(-1, gradient.shape[-1]).index_select(0, order)
-        row_gradients = row_gradients.to(ctx.weight_dtype)
-        owned = torch.empty(
-            (incoming_rows.numel(), row_gradients.shape[1]), dtype=ctx.weight_dtype, device=row_gradients.device
-        )
-        dist.all_to_all_single(owned, row_gradients, ctx.incoming_sizes, ctx.asked_sizes, group=ctx.group)
+        incoming_rows, *orders = ctx.saved_tensors
+        owned = gradient.reshape(-1, gradient.shape[-1])
+        for order, route in zip(orders, ctx.routes, strict=True):
+            owned = route.exchange(owned.index_select(0, order).to(ctx.weight_dtype))
         weight_gradient = torch.zeros(ctx.weight_shape, dtype=ctx.weight_dtype, device=gradient.device).index_add_(
             0, incoming_rows - ctx.local_rows, owned
         )
-        weight_gradient.div_(dist.get_world_size(ctx.group))
+        # Match FSDP by averaging once across all owners, regardless of the number of hops.
+        weight_gradient.div_(ctx.world_size)
         return weight_gradient, None, None, None, None
 
 
@@ -422,6 +466,7 @@ class EngramTable(nn.Module):
         # Whether :meth:`shard_rows` split the table. A sharded weight that it did not split was
         # split by something else, FSDP, which the lookup cannot serve.
         self.split_by_rows = False
+        self.lookup_mesh: DeviceMesh | None = None
 
     def init_weights(self) -> None:
         """Fill the rows this rank owns with the rows a whole fill leaves,
@@ -526,7 +571,11 @@ class EngramTable(nn.Module):
                     "rank; turn `shard_rows` on otherwise."
                 )
             return _OwnerShardedEmbedding.apply(
-                weight.to_local(), rows, self.rows_per_rank, dtype or weight.dtype, weight.device_mesh.get_group()
+                weight.to_local(),
+                rows,
+                self.rows_per_rank,
+                dtype or weight.dtype,
+                self.lookup_mesh if self.lookup_mesh is not None else weight.device_mesh.get_group(),
             )
         return F.embedding(rows, materialize_full(weight, name="engram.embed")).to(dtype=dtype)
 

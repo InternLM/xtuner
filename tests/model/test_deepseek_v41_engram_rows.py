@@ -7,6 +7,8 @@ answers the lookups of every rank through all-to-all.
 TestHFExportConfig:
     test_match_saved_keys_without_modifying_source: Quantization and draft metadata follow the export.
     test_orphan_scale_and_incomplete_draft: Ignore orphan scales and reject gaps in draft stages.
+TestTwoHopLookup:
+    test_two_hop_lookup: Four Gloo ranks check routing, empty requests and model gradients.
 TestEngramSave:
     test_header_covers_the_entire_released_table: Byte offsets for a full-size BF16 table.
     test_writes_partial_rows_and_noncontiguous_sources: Load streamed strided rows with safetensors.
@@ -87,7 +89,7 @@ def _tiny_engram_config(**overrides):
     return EngramConfig(**values)
 
 
-def _tiny_config(shard_rows=True):
+def _tiny_config(shard_rows=True, lookup_group_size=None):
     return DeepseekV41Config(
         vocab_size=64,
         max_position_embeddings=64,
@@ -124,7 +126,7 @@ def _tiny_config(shard_rows=True):
         n_routed_experts=8,
         n_shared_experts=1,
         num_experts_per_tok=2,
-        engram=_tiny_engram_config(shard_rows=shard_rows),
+        engram=_tiny_engram_config(shard_rows=shard_rows, lookup_group_size=lookup_group_size),
     )
 
 
@@ -354,7 +356,7 @@ def _check_split_table(mesh: DeviceMesh):
     assert not frozen(rows).requires_grad
 
 
-def _check_model_with_split_tables(mesh: DeviceMesh):
+def _check_model_with_split_tables(mesh: DeviceMesh, lookup_group_size=None):
     """Inside a model, a split table gives the loss and the table gradient of a
     whole one."""
     rank, world_size = mesh.get_local_rank(), mesh.size()
@@ -362,8 +364,13 @@ def _check_model_with_split_tables(mesh: DeviceMesh):
     torch.manual_seed(0)
     whole = _build(_tiny_config())
     torch.manual_seed(0)
-    split = _split_model(_tiny_config(), mesh)
+    split = _split_model(_tiny_config(lookup_group_size=lookup_group_size), mesh)
     table = split.layers["1"].engram.embed
+    assert table.weight.device_mesh.ndim == 1
+    if lookup_group_size is None:
+        assert table.lookup_mesh is None
+    else:
+        assert table.lookup_mesh.shape == (world_size // lookup_group_size, lookup_group_size)
     start, end = shard_row_range(rank, table.num_embeddings, world_size)
     with torch.no_grad():
         for name, parameter in whole.named_parameters():
@@ -677,23 +684,50 @@ def _check_fsdp_resume(source: Path) -> None:
         assert torch.equal(table.to_local(), before.bfloat16())
 
 
+def _check_two_hop(mesh: DeviceMesh):
+    """Exercise uneven shards, including a rank with no local requests that owns requested rows."""
+    with pytest.raises(ValueError, match="lookup_group_size"):
+        _split_model(_tiny_config(lookup_group_size=3), mesh)
+    with pytest.raises(ValueError, match="lookup_group_size"):
+        _split_model(_tiny_config(shard_rows=False, lookup_group_size=2), mesh)
+    _check_model_with_split_tables(mesh, lookup_group_size=2)
+    model = _split_model(_tiny_config(lookup_group_size=2), mesh)
+    table = model.layers["1"].engram.embed
+    whole = table.weight.full_tensor().detach()
+    rank = mesh.get_local_rank()
+    last = whole.size(0) - 1
+    for ids in ([last, 0, last, 30, 60] if rank == 0 else [], [last, rank, 0] * (rank + 1), []):
+        rows = torch.tensor(ids, dtype=torch.long)
+        table.weight.grad = None
+        values = table(rows, dtype=torch.bfloat16)
+        assert values.dtype == torch.bfloat16 and torch.equal(values, whole[rows].bfloat16())
+        upstream = torch.arange(values.numel()).reshape_as(values).bfloat16() + rank
+        values.backward(upstream)
+        expected = torch.zeros_like(whole).index_add_(0, rows, upstream.to(whole.dtype))
+        dist.all_reduce(expected)
+        assert torch.equal(table.weight.grad.full_tensor(), expected / mesh.size())
+
+
 def _run_on_cpu(rank, world_size, store, released, output):
-    """One process of three."""
+    """Run the row-sharding or two-hop checks in a fresh process."""
     # A rank that fails leaves the others waiting in a collective: they give up after the timeout.
     dist.init_process_group(
         "gloo", init_method=f"file://{store}", rank=rank, world_size=world_size, timeout=timedelta(seconds=180)
     )
     try:
         mesh = init_device_mesh("cpu", (world_size,))
-        _check_a_table_split_by_something_else_is_refused(mesh)
-        _check_split_table(mesh)
-        _check_a_table_initialized_after_its_split(mesh)
-        _check_model_with_split_tables(mesh)
-        _check_released_table_is_loaded_by_rows(mesh, Path(released))
-        _check_a_failed_split_is_retried(mesh)
-        _check_hf_save_by_rows(mesh, Path(released))
-        _check_composed_hf_save(Path(released))
-        _check_fsdp_resume(Path(released))
+        if world_size == 4:
+            _check_two_hop(mesh)
+        else:
+            _check_a_table_split_by_something_else_is_refused(mesh)
+            _check_split_table(mesh)
+            _check_a_table_initialized_after_its_split(mesh)
+            _check_model_with_split_tables(mesh)
+            _check_released_table_is_loaded_by_rows(mesh, Path(released))
+            _check_a_failed_split_is_retried(mesh)
+            _check_hf_save_by_rows(mesh, Path(released))
+            _check_composed_hf_save(Path(released))
+            _check_fsdp_resume(Path(released))
         dist.barrier()
         if rank == 0:
             Path(output).write_text("ok")
@@ -716,6 +750,18 @@ def test_split_tables_match_whole_tables_in_three_processes(tmp_path):
         "vision_config": {"hidden_size": 16},
     }
     (released / "config.json").write_text(json.dumps(config))
+    _run_processes(tmp_path, released, world_size)
+
+
+class TestTwoHopLookup:
+    """Check lookup routing independently of parameter sharding."""
+
+    def test_two_hop_lookup(self, tmp_path):
+        # 两组各两个进程，覆盖组内中转、跨组查表和反向梯度归并。
+        _run_processes(tmp_path, tmp_path, world_size=4)
+
+
+def _run_processes(tmp_path, released, world_size):
     store, output = tmp_path / "store", tmp_path / "output"
     # Each process is a fresh interpreter: a process forked after earlier tests already used torch's
     # threads can be left waiting on one of their locks.
