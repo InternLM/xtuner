@@ -16,7 +16,7 @@ from xtuner.v1.config.fsdp import FSDPConfig
 from xtuner.v1.config.optim import LRConfig, OptimConfig
 from xtuner.v1.datasets.config import DataloaderConfig
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model.base import TransformerConfig
+from xtuner.v1.model.base import TorchCompileOption, TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.rl.distillation import (
     DistillationConfig,
@@ -189,6 +189,67 @@ def _language_cfg(model_cfg: TransformerConfig | BaseComposeConfig | Any) -> Any
     return model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
 
 
+_TREE_NON_FULLGRAPH_TARGETS = (
+    "xtuner.v1.module.attention.mha.MultiHeadAttention.forward",
+    "xtuner.v1.module.attention.gated_deltanet.GatedDeltaNet.forward",
+    "xtuner.v1.module.decoder_layer.dense_decoder_layer.DenseDecoderLayer.forward",
+    "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer.forward",
+    "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer._pre_moe_forward",
+)
+
+
+def _relax_tree_compile_cfg(model_cfg: TransformerConfig | BaseComposeConfig) -> None:
+    """Relax ``fullgraph=True`` compile targets that invoke
+    ``@torch._dynamo.disable`` tree-attention kernels when
+    ``pack_strategy="tree"`` is enabled."""
+    lang_cfg = _language_cfg(model_cfg)
+    if not hasattr(lang_cfg, "compile_cfg") or lang_cfg.compile_cfg is False:
+        return
+
+    if isinstance(lang_cfg.compile_cfg, dict):
+        base_cfg = dict(lang_cfg.compile_cfg)
+    else:
+        from xtuner.v1.model.dense.dense import DENSE_COMPILE_CFG
+        from xtuner.v1.model.dense.qwen3_5_text import Qwen3_5_VLTextDenseConfig
+        from xtuner.v1.model.moe.glm52.glm52 import Glm52MoEConfig
+        from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
+        from xtuner.v1.model.moe.moe import (
+            MOE_EP_COMPILE_CFG,
+            MOE_NON_EP_COMPILE_CFG,
+            MoEConfig,
+            use_moe_ep_compile_cfg,
+        )
+        from xtuner.v1.model.moe.qwen3_5_text import Qwen3_5_VLTextMoEConfig
+        from xtuner.v1.model.moe.qwen3_5_text_split import Qwen3_5_VLTextMoESplitConfig
+
+        if isinstance(
+            lang_cfg,
+            (
+                Qwen3_5_VLTextDenseConfig,
+                Qwen3_5_VLTextMoEConfig,
+                Qwen3_5_VLTextMoESplitConfig,
+                Glm53TextMoEConfig,
+                Glm52MoEConfig,
+            ),
+        ):
+            return
+        if isinstance(lang_cfg, MoEConfig):
+            base_cfg = dict(MOE_EP_COMPILE_CFG if use_moe_ep_compile_cfg(lang_cfg) else MOE_NON_EP_COMPILE_CFG)
+        elif isinstance(lang_cfg, TransformerConfig):
+            base_cfg = dict(DENSE_COMPILE_CFG)
+        else:
+            return
+
+    changed = False
+    for target in _TREE_NON_FULLGRAPH_TARGETS:
+        opt = base_cfg.get(target)
+        if opt is not None and opt.get("fullgraph", False):
+            base_cfg[target] = TorchCompileOption(**{**opt, "fullgraph": False})
+            changed = True
+    if changed:
+        lang_cfg.compile_cfg = base_cfg
+
+
 def validate_tree_packing_worker_config(worker_cfg: Any) -> None:
     """Fail fast on configurations unsupported by ``pack_strategy="tree"``.
 
@@ -251,6 +312,25 @@ def validate_tree_packing_worker_config(worker_cfg: Any) -> None:
                 )
             if getattr(attention_cfg, "indexer_balance_sp", False):
                 raise NotImplementedError("pack_strategy='tree' does not support indexer_balance_sp=True")
+    linear_attn_cfg = getattr(language_cfg, "linear_attention", None)
+    if linear_attn_cfg is not None:
+        conv_dim = getattr(linear_attn_cfg, "conv_kernel_dim", None)
+        if conv_dim is None:
+            conv_dim = getattr(linear_attn_cfg, "conv_kernel_size", None)
+        if conv_dim is not None and conv_dim != 4:
+            raise NotImplementedError(
+                f"pack_strategy='tree' only supports 4-tap linear-attention conv kernels; got {conv_dim}"
+            )
+        hidden_act = getattr(linear_attn_cfg, "hidden_act", None)
+        if hidden_act is not None and hidden_act not in ("silu", "swish"):
+            raise NotImplementedError(
+                f"pack_strategy='tree' only supports silu/swish linear-attention conv activation; got {hidden_act!r}"
+            )
+        if getattr(linear_attn_cfg, "sp_impl", "ulysses") != "ulysses":
+            raise NotImplementedError(
+                f"pack_strategy='tree' only supports linear_attention sp_impl='ulysses'; "
+                f"got {linear_attn_cfg.sp_impl!r}"
+            )
     mtp_config = getattr(language_cfg, "mtp_config", None)
     if mtp_config is not None and not getattr(mtp_config, "frozen", False):
         raise NotImplementedError(
@@ -351,6 +431,9 @@ class TrainingWorker(SingleAcceleratorWorker):
         if not worker_cfg.fsdp_cfg.torch_compile:
             for model_cfg in role_model_cfgs:
                 model_cfg.compile_cfg = False
+        elif worker_cfg.pack_strategy == "tree":
+            for model_cfg in role_model_cfgs:
+                _relax_tree_compile_cfg(model_cfg)
 
         ctx = RoleContext(
             data_mesh=self.data_mesh,

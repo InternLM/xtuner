@@ -1678,3 +1678,147 @@ class TestPartialRolloutAndPackSpecContract:
 
         with pytest.raises(NotImplementedError, match="unpack_rows"):
             batch.unpack_rows(full_no_r3, torch.zeros((1, 64)))
+
+    def test_fallback_aware_padding_and_metrics_on_10_over_9_counterexample(self):
+        # Two 5-edge samples sharing 1 edge -> 9 tree tokens, linear=10 <= pack_max_length=10.
+        # Since 10/9 < 1.15, TrainBatch falls back to linear (10 tokens, 0 padding); planner must match.
+        prompt = [1, 2]
+        states = [
+            _make_state(0, prompt_ids=prompt, response_ids=[3, 4, 5, 6], labels=[IGNORE_IDX, IGNORE_IDX, 3, 4, 5, 6]),
+            _make_state(1, prompt_ids=prompt, response_ids=[7, 8, 9, 10], labels=[IGNORE_IDX, IGNORE_IDX, 7, 8, 9, 10]),
+        ]
+        validate_train_group(states, task_name="math")
+        plan, _, _ = _make_tree_batch(states, pack_max_length=10)
+        assert plan.metrics["packing/padding_tokens"] == 0
+        assert plan.metrics["tree_packed_tokens"] == 10.0
+        assert plan.metrics["tree_compression_ratio"] == 1.0
+        batch, rank_plan, _ = _local_batch(states, plan, pack_max_length=10, advantages=[0.1, 0.2])
+        pack = batch.pack(rank_plan.steps[0][0], _cpu_spec())
+        assert pack.seq_ctx.tree_meta is None
+        assert pack.seq_ctx.num_padding == 0
+
+    def test_drop_3d_position_ids_preserves_tree_depths(self):
+        states = _make_grpo_states(n=2)
+        plan, _, _ = _make_tree_batch(states, pack_max_length=64)
+        batch, rank_plan, _ = _local_batch(states, plan, pack_max_length=64, advantages=[0.1, -0.1])
+        full_pack = batch._materialize_cpu(rank_plan.steps[0][0], pad_to=64)
+        assert full_pack.seq_ctx.tree_meta is not None
+        expected_2d = full_pack.seq_ctx.position_ids.clone()
+        # Non-root branch must have depth > 0 at segment start so rebuilding 0..seg_len-1 would differ.
+        seg_starts = full_pack.seq_ctx.tree_meta.all_seg_cu_seqlens[:-1].tolist()
+        assert any(int(expected_2d[0, s].item()) > 0 for s in seg_starts)
+        # Simulate a 3D tree pack consumed by a 2D spec.
+        full_pack.seq_ctx.position_ids = expected_2d.unsqueeze(0).expand(3, -1, -1).contiguous()
+        orig_mat = batch._materialize_cpu
+        batch._materialize_cpu = lambda *a, **kw: full_pack  # type: ignore[method-assign]
+        try:
+            spec_2d = _cpu_spec()
+            assert spec_2d.position_layout == "2d"
+            ready = batch.pack(rank_plan.steps[0][0], spec_2d)
+        finally:
+            batch._materialize_cpu = orig_mat  # type: ignore[method-assign]
+        assert ready.seq_ctx.position_ids is not None
+        assert ready.seq_ctx.position_ids.ndim == 2
+        assert torch.equal(ready.seq_ctx.position_ids, expected_2d)
+
+    def test_actor_worker_rollout_is_collapses_tree_segments_with_exact_parity(self):
+        from xtuner.v1.rl.trainer.actor_worker import ActorWorker
+
+        states = _make_agent_states(with_r3=False)
+        plan, _, _ = _make_tree_batch(states, pack_max_length=128)
+        batch, rank_plan, _ = _local_batch(states, plan, pack_max_length=128, advantages=[0.1 * i for i in range(len(states))])
+        pack = batch.pack(rank_plan.steps[0][0], _cpu_spec())
+        assert pack.seq_ctx.tree_meta is not None
+        assert pack.seq_ctx.seq_lens_q.numel() > 1
+
+        collapsed = ActorWorker._rollout_is_num_tokens(pack.seq_ctx)
+        assert collapsed.tolist() == [int(pack.seq_ctx.seq_lens_q.sum().item())]
+
+        cfg = _policy_cfg(
+            rollout_is=RolloutImportanceSampling(
+                rollout_is_level="token",
+                rollout_is_mode="both",
+                rollout_is_threshold=(1.5, 0.5),
+                rollout_is_mask_threshold=(1.4, 0.6),
+            )
+        )
+        data = {
+            "shifted_labels": pack.loss_fields["shifted_labels"],
+            "advantages": pack.loss_fields["advantages"],
+            "old_logprobs": pack.loss_fields["rollout_logprobs"] + 0.15,
+            "rollout_logprobs": pack.loss_fields["rollout_logprobs"],
+        }
+        ctx_seg = cfg.build(data, device="cpu")
+        ctx_flat = cfg.build(data, device="cpu")
+        assert ctx_seg is not None and ctx_flat is not None
+        m_seg, is_seg = ctx_seg.compute_rollout_is(None, pack.seq_ctx.seq_lens_q)
+        m_flat, is_flat = ctx_flat.compute_rollout_is(None, collapsed)
+        torch.testing.assert_close(ctx_flat.loss_kwargs.is_weights, ctx_seg.loss_kwargs.is_weights)
+        assert torch.equal(ctx_flat.loss_kwargs.shifted_labels, ctx_seg.loss_kwargs.shifted_labels)
+        assert abs(m_flat["mismatch/mismatch_kl"] - m_seg["mismatch/mismatch_kl"]) < 1e-6
+        assert abs(is_flat["mismatch/rollout_is_mean"] - is_seg["mismatch/rollout_is_mean"]) < 1e-6
+
+    def test_worker_linear_attention_guards_and_tree_compile_relaxation(self):
+        from xtuner.v1.model import Qwen3Dense8BConfig, Qwen3MoE30BA3Config
+        from xtuner.v1.module.attention import GatedDeltaNetConfig
+        from xtuner.v1.rl.trainer.worker import _relax_tree_compile_cfg
+
+        bad_conv = SimpleNamespace(
+            linear_attention=GatedDeltaNetConfig(
+                num_value_heads=4,
+                num_key_heads=2,
+                key_head_dim=8,
+                value_head_dim=8,
+                conv_kernel_dim=3,
+                hidden_act="silu",
+                rms_norm_eps=1e-6,
+            )
+        )
+        with pytest.raises(NotImplementedError, match="4-tap"):
+            validate_tree_packing_worker_config(_worker_snapshot(model_cfg=bad_conv))
+
+        bad_act = SimpleNamespace(
+            linear_attention=GatedDeltaNetConfig(
+                num_value_heads=4,
+                num_key_heads=2,
+                key_head_dim=8,
+                value_head_dim=8,
+                conv_kernel_dim=4,
+                hidden_act="gelu",
+                rms_norm_eps=1e-6,
+            )
+        )
+        with pytest.raises(NotImplementedError, match="silu/swish"):
+            validate_tree_packing_worker_config(_worker_snapshot(model_cfg=bad_act))
+
+        bad_sp = SimpleNamespace(
+            linear_attention=SimpleNamespace(conv_kernel_size=4, hidden_act="silu", sp_impl="fla")
+        )
+        with pytest.raises(NotImplementedError, match="sp_impl"):
+            validate_tree_packing_worker_config(_worker_snapshot(model_cfg=bad_sp))
+
+        dense_cfg = Qwen3Dense8BConfig()
+        _relax_tree_compile_cfg(dense_cfg)
+        assert isinstance(dense_cfg.compile_cfg, dict)
+        assert (
+            dense_cfg.compile_cfg["xtuner.v1.module.decoder_layer.dense_decoder_layer.DenseDecoderLayer.forward"][
+                "fullgraph"
+            ]
+            is False
+        )
+
+        moe_cfg = Qwen3MoE30BA3Config()
+        _relax_tree_compile_cfg(moe_cfg)
+        assert isinstance(moe_cfg.compile_cfg, dict)
+        assert (
+            moe_cfg.compile_cfg["xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer.forward"][
+                "fullgraph"
+            ]
+            is False
+        )
+        assert (
+            moe_cfg.compile_cfg["xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer._pre_moe_forward"][
+                "fullgraph"
+            ]
+            is False
+        )

@@ -2828,3 +2828,211 @@ class TestTreeLMDeployKPoolCPU:
             lmdeploy_fp8_kpool_topk_indices(
                 q, k, gate, w, ape, ctx, index_head_dim=128, index_topk=2048, index_kpool=4, alignment=512
             )
+
+
+class TestTreeBlindReviewRegressions:
+    """Regression suite for dual blind-review catches (compile, InternS1, lazy BlockMask, area)."""
+
+    def test_compiled_mha_tree_fa3_zero_crash_and_constant_graphs(self, monkeypatch):
+        import xtuner.v1.module.attention.mha as mha_module
+        from xtuner.v1.module.attention.mha import MultiHeadAttention
+
+        torch._dynamo.reset()
+        graph_count = 0
+
+        def counting_backend(gm, example_inputs):
+            nonlocal graph_count
+            graph_count += 1
+            return gm
+
+        monkeypatch.setattr(mha_module, "is_tree_fa3_available", lambda: True)
+        monkeypatch.delenv("XTUNER_TREE_ATTN_BACKEND", raising=False)
+
+        attn = MultiHeadAttention(
+            head_dim=8,
+            hidden_size=32,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            attn_impl="flash_attention",
+        ).eval()
+
+        orig_fwd = attn.forward
+
+        def run_mha(hidden_states, position_embeddings, seq_ctx):
+            return orig_fwd(hidden_states, position_embeddings, seq_ctx)
+
+        compiled_mha = torch.compile(run_mha, backend=counting_backend, fullgraph=False)
+
+        # Route Tree-FA3 through CPU varlen ops while simulating CUDA gating on MHA.
+        from xtuner.v1.ops.tree_flash_attn import tree_flash_attn_v3 as real_tree_fa3
+
+        monkeypatch.setattr(mha_module, "tree_flash_attn_v3", real_tree_fa3)
+        monkeypatch.setattr(attn, "_should_use_tree_fa3", lambda q: True)
+
+        topologies = [
+            _make_grpo_leaves(prompt_len=4, k=2, resp_lens=[2, 2], seed=1),
+            _make_grpo_leaves(prompt_len=6, k=3, resp_lens=[2, 3, 2], seed=2),
+            _make_branch_length_leaves(),
+            _make_grpo_leaves(prompt_len=5, k=4, resp_lens=[2, 2, 3, 2], seed=3),
+        ]
+        counts_after: list[int] = []
+        for leaves, labels in topologies:
+            tree = _make_tree(leaves, labels, pack_max_length=64)
+            ctx = _make_level_ctx(tree)
+            x = torch.randn(1, 64, 32)
+            cos = torch.ones(1, 64, 8)
+            sin = torch.zeros(1, 64, 8)
+            with torch.no_grad():
+                out = compiled_mha(x, (cos, sin), ctx)
+            assert out["projected_output"].shape == (1, 64, 32)
+            assert ctx.block_mask is None
+            counts_after.append(graph_count)
+        # First run compiles the surrounding projections; subsequent topologies must not recompile.
+        assert counts_after[-1] == counts_after[0]
+        torch._dynamo.reset()
+
+    def test_compiled_kpool_tree_no_per_topology_recompilation(self, monkeypatch):
+        import importlib
+
+        kpool_mod = importlib.import_module("xtuner.v1.ops.sparse_mla.kpool")
+
+        torch._dynamo.reset()
+        graph_count = 0
+
+        def counting_backend(gm, example_inputs):
+            nonlocal graph_count
+            graph_count += 1
+            return gm
+
+        def fake_tilelang_topk(q, k_pools, weights, starts, ends, select_k, **kwargs):
+            n_q = q.shape[0]
+            out = torch.full((n_q, 1, select_k), -1, dtype=torch.int32, device=q.device)
+            for i in range(n_q):
+                hi = min(int(ends[i].item()), select_k)
+                if hi > 0:
+                    out[i, 0, :hi] = torch.arange(hi, dtype=torch.int32, device=q.device)
+            return out
+
+        monkeypatch.setattr(kpool_mod, "tilelang_indexer_topk_from_ranges", fake_tilelang_topk)
+
+        def call_kpool(q, k, gate, w, ape, seq_ctx):
+            return kpool_mod.kpool_topk_indices(
+                q, k, gate, w, ape, seq_ctx, index_head_dim=8, index_topk=16, index_kpool=4, alignment=8
+            )
+
+        compiled = torch.compile(call_kpool, backend=counting_backend, fullgraph=False)
+        topologies = [
+            _make_grpo_leaves(prompt_len=8, k=2, resp_lens=[4, 4], seed=10),
+            _make_grpo_leaves(prompt_len=8, k=3, resp_lens=[4, 5, 6], seed=11),
+            _make_grpo_leaves(prompt_len=10, k=4, resp_lens=[4, 4, 5, 6], seed=12),
+            _make_branch_length_leaves(),
+        ]
+        counts_after: list[int] = []
+        for leaves, labels in topologies:
+            tree = _make_tree(leaves, labels, pack_max_length=64)
+            ctx = _make_level_ctx(tree)
+            q = torch.randn(1, 64, 2, 8)
+            k = torch.randn(1, 64, 8)
+            gate = torch.randn(1, 64, 8)
+            w = torch.randn(1, 64, 2)
+            ape = torch.randn(4, 8)
+            out = compiled(q, k, gate, w, ape, ctx)
+            assert out.shape == (64, 1, 24)
+            counts_after.append(graph_count)
+        assert counts_after[-1] == counts_after[0]
+        torch._dynamo.reset()
+
+    def test_qwen35_moe_and_split_compile_cfg_non_fullgraph_tree_targets(self):
+        from xtuner.v1.model.moe.qwen3_5_text import (
+            MOE_EP_COMPILE_CFG,
+            MOE_NON_EP_COMPILE_CFG,
+            Qwen3_5_VLTextMoE,
+            Qwen3_5_VLTextMoE35BA3BConfig,
+        )
+        from xtuner.v1.model.moe.qwen3_5_text_split import (
+            Qwen3_5_VLTextMoE35BA3BSplitConfig,
+            Qwen3_5_VLTextMoESplit,
+        )
+
+        for cfg in (MOE_NON_EP_COMPILE_CFG, MOE_EP_COMPILE_CFG):
+            assert cfg["xtuner.v1.module.attention.mha.MultiHeadAttention.forward"]["fullgraph"] is False
+            assert cfg["xtuner.v1.module.attention.gated_deltanet.GatedDeltaNet.forward"]["fullgraph"] is False
+            assert cfg["xtuner.v1.module.decoder_layer.dense_decoder_layer.DenseDecoderLayer.forward"][
+                "fullgraph"
+            ] is False
+
+        for ep_size, expected in ((1, MOE_NON_EP_COMPILE_CFG), (2, MOE_EP_COMPILE_CFG)):
+            moe = object.__new__(Qwen3_5_VLTextMoE)
+            moe.config = Qwen3_5_VLTextMoE35BA3BConfig(ep_size=ep_size)
+            split = object.__new__(Qwen3_5_VLTextMoESplit)
+            split.config = Qwen3_5_VLTextMoE35BA3BSplitConfig(ep_size=ep_size)
+            assert moe.default_compile_cfg == expected
+            assert split.default_compile_cfg == expected
+
+    def test_intern_s1_preserves_tree_meta_on_text_tree_pack(self):
+        from xtuner.v1.model.compose.intern_s1.modeling_intern_s1 import InternS1ForConditionalGeneration
+
+        leaves, labels = _make_grpo_leaves(prompt_len=6, k=2, resp_lens=[3, 3], seed=5)
+        tree = _make_tree(leaves, labels, pack_max_length=32)
+        ctx = _make_level_ctx(tree)
+        captured: list[SequenceContext] = []
+
+        model = object.__new__(InternS1ForConditionalGeneration)
+        torch.nn.Module.__init__(model)
+        model.image_size = 4
+        model.img_context_token_id = 999
+        model.extract_feature = lambda pv: torch.zeros((1, 1, 8))
+
+        class _FakeLM(torch.nn.Module):
+            def embed_tokens(self, input_ids):
+                return torch.zeros((*input_ids.shape, 8), dtype=torch.float32)
+
+            def forward(self, lang_seq_ctx, loss_ctx):
+                captured.append(lang_seq_ctx)
+                return {"ok": True}
+
+        model.language_model = _FakeLM()
+        out = model.forward(ctx, loss_ctx=None)
+        assert out == {"ok": True}
+        assert len(captured) == 1
+        assert captured[0].input_ids is None
+        assert captured[0].inputs_embeds is not None
+        assert captured[0].tree_meta is ctx.tree_meta
+        assert captured[0].tree_attn_area == ctx.tree_attn_area
+
+    def test_sequence_context_to_split_cat_do_not_eagerly_build_block_mask(self, monkeypatch):
+        import xtuner.v1.ops.tree_packing as tp_mod
+
+        def _forbid(*args, **kwargs):
+            raise AssertionError("SequenceContext.to/split/cat must not eagerly build Flex BlockMask")
+
+        monkeypatch.setattr(tp_mod, "build_tree_block_mask_from_meta", _forbid)
+
+        leaves_a, labels_a = _make_grpo_leaves(prompt_len=5, k=2, resp_lens=[2, 2], seed=7)
+        leaves_b, labels_b = _make_grpo_leaves(prompt_len=4, k=2, resp_lens=[3, 2], seed=8)
+        ctx_a = _make_level_ctx(_make_tree(leaves_a, labels_a, pack_max_length=32))
+        ctx_b = _make_level_ctx(_make_tree(leaves_b, labels_b, pack_max_length=32))
+
+        moved = ctx_a.to("cpu")
+        assert moved.block_mask is None
+        merged = SequenceContext.cat([ctx_a, ctx_b])
+        assert merged.block_mask is None and merged.tree_meta is not None
+
+        monkeypatch.setattr("xtuner.v1.data_proto.utils.dist.get_rank", lambda group: 0)
+        mesh = Mock()
+        mesh.size.return_value = 2
+        mesh.get_local_rank.return_value = 0
+        shard = ctx_a.split(mesh)
+        assert shard.block_mask is None and shard.tree_meta is not None
+
+    def test_base_model_pre_micro_batch_forward_uses_tree_attn_area(self, monkeypatch):
+        import xtuner.v1.model.base as base_mod
+
+        monkeypatch.setattr(base_mod, "DEVICE", "cpu")
+        leaves, labels = _make_grpo_leaves(prompt_len=8, k=2, resp_lens=[4, 4], seed=9)
+        tree = _make_tree(leaves, labels, pack_max_length=32)
+        ctx = _make_level_ctx(tree)
+        model = object.__new__(base_mod.BaseModel)
+        info = model.pre_micro_batch_forward([{"seq_ctx": ctx, "loss_ctx": None}])
+        expected = min(2 * tree.visible_kv_area, 32 * 32) / (32 * 32)
+        assert abs(info["efficient_attn_ratio"] - expected) < 1e-6

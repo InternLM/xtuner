@@ -14,6 +14,7 @@ import torch
 
 from xtuner.v1.datasets.packing import get_pack_chunk_infos, get_pack_infos_by_soft_split
 from xtuner.v1.datasets.sampler import get_length_grouped_indices
+from xtuner.v1.ops.tree_packing import DEFAULT_FALLBACK_COMPRESSION_RATIO
 from xtuner.v1.utils import XTUNER_DETERMINISTIC
 
 
@@ -794,8 +795,20 @@ class RLDataPacker:
         packs = [pack.indices for pack in final_packs]
         pack_tree_tokens = [pack.tree_tokens for pack in final_packs]
         pack_linear_tokens = [pack.linear_tokens for pack in final_packs]
+        # Match TrainBatch._materialize_tree_pack fallback so DP balancing and reported
+        # padding/compression reflect packs that materialize linearly (singletons or
+        # low-compression packs that fit linearly within pack_max_length).
+        effective_pack_tokens = [
+            lin
+            if (
+                len(pack) < 2
+                or (lin <= self.pack_max_length and (tree == lin or lin / tree < DEFAULT_FALLBACK_COMPRESSION_RATIO))
+            )
+            else tree
+            for pack, tree, lin in zip(packs, pack_tree_tokens, pack_linear_tokens)
+        ]
 
-        rank_units = _assign_tree_units_2d_lpt(pack_tree_tokens, pack_linear_tokens, self.dp_size)
+        rank_units = _assign_tree_units_2d_lpt(effective_pack_tokens, pack_linear_tokens, self.dp_size)
         rank_packs = [[packs[unit] for unit in units] for units in rank_units]
         max_packs = max(len(rank) for rank in rank_packs)
         for rank in rank_packs:
@@ -808,8 +821,8 @@ class RLDataPacker:
         if sorted(seen) != list(range(len(data_lengths))):
             raise RuntimeError("Tree packing plan must contain every data index exactly once")
         total_linear = sum(pack_linear_tokens)
-        total_tree = sum(pack_tree_tokens)
-        self._last_tree_tokens = {tuple(pack): tokens for pack, tokens in zip(packs, pack_tree_tokens)}
+        total_tree = sum(effective_pack_tokens)
+        self._last_tree_tokens = {tuple(pack): tokens for pack, tokens in zip(packs, effective_pack_tokens)}
         self._last_tree_metrics = {
             "tree_pack_count": float(len(packs)),
             "tree_linear_tokens": float(total_linear),

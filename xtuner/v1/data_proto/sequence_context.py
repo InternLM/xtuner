@@ -398,16 +398,9 @@ class SequenceContext:
                         f"tree_meta length ({global_tree_meta.num_tokens}) does not match padded input_ids ({padded_len})"
                     )
                 target_device = torch.device(pad_input_ids.device)
-                if target_device.type == "cuda":
-                    if (
-                        global_block_mask is None
-                        or new_padding > 0
-                        or global_block_mask.kv_num_blocks.device != target_device
-                    ):
-                        from xtuner.v1.ops.tree_packing import build_tree_block_mask_from_meta
-
-                        global_block_mask = build_tree_block_mask_from_meta(global_tree_meta)
-                elif new_padding > 0:
+                if global_block_mask is not None and (
+                    new_padding > 0 or global_block_mask.kv_num_blocks.device != target_device
+                ):
                     global_block_mask = None
 
             sp_seq_ctx = self.__class__(
@@ -550,10 +543,6 @@ class SequenceContext:
                     f"Merged tree_meta length ({merged_tree_meta.num_tokens}) does not match packed tokens "
                     f"({total_input_tokens})"
                 )
-            if torch.device(device[0]).type == "cuda":
-                from xtuner.v1.ops.tree_packing import build_tree_block_mask_from_meta
-
-                merged_block_mask = build_tree_block_mask_from_meta(merged_tree_meta)
 
         if pixel_values:
             if isinstance(pixel_values[0], torch.Tensor):
@@ -860,12 +849,7 @@ class SequenceContext:
         target_device = torch.device(device)
         if self.tree_meta is not None:
             self.tree_meta = self.tree_meta.to(device)
-            if target_device.type == "cuda":
-                if self.block_mask is None or self.block_mask.kv_num_blocks.device != self.tree_meta.tok_tin.device:
-                    from xtuner.v1.ops.tree_packing import build_tree_block_mask_from_meta
-
-                    self.block_mask = build_tree_block_mask_from_meta(self.tree_meta)
-            elif self.block_mask is not None and self.block_mask.kv_num_blocks.device != target_device:
+            if self.block_mask is not None and self.block_mask.kv_num_blocks.device != target_device:
                 self.block_mask = None
 
         self.device = device

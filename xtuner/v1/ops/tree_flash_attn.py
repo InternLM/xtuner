@@ -16,6 +16,7 @@ pass per stage by feeding FA3 the merged ``(out_total, lse_total)`` ring-attenti
 
 from __future__ import annotations
 
+import importlib
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -106,6 +107,7 @@ def build_tree_fa3_plan(meta: TreeAttentionMeta, device: torch.device | str) -> 
     return plan
 
 
+@torch._dynamo.disable
 def is_tree_fa3_available() -> bool:
     """Return whether the native Hopper FA3 varlen ops are enabled and
     importable.
@@ -117,8 +119,6 @@ def is_tree_fa3_available() -> bool:
     if os.environ.get("XTUNER_USE_FA3", "0") != "1" or not torch.cuda.is_available():
         return False
     try:
-        import importlib
-
         fa3_gpu = importlib.import_module("xtuner.v1.ops.flash_attn.gpu")
     except (ImportError, AttributeError, RuntimeError):
         return False
@@ -127,6 +127,7 @@ def is_tree_fa3_available() -> bool:
     )
 
 
+@torch._dynamo.disable
 def tree_flash_attn_v3(
     q: torch.Tensor,
     k: torch.Tensor,

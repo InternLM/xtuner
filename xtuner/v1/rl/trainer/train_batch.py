@@ -701,7 +701,16 @@ class TrainBatch:
         drop_3d_position_ids = (
             spec.position_layout == "2d" and seq_ctx.position_ids is not None and seq_ctx.position_ids.ndim == 3
         )
-        ready_seq_ctx = seq_ctx.copy(position_ids=None) if drop_3d_position_ids else seq_ctx.copy()
+        if drop_3d_position_ids:
+            # Preserve tree depths on non-root segments (position_ids=None would rebuild 0..seg_len-1).
+            dropped_pos = (
+                seq_ctx.position_ids[0]
+                if (seq_ctx.tree_meta is not None and seq_ctx.position_ids is not None)
+                else None
+            )
+            ready_seq_ctx = seq_ctx.copy(position_ids=dropped_pos)
+        else:
+            ready_seq_ctx = seq_ctx.copy()
         ready_seq_ctx = ready_seq_ctx.to(spec.device).split(spec.sp_mesh)
         self._attach_routed_experts_shard(ready_seq_ctx, raw_routed_experts, spec=spec)
         return ReadyPack(

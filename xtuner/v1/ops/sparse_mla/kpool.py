@@ -369,6 +369,7 @@ def _expand_tree_pools_and_tail(
     return out.unsqueeze(1)
 
 
+@torch._dynamo.disable
 @torch.no_grad()
 def _tree_kpool_topk_indices(
     q: Tensor,

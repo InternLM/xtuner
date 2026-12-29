@@ -30,6 +30,21 @@ from .kv_cache import fill_paged_kv_cache
 logger = get_logger()
 
 
+@torch._dynamo.disable
+def _ensure_tree_block_mask(seq_ctx: SequenceContext):
+    assert seq_ctx.tree_meta is not None
+    if seq_ctx.block_mask is None or (seq_ctx.block_mask.kv_num_blocks.device != seq_ctx.tree_meta.tok_tin.device):
+        if seq_ctx.tree_meta.tok_tin.device.type not in ("cpu", "cuda"):
+            raise ValueError(
+                "Tree-Attention requires SequenceContext.block_mask on a supported device; "
+                f"tree_meta is on {seq_ctx.tree_meta.tok_tin.device}"
+            )
+        from xtuner.v1.ops.tree_packing import build_tree_block_mask_from_meta
+
+        seq_ctx.block_mask = build_tree_block_mask_from_meta(seq_ctx.tree_meta)
+    return seq_ctx.block_mask
+
+
 class MHAConfig(BaseModel):
     model_config = ConfigDict(title="Base attention config for xtuner", extra="forbid")
     num_attention_heads: Annotated[int, Parameter(group="attention")]
@@ -419,18 +434,7 @@ class MultiHeadAttention(nn.Module):
             )
         else:
             if seq_ctx.tree_meta is not None:
-                if seq_ctx.block_mask is None or (
-                    seq_ctx.block_mask.kv_num_blocks.device != seq_ctx.tree_meta.tok_tin.device
-                ):
-                    if seq_ctx.tree_meta.tok_tin.device.type not in ("cpu", "cuda"):
-                        raise ValueError(
-                            "Tree-Attention requires SequenceContext.block_mask on a supported device; "
-                            f"tree_meta is on {seq_ctx.tree_meta.tok_tin.device}"
-                        )
-                    from xtuner.v1.ops.tree_packing import build_tree_block_mask_from_meta
-
-                    seq_ctx.block_mask = build_tree_block_mask_from_meta(seq_ctx.tree_meta)
-                kwargs["block_mask"] = seq_ctx.block_mask
+                kwargs["block_mask"] = _ensure_tree_block_mask(seq_ctx)
             elif seq_ctx.block_mask is not None:
                 kwargs["block_mask"] = seq_ctx.block_mask
             attn_impl_func = self.attn_impl_func
@@ -500,6 +504,7 @@ class MultiHeadAttention(nn.Module):
 
         return cache_k, cache_v
 
+    @torch._dynamo.disable
     def _should_use_tree_fa3(self, query_states: torch.Tensor) -> bool:
         return (
             self.attn_impl == "flash_attention"

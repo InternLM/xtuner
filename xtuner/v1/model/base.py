@@ -1604,8 +1604,13 @@ class BaseModel(nn.Module):
             step_consumed_tokens += mask.sum()
             step_seqlen_tokens += mask.numel()
             num_tokens = seq_ctx.cu_seq_lens_k[1:] - seq_ctx.cu_seq_lens_k[:-1]
-            efficient_forward_tokens += (num_tokens.long() ** 2).sum()
-            total_forward_tokens += (num_tokens.long().sum()) ** 2
+            total_seq_sq = (num_tokens.long().sum()) ** 2
+            if seq_ctx.tree_attn_area is not None:
+                tree_area = torch.tensor(2 * seq_ctx.tree_attn_area, device=DEVICE, dtype=torch.long)
+                efficient_forward_tokens += torch.minimum(tree_area, total_seq_sq)
+            else:
+                efficient_forward_tokens += (num_tokens.long() ** 2).sum()
+            total_forward_tokens += total_seq_sq
 
             if seq_ctx.num_img_tokens is not None:
                 total_num_img_tokens = torch.tensor(0, dtype=torch.long)
