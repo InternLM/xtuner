@@ -10,8 +10,15 @@ class Optimizer(TorchOptimizer):
 
     offload_non_blocking: bool = True
 
+    def keeps_state_on_host(self, param: torch.Tensor) -> bool:
+        """Whether ``param``'s state lives on the host by this optimizer's
+        residency policy; such state is left where it is."""
+        return False
+
     def put_state_to_device(self, device: torch.device | str) -> bool:
         """Move existing tensor state onto ``device``.
+
+        The state a ``keeps_state_on_host`` parameter keeps on the host stays there.
 
         Args:
             device (torch.device | str): Target device. An accelerator without an index is the current device.
@@ -29,8 +36,8 @@ class Optimizer(TorchOptimizer):
 
         non_blocking = target.type != "cpu" or self.offload_non_blocking
         moved = False
-        for state in self.state.values():
-            if not isinstance(state, dict):
+        for param, state in self.state.items():
+            if not isinstance(state, dict) or self.keeps_state_on_host(param):
                 continue
             for key, value in list(state.items()):
                 # Parameters, gradients, and non-tensor metadata are not optimizer state entries.
