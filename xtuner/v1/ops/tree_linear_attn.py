@@ -42,14 +42,21 @@ def _effective_weight(weight: torch.Tensor, x_dtype: torch.dtype, round_weight_d
 
 
 class _TreeConvBoundaryOverwrite(torch.autograd.Function):
-    """In-place boundary overwrite on a freshly produced conv output."""
+    """Zero-copy in-place boundary overwrite on a freshly produced conv output.
+
+    Does not call ``ctx.mark_dirty(y_base)`` so outputs that are views created inside a custom
+    ``autograd.Function`` (such as FLA's ``CausalConv1dFunction`` returning ``y.view(shape)``)
+    still overwrite their backing storage without tripping PyTorch's view+inplace-on-custom-
+    Function check. Mutating ``y_base.detach()`` still bumps the underlying version counter so
+    an upstream node that erroneously saved ``y_base`` for backward is still caught.
+    """
 
     @staticmethod
     def forward(ctx, y_base: torch.Tensor, y_patch: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         ctx.save_for_backward(pos)
-        ctx.mark_dirty(y_base)
-        y_base[0, pos] = y_patch
-        return y_base
+        out = y_base.detach()
+        out[0, pos] = y_patch
+        return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
@@ -118,8 +125,16 @@ def apply_tree_conv1d_boundary_patch(
         b_eff = _effective_weight(bias, x.dtype, round_weight_dtype)
         acc = acc + b_eff.to(acc_dtype).unsqueeze(0)
     y_patch = _apply_boundary_activation(acc, activation).to(y_base.dtype)
-    if inplace and y_base.is_contiguous() and not (y_base.is_leaf and y_base.requires_grad):
-        return _TreeConvBoundaryOverwrite.apply(y_base, y_patch, pos)
+    if inplace and not torch.compiler.is_compiling() and y_base.is_contiguous():
+        base = y_base._base if y_base._is_view() else None
+        is_grad_leaf = (y_base.is_leaf and y_base.requires_grad) or (
+            base is not None and base.is_leaf and base.requires_grad
+        )
+        if not is_grad_leaf:
+            if not torch.is_grad_enabled():
+                y_base[0, pos] = y_patch
+                return y_base
+            return _TreeConvBoundaryOverwrite.apply(y_base, y_patch, pos)
     scatter_idx = pos.view(1, -1, 1).expand(1, -1, y_base.shape[-1])
     return y_base.scatter(1, scatter_idx, y_patch.unsqueeze(0))
 

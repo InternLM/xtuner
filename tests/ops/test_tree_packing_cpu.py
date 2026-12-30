@@ -3207,7 +3207,7 @@ class TestTreeConvBoundaryPatchInplace:
                 y_base, x, w, b, "silu", meta, inplace=inplace
             )
             if inplace:
-                assert out is y_base and out.data_ptr() == ptr
+                assert out.data_ptr() == ptr
             else:
                 assert out.data_ptr() != ptr
             loss = (out * weights).sum() + out.pow(2).sum() + out[:, 1:4].sum()
@@ -3300,14 +3300,118 @@ class TestTreeConvBoundaryPatchInplace:
             y_leaf, x, w, None, "silu", meta, inplace=True
         )
         assert out is not y_leaf
+        assert out.data_ptr() != y_leaf.data_ptr()
         out.sum().backward()
         assert y_leaf.grad is not None
+        # A view of a leaf requiring grad must also fall back to out-of-place scatter.
+        y_leaf2 = torch.randn(1, total, dim, requires_grad=True)
+        out_leaf_view = apply_tree_conv1d_boundary_patch(
+            y_leaf2.view_as(y_leaf2), x, w, None, "silu", meta, inplace=True
+        )
+        assert out_leaf_view.data_ptr() != y_leaf2.data_ptr()
+        out_leaf_view.sum().backward()
+        assert y_leaf2.grad is not None
+        # A view created on a non-grad base that later calls requires_grad_() is itself a
+        # grad-requiring leaf and must also fall back without mutating the buffer.
+        y_view_leaf = torch.randn(total * dim).view(1, total, dim).requires_grad_()
+        y_view_leaf_orig = y_view_leaf.detach().clone()
+        out_view_leaf = apply_tree_conv1d_boundary_patch(
+            y_view_leaf, x, w, None, "silu", meta, inplace=True
+        )
+        assert out_view_leaf.data_ptr() != y_view_leaf.data_ptr()
+        torch.testing.assert_close(y_view_leaf.detach(), y_view_leaf_orig, atol=0.0, rtol=0.0)
+        out_view_leaf.sum().backward()
+        assert y_view_leaf.grad is not None
         with torch.no_grad():
             y_base = torch.randn(1, total, dim)
             out_ng = apply_tree_conv1d_boundary_patch(
                 y_base, x.detach(), w.detach(), None, "silu", meta, inplace=True
             )
             assert out_ng is y_base
+
+    def test_inplace_custom_function_view_checkpoint_and_compile(self):
+        from torch.utils.checkpoint import checkpoint
+
+        # Mirrors FLA's ``CausalConv1dFunction`` which returns ``y.view(shape)`` on a freshly
+        # allocated output buffer that is not saved for backward.
+        class _FakeCausalConvViewFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, inp: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+                ctx.save_for_backward(inp, scale)
+                y = (inp * scale).contiguous()
+                return y.view(inp.shape)
+
+            @staticmethod
+            def backward(ctx, dy: torch.Tensor):
+                inp, scale = ctx.saved_tensors
+                return dy * scale, (dy * inp).sum(dim=(0, 1), keepdim=True)
+
+        meta, total = self._meta()
+        dim = 3
+        torch.manual_seed(31)
+        x0 = -torch.rand(1, total, dim, dtype=torch.float64) - 0.5
+        s0 = torch.randn(1, 1, dim, dtype=torch.float64)
+        w0 = torch.randn(dim, 4, dtype=torch.float64)
+        b0 = torch.randn(dim, dtype=torch.float64)
+        loss_w = torch.randn(1, total, dim, dtype=torch.float64)
+
+        def _forward_once(x, s, w, b, *, inplace: bool, check_ptr: bool):
+            y_base = _FakeCausalConvViewFn.apply(x, s)
+            assert y_base._is_view()
+            ptr = y_base.data_ptr()
+            out = apply_tree_conv1d_boundary_patch(y_base, x, w, b, "silu", meta, inplace=inplace)
+            if check_ptr:
+                assert (out.data_ptr() == ptr) if inplace else (out.data_ptr() != ptr)
+            return out
+
+        for mode in ("direct", "ckpt_nonreentrant", "ckpt_reentrant"):
+            results = {}
+            for inplace in (False, True):
+                x = x0.clone().requires_grad_()
+                s = s0.clone().requires_grad_()
+                w = w0.clone().requires_grad_()
+                b = b0.clone().requires_grad_()
+                if mode == "direct":
+                    out = _forward_once(x, s, w, b, inplace=inplace, check_ptr=True)
+                else:
+                    use_reentrant = mode == "ckpt_reentrant"
+                    out = checkpoint(
+                        lambda x_, s_, w_, b_: _forward_once(x_, s_, w_, b_, inplace=inplace, check_ptr=True),
+                        x,
+                        s,
+                        w,
+                        b,
+                        use_reentrant=use_reentrant,
+                    )
+                ((out * loss_w).sum() + out.pow(2).sum()).backward()
+                results[inplace] = (out.detach(), x.grad, s.grad, w.grad, b.grad)
+            for idx in range(5):
+                torch.testing.assert_close(results[True][idx], results[False][idx], atol=1e-10, rtol=1e-10)
+
+        # Double-precision gradcheck through the view-returning custom Function.
+        x_gc = x0.clone().requires_grad_()
+        s_gc = s0.clone().requires_grad_()
+        w_gc = w0.clone().requires_grad_()
+        b_gc = b0.clone().requires_grad_()
+        assert torch.autograd.gradcheck(
+            lambda x_, s_, w_, b_: _forward_once(x_, s_, w_, b_, inplace=True, check_ptr=True),
+            (x_gc, s_gc, w_gc, b_gc),
+            eps=1e-6,
+            atol=1e-4,
+        )
+
+        # ``torch.compile`` must cleanly fall back to functional scatter without Dynamo view+inplace errors.
+        def _compiled_fn(x_, s_, w_, b_):
+            return _forward_once(x_, s_, w_, b_, inplace=True, check_ptr=False)
+
+        compiled = torch.compile(_compiled_fn, backend="aot_eager")
+        xc = x0.to(torch.float32).clone().requires_grad_()
+        sc = s0.to(torch.float32).clone().requires_grad_()
+        wc = w0.to(torch.float32).clone().requires_grad_()
+        bc = b0.to(torch.float32).clone().requires_grad_()
+        oc = compiled(xc, sc, wc, bc)
+        oc.sum().backward()
+        assert xc.grad is not None and sc.grad is not None and wc.grad is not None and bc.grad is not None
 
     def test_match_input_ids_never_merges_distinct_real_tokens(self):
         # Distinct real tokens [1, 2, 3] and [9, 2, 4] sharing colliding match_input_ids [-2, 2]
