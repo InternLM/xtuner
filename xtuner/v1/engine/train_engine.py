@@ -8,6 +8,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from copy import copy
 from pathlib import Path
 from typing import Any, Dict, List, cast
 
@@ -39,7 +40,7 @@ from xtuner.v1.model.base import (
     ModelOutputs,
     XTunerBaseModelConfig,
 )
-from xtuner.v1.optim.optimizer import Optimizer
+from xtuner.v1.optim import AdamW, Optimizer
 from xtuner.v1.patch import InterleavedShardLoadPlanner, InterleavedShardSavePlanner
 from xtuner.v1.patch.xtuner_storage import XtunerCacheWriter, _get_async_dcp_save_timeout
 from xtuner.v1.profiler.prober import ProberList
@@ -380,11 +381,38 @@ class TrainEngine:
                 save_dtype=save_dtype,
             )
 
+    def _dcp_optimizer(self, *, cpu_offload: bool, for_load: bool) -> Optimizer:
+        optim = self.optimizer
+        if type(optim) is not AdamW:
+            return optim
+
+        # DCP takes a dummy step on empty state but leaves partially initialized AdamW state incomplete.
+        for group in optim.param_groups:
+            for param in group["params"]:
+                if optim.state.get(param):
+                    continue
+                if not for_load and optim is self.optimizer:
+                    optim = copy(optim)
+                    optim.state = optim.state.copy()
+                device = "cpu" if cpu_offload else param.device
+                step_device = param.device if group["capturable"] or group["fused"] else "cpu"
+                use_fp64 = not group["fused"] and torch.get_default_dtype() == torch.float64
+                state = {
+                    "step": torch.zeros((), device=step_device, dtype=torch.float64 if use_fp64 else torch.float32),
+                    "exp_avg": torch.zeros_like(param, device=device),
+                    "exp_avg_sq": torch.zeros_like(param, device=device),
+                }
+                if group["amsgrad"]:
+                    state["max_exp_avg_sq"] = torch.zeros_like(param, device=device)
+                optim.state[param] = state
+        return optim
+
     def _get_dcp_state_dict(
         self,
         *,
         cpu_offload: bool,
         save_optimizer: bool = True,
+        for_load: bool = False,
     ) -> dict[str, Any]:
         options = StateDictOptions(
             cpu_offload=cpu_offload,
@@ -397,7 +425,8 @@ class TrainEngine:
 
         if save_optimizer:
             with profile_time_and_memory("[DCP Collect Optimizer State Dict]"):
-                state_dict["optimizer"] = get_optimizer_state_dict(self.model, self.optimizer, options=options)
+                optimizer = self._dcp_optimizer(cpu_offload=cpu_offload, for_load=for_load)
+                state_dict["optimizer"] = get_optimizer_state_dict(self.model, optimizer, options=options)
 
         return state_dict
 
@@ -557,7 +586,7 @@ class TrainEngine:
                 _ = mod.float8_handler
 
         load_optimizer = load_states or load_args
-        state_dict = self._get_dcp_state_dict(cpu_offload=True, save_optimizer=load_optimizer)
+        state_dict = self._get_dcp_state_dict(cpu_offload=True, save_optimizer=load_optimizer, for_load=True)
 
         if self.has_freeze_params:
             set_options = StateDictOptions(cpu_offload=True, strict=False)
