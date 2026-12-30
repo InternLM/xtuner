@@ -561,6 +561,89 @@ class TestMultimodalPlannerMaterializerIsomorphism:
         assert num_dedup_packs > 0
         assert num_mrope_cases > 0
 
+    def test_supervised_image_span_selects_oldest_matching_branch(self):
+        # Codex P1 regression: when edge 0 of an atomic image span [1, 3) is supervised,
+        # planner must match the oldest eligible sibling (matching tree_packing.py:1443's
+        # iter(bucket)) instead of the newest sibling; otherwise capacity 10 plans 10 while
+        # materialization requires 11 and raises ValueError.
+        grid = np.array([[1, 2, 4]], dtype=np.int64)  # 8 patches -> 2 merged visual tokens
+        px = torch.arange(8 * 3, dtype=torch.float32).reshape(8, 3)
+        pos3d = np.array(
+            [
+                [[0, 1, 1, 2, 3]],
+                [[0, 1, 1, 2, 3]],
+                [[0, 1, 2, 3, 4]],
+            ],
+            dtype=np.int64,
+        )
+        routes = np.zeros((5, NUM_LAYERS, TOPK), dtype=np.uint16)
+        hashes = _route_block_hashes(routes, (5,))
+        specs = [
+            ([1, IMG, IMG, 2, 4, 10], {3, 5}),
+            ([1, IMG, IMG, 3, 4, 11], {3, 5}),
+            ([1, IMG, IMG, 3, 4, 12], {2, 5}),
+        ]
+        states = []
+        for uid, (tokens, sup_idx) in enumerate(specs):
+            labels = [tokens[i] if i in sup_idx else IGNORE_IDX for i in range(len(tokens))]
+            state = RolloutState(
+                rollout_id=uid,
+                group_id=0,
+                message=[{"role": "user", "content": "prompt"}],
+                prompt_ids=tokens[:3],
+                response_ids=tokens[3:],
+                response="resp",
+                input_ids=list(tokens),
+                labels=labels,
+                logprobs=[0.0 if lbl == IGNORE_IDX else -0.1 for lbl in labels],
+                reward={"score": 1.0},
+                status=Status.COMPLETED,
+                finish_reason="stop",
+            )
+            state.mm_info = {
+                "pixel_values": px,
+                "image_grid_thw": grid.copy(),
+                "num_img_tokens": [8],
+            }
+            state.position_ids = pos3d.copy()
+            state.routed_experts = _ROUTE_STORE.put(routes)
+            state.route_block_hashes = hashes
+            state.set_training_fields(input_ids=state.input_ids, labels=state.labels, logprobs=state.logprobs)
+            states.append(state)
+
+        plan = TrainingController(workers=[object()])._build_pack_plan(
+            states, 10, _worker_snapshot(), data_replicate_size=1
+        )
+        rank_plan = plan.ranks[0]
+        local_states = [states[i] for i in rank_plan.global_indices]
+        attrs = {
+            "rollout_idx": 0,
+            "use_3d_position_ids": True,
+            "pack_loss_keys": ["rollout_logprobs"],
+            "has_routed_experts": True,
+            "tree_packing": True,
+        }
+        batch = TrainBatch(
+            local_states,
+            rank_plan,
+            attrs,
+            DistillationTrainerAdapter(None),
+            pack_max_length=10,
+            model_cfg=VLM_CFG,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch.set_advantages([0.1] * len(local_states))
+        spec = PackSpec(need_visual=True, need_routed_experts=True, device="cpu")
+        actual_tokens = 0
+        for pack_indices in rank_plan.steps[0]:
+            pack = batch.pack(pack_indices, spec)
+            meta = pack.seq_ctx.tree_meta
+            real_tokens = meta.num_real_tokens if meta is not None else sum(pack.lengths)
+            assert real_tokens <= 10
+            actual_tokens += real_tokens
+        assert actual_tokens == int(plan.metrics["tree_packed_tokens"])
+
 
 class TestSequenceContextVisualFeatureIndices:
     @staticmethod
