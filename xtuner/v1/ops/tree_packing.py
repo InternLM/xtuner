@@ -204,13 +204,22 @@ def _edge_key_value(
     exp_key: bytes | None,
     rl_mode: bool,
     has_experts: bool,
+    *,
+    real_in: int | None = None,
+    real_next: int | None = None,
 ) -> tuple:
     if rl_mode:
+        if real_in is not None:
+            return (real_in, tok_in, exp_key) if has_experts else (real_in, tok_in)
         return (tok_in, exp_key) if has_experts else (tok_in,)
+    if real_in is not None:
+        return (
+            (real_in, tok_in, real_next, tok_next, exp_key) if has_experts else (real_in, tok_in, real_next, tok_next)
+        )
     return (tok_in, tok_next, exp_key) if has_experts else (tok_in, tok_next)
 
 
-def _seg_edge_key(seg: _RadixSeg, rl_mode: bool, has_experts: bool) -> tuple:
+def _seg_edge_key(seg: _RadixSeg, rl_mode: bool, has_experts: bool, *, has_match: bool = False) -> tuple:
     if has_experts:
         if seg.exp_u8 is None:
             raise RuntimeError("Internal error: routed_experts missing on a radix segment")
@@ -218,10 +227,27 @@ def _seg_edge_key(seg: _RadixSeg, rl_mode: bool, has_experts: bool) -> tuple:
     else:
         exp_key = None
     tok_next = 0 if rl_mode else int(seg.match_next[0])
-    return _edge_key_value(int(seg.match_in[0]), tok_next, exp_key, rl_mode, has_experts)
+    real_in = int(seg.tok_in[0]) if has_match else None
+    real_next = (0 if rl_mode else int(seg.tok_next[0])) if has_match else None
+    return _edge_key_value(
+        int(seg.match_in[0]),
+        tok_next,
+        exp_key,
+        rl_mode,
+        has_experts,
+        real_in=real_in,
+        real_next=real_next,
+    )
 
 
-def _split_radix_seg(seg: _RadixSeg, k: int, rl_mode: bool, has_experts: bool) -> _RadixSeg:
+def _split_radix_seg(
+    seg: _RadixSeg,
+    k: int,
+    rl_mode: bool,
+    has_experts: bool,
+    *,
+    has_match: bool = False,
+) -> _RadixSeg:
     suffix = _RadixSeg.__new__(_RadixSeg)
     suffix.parent = seg
     suffix.depth = seg.depth + k
@@ -270,7 +296,7 @@ def _split_radix_seg(seg: _RadixSeg, k: int, rl_mode: bool, has_experts: bool) -
     suffix.phys_start = -1
     suffix.final_id = -1
     seg.children = [suffix]
-    seg.child_buckets = {_seg_edge_key(suffix, rl_mode, has_experts): [suffix]}
+    seg.child_buckets = {_seg_edge_key(suffix, rl_mode, has_experts, has_match=has_match): [suffix]}
     seg.split_next = suffix
     seg.length = k
     seg.subtree_mass = 0
@@ -1217,6 +1243,7 @@ def pack_samples_to_tree(
         cur_seg: _RadixSeg | None = None
         cur_children: list[_RadixSeg] = root_segs
         cur_buckets: dict[tuple, list[_RadixSeg]] = root_buckets
+        has_match = match_input_ids_list is not None
         t = 0
         while t < num_edges:
             supervised = bool(sup_mask[t])
@@ -1227,6 +1254,8 @@ def pack_samples_to_tree(
                 exp_bytes_t,
                 rl_mode,
                 has_experts,
+                real_in=int(ids_in[t]) if has_match else None,
+                real_next=(int(ids_next[t]) if not rl_mode else 0) if has_match else None,
             )
             bucket = cur_buckets.get(key0)
             cand: _RadixSeg | None = None
@@ -1238,11 +1267,22 @@ def pack_samples_to_tree(
                         else:
                             if t + 1 < num_edges:
                                 next_tok = int(match_in[t + 1])
+                                next_real = int(ids_in[t + 1]) if has_match else None
                                 next_exp_bytes = exp_u8_all[t + 1].tobytes() if exp_u8_all is not None else None
-                                next_key = _edge_key_value(next_tok, 0, next_exp_bytes, True, has_experts)
+                                next_key = _edge_key_value(
+                                    next_tok,
+                                    0,
+                                    next_exp_bytes,
+                                    True,
+                                    has_experts,
+                                    real_in=next_real,
+                                    real_next=0 if has_match else None,
+                                )
                                 for c in reversed(bucket):
                                     if c.length > 1:
                                         if int(c.match_in[1]) != next_tok:
+                                            continue
+                                        if has_match and int(c.tok_in[1]) != next_real:
                                             continue
                                         if exp_u8_all is not None:
                                             assert c.exp_u8 is not None
@@ -1289,11 +1329,15 @@ def pack_samples_to_tree(
             remaining = num_edges - t
             m = min(cand.length, remaining)
             eq = cand.match_in[:m] == match_in[t : t + m]
+            if has_match:
+                eq &= cand.tok_in[:m] == ids_in[t : t + m]
             if exp_u8_all is not None:
                 assert cand.exp_u8 is not None
                 eq &= np.all(cand.exp_u8[:m] == exp_u8_all[t : t + m], axis=1)
             if not rl_mode:
                 eq &= cand.match_next[:m] == match_next[t : t + m]
+                if has_match:
+                    eq &= cand.tok_next[:m] == ids_next[t : t + m]
             else:
                 eq &= ~((cand.owner_count[:m] > 0) & sup_mask[t : t + m])
             mismatch = np.flatnonzero(~eq)
@@ -1301,7 +1345,7 @@ def pack_samples_to_tree(
             if k < 1:
                 raise RuntimeError("Radix segment mismatch at offset 0 despite matching edge key")
             if k < cand.length:
-                _split_radix_seg(cand, k, rl_mode, has_experts)
+                _split_radix_seg(cand, k, rl_mode, has_experts, has_match=has_match)
             apply_supervised(cand, t, k)
             spans.append((cand, k))
             t += k

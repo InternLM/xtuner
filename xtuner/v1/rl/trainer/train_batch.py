@@ -412,8 +412,13 @@ class TrainBatch:
             fields["trial_grad_tokens"] = counts.masked_fill_(labels.eq(-100), 0)
 
         seq_ctx_list = [sample.seq_ctx for sample in samples]
+        pack_has_routes = (
+            any(sample.seq_ctx.rollout_routed_experts is not None for sample in samples)
+            if samples
+            else bool(self.attrs["has_routed_experts"])
+        )
         if padding_len > 0:
-            seq_ctx_list.append(self._padding_seq_ctx(padding_len))
+            seq_ctx_list.append(self._padding_seq_ctx(padding_len, with_routed_experts=pack_has_routes))
         seq_ctx = SequenceContext.cat(seq_ctx_list)
         assert seq_ctx.input_ids is not None
         seq_len = seq_ctx.input_ids.shape[1]
@@ -1360,12 +1365,13 @@ class TrainBatch:
             return torch.zeros(1, padding_len, top_k, dtype=torch.long)
         raise ValueError(f"Unknown pack loss input key: {key}")
 
-    def _padding_seq_ctx(self, padding_len: int) -> SequenceContext:
+    def _padding_seq_ctx(self, padding_len: int, *, with_routed_experts: bool | None = None) -> SequenceContext:
         pad_seq_ctx = _chunked_padding_seq_ctx(
             padding_len,
             position_layout="mrope_3d" if self.attrs["use_3d_position_ids"] else "2d",
         )
-        if self.attrs["has_routed_experts"]:
+        attach_routes = self.attrs["has_routed_experts"] if with_routed_experts is None else with_routed_experts
+        if attach_routes:
             # 显式哨兵只携带行数；SP 切分后按全局位置确定性填充，且不分配假路由张量。
             pad_seq_ctx.rollout_routed_experts = _RoutedExpertsPadding(padding_len)  # type: ignore[assignment]
         return pad_seq_ctx

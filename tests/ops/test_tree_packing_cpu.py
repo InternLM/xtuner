@@ -3308,3 +3308,29 @@ class TestTreeConvBoundaryPatchInplace:
                 y_base, x.detach(), w.detach(), None, "silu", meta, inplace=True
             )
             assert out_ng is y_base
+
+    def test_match_input_ids_never_merges_distinct_real_tokens(self):
+        # Distinct real tokens [1, 2, 3] and [9, 2, 4] sharing colliding match_input_ids [-2, 2]
+        # must NOT merge edge 0 and corrupt sample 1's real input token 9 into 1.
+        out = pack_samples_to_tree(
+            [[1, 2, 3], [9, 2, 4]],
+            [[IGNORE_IDX, IGNORE_IDX, IGNORE_IDX], [IGNORE_IDX, IGNORE_IDX, 4]],
+            pack_max_length=8,
+            advantages_list=[0.0, 1.0],
+            match_input_ids_list=[[-2, 2, 3], [-2, 2, 4]],
+            loss_reduction="token",
+        )
+        assert out.num_real_tokens == 4
+        assert out.input_ids[0, out.sample_token_indices[0]].tolist() == [1, 2]
+        assert out.input_ids[0, out.sample_token_indices[1]].tolist() == [9, 2]
+        # SFT mode also preserves distinct real tokens even under colliding match_input_ids.
+        out_sft = pack_samples_to_tree(
+            [[1, 2, 3], [9, 2, 4]],
+            [[1, 2, 3], [9, 2, 4]],
+            pack_max_length=8,
+            match_input_ids_list=[[-2, 2, 3], [-2, 2, 4]],
+            loss_reduction="token",
+        )
+        assert out_sft.num_real_tokens == 4
+        assert out_sft.input_ids[0, out_sft.sample_token_indices[0]].tolist() == [1, 2]
+        assert out_sft.input_ids[0, out_sft.sample_token_indices[1]].tolist() == [9, 2]

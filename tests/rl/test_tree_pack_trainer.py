@@ -2041,3 +2041,36 @@ class TestTreePackDigestPlannerMaterializer:
         pack = batch.pack(rank_plan.steps[0][0], _cpu_spec(need_routed_experts=True))
         assert pack.seq_ctx.tree_meta is not None
         assert pack.seq_ctx.rollout_routed_experts is None
+
+    def test_mixed_batch_none_routed_linear_fallback_with_padding(self):
+        # Two unrouted samples with distinct roots (2 edges each) fall back to linear in capacity 8
+        # while batch attrs["has_routed_experts"]=True; padding must NOT attach a lone route sentinel.
+        s0 = _make_r3_digest_state(0, [1, 2, 3], [IGNORE_IDX, 2, 3], None, group_id=0, prompt_len=1)
+        s1 = _make_r3_digest_state(1, [9, 8, 7], [IGNORE_IDX, 8, 7], None, group_id=0, prompt_len=1)
+        rank_plan = RankPlan(global_indices=(0, 1), steps=(((0, 1),),))
+        attrs = {
+            "rollout_idx": 0,
+            "use_3d_position_ids": False,
+            "pack_loss_keys": [],
+            "has_routed_experts": True,
+            "tree_packing": True,
+        }
+        batch = TrainBatch(
+            [s0, s1],
+            rank_plan,
+            attrs,
+            _distillation_adapter(),
+            pack_max_length=8,
+            model_cfg=MODEL_CFG,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch.set_advantages([0.1, -0.2])
+        pack = batch.pack((0, 1), _cpu_spec(need_routed_experts=True))
+        assert pack.seq_ctx.tree_meta is None
+        assert pack.seq_ctx.input_ids is not None and pack.seq_ctx.input_ids.shape == (1, 8)
+        assert pack.seq_ctx.rollout_routed_experts is None
+        # Empty dummy all-padding slot must still synthesize routed-expert padding.
+        dummy = batch.pack((), _cpu_spec(need_routed_experts=True))
+        assert dummy.seq_ctx.rollout_routed_experts is not None
+        assert dummy.seq_ctx.rollout_routed_experts.shape == (8, NUM_LAYERS, TOPK)
