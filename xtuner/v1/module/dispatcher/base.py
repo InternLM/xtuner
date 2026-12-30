@@ -68,7 +68,8 @@ def _permute_topk_weights(
     row_ids_map: torch.Tensor | None,
     num_out_tokens: int,
 ) -> torch.Tensor:
-    """Align ``topk_weights`` with permuted rows by reusing ``row_ids_map`` (no extra argsort)."""
+    """Align ``topk_weights`` with permuted rows by reusing ``row_ids_map`` (no
+    extra argsort)."""
     if num_out_tokens == 0 or row_ids_map is None:
         # 切片保留 autograd 连接，避免 0-token 时下游反向与 topk_weights 断链
         return topk_weights.reshape(-1)[:0]
@@ -77,9 +78,10 @@ def _permute_topk_weights(
         # grouped_gemm 的 row_ids_map 按 k-major (m = k*N + n) 存放原槽位的置换行号，-1 表示 DeepEP 丢弃槽位
         w_km = topk_weights.t().reshape(-1) if topk_weights.dim() == 2 else w_flat
         if row_ids_map.numel() != num_out_tokens:
-            valid = row_ids_map >= 0
-            row_ids_map = row_ids_map[valid]
-            w_km = w_km[valid]
+            # 将 -1 丢弃槽位重定向到尾部 1 个哨兵位再切片丢弃，避开布尔掩码的 aten::nonzero / IndexBackward0 同步
+            idx = row_ids_map.reshape(-1).to(torch.int64)
+            safe_idx = torch.where(idx >= 0, idx, num_out_tokens)
+            return w_km.new_zeros(num_out_tokens + 1).scatter(0, safe_idx, w_km)[:num_out_tokens]
         return torch.index_copy(w_km.new_zeros(num_out_tokens), 0, row_ids_map.to(torch.int64), w_km)
     # 纯 torch fallback / NPU 的 row_ids_map[p] 是置换第 p 行对应的原行主序扁平槽位号
     return w_flat.index_select(0, row_ids_map.to(torch.int64))
@@ -88,7 +90,8 @@ def _permute_topk_weights(
 def _row_of_slot_from_row_ids_map(
     row_ids_map: torch.Tensor, num_tokens: int, topk: int, *, torch_permuted: bool
 ) -> torch.Tensor:
-    """Invert ``permute``'s ``row_ids_map`` to ``row_of_slot`` without re-sorting ``topk_ids``.
+    """Invert ``permute``'s ``row_ids_map`` to ``row_of_slot`` without re-
+    sorting ``topk_ids``.
 
     For torch permute ``row_ids_map[p]`` is the flat row-major slot at permuted row ``p``; for
     grouped_gemm ``row_ids_map[k * N + n]`` is already the permuted row of slot ``(n, k)``.
