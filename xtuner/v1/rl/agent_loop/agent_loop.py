@@ -49,8 +49,24 @@ if TYPE_CHECKING:
 
 AGENT_LOOP_CONCURRENCY_GROUP_GENERATE = "generate"
 GLMToolProtocolMode: TypeAlias = Literal["off", "audit", "mask"]
+ToolProtocolRewardGate: TypeAlias = Literal["off", "hard_zero"]
 IsValidSampleFn: TypeAlias = Callable[[list[RolloutState]], bool]
 SampleT = TypeVar("SampleT", RolloutState, list[RolloutState], default=RolloutState)
+
+
+def apply_trajectory_format_gate(
+    task_score: float,
+    *,
+    k_mal: int,
+    mode: ToolProtocolRewardGate = "off",
+    malformed_reward: float = 0.0,
+) -> float:
+    """按轨迹畸形轮数执行格式奖励门控（仅支持 'off' | 'hard_zero'）。"""
+    if mode not in ("off", "hard_zero"):
+        raise ValueError(f"Unknown tool protocol reward gate mode: {mode!r}")
+    if mode == "off" or k_mal <= 0:
+        return task_score
+    return malformed_reward
 
 
 def apply_glm_tool_protocol(

@@ -9,12 +9,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Callable, Sequence, TypedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable, NotRequired, Sequence, TypedDict
 
 from xtuner.v1.data_proto.messages.glm53_chat import sort_tool_messages
 
-from ..tool_protocol import ToolTurn
+from ..tool_protocol import ToolTurn, paint_proto_token_classes
 from .message_matcher import MessageMatcher
 from .multimodal import image_block_key
 from .session_forest import SessionForest, TurnNode
@@ -24,8 +24,20 @@ from .trace_selection import trace_tool_signatures
 IGN = -100
 
 
+@dataclass(frozen=True, slots=True)
+class SessionProtocolSummary:
+    """会话全量已观测节点（含被回滚叶、去重共享祖先）的权威协议审计汇总。"""
+
+    audited_turns: int = 0
+    malformed_turns: int = 0
+    violations: dict[str, int] = field(default_factory=dict)
+    think_proto_tag_turns: int = 0
+    empty_param_turns: int = 0
+    truncated_heredoc_turns: int = 0
+
+
 class TraceExportStats(TypedDict):
-    """对齐 5b3ea5b1 trace_store.TraceExportStats 全部 8 个字段。"""
+    """对齐 5b3ea5b1 trace_store.TraceExportStats 全部 8 个基础字段，并在启用协议审计时附带会话级汇总。"""
 
     observed_generated_tokens: int
     supervised_tokens: int
@@ -35,6 +47,12 @@ class TraceExportStats(TypedDict):
     truncated_masked_tokens: int
     rollback_dropped_request_ids: list[str]
     unpromoted_ancestor_request_ids: list[str]
+    session_audited_turns: NotRequired[int]
+    session_malformed_turns: NotRequired[int]
+    session_protocol_violations: NotRequired[dict[str, int]]
+    session_think_proto_tag_turns: NotRequired[int]
+    session_empty_param_turns: NotRequired[int]
+    session_truncated_heredoc_turns: NotRequired[int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +108,47 @@ def _tool_turn_for_node(node: TurnNode, start: int, size: int) -> ToolTurn | Non
     )
 
 
+def _protocol_chain_summary(path: Sequence[TurnNode]) -> tuple[int, int, dict[str, int], int, int, int]:
+    """统计单条导出链上的协议审计轮次、畸形轮次、违规码与早警诊断计数。"""
+    audited = 0
+    malformed = 0
+    violations: dict[str, int] = {}
+    think_proto_tag_turns = 0
+    empty_param_turns = 0
+    truncated_heredoc_turns = 0
+    for node in path:
+        audit = node.protocol_audit
+        if audit is None:
+            continue
+        audited += 1
+        if audit.is_malformed:
+            malformed += 1
+        if audit.think_proto_tag_count > 0:
+            think_proto_tag_turns += 1
+        if audit.empty_param_count > 0:
+            empty_param_turns += 1
+        if audit.truncated_heredoc_count > 0:
+            truncated_heredoc_turns += 1
+        for code in audit.violations:
+            violations[code] = violations.get(code, 0) + 1
+    return audited, malformed, violations, think_proto_tag_turns, empty_param_turns, truncated_heredoc_turns
+
+
+def _protocol_token_classes(
+    path: Sequence[TurnNode],
+    node_spans: Sequence[tuple[int, int]],
+    labels: Sequence[int],
+) -> list[int]:
+    """按 VALID_PROTO -> VALID_PROTO_BOUNDARY -> MALFORMED_PROTO 涂色，并对 IGN 位强制清
+    0。"""
+    audited_spans = [
+        (node.protocol_audit, completion_start, completion_len)
+        for node, (completion_start, completion_len) in zip(path, node_spans)
+        if node.protocol_audit is not None
+    ]
+    return paint_proto_token_classes(len(labels), audited_spans, labels=labels, ignore_index=IGN)
+
+
 def _materialize_chain(
     path: Sequence[TurnNode],
     *,
@@ -97,12 +156,16 @@ def _materialize_chain(
     claimed: set[int] | None,
     truncated_masked_seqs: set[int] | None,
     mask_truncated_turns: bool,
+    mask_truncated_turns_skip_malformed: bool = False,
     include_tool_turns: bool,
     include_provenance: bool,
     include_finish_reason: bool,
+    include_protocol_audit: bool = False,
+    session_summary: SessionProtocolSummary | None = None,
 ) -> dict[str, Any]:
     """共享单链物化核心：同时服务 export_session、export_training_trace 与
     export_partial_training_trace。"""
+    include_protocol = include_protocol_audit or any(node.protocol_audit is not None for node in path)
     if not path:
         empty: dict[str, Any] = {
             "input_ids": [],
@@ -116,8 +179,31 @@ def _materialize_chain(
         }
         if include_tool_turns:
             empty["tool_turns"] = []
+        if include_finish_reason:
+            empty["any_turn_truncated"] = False
+            empty["truncated_turn_count"] = 0
+        if include_protocol:
+            summary = session_summary or SessionProtocolSummary()
+            empty.update(
+                protocol_malformed_turns=0,
+                protocol_path_malformed_turns=0,
+                protocol_audited_turns=0,
+                protocol_violations={},
+                protocol_think_proto_tag_turns=0,
+                protocol_empty_param_turns=0,
+                protocol_truncated_heredoc_turns=0,
+                session_audited_turns=summary.audited_turns,
+                session_malformed_turns=summary.malformed_turns,
+                session_protocol_violations=dict(summary.violations),
+                session_think_proto_tag_turns=summary.think_proto_tag_turns,
+                session_empty_param_turns=summary.empty_param_turns,
+                session_truncated_heredoc_turns=summary.truncated_heredoc_turns,
+                proto_token_class=[],
+            )
         return empty
 
+    # 记录本段认领前的已有节点，供多段导出时对共享祖先做协议轮次去重。
+    prior_claimed = frozenset(claimed) if claimed is not None else frozenset()
     input_ids: list[int] = []
     labels: list[int] = []
     logprobs: list[float] = []
@@ -125,6 +211,7 @@ def _materialize_chain(
     tool_turns: list[ToolTurn] = []
     image_data: list[Any] = []
     image_data_in_response = False
+    completion_spans: list[tuple[int, int]] = []
 
     for idx, node in enumerate(path):
         # Prompt 增量恒为 IGN(-100)；非首轮增量沿用本轮 model_step 占位以对齐 response_model_steps
@@ -145,13 +232,18 @@ def _materialize_chain(
         input_ids.extend(node.completion_ids)
         logprobs.extend(node.completion_logprobs)
         versions.extend([node.model_step] * c_len)
+        completion_spans.append((c_start, c_len))
 
         if claimed is not None and node.seq in claimed:
             labels.extend([IGN] * c_len)
         else:
             if claimed is not None:
                 claimed.add(node.seq)
-            if mask_truncated_turns and node.finish_reason == "length":
+            mask_truncated = mask_truncated_turns and node.finish_reason == "length"
+            if mask_truncated and mask_truncated_turns_skip_malformed and node.is_protocol_malformed:
+                # 已拿到畸形协议审计回执且配置保留畸形截断轮，因此跳过截断掩码留在 sup 桶。
+                mask_truncated = False
+            if mask_truncated:
                 labels.extend([IGN] * c_len)
                 if c_len > 0 and truncated_masked_seqs is not None:
                     truncated_masked_seqs.add(node.seq)
@@ -183,12 +275,52 @@ def _materialize_chain(
         out["request_ids"] = [n.request_id for n in path if n.request_id is not None]
     if include_finish_reason:
         out["finish_reason"] = path[-1].finish_reason
+        truncated_turn_count = sum(1 for n in path if n.finish_reason == "length")
+        out["any_turn_truncated"] = truncated_turn_count > 0
+        out["truncated_turn_count"] = truncated_turn_count
     if include_tool_turns:
         out["tool_turns"] = tool_turns
     if image_data:
         out["image_data"] = image_data
         if image_data_in_response:
             out["image_data_in_response"] = True
+    if include_protocol:
+        # 多段导出时仅对本段新增认领节点计入段级轮次与违规，避免共享祖先重复累加；
+        # 完整 path 的畸形数仍独立记录为 protocol_path_malformed_turns 供逐段 proto_is_clean_traj 使用。
+        newly_claimed_nodes = [node for node in path if node.seq not in prior_claimed]
+        (
+            audited,
+            malformed,
+            violations,
+            think_proto_tag_turns,
+            empty_param_turns,
+            truncated_heredoc_turns,
+        ) = _protocol_chain_summary(newly_claimed_nodes)
+        path_malformed = sum(
+            1 for node in path if node.protocol_audit is not None and node.protocol_audit.is_malformed
+        )
+        out.update(
+            protocol_malformed_turns=malformed,
+            protocol_path_malformed_turns=path_malformed,
+            protocol_audited_turns=audited,
+            protocol_violations=violations,
+            protocol_think_proto_tag_turns=think_proto_tag_turns,
+            protocol_empty_param_turns=empty_param_turns,
+            protocol_truncated_heredoc_turns=truncated_heredoc_turns,
+            session_audited_turns=audited if session_summary is None else session_summary.audited_turns,
+            session_malformed_turns=malformed if session_summary is None else session_summary.malformed_turns,
+            session_protocol_violations=dict(violations if session_summary is None else session_summary.violations),
+            session_think_proto_tag_turns=(
+                think_proto_tag_turns if session_summary is None else session_summary.think_proto_tag_turns
+            ),
+            session_empty_param_turns=(
+                empty_param_turns if session_summary is None else session_summary.empty_param_turns
+            ),
+            session_truncated_heredoc_turns=(
+                truncated_heredoc_turns if session_summary is None else session_summary.truncated_heredoc_turns
+            ),
+            proto_token_class=_protocol_token_classes(path, completion_spans, labels),
+        )
     return out
 
 
@@ -357,12 +489,14 @@ class ExportPipeline:
         require_routed_experts: bool = False,
         include_tool_turns: bool = False,
         clean_leaf_first_tie_break: bool = False,
+        mask_truncated_turns_skip_malformed: bool = False,
     ) -> None:
         self.picker = picker
         self.mask_truncated_turns = mask_truncated_turns
         self.require_routed_experts = require_routed_experts
         self.include_tool_turns = include_tool_turns
         self.clean_leaf_first_tie_break = clean_leaf_first_tie_break
+        self.mask_truncated_turns_skip_malformed = mask_truncated_turns_skip_malformed
 
     @classmethod
     def from_legacy_flags(
@@ -375,6 +509,7 @@ class ExportPipeline:
         include_tool_turns: bool,
         picker: LeafPicker | None = None,
         clean_leaf_first_tie_break: bool = False,
+        mask_truncated_turns_skip_malformed: bool = False,
     ) -> ExportPipeline:
         if picker is not None:
             resolved_picker = picker
@@ -393,6 +528,40 @@ class ExportPipeline:
             require_routed_experts=require_routed_experts,
             include_tool_turns=include_tool_turns,
             clean_leaf_first_tie_break=clean_leaf_first_tie_break,
+            mask_truncated_turns_skip_malformed=mask_truncated_turns_skip_malformed,
+        )
+
+    @staticmethod
+    def _session_protocol_summary(forest: SessionForest, observed_seqs: set[int]) -> SessionProtocolSummary:
+        """扫描会话全部已观测节点（含被回滚丢弃叶、去重共享祖先）汇总权威协议指标，防回滚洗白。"""
+        audited = 0
+        malformed = 0
+        violations: dict[str, int] = {}
+        think_proto_tag_turns = 0
+        empty_param_turns = 0
+        truncated_heredoc_turns = 0
+        for seq in sorted(observed_seqs):
+            audit = forest.nodes[seq].protocol_audit
+            if audit is None:
+                continue
+            audited += 1
+            if audit.is_malformed:
+                malformed += 1
+            if audit.think_proto_tag_count > 0:
+                think_proto_tag_turns += 1
+            if audit.empty_param_count > 0:
+                empty_param_turns += 1
+            if audit.truncated_heredoc_count > 0:
+                truncated_heredoc_turns += 1
+            for code in audit.violations:
+                violations[code] = violations.get(code, 0) + 1
+        return SessionProtocolSummary(
+            audited_turns=audited,
+            malformed_turns=malformed,
+            violations=violations,
+            think_proto_tag_turns=think_proto_tag_turns,
+            empty_param_turns=empty_param_turns,
+            truncated_heredoc_turns=truncated_heredoc_turns,
         )
 
     def run(
@@ -401,6 +570,7 @@ class ExportPipeline:
         *,
         session_id: str,
         observed_request_ids: Sequence[str] | None,
+        mask_truncated_turns_skip_malformed: bool | None = None,
     ) -> tuple[list[dict[str, Any]], TraceExportStats] | Any:
         """执行 export_session 完整四阶段；缺失观测/不完整时直接返回 Failure。"""
         if forest is None or not forest.nodes:
@@ -421,6 +591,13 @@ class ExportPipeline:
         ordered = self._order_for_claim(picked_leaves)
         claimed: set[int] = set()
         truncated_masked_seqs: set[int] = set()
+        skip_malformed = (
+            self.mask_truncated_turns_skip_malformed
+            if mask_truncated_turns_skip_malformed is None
+            else mask_truncated_turns_skip_malformed
+        )
+        has_session_audit = any(forest.nodes[seq].protocol_audit is not None for seq in observed_seqs)
+        session_summary = self._session_protocol_summary(forest, observed_seqs) if has_session_audit else None
         exported: list[dict[str, Any]] = []
         for leaf in ordered:
             trace = _materialize_chain(
@@ -429,17 +606,43 @@ class ExportPipeline:
                 claimed=claimed,
                 truncated_masked_seqs=truncated_masked_seqs,
                 mask_truncated_turns=self.mask_truncated_turns,
+                mask_truncated_turns_skip_malformed=skip_malformed,
                 include_tool_turns=self.include_tool_turns,
                 include_provenance=True,
                 include_finish_reason=True,
+                include_protocol_audit=has_session_audit,
+                session_summary=session_summary,
             )
             if self.require_routed_experts and trace["routed_experts"] is None:
                 return _make_trace_incomplete("trace is missing routed experts")
             exported.append(trace)
 
         # 4. Account：对全部 observed_seqs 逐节点归入 4 个互斥桶并断言守恒（I7，工具掩码前）
-        stats = self._account(forest, observed_seqs, picked_seqs, claimed, truncated_masked_seqs)
+        stats = self._account(
+            forest,
+            observed_seqs,
+            picked_seqs,
+            claimed,
+            truncated_masked_seqs,
+            session_summary=session_summary,
+        )
         return exported, stats
+
+    def export_session(
+        self,
+        forest: SessionForest | None,
+        *,
+        session_id: str,
+        observed_request_ids: Sequence[str] | None = None,
+        mask_truncated_turns_skip_malformed: bool | None = None,
+    ) -> tuple[list[dict[str, Any]], TraceExportStats] | Any:
+        """兼容公开命名的 export_session 入口，复用同一四阶段管线。"""
+        return self.run(
+            forest,
+            session_id=session_id,
+            observed_request_ids=observed_request_ids,
+            mask_truncated_turns_skip_malformed=mask_truncated_turns_skip_malformed,
+        )
 
     def _assemble(
         self, forest: SessionForest, observed_request_ids: Sequence[str] | None
@@ -495,6 +698,8 @@ class ExportPipeline:
         picked_seqs: set[int],
         claimed: set[int],
         truncated_masked_seqs: set[int],
+        *,
+        session_summary: SessionProtocolSummary | None = None,
     ) -> TraceExportStats:
         obs = sup = tm = rb = ua = 0
         rb_rids: list[str] = []
@@ -518,7 +723,7 @@ class ExportPipeline:
                 if node.request_id is not None:
                     ua_rids.append(node.request_id)
         assert obs == sup + tm + rb + ua, f"Ledger mismatch: {obs} != {sup}+{tm}+{rb}+{ua}"
-        return {
+        stats: TraceExportStats = {
             "observed_generated_tokens": obs,
             "supervised_tokens": sup,
             "dropped_generated_tokens": obs - sup,
@@ -528,6 +733,14 @@ class ExportPipeline:
             "rollback_dropped_request_ids": rb_rids,
             "unpromoted_ancestor_request_ids": ua_rids,
         }
+        if session_summary is not None:
+            stats["session_audited_turns"] = session_summary.audited_turns
+            stats["session_malformed_turns"] = session_summary.malformed_turns
+            stats["session_protocol_violations"] = dict(session_summary.violations)
+            stats["session_think_proto_tag_turns"] = session_summary.think_proto_tag_turns
+            stats["session_empty_param_turns"] = session_summary.empty_param_turns
+            stats["session_truncated_heredoc_turns"] = session_summary.truncated_heredoc_turns
+        return stats
 
     @staticmethod
     def export_by_path(
@@ -552,6 +765,7 @@ class ExportPipeline:
             claimed=None,
             truncated_masked_seqs=None,
             mask_truncated_turns=mask_truncated_turns,
+            mask_truncated_turns_skip_malformed=False,
             include_tool_turns=include_tool_turns,
             include_provenance=expected_request_ids is not None,
             include_finish_reason=False,
@@ -646,6 +860,7 @@ class ExportPipeline:
                 claimed=None,
                 truncated_masked_seqs=None,
                 mask_truncated_turns=mask_truncated_turns,
+                mask_truncated_turns_skip_malformed=False,
                 include_tool_turns=include_tool_turns,
                 include_provenance=False,
                 include_finish_reason=False,
@@ -657,6 +872,7 @@ class ExportPipeline:
             claimed=None,
             truncated_masked_seqs=None,
             mask_truncated_turns=mask_truncated_turns,
+            mask_truncated_turns_skip_malformed=False,
             include_tool_turns=include_tool_turns,
             include_provenance=False,
             include_finish_reason=False,

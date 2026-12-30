@@ -209,6 +209,10 @@ class RolloutState(BaseModel):
 
     input_ids: list[int] | None = None
     labels: list[int] | None = None
+    # 未移位 4 类协议 token 标注（与 input_ids/labels 等长）、组内边界零和收缩因子与全程无畸形轨迹标记。
+    proto_token_class: list[int] | None = None
+    proto_boundary_adv_scale: float = 1.0
+    proto_is_clean_traj: bool = True
     # 训练字段的唯一摘要；只有 set_training_fields / apply_response_mask / reset_response 维护它。
     train_meta: TrainMeta | None = None
 
@@ -235,9 +239,12 @@ class RolloutState(BaseModel):
 
     def __setstate__(self, state: Any) -> None:
         super().__setstate__(state)
-        # 兼容早于 mm_info_shared 字段由 torch.save/pickle 落盘的历史 replay_buffer.pth：
+        # 兼容早于新增字段由 torch.save/pickle 落盘的历史 replay_buffer.pth：
         # Pydantic v2 的 __setstate__ 只恢复旧 __dict__，不会为新增字段回填默认值。
         self.__dict__.setdefault("mm_info_shared", False)
+        self.__dict__.setdefault("proto_token_class", None)
+        self.__dict__.setdefault("proto_boundary_adv_scale", 1.0)
+        self.__dict__.setdefault("proto_is_clean_traj", True)
 
     def clone_for_attempt(
         self,
@@ -283,6 +290,9 @@ class RolloutState(BaseModel):
                 "uid": rollout_id,
                 "session_id": session_id,
                 "mm_info_shared": is_shared_mm,
+                "proto_token_class": None,
+                "proto_boundary_adv_scale": 1.0,
+                "proto_is_clean_traj": True,
                 # 只浅拷贝顶层 dict：隔离每份运行时写入，只读的 task/train_prompt_ids 等仍共享引用。
                 "extra_fields": dict(self.extra_fields),
                 "sample_params": self.sample_params.model_copy(deep=True),
@@ -371,6 +381,9 @@ class RolloutState(BaseModel):
         # 基类 canonicalize 见 input_ids 非空会跳过重建，留下跨轮错位的训练字段。
         self.input_ids = None
         self.labels = None
+        self.proto_token_class = None
+        self.proto_boundary_adv_scale = 1.0
+        self.proto_is_clean_traj = True
         self.num_tokens = None
         self.train_meta = None
         # 保留 prompt / multimodal 上下文；不在此选择 status 或改 partial-rollout 策略。
@@ -397,6 +410,10 @@ class RolloutState(BaseModel):
             raise ValueError(
                 f"response_model_steps length={len(self.response_model_steps or [])}, "
                 f"expected response_ids={len(self.response_ids or [])}"
+            )
+        if self.proto_token_class is not None and len(self.proto_token_class) != len(self.labels):
+            raise ValueError(
+                f"proto_token_class length={len(self.proto_token_class)}, expected labels={len(self.labels)}"
             )
 
     def _build_train_meta(
