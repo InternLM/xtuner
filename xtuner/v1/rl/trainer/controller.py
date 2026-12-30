@@ -17,8 +17,20 @@ from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import get_logger
 from xtuner.v1.utils.profile import timer
 
-from .pack import PackPlan, RLDataPacker, TokenBatchProto
-from .worker import TrainBatchAttr, TrainingWorker, WorkerConfig, WorkerLogItem
+from .pack import (
+    PackPlan,
+    RLDataPacker,
+    TokenBatchProto,
+    TreePackSample,
+    fold_route_block_hashes_into_match_ids,
+)
+from .worker import (
+    TrainBatchAttr,
+    TrainingWorker,
+    WorkerConfig,
+    WorkerLogItem,
+    validate_tree_packing_worker_config,
+)
 
 
 if TYPE_CHECKING:
@@ -409,10 +421,21 @@ class TrainingController:
                 "use_3d_position_ids": use_3d_position_ids,
                 "pack_loss_keys": pack_loss_keys,
                 "has_routed_experts": has_routed_experts,
+                "tree_packing": False,
             },
             "cluster_rewards": cluster_rewards_list,
             "distillation_reward_observations": distillation_reward_observations,
         }
+
+    @staticmethod
+    def _fold_route_digest(
+        input_ids: Sequence[int],
+        route_block_hashes: Sequence[tuple[int, int]],
+        key_to_neg: dict[tuple[str, int, int, int], int],
+        *,
+        rollout_id: int | None = None,
+    ) -> tuple[tuple[int, ...], bool]:
+        return fold_route_block_hashes_into_match_ids(input_ids, route_block_hashes, key_to_neg, rollout_id=rollout_id)
 
     def _build_pack_plan(
         self,
@@ -441,15 +464,69 @@ class TrainingController:
                 f"rollout_id={state.rollout_id}"
             )
             lengths.append(state.num_tokens)
+        strategy = getattr(worker_cfg, "pack_strategy", "legacy")
+        tree_samples: list[TreePackSample] | None = None
+        if strategy == "tree":
+            validate_tree_packing_worker_config(worker_cfg)
+            if getattr(self, "_has_critic", False):
+                raise NotImplementedError("pack_strategy='tree' does not support an attached critic (has_critic=True)")
+            if getattr(self.distillation, "config", None) is not None:
+                raise NotImplementedError("pack_strategy='tree' does not support distillation_config")
+            tree_samples = []
+            key_to_neg: dict[tuple[str, int, int, int], int] = {}
+            for state in rollout_items:
+                if state.mm_info and (
+                    state.mm_info.get("pixel_values") is not None
+                    or state.mm_info.get("pixel_values_videos") is not None
+                    or count_mm_patches(state.mm_info) > 0
+                ):
+                    raise NotImplementedError(
+                        "pack_strategy='tree' does not support multimodal samples (pixel_values/pixel_values_videos)"
+                    )
+                if state.teacher_targets is not None:
+                    raise NotImplementedError("pack_strategy='tree' does not support distillation teacher_targets")
+                if state.position_ids is not None and getattr(state.position_ids, "ndim", 1) > 2:
+                    raise NotImplementedError(
+                        "pack_strategy='tree' does not support 3D MRoPE position_ids (use_3d_position_ids=True)"
+                    )
+                if state.train_meta is not None and state.train_meta.position_layout == "mrope_3d":
+                    raise NotImplementedError(
+                        "pack_strategy='tree' does not support 3D MRoPE position layout (use_3d_position_ids=True)"
+                    )
+                if state.input_ids is None or state.labels is None:
+                    raise ValueError(
+                        "pack_strategy='tree' requires input_ids and labels published by set_training_fields"
+                    )
+                has_routed_experts = state.routed_experts is not None or (
+                    state.train_meta is not None and state.train_meta.has_routed_experts
+                )
+                match_input_ids: tuple[int, ...] | None = None
+                has_r3_digest = False
+                if has_routed_experts and state.route_block_hashes is not None:
+                    match_input_ids, has_r3_digest = self._fold_route_digest(
+                        state.input_ids, state.route_block_hashes, key_to_neg, rollout_id=state.rollout_id
+                    )
+                tree_samples.append(
+                    TreePackSample(
+                        input_ids=tuple(state.input_ids),
+                        labels=tuple(state.labels),
+                        group_id=state.group_id,
+                        has_routed_experts=has_routed_experts,
+                        match_input_ids=match_input_ids,
+                        has_r3_digest=has_r3_digest,
+                    )
+                )
         data_packer = RLDataPacker(
             pack_max_length=pack_max_length,
             world_size=len(self.workers),
             data_replicate_size=data_replicate_size,
             optimizer_steps=worker_cfg.optimizer_steps,
-            pack_strategy=worker_cfg.pack_strategy,
+            pack_strategy=cast(Literal["legacy", "greedy", "balance", "native", "lpt", "tree"], strategy),
             pack_seed=worker_cfg.pack_seed,
             pack_extra_buffer_size=worker_cfg.pack_extra_buffer_size,
         )
+        if strategy == "tree":
+            return data_packer.plan(lengths, tree_samples=tree_samples)
         # Bypass balanced LPT for multi-step sample reduction to avoid introducing new
         # Trial-splitting regressions relative to baseline LPT.
         if not data_packer.supports_load_balance or (
@@ -649,6 +726,10 @@ class TrainingController:
 
         worker_cfg = ray.get(self.workers[0].get_worker_cfg.remote())  # type: ignore[attr-defined]
         data_replicate_size = ray.get(self.workers[0].get_data_replicate_size.remote())  # type: ignore[attr-defined]
+        strategy = getattr(worker_cfg, "pack_strategy", "legacy")
+        if strategy == "tree":
+            validate_tree_packing_worker_config(worker_cfg)
+        prepared["batch_attr"]["tree_packing"] = strategy == "tree"
 
         pack_plan = self._build_pack_plan(rollout_items, pack_max_length, worker_cfg, data_replicate_size)
 

@@ -322,6 +322,7 @@ class AgentInLocalhostLoop(AgentLoop):
             rollout_state.extra_fields["request_ids"] = data["request_ids"]
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
+        rollout_state.route_block_hashes = data.get("route_block_hashes")
         rollout_state.routed_experts_shared = data["routed_experts_shared"]
         self.apply_trace_glm_tool_protocol(rollout_state, data["tool_turns"] if self.tool_detector else [])
         content = response_message.get("content")
@@ -338,6 +339,7 @@ class AgentInLocalhostLoop(AgentLoop):
         rollout_state.response_ids = None
         rollout_state.logprobs = None
         rollout_state.routed_experts = None
+        rollout_state.route_block_hashes = None
         rollout_state.response_model_steps = None
         rollout_state.extra_fields["agent_status"] = item.status.value
         if item.error is not None:

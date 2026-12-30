@@ -54,8 +54,9 @@ def _chunk_indices(cu_seqlens: torch.Tensor | None, cu_seqlens_cpu: torch.Tensor
     f"{LIBRARY_NAME}::chunk_kda_fwd",
     mutates_args=(),
     schema="(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, float scale, Tensor? cu_seqlens, "
-    "Tensor? cu_seqlens_cpu, bool safe_gate, float? lower_bound, bool transpose_state_layout) "
-    "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)",
+    "Tensor? cu_seqlens_cpu, bool safe_gate, float? lower_bound, bool transpose_state_layout, "
+    "Tensor? initial_state, bool output_final_state) "
+    "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor?)",
 )
 def chunk_kda_fwd(
     q: torch.Tensor,
@@ -69,8 +70,18 @@ def chunk_kda_fwd(
     safe_gate: bool,
     lower_bound: float | None,
     transpose_state_layout: bool,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
 ) -> tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
 ]:
     # L2-norming q/k here rather than through the kernel's own flag mirrors FLA's
     # `ChunkKDAFunction`, which does it outside the kernel and keeps `rstd` for the backward.
@@ -92,13 +103,13 @@ def chunk_kda_fwd(
         chunk_size=_CHUNK_SIZE,
         safe_gate=safe_gate,
     )
-    h, v_new, _ = chunk_gated_delta_rule_fwd_h(
+    h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=kg,
         w=w,
         u=u,
         gk=g_cumsum,
-        initial_state=None,
-        output_final_state=False,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         **fla_state_layout_kwargs(chunk_gated_delta_rule_fwd_h, transpose_state_layout),
@@ -117,7 +128,7 @@ def chunk_kda_fwd(
     )
     # Backward recomputes w/u/qg/kg/v_new/h from this exact prefix; only these
     # five tensors have to cross the op boundary.
-    return o, g_cumsum, Aqk, Akk, q_l2, q_rstd, k_l2, k_rstd
+    return o, g_cumsum, Aqk, Akk, q_l2, q_rstd, k_l2, k_rstd, final_state
 
 
 @chunk_kda_fwd.register_fake
@@ -133,11 +144,38 @@ def _chunk_kda_fwd_fake(
     safe_gate: bool,
     lower_bound: float | None,
     transpose_state_layout: bool,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
 ) -> tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
 ]:
     batch, seq_len, num_heads, _ = q.shape
     rstd_shape = (batch, seq_len, num_heads)
+    head_dim = q.shape[-1]
+    value_dim = v.shape[-1]
+    if output_final_state:
+        if cu_seqlens is not None:
+            num_states = cu_seqlens.shape[0] - 1
+        elif initial_state is not None:
+            num_states = initial_state.shape[0]
+        else:
+            num_states = batch
+        state_shape = (
+            (num_states, num_heads, value_dim, head_dim)
+            if transpose_state_layout
+            else (num_states, num_heads, head_dim, value_dim)
+        )
+        final_state: torch.Tensor | None = torch.empty(state_shape, device=q.device, dtype=torch.float32)
+    else:
+        final_state = None
     return (
         torch.empty_like(v),
         torch.empty_like(g, dtype=torch.float32),
@@ -147,6 +185,7 @@ def _chunk_kda_fwd_fake(
         q.new_empty(rstd_shape, dtype=torch.float32),
         torch.empty_like(k),
         k.new_empty(rstd_shape, dtype=torch.float32),
+        final_state,
     )
 
 
@@ -154,9 +193,9 @@ def _chunk_kda_fwd_fake(
     f"{LIBRARY_NAME}::chunk_kda_bwd",
     mutates_args=(),
     schema="(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, Tensor Aqk, Tensor Akk, Tensor do, "
-    "float scale, Tensor? cu_seqlens, Tensor? cu_seqlens_cpu, bool safe_gate, float? lower_bound, "
-    "bool transpose_state_layout) "
-    "-> (Tensor, Tensor, Tensor, Tensor, Tensor)",
+    "float scale, Tensor? initial_state, Tensor? dht, Tensor? cu_seqlens, Tensor? cu_seqlens_cpu, "
+    "bool safe_gate, float? lower_bound, bool transpose_state_layout) "
+    "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor?)",
 )
 def chunk_kda_bwd(
     q: torch.Tensor,
@@ -168,13 +207,15 @@ def chunk_kda_bwd(
     Akk: torch.Tensor,
     do: torch.Tensor,
     scale: float,
+    initial_state: torch.Tensor | None,
+    dht: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     safe_gate: bool,
     lower_bound: float | None,
     transpose_state_layout: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    dq, dk, dv, db, dg = _fla_chunk_kda_bwd(
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    dq, dk, dv, db, dg, dh0 = _fla_chunk_kda_bwd(
         q=q,
         k=k,
         v=v,
@@ -183,17 +224,17 @@ def chunk_kda_bwd(
         Aqk=Aqk,
         Akk=Akk,
         scale=scale,
-        initial_state=None,
+        initial_state=initial_state,
         do=do,
-        dht=None,
+        dht=dht,
         cu_seqlens=cu_seqlens,
         chunk_indices=_chunk_indices(cu_seqlens, cu_seqlens_cpu),
         chunk_size=_CHUNK_SIZE,
         safe_gate=safe_gate,
         lower_bound=lower_bound,
         **fla_state_layout_kwargs(_fla_chunk_kda_bwd, transpose_state_layout),
-    )[:5]
-    return dq, dk, dv, db, dg
+    )[:6]
+    return dq, dk, dv, db, dg, dh0
 
 
 @chunk_kda_bwd.register_fake
@@ -207,18 +248,26 @@ def _chunk_kda_bwd_fake(
     Akk: torch.Tensor,
     do: torch.Tensor,
     scale: float,
+    initial_state: torch.Tensor | None,
+    dht: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     safe_gate: bool,
     lower_bound: float | None,
     transpose_state_layout: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    dh0 = (
+        torch.empty(initial_state.shape, device=initial_state.device, dtype=torch.float32)
+        if initial_state is not None
+        else None
+    )
     return (
         torch.empty_like(q),
         torch.empty_like(k),
         torch.empty_like(v),
         torch.empty_like(beta),
         torch.empty_like(g),
+        dh0,
     )
 
 
@@ -239,28 +288,57 @@ class ChunkKDAFunction(torch.autograd.Function):
         safe_gate: bool,
         lower_bound: float | None,
         transpose_state_layout: bool,
+        initial_state: torch.Tensor | None = None,
+        output_final_state: bool = False,
     ):
-        o, g_cumsum, Aqk, Akk, q_l2, q_rstd, k_l2, k_rstd = torch.ops.xtuner_kda.chunk_kda_fwd(
-            q, k, v, g, beta, scale, cu_seqlens, cu_seqlens_cpu, safe_gate, lower_bound, transpose_state_layout
+        o, g_cumsum, Aqk, Akk, q_l2, q_rstd, k_l2, k_rstd, final_state = torch.ops.xtuner_kda.chunk_kda_fwd(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            safe_gate,
+            lower_bound,
+            transpose_state_layout,
+            initial_state,
+            output_final_state,
         )
         # Only the L2-normed q/k are kept, exactly as FLA's `ChunkKDAFunction` does: it rebinds
         # `q`/`k` to the normed tensors before saving, and its backward feeds those same normed
         # tensors to both the kernel and `l2norm_bwd`.
-        ctx.save_for_backward(q_l2, q_rstd, k_l2, k_rstd, v, g_cumsum, beta, Aqk, Akk, cu_seqlens, cu_seqlens_cpu)
+        ctx.save_for_backward(
+            q_l2, q_rstd, k_l2, k_rstd, v, g_cumsum, beta, Aqk, Akk, cu_seqlens, cu_seqlens_cpu, initial_state
+        )
         ctx.scale = scale
         ctx.safe_gate = safe_gate
         ctx.lower_bound = lower_bound
         ctx.transpose_state_layout = transpose_state_layout
-        return o.type_as(q), None
+        return o.type_as(q), final_state
 
     @staticmethod
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, do: torch.Tensor, dht: torch.Tensor | None):
-        q_l2, q_rstd, k_l2, k_rstd, v, g_cumsum, beta, Aqk, Akk, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+        (
+            q_l2,
+            q_rstd,
+            k_l2,
+            k_rstd,
+            v,
+            g_cumsum,
+            beta,
+            Aqk,
+            Akk,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            initial_state,
+        ) = ctx.saved_tensors
         # The kernel consumed the L2-normed q/k, so its gradients are w.r.t. those; `l2norm_bwd`
         # maps them back onto the original projections.
-        dq, dk, dv, db, dg = torch.ops.xtuner_kda.chunk_kda_bwd(
+        dq, dk, dv, db, dg, dh0 = torch.ops.xtuner_kda.chunk_kda_bwd(
             q_l2,
             k_l2,
             v,
@@ -270,6 +348,8 @@ class ChunkKDAFunction(torch.autograd.Function):
             Akk,
             do,
             ctx.scale,
+            initial_state,
+            dht,
             cu_seqlens,
             cu_seqlens_cpu,
             ctx.safe_gate,
@@ -278,7 +358,21 @@ class ChunkKDAFunction(torch.autograd.Function):
         )
         dq = l2norm_bwd(q_l2, q_rstd, dq)
         dk = l2norm_bwd(k_l2, k_rstd, dk)
-        return dq.to(q_l2), dk.to(k_l2), dv.to(v), dg, db.to(beta), None, None, None, None, None, None
+        return (
+            dq.to(q_l2),
+            dk.to(k_l2),
+            dv.to(v),
+            dg,
+            db.to(beta),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            dh0,
+            None,
+        )
 
 
 def chunk_kda(
@@ -294,8 +388,10 @@ def chunk_kda(
     lower_bound: float | None = None,
     transpose_state_layout: bool = False,
     use_qk_l2norm_in_kernel: bool = True,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
     **kwargs,
-) -> tuple[torch.Tensor, None]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Chunked Kimi Delta Attention, traceable by ``torch.compile``.
 
     Uses FLA's forward/backward stages behind custom ops, with a fixed-layout FP32 gate prefix
@@ -317,29 +413,44 @@ def chunk_kda(
         transpose_state_layout (bool): Use the ``[N, H, V, K]`` state layout.
         use_qk_l2norm_in_kernel (bool): Must stay ``True``; GLM-5.3-Flash always L2-norms q/k, and
             the backward depends on the ``rstd`` that path produces.
+        initial_state (torch.Tensor | None): Optional FP32 initial state ``[N, H, V, K]`` (or
+            ``[N, H, K, V]`` without transposed layout).
+        output_final_state (bool): Whether to return the FP32 final state per segment.
 
     Returns:
-        tuple[torch.Tensor, None]: Outputs ``[B, T, H, V]``, and ``None`` for the final state,
-        which this entry point does not produce.
+        tuple[torch.Tensor, torch.Tensor | None]: Outputs ``[B, T, H, V]`` and the final state
+        (or ``None`` when ``output_final_state=False``).
     """
     if not use_qk_l2norm_in_kernel:
         raise NotImplementedError(
             "xtuner's compile-friendly chunk_kda always L2-norms q/k; use fla.ops.kda.chunk_kda "
             "directly if a caller needs it disabled."
         )
-    for unsupported in ("initial_state", "cp_context", "A_log", "dt_bias"):
+    for unsupported in ("cp_context", "A_log", "dt_bias"):
         if kwargs.get(unsupported) is not None:
             raise NotImplementedError(
                 f"xtuner's compile-friendly chunk_kda does not support {unsupported!r}; use "
                 "fla.ops.kda.chunk_kda directly."
             )
-    if kwargs.get("output_final_state") is not None and kwargs["output_final_state"] is not False:
-        raise NotImplementedError(
-            "xtuner's compile-friendly chunk_kda does not support 'output_final_state'; use "
-            "fla.ops.kda.chunk_kda directly."
+    if cu_seqlens is not None and initial_state is not None and initial_state.shape[0] != len(cu_seqlens) - 1:
+        raise ValueError(
+            f"The number of initial states is expected to be equal to the number of input sequences, "
+            f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}."
         )
     if scale is None:
         scale = q.shape[-1] ** -0.5
     return ChunkKDAFunction.apply(
-        q, k, v, g, beta, scale, cu_seqlens, cu_seqlens_cpu, safe_gate, lower_bound, transpose_state_layout
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        safe_gate,
+        lower_bound,
+        transpose_state_layout,
+        initial_state,
+        output_final_state,
     )

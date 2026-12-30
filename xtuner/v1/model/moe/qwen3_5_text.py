@@ -23,16 +23,22 @@ MOE_NON_EP_COMPILE_CFG: dict[str, TorchCompileOption] = {
     "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer._pre_moe_forward": TorchCompileOption(
         fullgraph=False
     ),
-    "xtuner.v1.module.attention.mha.MultiHeadAttention.forward": TorchCompileOption(fullgraph=True),
-    # TODO: GatedDeltaNet does not currently support torch.compile(full_graph=True); support will be added in the future.
-    "xtuner.v1.module.attention.gated_deltanet.GatedDeltaNet.forward": TorchCompileOption(fullgraph=True),
+    # Tree-FA3 and lazy FlexAttention BlockMask dispatch use @torch._dynamo.disable on tree
+    # packs (0 graph breaks on linear packs), so keep MultiHeadAttention.forward non-fullgraph.
+    "xtuner.v1.module.attention.mha.MultiHeadAttention.forward": TorchCompileOption(fullgraph=False),
+    # GatedDeltaNet's tree-packing dispatch loop is @torch._dynamo.disable (it iterates
+    # variable topological levels with zero-copy slices), so keep the method a non-fullgraph
+    # boundary: everything around the single graph break still compiles and fuses.
+    "xtuner.v1.module.attention.gated_deltanet.GatedDeltaNet.forward": TorchCompileOption(fullgraph=False),
     "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer._shared_experts_forward": TorchCompileOption(
         fullgraph=True
     ),
     "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer._post_moe_forward": TorchCompileOption(
         fullgraph=True
     ),
-    "xtuner.v1.module.decoder_layer.dense_decoder_layer.DenseDecoderLayer.forward": TorchCompileOption(fullgraph=True),
+    "xtuner.v1.module.decoder_layer.dense_decoder_layer.DenseDecoderLayer.forward": TorchCompileOption(
+        fullgraph=False
+    ),
     **DEFAULT_FLOAT8_CFG,
 }
 

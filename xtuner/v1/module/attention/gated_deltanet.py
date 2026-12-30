@@ -17,8 +17,25 @@ from xtuner.v1.utils import get_logger
 
 from ...ops.gated_deltanet import _hf_impl_enabled, get_causal_conv1d_fn, get_chunk_gated_delta_rule_fn
 from ...ops.gated_deltanet.gen_seq_idx import gen_seq_idx
+from ...ops.tree_linear_attn import apply_tree_conv1d_boundary_patch, tree_chunk_linear_attn
 from ..linear import build_linear
 from .attn_outputs import AttnOutputs
+
+
+class _TreeMetaRequiredError(NotImplementedError, ValueError):
+    """Tree packing without ``tree_meta`` (e.g. a stray block_mask-only
+    context).
+
+    Inherits from both ``NotImplementedError`` (the Phase-1 guard contract) and ``ValueError``
+    so callers expecting either fail-fast type receive a clear ``tree_meta`` requirement.
+    """
+
+
+def _require_tree_meta(seq_ctx: SequenceContext) -> None:
+    if seq_ctx.tree_meta is None and seq_ctx.block_mask is not None:
+        raise _TreeMetaRequiredError(
+            "GatedDeltaNet tree packing requires SequenceContext.tree_meta; block_mask-only contexts are not supported"
+        )
 
 
 # Temporary solution: use separate function objects for each call site, Dynamo will cache them separately
@@ -219,6 +236,7 @@ class GatedDeltaNet(nn.Module):
         seq_ctx: SequenceContext,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,  # not used
     ) -> AttnOutputs:
+        _require_tree_meta(seq_ctx)
         batch_size, seq_len, _ = hidden_states.shape
         assert batch_size == 1, "Only batch size of 1 is supported for now in GateDeltaNet"
         mixed_qkv = self.in_proj_qkv(hidden_states)
@@ -239,7 +257,10 @@ class GatedDeltaNet(nn.Module):
         assert seq_ctx.sequence_parallel_mesh is not None, "sequence_parallel_mesh is required for forward_for_sp"
         sp_rank = seq_ctx.sp_rank
         sp_size = seq_ctx.sequence_parallel_mesh.size()
-        if seq_ctx.seq_idx is None:
+        tree_meta = seq_ctx.tree_meta
+        if tree_meta is not None:
+            seq_idx = gen_seq_idx(seq_len * sp_size, tree_meta.all_seg_cu_seqlens.to(mixed_qkv.device))
+        elif seq_ctx.seq_idx is None:
             # SP restores the full packed sequence before convolution, so seq_idx uses the global length.
             seq_idx = gen_seq_idx(seq_len * sp_size, seq_ctx.cu_seq_lens_q)
             seq_ctx.seq_idx = cast(torch.IntTensor, seq_idx)
@@ -297,27 +318,47 @@ class GatedDeltaNet(nn.Module):
         query = query.transpose(1, 2).contiguous()
         key = key.transpose(1, 2).contiguous()
         value = value.transpose(1, 2).contiguous()
-        query = self.causal_conv1d_fn(
-            x=query,
-            weight=query_weight,
-            bias=bias,
-            activation=self.activation,
-            seq_idx=seq_idx,
-        )
-        key = self.causal_conv1d_fn(
-            x=key,
-            weight=key_weight,
-            bias=bias,
-            activation=self.activation,
-            seq_idx=seq_idx,
-        )
-        value = self.causal_conv1d_fn(
-            x=value,
-            weight=value_weight,
-            bias=bias,
-            activation=self.activation,
-            seq_idx=seq_idx,
-        )
+        if tree_meta is not None:
+            query_base = self.causal_conv1d_fn(
+                x=query, weight=query_weight, bias=bias, activation=self.activation, seq_idx=seq_idx
+            )
+            query = apply_tree_conv1d_boundary_patch(
+                query_base, query, query_weight, bias, self.activation, tree_meta, inplace=True
+            )
+            key_base = self.causal_conv1d_fn(
+                x=key, weight=key_weight, bias=bias, activation=self.activation, seq_idx=seq_idx
+            )
+            key = apply_tree_conv1d_boundary_patch(
+                key_base, key, key_weight, bias, self.activation, tree_meta, inplace=True
+            )
+            value_base = self.causal_conv1d_fn(
+                x=value, weight=value_weight, bias=bias, activation=self.activation, seq_idx=seq_idx
+            )
+            value = apply_tree_conv1d_boundary_patch(
+                value_base, value, value_weight, bias, self.activation, tree_meta, inplace=True
+            )
+        else:
+            query = self.causal_conv1d_fn(
+                x=query,
+                weight=query_weight,
+                bias=bias,
+                activation=self.activation,
+                seq_idx=seq_idx,
+            )
+            key = self.causal_conv1d_fn(
+                x=key,
+                weight=key_weight,
+                bias=bias,
+                activation=self.activation,
+                seq_idx=seq_idx,
+            )
+            value = self.causal_conv1d_fn(
+                x=value,
+                weight=value_weight,
+                bias=bias,
+                activation=self.activation,
+                seq_idx=seq_idx,
+            )
 
         beta = b.sigmoid()
         # If the model is loaded in fp16, without the .float() here, A might be -inf
@@ -357,17 +398,30 @@ class GatedDeltaNet(nn.Module):
             g = g.transpose(1, 2)
             beta = beta.transpose(1, 2)
 
-        core_attn_out, _ = self.chunk_gated_delta_rule(
-            query,
-            key,
-            value,
-            g=g,
-            beta=beta,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=True,
-            cu_seqlens=seq_ctx.cu_seq_lens_q,
-        )
+        if tree_meta is not None:
+            core_attn_out = tree_chunk_linear_attn(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                meta=tree_meta,
+                chunk_fn=self.chunk_gated_delta_rule,
+                use_qk_l2norm_in_kernel=True,
+                transpose_state_layout=False,
+            )
+        else:
+            core_attn_out, _ = self.chunk_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                initial_state=None,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=True,
+                cu_seqlens=seq_ctx.cu_seq_lens_q,
+            )
 
         if seq_ctx.sequence_parallel_mesh and seq_ctx.sequence_parallel_mesh.size() > 1:
             core_attn_out = _all_to_all_out(
@@ -396,9 +450,11 @@ class GatedDeltaNet(nn.Module):
         seq_ctx: SequenceContext,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,  # not used
     ) -> AttnOutputs:
+        _require_tree_meta(seq_ctx)
         if seq_ctx.sequence_parallel_mesh and seq_ctx.sequence_parallel_mesh.size() > 1:
             return self.forward_for_sp(hidden_states, seq_ctx, position_embeddings)
 
+        tree_meta = seq_ctx.tree_meta
         batch_size, seq_len, _ = hidden_states.shape
         assert batch_size == 1, "Only batch size of 1 is supported for now in GateDeltaNet"
         mixed_qkv = self.in_proj_qkv(hidden_states)
@@ -416,20 +472,34 @@ class GatedDeltaNet(nn.Module):
         if bias and isinstance(bias, DTensor):
             bias = bias.to_local()
 
-        if seq_ctx.seq_idx is None:
-            # Keep seq_idx generation in a custom op so full-graph compile avoids Python tensor construction.
-            seq_idx = gen_seq_idx(seq_len, seq_ctx.cu_seq_lens_q)
-            seq_ctx.seq_idx = cast(torch.IntTensor, seq_idx)
+        if tree_meta is not None:
+            seq_idx = gen_seq_idx(seq_len, tree_meta.all_seg_cu_seqlens.to(mixed_qkv.device))
+            conv_input = mixed_qkv
+            mixed_qkv_base = self.causal_conv1d_fn(
+                x=conv_input,
+                weight=weight,
+                bias=bias,
+                activation=self.activation,
+                seq_idx=seq_idx,
+            )
+            mixed_qkv = apply_tree_conv1d_boundary_patch(
+                mixed_qkv_base, conv_input, weight, bias, self.activation, tree_meta, inplace=True
+            )
         else:
-            seq_idx = seq_ctx.seq_idx
+            if seq_ctx.seq_idx is None:
+                # Keep seq_idx generation in a custom op so full-graph compile avoids Python tensor construction.
+                seq_idx = gen_seq_idx(seq_len, seq_ctx.cu_seq_lens_q)
+                seq_ctx.seq_idx = cast(torch.IntTensor, seq_idx)
+            else:
+                seq_idx = seq_ctx.seq_idx
 
-        mixed_qkv = self.causal_conv1d_fn(
-            x=mixed_qkv,  # need non contiguous
-            weight=weight,
-            bias=bias,
-            activation=self.activation,
-            seq_idx=seq_idx,
-        )
+            mixed_qkv = self.causal_conv1d_fn(
+                x=mixed_qkv,  # need non contiguous
+                weight=weight,
+                bias=bias,
+                activation=self.activation,
+                seq_idx=seq_idx,
+            )
         # mixed_qkv = mixed_qkv.transpose(1, 2)
         query, key, value = torch.split(
             mixed_qkv,
@@ -459,17 +529,30 @@ class GatedDeltaNet(nn.Module):
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
             key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
 
-        core_attn_out, _ = self.chunk_gated_delta_rule(
-            query,
-            key,
-            value,
-            g=g,
-            beta=beta,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=True,
-            cu_seqlens=seq_ctx.cu_seq_lens_q,
-        )
+        if tree_meta is not None:
+            core_attn_out = tree_chunk_linear_attn(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                meta=tree_meta,
+                chunk_fn=self.chunk_gated_delta_rule,
+                use_qk_l2norm_in_kernel=True,
+                transpose_state_layout=False,
+            )
+        else:
+            core_attn_out, _ = self.chunk_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                initial_state=None,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=True,
+                cu_seqlens=seq_ctx.cu_seq_lens_q,
+            )
         # reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)

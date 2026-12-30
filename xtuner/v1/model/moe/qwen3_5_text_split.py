@@ -2,13 +2,16 @@ import re
 from typing import Literal
 
 from pydantic import Field, computed_field
+from typing_extensions import override
 
-from xtuner.v1.model.moe.moe import BalancingLossConfig, MoEConfig, ZLossConfig
+from xtuner.v1.model.base import TorchCompileOption
+from xtuner.v1.model.moe.moe import BalancingLossConfig, MoEConfig, ZLossConfig, use_moe_ep_compile_cfg
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 
 from .moe import MoE
+from .qwen3_5_text import MOE_EP_COMPILE_CFG, MOE_NON_EP_COMPILE_CFG
 
 
 # Qwen3.5 series's hf model save experts with fused format. XTuner defines a split style model and model config
@@ -16,6 +19,13 @@ from .moe import MoE
 # You can sue `xtuner/tools/model_converters/split_qwen3_5_moe_fused_experts.py` to convert the official weight
 # to split format.
 class Qwen3_5_VLTextMoESplit(MoE):
+    @property
+    @override
+    def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
+        if use_moe_ep_compile_cfg(self.config):
+            return MOE_EP_COMPILE_CFG
+        return MOE_NON_EP_COMPILE_CFG
+
     def _model_hf_keys(self, key: str) -> list[str]:
         # Handle MTP parameters
         if key.startswith("mtp_block."):

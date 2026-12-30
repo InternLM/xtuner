@@ -3,15 +3,30 @@ from typing import Literal
 
 from pydantic import Field, computed_field
 
-from xtuner.v1.model.base import TransformerConfig
+from xtuner.v1.model.base import TorchCompileOption, TransformerConfig
+from xtuner.v1.model.dense.dense import DENSE_COMPILE_CFG
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 
 from .qwen3vl_text import Qwen3VLTextDense
 
 
+# GatedDeltaNet's tree-packing dispatch loop is @torch._dynamo.disable, so keep the dense
+# decoder layer as a non-fullgraph compile boundary (everything else still compiles/fuses).
+QWEN3_5_DENSE_COMPILE_CFG: dict[str, TorchCompileOption] = {
+    **DENSE_COMPILE_CFG,
+    "xtuner.v1.module.decoder_layer.dense_decoder_layer.DenseDecoderLayer.forward": TorchCompileOption(
+        fullgraph=False
+    ),
+}
+
+
 class Qwen3_5_VLTextDense(Qwen3VLTextDense):
     mtp_decoder_layer_type = "full_attention"
+
+    @property
+    def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
+        return QWEN3_5_DENSE_COMPILE_CFG
 
     def _model_hf_keys(self, key: str) -> list[str]:
         # Emit the standalone language-model layout (``model.<...>``). The VLM nesting

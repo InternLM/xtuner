@@ -17,6 +17,7 @@ from xtuner.v1.data_proto.rl_data import RolloutState, Status, update_status_fro
 from xtuner.v1.utils.device import get_device, get_torch_device_module
 
 from .rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
+from .utils import compute_route_block_hashes
 from .worker import RolloutConfig, RolloutWorker
 
 
@@ -497,6 +498,7 @@ class vLLMWorker(RolloutWorker):
             self.receive_abort_request.set()
             self.logger.info(f"Setting receive_abort_request to True for rank {self.rank}")
 
+        route_block_hashes = None
         if should_return_routed_experts:
             routed_experts = response_choice.get("routed_experts", response_json.get("routed_experts"))
             if routed_experts is not None:
@@ -507,6 +509,7 @@ class vLLMWorker(RolloutWorker):
                     routed_experts = ray.cloudpickle.loads(data)
                 if not isinstance(routed_experts, ray.ObjectRef):
                     routed_experts = np.asarray(routed_experts)
+                    route_block_hashes = await asyncio.to_thread(compute_route_block_hashes, routed_experts)
                     routed_experts = ray.put(routed_experts)
 
         rollout_status = update_status_from_finish_reason(finish_reason)
@@ -532,6 +535,7 @@ class vLLMWorker(RolloutWorker):
         rollout_state.response_ids = last_token_ids if len(last_token_ids) > 0 else None
         rollout_state.logprobs = last_logprobs if len(last_logprobs) > 0 else None
         rollout_state.routed_experts = routed_experts
+        rollout_state.route_block_hashes = route_block_hashes
         rollout_state.finish_reason = finish_reason
         rollout_state.status = rollout_status
 

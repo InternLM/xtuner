@@ -16,7 +16,7 @@ from xtuner.v1.config.fsdp import FSDPConfig
 from xtuner.v1.config.optim import LRConfig, OptimConfig
 from xtuner.v1.datasets.config import DataloaderConfig
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model.base import TransformerConfig
+from xtuner.v1.model.base import TorchCompileOption, TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.rl.distillation import (
     DistillationConfig,
@@ -83,7 +83,7 @@ class WorkerConfig(BaseModel):
             updated weights to rollout workers. Defaults to 0.5.
         seed (int | None): Training worker random seed. When None, the RL
             trainer seed is used. Defaults to None.
-        pack_strategy (Literal["legacy", "greedy", "balance", "native", "lpt"]): Index-only
+        pack_strategy (Literal["legacy", "greedy", "balance", "native", "lpt", "tree"]): Index-only
             packing strategy used by the controller-side packer. Defaults to "legacy".
         pack_extra_buffer_size (int): Candidate buffer used by greedy chunk packing;
             zero disables gap filling. Defaults to 1000.
@@ -130,7 +130,7 @@ class WorkerConfig(BaseModel):
     log_dir: str | Path | None = None
     update_weight_bucket_size_in_gb: float = 0.5  # 512MB
     seed: None | int = None  # if None, use RLTrainer seed
-    pack_strategy: Literal["legacy", "greedy", "balance", "native", "lpt"] = "legacy"
+    pack_strategy: Literal["legacy", "greedy", "balance", "native", "lpt", "tree"] = "legacy"
     pack_extra_buffer_size: int = Field(default=1000, ge=0)
     pack_seed: int | None = None
     distillation_config: DistillationConfig | None = None
@@ -149,6 +149,9 @@ class WorkerConfig(BaseModel):
     # The critic is hosted in this actor process. A configured critic selects
     # the critic training flow; GAE is selected by the advantage estimator.
     critic_cfg: CriticWorkerConfig | None = None
+
+    def model_post_init(self, __context: Any) -> None:
+        validate_tree_packing_worker_config(self)
 
     def build(
         self,
@@ -182,6 +185,160 @@ class WorkerConfig(BaseModel):
         return controller
 
 
+def _language_cfg(model_cfg: TransformerConfig | BaseComposeConfig | Any) -> Any:
+    return model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
+
+
+_TREE_NON_FULLGRAPH_TARGETS = (
+    "xtuner.v1.module.attention.mha.MultiHeadAttention.forward",
+    "xtuner.v1.module.attention.gated_deltanet.GatedDeltaNet.forward",
+    "xtuner.v1.module.decoder_layer.dense_decoder_layer.DenseDecoderLayer.forward",
+    "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer.forward",
+    "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer._pre_moe_forward",
+)
+
+
+def _relax_tree_compile_cfg(model_cfg: TransformerConfig | BaseComposeConfig) -> None:
+    """Relax ``fullgraph=True`` compile targets that invoke
+    ``@torch._dynamo.disable`` tree-attention kernels when
+    ``pack_strategy="tree"`` is enabled."""
+    lang_cfg = _language_cfg(model_cfg)
+    if not hasattr(lang_cfg, "compile_cfg") or lang_cfg.compile_cfg is False:
+        return
+
+    if isinstance(lang_cfg.compile_cfg, dict):
+        base_cfg = dict(lang_cfg.compile_cfg)
+    else:
+        from xtuner.v1.model.dense.dense import DENSE_COMPILE_CFG
+        from xtuner.v1.model.dense.qwen3_5_text import Qwen3_5_VLTextDenseConfig
+        from xtuner.v1.model.moe.glm52.glm52 import Glm52MoEConfig
+        from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
+        from xtuner.v1.model.moe.moe import (
+            MOE_EP_COMPILE_CFG,
+            MOE_NON_EP_COMPILE_CFG,
+            MoEConfig,
+            use_moe_ep_compile_cfg,
+        )
+        from xtuner.v1.model.moe.qwen3_5_text import Qwen3_5_VLTextMoEConfig
+        from xtuner.v1.model.moe.qwen3_5_text_split import Qwen3_5_VLTextMoESplitConfig
+
+        if isinstance(
+            lang_cfg,
+            (
+                Qwen3_5_VLTextDenseConfig,
+                Qwen3_5_VLTextMoEConfig,
+                Qwen3_5_VLTextMoESplitConfig,
+                Glm53TextMoEConfig,
+                Glm52MoEConfig,
+            ),
+        ):
+            return
+        if isinstance(lang_cfg, MoEConfig):
+            base_cfg = dict(MOE_EP_COMPILE_CFG if use_moe_ep_compile_cfg(lang_cfg) else MOE_NON_EP_COMPILE_CFG)
+        elif isinstance(lang_cfg, TransformerConfig):
+            base_cfg = dict(DENSE_COMPILE_CFG)
+        else:
+            return
+
+    changed = False
+    for target in _TREE_NON_FULLGRAPH_TARGETS:
+        opt = base_cfg.get(target)
+        if opt is not None and opt.get("fullgraph", False):
+            base_cfg[target] = TorchCompileOption(**{**opt, "fullgraph": False})
+            changed = True
+    if changed:
+        lang_cfg.compile_cfg = base_cfg
+
+
+def validate_tree_packing_worker_config(worker_cfg: Any) -> None:
+    """Fail fast on configurations unsupported by ``pack_strategy="tree"``.
+
+    Args:
+        worker_cfg (Any): A ``WorkerConfig`` or structural stand-in providing
+            ``pack_strategy``, ``critic_cfg``, ``loss_cfg``, ``model_cfg``,
+            ``distillation_config`` and ``train_teacher_manager_config``.
+    """
+    if getattr(worker_cfg, "pack_strategy", "legacy") != "tree":
+        return
+    if getattr(worker_cfg, "critic_cfg", None) is not None:
+        raise NotImplementedError(
+            "pack_strategy='tree' does not support an attached critic (has_critic=True / critic_cfg is not None)"
+        )
+    if getattr(worker_cfg, "distillation_config", None) is not None:
+        raise NotImplementedError("pack_strategy='tree' does not support distillation_config")
+    if getattr(worker_cfg, "train_teacher_manager_config", None) is not None:
+        raise NotImplementedError("pack_strategy='tree' does not support train_teacher_manager_config")
+    loss_cfg = getattr(worker_cfg, "loss_cfg", None)
+    rollout_is = getattr(loss_cfg, "rollout_is", None)
+    if rollout_is is not None and getattr(rollout_is, "rollout_is_veto_threshold", None) is not None:
+        raise ValueError("pack_strategy='tree' does not support rollout_is_veto_threshold")
+    if rollout_is is not None:
+        enabled = any(
+            getattr(rollout_is, name, None) is not None
+            for name in (
+                "rollout_is_threshold",
+                "rollout_is_mask_threshold",
+                "rollout_is_veto_threshold",
+            )
+        )
+        if enabled and getattr(rollout_is, "rollout_is_level", "token") != "token":
+            raise ValueError(
+                "pack_strategy='tree' only supports token-level rollout_is; "
+                f"got rollout_is_level={rollout_is.rollout_is_level!r}"
+            )
+    model_cfg = getattr(worker_cfg, "model_cfg", None)
+    language_cfg = _language_cfg(model_cfg)
+    attention_cfg = getattr(language_cfg, "attention", None)
+    if attention_cfg is not None:
+        from xtuner.v1.module.attention.mha import MHAConfig
+        from xtuner.v1.module.attention.mla import MLAConfig
+
+        if isinstance(attention_cfg, MHAConfig) and attention_cfg.attn_impl == "eager_attention":
+            raise NotImplementedError(
+                "pack_strategy='tree' does not support attn_impl='eager_attention' "
+                "(eager_attention cannot apply a FlexAttention block_mask); use 'flash_attention' or 'flex_attention'"
+            )
+        if isinstance(attention_cfg, MLAConfig):
+            if not hasattr(attention_cfg, "index_kpool"):
+                raise NotImplementedError(
+                    "pack_strategy='tree' does not support plain MultiLatentAttention "
+                    "(non-NoPE-DSA / no index_kpool); only KPool NoPE-DSA MLA is tree-aware"
+                )
+            indexer_backend = getattr(attention_cfg, "indexer_backend", "tilelang")
+            if indexer_backend in ("lmdeploy_fp8", "tilelang_cooperative"):
+                raise NotImplementedError(
+                    f"pack_strategy='tree' does not support KPool indexer_backend={indexer_backend!r}; "
+                    "use 'tilelang', 'tilelang_deepselect', 'lmdeploy_bf16', or 'torch'"
+                )
+            if getattr(attention_cfg, "indexer_balance_sp", False):
+                raise NotImplementedError("pack_strategy='tree' does not support indexer_balance_sp=True")
+    linear_attn_cfg = getattr(language_cfg, "linear_attention", None)
+    if linear_attn_cfg is not None:
+        conv_dim = getattr(linear_attn_cfg, "conv_kernel_dim", None)
+        if conv_dim is None:
+            conv_dim = getattr(linear_attn_cfg, "conv_kernel_size", None)
+        if conv_dim is not None and conv_dim != 4:
+            raise NotImplementedError(
+                f"pack_strategy='tree' only supports 4-tap linear-attention conv kernels; got {conv_dim}"
+            )
+        hidden_act = getattr(linear_attn_cfg, "hidden_act", None)
+        if hidden_act is not None and hidden_act not in ("silu", "swish"):
+            raise NotImplementedError(
+                f"pack_strategy='tree' only supports silu/swish linear-attention conv activation; got {hidden_act!r}"
+            )
+        if getattr(linear_attn_cfg, "sp_impl", "ulysses") != "ulysses":
+            raise NotImplementedError(
+                f"pack_strategy='tree' only supports linear_attention sp_impl='ulysses'; "
+                f"got {linear_attn_cfg.sp_impl!r}"
+            )
+    mtp_config = getattr(language_cfg, "mtp_config", None)
+    if mtp_config is not None and not getattr(mtp_config, "frozen", False):
+        raise NotImplementedError(
+            "pack_strategy='tree' does not support active MTP (mtp_config is not None and frozen=False); "
+            "build the model with mtp_config=None or frozen=True"
+        )
+
+
 class TrainBatchAttr(TypedDict):
     """Attributes of one training batch, derived once by the controller.
 
@@ -194,12 +351,14 @@ class TrainBatchAttr(TypedDict):
     pack_loss_keys (list[str]): Batch-level optional loss inputs (e.g.
         ``rollout_logprobs``) required on every pack, including padding packs.
     has_routed_experts (bool): Whether the batch carries routed experts.
+    tree_packing (bool): Whether packs materialize through prefix-tree packing.
     """
 
     rollout_idx: int
     use_3d_position_ids: bool
     pack_loss_keys: list[str]
     has_routed_experts: bool
+    tree_packing: NotRequired[bool]
     # Pre-IS trial totals in global rollout item order, only for sample reduction.
     trial_supervised_tokens: NotRequired[list[int]]
 
@@ -272,6 +431,9 @@ class TrainingWorker(SingleAcceleratorWorker):
         if not worker_cfg.fsdp_cfg.torch_compile:
             for model_cfg in role_model_cfgs:
                 model_cfg.compile_cfg = False
+        elif worker_cfg.pack_strategy == "tree":
+            for model_cfg in role_model_cfgs:
+                _relax_tree_compile_cfg(model_cfg)
 
         ctx = RoleContext(
             data_mesh=self.data_mesh,

@@ -82,7 +82,7 @@ from .session_routing import (
 )
 from .trace_store import get_store
 from .turn_codec import TurnCodec, resolve_stop_words
-from .utils import fetch_lmdeploy_routes, routed_expert_row_count
+from .utils import extend_route_block_hashes, fetch_lmdeploy_routes, routed_expert_row_count
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +120,28 @@ class PreparedTurn:
     delta_token_ids: tuple[int, ...] = ()
     session_has_nodes: bool = False
     mismatch_reason: str | None = None
+    route_pending_bytes: bytes = b""
+    route_pending_rows: int = 0
+    route_digest_valid: bool = True
+
+
+async def _extend_turn_route_digest(
+    routes: Any,
+    *,
+    route_base: int,
+    routed_experts_start_len: int,
+    parent_pending_bytes: bytes,
+    parent_pending_rows: int,
+    parent_digest_valid: bool,
+) -> tuple[tuple[tuple[int, int], ...] | None, bytes, int, int | None]:
+    if routes is None or not parent_digest_valid:
+        return None, b"", 0, None
+    chunk = routes[route_base:]
+    aligned = chunk[1:] if route_base == 0 and not routed_experts_start_len else chunk
+    extended = await asyncio.to_thread(extend_route_block_hashes, parent_pending_bytes, parent_pending_rows, aligned)
+    if extended is None:
+        return None, b"", 0, None
+    return extended
 
 
 class SessionServer:
@@ -380,6 +402,9 @@ class SessionServer:
             delta_token_ids=tuple(delta_ids),
             session_has_nodes=match.has_committed_nodes,
             mismatch_reason=mismatch_reason,
+            route_pending_bytes=match.route_pending_bytes if parent_seq is not None else b"",
+            route_pending_rows=match.route_pending_rows if parent_seq is not None else 0,
+            route_digest_valid=match.route_digest_valid if parent_seq is not None else True,
         )
         return prepared, input_ids
 
@@ -404,6 +429,9 @@ class SessionServer:
                 prefix_token_ids=prefix_ids,
                 session_has_nodes=match.has_committed_nodes,
                 mismatch_reason=match.mismatch_reason,
+                route_pending_bytes=match.route_pending_bytes,
+                route_pending_rows=match.route_pending_rows,
+                route_digest_valid=match.route_digest_valid,
             )
         return PreparedTurn(
             session_id=session_id,
@@ -674,11 +702,25 @@ class SessionServer:
             rendered_prompt,
         )
         route_base = 0 if routed_experts_start_len else matched_len
+        parent_for_node = prepared.parent_seq if use_parent else None
+        (
+            route_block_hashes,
+            route_pending_bytes,
+            route_pending_rows,
+            route_pending_hash,
+        ) = await _extend_turn_route_digest(
+            routes,
+            route_base=route_base,
+            routed_experts_start_len=routed_experts_start_len,
+            parent_pending_bytes=prepared.route_pending_bytes if parent_for_node is not None else b"",
+            parent_pending_rows=prepared.route_pending_rows if parent_for_node is not None else 0,
+            parent_digest_valid=prepared.route_digest_valid if parent_for_node is not None else True,
+        )
         expert_ref = ray.put(routes[route_base:]) if routes is not None else None
         effective_matched_messages = prepared.matched_message_count if use_parent else 0
         node_payload = TurnNode.build_unsequenced(
             request_id=lease.request_id,
-            parent_seq=prepared.parent_seq if use_parent else None,
+            parent_seq=parent_for_node,
             model_step=lease.model_step,
             prompt_delta_ids=tuple(prompt_ids[matched_len:]),
             completion_ids=tuple(output_token_ids),
@@ -700,6 +742,10 @@ class SessionServer:
             committed_at=time.time(),
             multimodal_prefix_eligible=True,
             template_rendered=rendered_prompt is not None,
+            route_block_hashes=route_block_hashes,
+            route_pending_bytes=route_pending_bytes,
+            route_pending_rows=route_pending_rows,
+            route_pending_hash=route_pending_hash,
         )
         await self.store.commit_turn.remote(session_id, node_payload)
         return worker_resp
@@ -781,6 +827,19 @@ class SessionServer:
                 output_ids=output_token_ids,
                 finish_reason=turn_finish,
             )
+        (
+            route_block_hashes,
+            route_pending_bytes,
+            route_pending_rows,
+            route_pending_hash,
+        ) = await _extend_turn_route_digest(
+            routes,
+            route_base=route_base if routes is not None else 0,
+            routed_experts_start_len=routed_experts_start_len,
+            parent_pending_bytes=prepared.route_pending_bytes if prepared.parent_seq is not None else b"",
+            parent_pending_rows=prepared.route_pending_rows if prepared.parent_seq is not None else 0,
+            parent_digest_valid=prepared.route_digest_valid if prepared.parent_seq is not None else True,
+        )
         expert_ref = ray.put(routes[route_base:]) if routes is not None else None
         node_payload = TurnNode.build_unsequenced(
             request_id=lease.request_id if lease is not None else None,
@@ -802,6 +861,10 @@ class SessionServer:
             shared_stop_text=shared_stop_text,
             committed_at=time.time(),
             multimodal_prefix_eligible=multimodal_prefix_eligible,
+            route_block_hashes=route_block_hashes,
+            route_pending_bytes=route_pending_bytes,
+            route_pending_rows=route_pending_rows,
+            route_pending_hash=route_pending_hash,
         )
         await self.store.commit_turn.remote(session_id, node_payload)
         return worker_resp

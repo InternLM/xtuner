@@ -285,6 +285,10 @@ class MultiLatentAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_meta: SequenceContext,
     ) -> torch.Tensor:
+        if attn_meta.tree_meta is not None:
+            raise NotImplementedError(
+                "MultiLatentAttention does not support tree-packed attention; use MHA or NoPE-DSA KPool instead"
+            )
         bsz, q_len, _ = hidden_states.size()
 
         if self.q_lora_rank is None:
@@ -565,6 +569,10 @@ class MultiLatentAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         seq_ctx: SequenceContext,
     ) -> AttnOutputs:
+        if seq_ctx.tree_meta is not None:
+            raise NotImplementedError(
+                "MultiLatentAttention does not support tree-packed attention; use MHA or NoPE-DSA KPool instead"
+            )
         bsz, q_len, _ = hidden_states.size()
 
         if self.q_lora_rank is None:
