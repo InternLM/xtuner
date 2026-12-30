@@ -926,10 +926,15 @@ class TestSessionServerLMDeploySeam(unittest.IsolatedAsyncioTestCase):
         from fastapi import APIRouter, FastAPI, Request
         from fastapi.responses import JSONResponse
         from httpx import AsyncClient as HttpxAsyncClient
-        from lmdeploy.messages import EngineOutput, GenerationConfig, ResponseType
-        from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
-        from lmdeploy.serve.openai.endpoints.management import register as register_management
-        from lmdeploy.serve.utils.server_utils import EngineSleepingMiddleware
+        try:
+            from lmdeploy.messages import EngineOutput, GenerationConfig, ResponseType
+            from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
+            from lmdeploy.serve.openai.endpoints.management import register as register_management
+            from lmdeploy.serve.utils.server_utils import EngineSleepingMiddleware
+        except ImportError:
+            self.skipTest("lmdeploy is not installed in this environment")
+        if not hasattr(ResponseType, "SUSPENDED"):
+            self.skipTest("lmdeploy lacks colocate suspend support (InternLM/lmdeploy#5489)")
 
         route_entered = asyncio.Event()
         frontend = AsyncEngine.__new__(AsyncEngine)
