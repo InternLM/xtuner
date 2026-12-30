@@ -31,7 +31,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from pydantic import Field
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule
 from torch.distributed.tensor import DTensor
 from typing_extensions import Self, override
 
@@ -83,7 +83,7 @@ from xtuner.v1.module.decoder_layer.deepseek_v41.dspark import (
     run_dspark_stages,
     sample_anchor_positions,
 )
-from xtuner.v1.module.decoder_layer.deepseek_v41.engram import load_token_map, table_row_range
+from xtuner.v1.module.decoder_layer.deepseek_v41.engram import load_token_map, shard_row_range
 from xtuner.v1.module.decoder_layer.deepseek_v41.router import (
     DeepseekV41NoAuxRouter,
     DeepseekV41NoAuxRouterConfig,
@@ -1085,15 +1085,14 @@ class DeepseekV41(MoE):
         return tables
 
     def _shard_engram_tables(self, device: str = DEVICE) -> None:
-        """Shard Engram independently of the decoder FSDP groups."""
+        """Split every Engram table by rows over the ranks, once, outside
+        FSDP."""
         if self.engram_tables_split:
             return
         config = self.config.engram
         if config is None:
             return
         lanes = config.lookup_group_size
-        if config.fsdp_shard_table and lanes is None:
-            raise ValueError("engram.fsdp_shard_table requires engram.lookup_group_size")
         world_size = dist.get_world_size() if dist.is_initialized() else 1
         if lanes is not None and (not config.shard_rows or not 1 < lanes < world_size or world_size % lanes):
             raise ValueError(
@@ -1103,28 +1102,15 @@ class DeepseekV41(MoE):
         tables = self._engram_tables() if config.shard_rows else []
         if not tables or world_size == 1:
             return
-        prefix = self.config.mesh_prefix
-        outer = lookup_mesh = None
-        if config.fsdp_shard_table:
-            assert lanes is not None
-            names = (f"{prefix}.engram_fsdp", f"{prefix}.engram_local")
-            root = init_device_mesh(device, (world_size // lanes, lanes), mesh_dim_names=names)
-            outer, owners = root[names[0]], root[names[1]]
-        else:
-            owners = init_device_mesh(device, (world_size,), mesh_dim_names=(f"{prefix}.engram",))
-            if lanes is not None:
-                lookup_mesh = init_device_mesh(device, (world_size // lanes, lanes))
+        self.engram_mesh = init_device_mesh(
+            device, (world_size,), mesh_dim_names=(f"{self.config.mesh_prefix}.engram",)
+        )
+        # Only lookups use the two-dimensional mesh. All tables share the same process groups.
+        lookup_mesh = init_device_mesh(device, (world_size // lanes, lanes)) if lanes is not None else None
         frozen_dtype = self.fsdp_config.param_dtype if self.fsdp_config is not None else None
         for table in tables:
-            if isinstance(table, FSDPModule):
-                continue
-            table.shard_rows(owners, dtype=frozen_dtype, fsdp_size=outer.size() if outer is not None else 1)
+            table.shard_rows(self.engram_mesh, dtype=frozen_dtype)
             table.lookup_mesh = lookup_mesh
-            if outer is not None:
-                # FSDP2 all-gathers one owner before lookup, then averages the already
-                # owner-averaged gradients over hosts by reduce-scatter.
-                policy = self.precision.mp_policy(table) if self.fsdp_config is not None else MixedPrecisionPolicy()
-                fully_shard(table, mesh=outer, reshard_after_forward=True, mp_policy=policy)
         # Keep the mesh actually attached to the weights: repeated names reuse the existing mesh.
         self.engram_mesh = cast(DTensor, tables[0].weight).device_mesh
         self.engram_tables_split = True
@@ -1177,7 +1163,9 @@ class DeepseekV41(MoE):
         module: nn.Module | None = None,
     ) -> None:
         if offload_policy is not None:
-            raise NotImplementedError("CPU offload is not supported: Engram tables stay on the device")
+            raise NotImplementedError(
+                "CPU offload is not supported: the Engram tables are split outside FSDP and stay on the device"
+            )
         # The tables have to be split before the first `fully_shard` call reads the layers.
         self._shard_engram_tables()
         if module is None and self.mtp is not None:
@@ -1186,17 +1174,10 @@ class DeepseekV41(MoE):
 
     @override
     def _fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
-        """Keep the decoder FSDP group from re-sharding Engram tables."""
+        """Leave the row-split Engram tables out of FSDP sharding and dtype
+        casts."""
         split = {id(table.weight) for table in self._engram_tables() if table.is_sharded}
         return {parameter for parameter in module.parameters() if id(parameter) in split}
-
-    def _engram_table_shape(self, name: str) -> tuple[int, int]:
-        """Return the layer index and unpadded table length."""
-        config = self.config.engram
-        match = re.search(r"layers\.(\d+)\.engram\.embed\.weight$", name)
-        assert config is not None and match is not None, f"Unexpected Engram weight name: {name}"
-        layer = int(match.group(1))
-        return layer, config.num_embeddings[config.layer_ids.index(layer)]
 
     def _prepare_hf_save_params(
         self, hf_dir: Path, safetensors_prefix: str
@@ -1215,17 +1196,11 @@ class DeepseekV41(MoE):
                 remaining.append((param, spec))
                 continue
             (key,) = spec.global_hf_keys
-            layer, rows = self._engram_table_shape(spec.name)
-            filename = f"{safetensors_prefix}-engram-{layer}.safetensors"
+            match = re.search(r"layers\.(\d+)\.engram\.embed\.weight$", spec.name)
+            assert match is not None, f"Unexpected Engram weight name: {spec.name}"
+            filename = f"{safetensors_prefix}-engram-{match.group(1)}.safetensors"
             dtype = self.precision.save_dtype(spec.name, param.dtype, is_buffer=False)
-            save_engram_rows(
-                hf_dir / filename,
-                key,
-                param,
-                dtype,
-                self.config.hf_save_cfg.bucket_size,
-                logical_rows=rows,
-            )
+            save_engram_rows(hf_dir / filename, key, param, dtype, self.config.hf_save_cfg.bucket_size)
             if dist.get_rank() == 0:
                 weight_map[key] = filename
         return remaining, weight_map
@@ -1365,16 +1340,13 @@ class DeepseekV41(MoE):
         if mesh is None or not load_spec.name.endswith(".engram.embed.weight"):
             return super()._load_hf_param(param, load_spec, checkpoint_loader)
         # The table is split by rows: this rank reads its own rows only instead of the whole table.
-        _, rows = self._engram_table_shape(load_spec.name)
-        start, end = table_row_range(cast(DTensor, param), rows)
+        start, end = shard_row_range(mesh.get_local_rank(), param.shape[0], mesh.size())
         (hf_key,) = load_spec.global_hf_keys
         loaded = self._read_hf_tensor(hf_key, checkpoint_loader, rows=(start, end))
         if loaded is None:
             return [hf_key]
         with torch.no_grad():
-            local = cast(DTensor, param).to_local()
-            local[: end - start].copy_(loaded)
-            local[end - start :].zero_()
+            cast(DTensor, param).to_local().copy_(loaded)
         return []
 
     @override

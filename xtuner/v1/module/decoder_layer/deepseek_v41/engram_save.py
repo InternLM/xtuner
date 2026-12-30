@@ -11,23 +11,15 @@ from uuid import uuid4
 
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard
 
-from .engram import table_row_range
+from .engram import shard_row_range
 
 
 _MAX_CHUNK_BYTES = 32 * 1024**2
 
 
-def save_engram_rows(
-    path: Path,
-    key: str,
-    weight: torch.Tensor,
-    dtype: torch.dtype,
-    bucket_size: int,
-    *,
-    logical_rows: int | None = None,
-) -> None:
+def save_engram_rows(path: Path, key: str, weight: torch.Tensor, dtype: torch.dtype, bucket_size: int) -> None:
     """Write a world-sharded Engram table collectively on a shared filesystem.
 
     Rank zero creates the header. Each rank writes its own contiguous range to a separate file offset.
@@ -39,7 +31,6 @@ def save_engram_rows(
         weight (torch.Tensor): Two-dimensional DTensor sharded by row over the world.
         dtype (torch.dtype): Checkpoint precision selected by the model.
         bucket_size (int): Maximum bytes per copy, subject to a one-row minimum.
-        logical_rows (int | None): Rows to export, excluding any FSDP alignment padding.
     """
     rank = dist.get_rank()
     nonce = [uuid4().hex if rank == 0 else ""]
@@ -47,19 +38,18 @@ def save_engram_rows(
     tmp = path.with_name(f".{path.name}.{nonce[0]}.tmp")
     try:
         with _check_ranks(key, "create"):
-            if not isinstance(weight, DTensor):
-                raise ValueError("Expected a row-sharded Engram DTensor")
+            if not isinstance(weight, DTensor) or weight.placements != (Shard(0),):
+                raise ValueError("Expected an Engram DTensor with a single Shard(0)")
             mesh = weight.device_mesh
             if mesh.size() != dist.get_world_size():
                 raise ValueError("The Engram mesh must span the world")
-            rows = weight.size(0) if logical_rows is None else logical_rows
-            width = weight.size(1)
-            start, end = table_row_range(weight, rows)
-            local = weight.to_local().detach()[: end - start]
+            rows, width = weight.shape
+            start, end = shard_row_range(mesh.get_local_rank(), rows, mesh.size())
+            local = weight.to_local().detach()
             if local.shape != (end - start, width):
                 raise ValueError(f"Expected rows [{start}, {end}) of width {width}, got {local.shape}")
             header = _safetensors_header(key, rows, width, dtype)
-            size = len(header) + rows * width * dtype.itemsize
+            size = len(header) + weight.numel() * dtype.itemsize
             if rank == 0:
                 with tmp.open("xb") as file:
                     file.write(header)
