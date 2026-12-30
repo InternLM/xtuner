@@ -41,6 +41,29 @@ def _effective_weight(weight: torch.Tensor, x_dtype: torch.dtype, round_weight_d
     return weight + (w_fwd.to(weight.dtype) - weight).detach()
 
 
+class _TreeConvBoundaryOverwrite(torch.autograd.Function):
+    """In-place boundary overwrite on a freshly produced conv output."""
+
+    @staticmethod
+    def forward(ctx, y_base: torch.Tensor, y_patch: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(pos)
+        ctx.mark_dirty(y_base)
+        y_base[0, pos] = y_patch
+        return y_base
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (pos,) = ctx.saved_tensors
+        grad_patch = grad_out[0, pos].clone()
+        if grad_out.is_contiguous() and grad_out._base is None:
+            grad_out[0, pos] = 0
+            grad_base = grad_out
+        else:
+            grad_base = grad_out.clone()
+            grad_base[0, pos] = 0
+        return grad_base, grad_patch, None
+
+
 def apply_tree_conv1d_boundary_patch(
     y_base: torch.Tensor,
     x: torch.Tensor,
@@ -49,6 +72,7 @@ def apply_tree_conv1d_boundary_patch(
     activation: str | None,
     meta: TreeAttentionMeta,
     round_weight_dtype: bool = False,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Overwrite non-root segment leading tokens with exact ancestor 4-tap
     convolution.
@@ -69,6 +93,9 @@ def apply_tree_conv1d_boundary_patch(
         meta (TreeAttentionMeta): Tree metadata holding ``conv_patch_pos``/``conv_patch_win``.
         round_weight_dtype (bool): Use KDA's FP32-master-weight BF16-rounding forward contract
             through an STE so weight gradients stay in the master dtype.
+        inplace (bool): Overwrite a verified fresh, contiguous ``y_base`` in place instead of
+            allocating a full clone via ``scatter``. Only safe when ``y_base`` is not saved by
+            an upstream autograd node and has no other consumer.
 
     Returns:
         torch.Tensor: Patched output of shape ``(1, L, D)``.
@@ -87,11 +114,14 @@ def apply_tree_conv1d_boundary_patch(
     safe_win = torch.where(valid, win, torch.zeros_like(win))
     x_win = x[0][safe_win] * valid.unsqueeze(-1).to(x.dtype)
 
-    acc = torch.einsum("mwd,dw->md", x_win.float(), w_eff.float())
+    acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    acc = torch.einsum("mwd,dw->md", x_win.to(acc_dtype), w_eff.to(acc_dtype))
     if bias is not None:
         b_eff = _effective_weight(bias, x.dtype, round_weight_dtype)
-        acc = acc + b_eff.float().unsqueeze(0)
+        acc = acc + b_eff.to(acc_dtype).unsqueeze(0)
     y_patch = _apply_boundary_activation(acc, activation).to(y_base.dtype)
+    if inplace and y_base.is_contiguous() and not (y_base.is_leaf and y_base.requires_grad):
+        return _TreeConvBoundaryOverwrite.apply(y_base, y_patch, pos)
     scatter_idx = pos.view(1, -1, 1).expand(1, -1, y_base.shape[-1])
     return y_base.scatter(1, scatter_idx, y_patch.unsqueeze(0))
 

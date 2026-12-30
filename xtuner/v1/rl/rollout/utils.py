@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -25,10 +26,161 @@ __all__ = [
     "format_response_body_preview",
     "routed_expert_row_count",
     "merge_incremental_routed_experts",
+    "compute_route_block_hashes",
+    "extend_route_block_hashes",
     "routing_key_for",
     "PartialRolloutHandler",
     "SessionRouter",
 ]
+
+_ROUTE_BLOCK_SIZE = 64
+_UINT16_CAPACITY = 1 << 16
+
+
+def _as_numpy_routes(routes: Any) -> np.ndarray:
+    if isinstance(routes, np.ndarray):
+        return routes
+    if hasattr(routes, "detach") and hasattr(routes, "cpu") and hasattr(routes, "numpy"):
+        return routes.detach().cpu().contiguous().numpy()
+    return np.asarray(routes)
+
+
+def _canonical_route_array(routes: Any) -> np.ndarray:
+    """Return route ids in one canonical integer dtype independent of source.
+
+    ``uint8``/``uint16`` routes (LMDeploy) and small signed ``int32``/``int64``
+    arrays (tests, SGLang) hash identically as little-endian ``uint16`` bytes.
+    """
+    arr = _as_numpy_routes(routes)
+    if arr.ndim == 0:
+        raise ValueError("routed_experts must have at least one dimension")
+    if arr.dtype in (np.uint8, np.uint16):
+        return np.ascontiguousarray(arr, dtype=np.uint16)
+    if not np.issubdtype(arr.dtype, np.integer):
+        raise TypeError(f"Unsupported routed_experts dtype: {arr.dtype}")
+    if arr.size == 0:
+        return np.ascontiguousarray(arr, dtype=np.uint16)
+    min_id = int(arr.min())
+    max_id = int(arr.max())
+    if min_id >= 0 and max_id < _UINT16_CAPACITY:
+        return np.ascontiguousarray(arr, dtype=np.uint16)
+    return np.ascontiguousarray(arr, dtype=np.int64)
+
+
+def _hash_block_bytes(data: bytes | memoryview) -> int:
+    return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "little")
+
+
+def compute_route_block_hashes(
+    routes: np.ndarray,
+    *,
+    global_row_offset: int = 0,
+    block_size: int = _ROUTE_BLOCK_SIZE,
+) -> tuple[tuple[int, int], ...]:
+    """Hash aligned routed-experts rows in global ``block_size``-aligned
+    blocks.
+
+    Args:
+        routes (np.ndarray): Aligned ``(num_edges, layers, topk)`` route ids.
+        global_row_offset (int): Global edge index of ``routes[0]``; a non-aligned
+            offset starts with a partial stub ending at the next global multiple.
+        block_size (int): Global block alignment in rows. Defaults to 64.
+
+    Returns:
+        tuple[tuple[int, int], ...]: ``(block_len, blake2b_64_digest)`` per block;
+        lengths sum to ``len(routes)``.
+    """
+    if type(block_size) is not int or block_size <= 0:
+        raise ValueError(f"block_size must be a positive int, got {block_size!r}")
+    if type(global_row_offset) is not int or global_row_offset < 0:
+        raise ValueError(f"global_row_offset must be a non-negative int, got {global_row_offset!r}")
+    canonical = _canonical_route_array(routes)
+    num_rows = int(canonical.shape[0])
+    row_elems = int(np.prod(canonical.shape[1:])) if canonical.ndim > 1 else 1
+    rows = canonical.reshape(num_rows, row_elems)
+    hashes: list[tuple[int, int]] = []
+
+    def emit(lo: int, hi: int) -> None:
+        hashes.append((hi - lo, _hash_block_bytes(memoryview(rows[lo:hi].data))))
+
+    pos = 0
+    offset_rem = global_row_offset % block_size
+    if offset_rem:
+        first = min(num_rows, block_size - offset_rem)
+        if first:
+            emit(0, first)
+            pos = first
+    while num_rows - pos >= block_size:
+        emit(pos, pos + block_size)
+        pos += block_size
+    if pos < num_rows:
+        emit(pos, num_rows)
+    return tuple(hashes)
+
+
+def extend_route_block_hashes(
+    pending_bytes: bytes,
+    pending_rows: int,
+    routes: Any,
+    *,
+    block_size: int = _ROUTE_BLOCK_SIZE,
+) -> tuple[tuple[tuple[int, int], ...], bytes, int, int | None] | None:
+    """Stream one chunk of aligned rows onto a global-block-hash accumulator.
+
+    Returns ``None`` when the chunk's canonical dtype is not ``uint16`` (expert
+    ids above 65535), leaving the controller on the linear-capacity fallback.
+
+    Args:
+        pending_bytes (bytes): Canonical ``uint16`` bytes of the incomplete
+            trailing block carried from earlier turns.
+        pending_rows (int): Number of rows in ``pending_bytes`` (``< block_size``).
+        routes (Any): This turn's aligned route rows.
+        block_size (int): Global block alignment in rows. Defaults to 64.
+
+    Returns:
+        tuple | None: ``(emitted_blocks, new_pending_bytes, new_pending_rows,
+        new_pending_hash)``; ``new_pending_hash`` is ``None`` when no rows remain.
+    """
+    if type(block_size) is not int or block_size <= 0:
+        raise ValueError(f"block_size must be a positive int, got {block_size!r}")
+    if type(pending_rows) is not int or not 0 <= pending_rows < block_size:
+        raise ValueError(f"pending_rows must be in [0, {block_size}), got {pending_rows!r}")
+    canonical = _canonical_route_array(routes)
+    if canonical.dtype != np.uint16:
+        return None
+    num_rows = int(canonical.shape[0])
+    row_elems = int(np.prod(canonical.shape[1:])) if canonical.ndim > 1 else 1
+    row_bytes = row_elems * 2
+    if len(pending_bytes) != pending_rows * row_bytes:
+        return None
+    rows = canonical.reshape(num_rows, row_elems)
+    emitted: list[tuple[int, int]] = []
+    pos = 0
+    if pending_rows:
+        need = block_size - pending_rows
+        if num_rows >= need:
+            hasher = hashlib.blake2b(digest_size=8)
+            hasher.update(pending_bytes)
+            hasher.update(memoryview(rows[:need].data))
+            emitted.append((block_size, int.from_bytes(hasher.digest(), "little")))
+            pos = need
+        else:
+            new_pending = pending_bytes + memoryview(rows[:num_rows].data).tobytes()
+            new_rows = pending_rows + num_rows
+            return (
+                tuple(emitted),
+                new_pending,
+                new_rows,
+                _hash_block_bytes(new_pending),
+            )
+    while pos + block_size <= num_rows:
+        emitted.append((block_size, _hash_block_bytes(memoryview(rows[pos : pos + block_size].data))))
+        pos += block_size
+    if pos < num_rows:
+        trailing = memoryview(rows[pos:].data).tobytes()
+        new_rows = num_rows - pos
+        return tuple(emitted), trailing, new_rows, _hash_block_bytes(trailing)
+    return tuple(emitted), b"", 0, None
 
 
 async def fetch_lmdeploy_routes(client: Any, key: str) -> np.ndarray:
@@ -228,10 +380,29 @@ async def merge_incremental_routed_experts(
         or a new object ref containing retained history and the returned suffix.
         The current ref is consumed on merge. History stays with the caller until the merge succeeds.
     """
+    merged, _ = await _merge_incremental_routed_experts_with_hashes(
+        history,
+        current,
+        start_len=start_len,
+        total_len=total_len,
+    )
+    return merged
+
+
+async def _merge_incremental_routed_experts_with_hashes(
+    history: np.ndarray | RayObjectRef | None,
+    current: np.ndarray | RayObjectRef | None,
+    *,
+    start_len: int,
+    total_len: int,
+    current_hashes: tuple[tuple[int, int], ...] | None = None,
+) -> tuple[np.ndarray | RayObjectRef | None, tuple[tuple[int, int], ...] | None]:
     if start_len == 0:
         if isinstance(history, RayObjectRef):
             free_object_refs([history])
-        return current
+        if current_hashes is None and isinstance(current, np.ndarray):
+            current_hashes = compute_route_block_hashes(current)
+        return current, current_hashes
     if history is None or current is None:
         if isinstance(current, RayObjectRef):
             free_object_refs([current])
@@ -240,10 +411,11 @@ async def merge_incremental_routed_experts(
     history_array = np.asarray(await history) if isinstance(history, RayObjectRef) else history
     if len(history_array) != start_len or len(current_array) != total_len - start_len:
         raise ValueError("Incremental R3 length mismatch; retained history or server offset is invalid")
-    merged = ray.put(np.concatenate([history_array, current_array], axis=0))
+    merged_array = np.concatenate([history_array, current_array], axis=0)
+    merged = ray.put(merged_array)
     if isinstance(history, RayObjectRef):
         free_object_refs([history])
-    return merged
+    return merged, compute_route_block_hashes(merged_array)
 
 
 class PartialRolloutHandler:
@@ -287,6 +459,7 @@ class PartialRolloutHandler:
         prompt_tokens: int,
         completion_tokens: int,
         routed_experts_start_len: int = 0,
+        route_block_hashes: tuple[tuple[int, int], ...] | None = None,
     ) -> RolloutState:
         """Postprocess a partial rollout using the default semantics."""
         if routed_experts_start_len:
@@ -351,6 +524,7 @@ class PartialRolloutHandler:
                 f"prompt_tokens={prompt_tokens}, completion_tokens={completion_tokens}"
             )
             rollout_state.routed_experts = ray.put(concat_routed_experts)
+            rollout_state.route_block_hashes = compute_route_block_hashes(concat_routed_experts)
             if isinstance(history_ref, RayObjectRef):
                 free_object_refs([history_ref])
             end_time = time.perf_counter()
@@ -368,6 +542,9 @@ class PartialRolloutHandler:
                     f"history_logprobs_len={len(history_logprobs)}"
                 )
             rollout_state.routed_experts = routed_experts
+            if route_block_hashes is None and isinstance(routed_experts, np.ndarray):
+                route_block_hashes = compute_route_block_hashes(routed_experts)
+            rollout_state.route_block_hashes = route_block_hashes
         elif history_routed_experts is not None and routed_experts is None:
             # case3: 本次推理为超发的任务, token 还未生成时就被 abort了，所以本次 routed_experts 为空，并且response_ids, logprobs 需要也为空
             assert not current_response_ids and not current_logprobs, (
@@ -376,4 +553,6 @@ class PartialRolloutHandler:
                 f"current_logprobs_len={len(current_logprobs)}, "
             )
             rollout_state.routed_experts = history_routed_experts
+        else:
+            rollout_state.route_block_hashes = None
         return rollout_state

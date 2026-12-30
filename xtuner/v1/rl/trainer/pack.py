@@ -239,12 +239,19 @@ class TreePackSample:
         labels (tuple[int, ...]): Full token-aligned labels matching ``input_ids``.
         group_id (int | None): Rollout group id used for prefix-affinity clustering.
         has_routed_experts (bool): Whether the sample carries R3 routed-expert routes.
+        match_input_ids (tuple[int, ...] | None): Optional folded comparison tokens (same
+            length as ``input_ids``, or ``num_tokens`` edges) carrying block-64 R3 digests at
+            block starts; None keeps raw ``input_ids`` comparison.
+        has_r3_digest (bool): Whether ``has_routed_experts`` is backed by an exact R3 block
+            digest, unlocking tree-compressed (non-linear) capacity.
     """
 
     input_ids: tuple[int, ...]
     labels: tuple[int, ...]
     group_id: int | None = None
     has_routed_experts: bool = False
+    match_input_ids: tuple[int, ...] | None = None
+    has_r3_digest: bool = False
 
 
 @dataclass
@@ -292,7 +299,7 @@ class _TreePackState:
         for index in unit_indices:
             sample = tree_samples[index]
             if not self._apply_sample(
-                sample.input_ids,
+                _tree_sample_tokens(sample, index),
                 sample.labels,
                 pack_max_length,
                 start_len,
@@ -404,9 +411,22 @@ class _TreeUnit:
     indices: list[int]
     tree_tokens: int
     linear_tokens: int
-    has_routed_experts: bool
+    has_unchecked_routed_experts: bool
     prefix_tokens: np.ndarray
     state: _TreePackState | None = None
+
+
+def _tree_sample_tokens(sample: TreePackSample, index: int) -> tuple[int, ...]:
+    if sample.match_input_ids is None:
+        return sample.input_ids
+    if len(sample.match_input_ids) == len(sample.input_ids):
+        return sample.match_input_ids
+    if len(sample.match_input_ids) == len(sample.input_ids) - 1:
+        return (*sample.match_input_ids, sample.input_ids[-1])
+    raise ValueError(
+        f"TreePackSample {index} match_input_ids length {len(sample.match_input_ids)} must be "
+        f"{len(sample.input_ids)} or {len(sample.input_ids) - 1}"
+    )
 
 
 def _ensure_unit_state(
@@ -691,7 +711,7 @@ class RLDataPacker:
         for index in ordered:
             sample = tree_samples[index]
             length = data_lengths[index]
-            tokens = sample.input_ids
+            tokens = _tree_sample_tokens(sample, index)
             labels = sample.labels
             if len(tokens) < 2 or len(labels) != len(tokens):
                 raise ValueError(f"Sample {index} needs at least 2 tokens and matching labels")
@@ -699,13 +719,14 @@ class RLDataPacker:
                 raise ValueError(
                     f"TreePackSample {index} has {len(tokens)} input_ids, expected num_tokens + 1 = {length + 1}"
                 )
+            unchecked_routed_experts = sample.has_routed_experts and not sample.has_r3_digest
             group_key = sample.group_id if sample.group_id is not None else -1
             candidates = group_units.setdefault(group_key, [])
             placed = False
             for unit in candidates:
                 if unit.tree_tokens > unit_cap:
                     continue
-                if (sample.has_routed_experts or unit.has_routed_experts) and (
+                if (unchecked_routed_experts or unit.has_unchecked_routed_experts) and (
                     unit.linear_tokens + length > self.pack_max_length
                 ):
                     continue
@@ -715,7 +736,7 @@ class RLDataPacker:
                 unit.indices.append(index)
                 unit.tree_tokens = state.next_node_id
                 unit.linear_tokens += length
-                unit.has_routed_experts = unit.has_routed_experts or sample.has_routed_experts
+                unit.has_unchecked_routed_experts = unit.has_unchecked_routed_experts or unchecked_routed_experts
                 placed = True
                 break
             if placed:
@@ -726,7 +747,7 @@ class RLDataPacker:
                 indices=[index],
                 tree_tokens=length,
                 linear_tokens=length,
-                has_routed_experts=sample.has_routed_experts,
+                has_unchecked_routed_experts=unchecked_routed_experts,
                 prefix_tokens=np.asarray(tokens, dtype=np.int32),
                 state=None,
             )
@@ -740,7 +761,7 @@ class RLDataPacker:
             target: _TreeUnit | None = None
             best_fit_load = -1
             for candidate in final_packs:
-                if (candidate.has_routed_experts or unit.has_routed_experts) and (
+                if (candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts) and (
                     candidate.linear_tokens + unit.linear_tokens > self.pack_max_length
                 ):
                     continue
@@ -755,7 +776,9 @@ class RLDataPacker:
                     target.indices.extend(unit.indices)
                     target.tree_tokens = target_state.next_node_id
                     target.linear_tokens += unit.linear_tokens
-                    target.has_routed_experts = target.has_routed_experts or unit.has_routed_experts
+                    target.has_unchecked_routed_experts = (
+                        target.has_unchecked_routed_experts or unit.has_unchecked_routed_experts
+                    )
                     unit.state = None
                     continue
             target = None
@@ -763,7 +786,7 @@ class RLDataPacker:
             # merged trie back under capacity, best-fit order, bounded trials.
             trials: list[tuple[int, int, _TreeUnit]] = []
             for candidate in final_packs:
-                if (candidate.has_routed_experts or unit.has_routed_experts) and (
+                if (candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts) and (
                     candidate.linear_tokens + unit.linear_tokens > self.pack_max_length
                 ):
                     continue
@@ -782,7 +805,9 @@ class RLDataPacker:
                     candidate.indices.extend(unit.indices)
                     candidate.tree_tokens = candidate_state.next_node_id
                     candidate.linear_tokens += unit.linear_tokens
-                    candidate.has_routed_experts = candidate.has_routed_experts or unit.has_routed_experts
+                    candidate.has_unchecked_routed_experts = (
+                        candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts
+                    )
                     target = candidate
                     break
             if target is not None:

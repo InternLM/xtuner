@@ -299,15 +299,20 @@ def _sp_resolve_worker(rank: int, world_size: int, store_file: str) -> None:
         )
         local_store: dict[ray.ObjectRef, object] = {ref_img_a: img_a, ref_img_b: img_b, ref_vid_a: vid_a}
         mm_refs = {ref_img_a, ref_img_b, ref_vid_a}
+        r3_refs: set[ray.ObjectRef] = set()
         mm_ray_get_calls = 0
+        r3_ray_get_calls = 0
         fetched_mm_refs: list[list[ray.ObjectRef]] = []
 
         def fake_ray_get(refs):
-            nonlocal mm_ray_get_calls
+            nonlocal mm_ray_get_calls, r3_ray_get_calls
             if any(r in mm_refs for r in refs):
                 assert sp_rank == 0, f"sp_rank={sp_rank} must not call ray.get for multimodal pixel refs"
                 mm_ray_get_calls += 1
                 fetched_mm_refs.append(list(refs))
+            if any(r in r3_refs for r in refs):
+                assert sp_rank == 0, f"sp_rank={sp_rank} must not call ray.get for routed_experts refs"
+                r3_ray_get_calls += 1
             return [local_store[r] for r in refs]
 
         # 1) resolve_mm_inputs: 多 DP 组隔离验证（DP=1 使用非零全局 src_rank=2），无重复走单 Tensor 广播，有重复走唯一单块广播。
@@ -359,6 +364,7 @@ def _sp_resolve_worker(rank: int, world_size: int, store_file: str) -> None:
         pix = torch.full((6, 4), float(dp_rank + 1), dtype=torch.bfloat16)
         ref_r0, ref_pix = _fake_ref(1000 + dp_rank * 10 + 1), _fake_ref(1000 + dp_rank * 10 + 2)
         mm_refs.add(ref_pix)
+        r3_refs.add(ref_r0)
         local_store.update({ref_r0: r0, ref_pix: pix})
 
         state = RolloutState(message=[], prompt_ids=[1], response_ids=[2, 3], mm_info={"pixel_values": ref_pix})
@@ -379,6 +385,7 @@ def _sp_resolve_worker(rank: int, world_size: int, store_file: str) -> None:
         with patch("xtuner.v1.rl.trainer.train_batch.ray.get", side_effect=fake_ray_get):
             ready_pack = next(batch.iter_packs([(0,)], spec))
         assert mm_ray_get_calls == (4 if sp_rank == 0 else 0)
+        assert r3_ray_get_calls == (1 if sp_rank == 0 else 0)
         assert ready_pack.seq_ctx.pixel_values.equal(pix)
         assert ready_pack.seq_ctx.rollout_routed_experts.equal(torch.from_numpy(r0[sp_rank : sp_rank + 1]))
         assert ready_pack.seq_ctx.input_ids.shape[1] == 1

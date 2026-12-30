@@ -22,6 +22,7 @@ from torch.nn.attention.flex_attention import _ordered_to_dense
 from torch.nn.attention.flex_attention import create_block_mask as torch_create_block_mask
 from torch.nn.attention.flex_attention import flex_attention as torch_flex_attention
 
+import numpy as np
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss.ce_loss import CELossConfig, CELossContext
 from xtuner.v1.loss.rl_loss import LogProbConfig, LogProbContext
@@ -3036,3 +3037,250 @@ class TestTreeBlindReviewRegressions:
         info = model.pre_micro_batch_forward([{"seq_ctx": ctx, "loss_ctx": None}])
         expected = min(2 * tree.visible_kv_area, 32 * 32) / (32 * 32)
         assert abs(info["efficient_attn_ratio"] - expected) < 1e-6
+
+
+class TestTreeKPoolBatchedCPU:
+    """Batched chunked Tree KPool parity, SP shards, gaps and deep_select alignment."""
+
+    @staticmethod
+    def _install_stub(monkeypatch):
+        import importlib
+
+        kpool_mod = importlib.import_module("xtuner.v1.ops.sparse_mla.kpool")
+        calls: list[tuple[int, int, str]] = []
+
+        def fake_tilelang_topk(q, k, weights, starts, ends, select_k, *, query_chunk_size=None, selector="torch"):
+            del query_chunk_size
+            calls.append((int(q.shape[0]), int(k.shape[0]), selector))
+            if selector == "deep_select":
+                assert k.shape[0] % 256 == 0
+            k_eff = min(select_k, k.shape[0])
+            if k_eff == 0:
+                return torch.empty((q.shape[0], 1, 0), dtype=torch.int32, device=q.device)
+            per_head = torch.relu(torch.einsum("shd,pd->shp", q.float(), k.float()))
+            logits = torch.einsum("shp,sh->sp", per_head, weights.float())
+            cols = torch.arange(k.shape[0], device=q.device).unsqueeze(0)
+            visible = (cols >= starts.unsqueeze(1)) & (cols < ends.unsqueeze(1))
+            logits = logits.masked_fill(~visible, float("-inf"))
+            vals, idx = logits.topk(k_eff, dim=-1)
+            idx = idx.masked_fill(vals == float("-inf"), -1).to(torch.int32)
+            return idx.unsqueeze(1)
+
+        monkeypatch.setattr(kpool_mod, "tilelang_indexer_topk_from_ranges", fake_tilelang_topk)
+        return kpool_mod, calls
+
+    @staticmethod
+    def _inputs(leaves, labels, pack_max_length=256):
+        tree = _make_tree(leaves, labels, pack_max_length=pack_max_length)
+        ctx = _make_level_ctx(tree)
+        torch.manual_seed(123)
+        total = tree.input_ids.shape[1]
+        dim, heads, kpool, topk = 8, 2, 4, 16
+        args = (
+            torch.randn(1, total, heads, dim),
+            torch.randn(1, total, dim),
+            torch.randn(1, total, dim),
+            torch.randn(1, total, heads),
+            torch.randn(kpool, dim),
+        )
+        kwargs = dict(index_head_dim=dim, index_topk=topk, index_kpool=kpool, alignment=8)
+        return tree, ctx, args, kwargs
+
+    def test_chunked_call_matches_single_chunk_and_limits_calls(self, monkeypatch):
+        kpool_mod, calls = self._install_stub(monkeypatch)
+        leaves, labels = _make_grpo_leaves(prompt_len=9, k=5, resp_lens=[3, 5, 6, 7, 8], seed=4)
+        tree, ctx, args, kwargs = self._inputs(leaves, labels)
+        monkeypatch.setattr(kpool_mod, "_MAX_CHUNK_POOLS", 1 << 20)
+        full = kpool_mod.kpool_topk_indices(*args, ctx, **kwargs)
+        large_calls = len(calls)
+        assert large_calls >= 1
+        calls.clear()
+        monkeypatch.setattr(kpool_mod, "_MAX_CHUNK_POOLS", 4)
+        chunked = kpool_mod.kpool_topk_indices(*args, ctx, **kwargs)
+        assert len(calls) > large_calls
+        assert torch.equal(full, chunked)
+        km = tree.tree_meta.kpool_meta
+        assert km is not None
+        assert getattr(km, kpool_mod._TREE_KPOOL_CACHE_ATTR, None)
+
+    def test_sp_shards_and_deep_select_padding_match_full(self, monkeypatch):
+        kpool_mod, calls = self._install_stub(monkeypatch)
+        leaves, labels = _make_grpo_leaves(prompt_len=8, k=4, resp_lens=[4, 5, 6, 7], seed=5)
+        tree, ctx, args, kwargs = self._inputs(leaves, labels)
+        monkeypatch.setattr(kpool_mod, "_MAX_CHUNK_POOLS", 4)
+        monkeypatch.setattr(
+            kpool_mod,
+            "gather_kpool_features",
+            lambda _k, _g, _ctx: (args[1][0], args[2][0]),
+        )
+        expected = kpool_mod.kpool_topk_indices(*args, ctx, **kwargs)
+        shard = tree.input_ids.shape[1] // 4
+        parts = []
+        for sp_rank in range(4):
+            lo, hi = sp_rank * shard, (sp_rank + 1) * shard
+            sp_ctx = ctx.copy(input_ids=ctx.input_ids[:, lo:hi], shard_start=lo, shard_size=shard)
+            sp_args = (args[0][:, lo:hi], args[1][:, lo:hi], args[2][:, lo:hi], args[3][:, lo:hi], args[4])
+            parts.append(kpool_mod.kpool_topk_indices(*sp_args, sp_ctx, **kwargs))
+        assert torch.equal(torch.cat(parts, dim=0), expected)
+
+        deep_kwargs = dict(kwargs, selector="deep_select")
+        calls.clear()
+        monkeypatch.setattr(kpool_mod, "_MAX_CHUNK_POOLS", 4)
+        deep_chunked = kpool_mod.kpool_topk_indices(*args, ctx, **deep_kwargs)
+        assert calls and all(selector == "deep_select" for _, _, selector in calls)
+        calls.clear()
+        monkeypatch.setattr(kpool_mod, "_MAX_CHUNK_POOLS", 1 << 20)
+        deep_full = kpool_mod.kpool_topk_indices(*args, ctx, **deep_kwargs)
+        assert torch.equal(deep_full, deep_chunked)
+
+    def test_empty_segment_stays_unselected_across_chunk_sizes(self, monkeypatch):
+        from dataclasses import replace
+
+        kpool_mod, _ = self._install_stub(monkeypatch)
+        leaves, labels = _make_grpo_leaves(prompt_len=7, k=3, resp_lens=[4, 6, 8], seed=6)
+        tree, ctx, args, kwargs = self._inputs(leaves, labels)
+        meta = tree.tree_meta
+        km = meta.kpool_meta
+        assert km is not None and meta.num_segments >= 2
+        target_seg = next(i for i, ids in enumerate(km.seg_path_pool_ids) if ids.numel() > 0)
+        empty_ids = tuple(
+            torch.empty((0,), dtype=torch.int32) if i == target_seg else ids
+            for i, ids in enumerate(km.seg_path_pool_ids)
+        )
+        km_empty = replace(km, seg_path_pool_ids=empty_ids)
+        meta_empty = replace(meta, kpool_meta=km_empty)
+        ctx_empty = ctx.copy(tree_meta=meta_empty)
+        outputs = []
+        for limit in (4, 1 << 20):
+            monkeypatch.setattr(kpool_mod, "_MAX_CHUNK_POOLS", limit)
+            outputs.append(kpool_mod.kpool_topk_indices(*args, ctx_empty, **kwargs))
+        assert torch.equal(outputs[0], outputs[1])
+        start, end = km.seg_tok_start[target_seg], km.seg_tok_end[target_seg]
+        selected = outputs[0][start:end, 0, : kwargs["index_topk"]]
+        assert bool((selected == -1).all())
+
+    def test_uint16_routed_experts_preserved_by_tree_packer(self):
+        leaves = [[1, 2, 3, 4, 5], [1, 2, 3, 6, 7]]
+        labels = [[IGNORE_IDX, IGNORE_IDX, 3, 4, 5], [IGNORE_IDX, IGNORE_IDX, 3, 6, 7]]
+        routes = (np.arange(4 * 2 * 1, dtype=np.uint16).reshape(4, 2, 1) % 4).astype(np.uint16)
+        tree = pack_samples_to_tree(
+            leaves,
+            labels,
+            32,
+            routed_experts_list=[torch.from_numpy(routes), torch.from_numpy(routes)],
+            pad_to_length_fn=lambda n: 16,
+        )
+        assert tree.routed_experts is not None
+        assert tree.routed_experts.dtype == torch.uint16
+        assert tree.routed_experts.shape == (16, 2, 1)
+        assert tree.input_ids.shape == (1, 16)
+        assert tree.num_padding == 16 - tree.num_real_tokens
+
+
+class TestTreeConvBoundaryPatchInplace:
+    """Zero-clone in-place boundary overwrite autograd parity and gradcheck."""
+
+    @staticmethod
+    def _meta():
+        leaves, labels = _make_branch_length_leaves()
+        tree = _make_tree(leaves, labels, pack_max_length=256)
+        return tree.tree_meta, tree.input_ids.shape[1]
+
+    def test_inplace_returns_same_storage_and_matches_scatter_multi_consumer(self):
+        meta, total = self._meta()
+        dim = 4
+        torch.manual_seed(17)
+        x0 = -torch.rand(1, total, dim, dtype=torch.float64) - 0.5
+        y_source = torch.randn(1, total, dim, dtype=torch.float64)
+        w0 = torch.randn(dim, 4, dtype=torch.float64)
+        b0 = torch.randn(dim, dtype=torch.float64)
+        weights = torch.arange(total * dim, dtype=torch.float64).reshape(1, total, dim)
+        results = {}
+        for inplace in (False, True):
+            y_src = y_source.clone().requires_grad_()
+            x = x0.clone().requires_grad_()
+            w = w0.clone().requires_grad_()
+            b = b0.clone().requires_grad_()
+            y_base = y_src * 1.0
+            ptr = y_base.data_ptr()
+            out = apply_tree_conv1d_boundary_patch(
+                y_base, x, w, b, "silu", meta, inplace=inplace
+            )
+            if inplace:
+                assert out is y_base and out.data_ptr() == ptr
+            else:
+                assert out.data_ptr() != ptr
+            loss = (out * weights).sum() + out.pow(2).sum() + out[:, 1:4].sum()
+            loss.backward()
+            results[inplace] = (out.detach(), y_src.grad, x.grad, w.grad, b.grad)
+        for index, name in enumerate(("out", "y", "x", "w", "b")):
+            torch.testing.assert_close(results[True][index], results[False][index], atol=1e-10, rtol=1e-10)
+
+    def test_overwrite_function_gradcheck_double_and_multi_consumer(self):
+        from xtuner.v1.ops.tree_linear_attn import _TreeConvBoundaryOverwrite
+
+        meta, total = self._meta()
+        dim = 3
+        pos = meta.conv_patch_pos.to(torch.long)
+        torch.manual_seed(19)
+        y0 = torch.randn(1, total, dim, dtype=torch.float64)
+        patch0 = torch.randn(pos.numel(), dim, dtype=torch.float64)
+
+        def apply(y_src, patch):
+            return _TreeConvBoundaryOverwrite.apply(y_src * 1.0, patch, pos)
+
+        y = y0.clone().requires_grad_()
+        patch = patch0.clone().requires_grad_()
+        assert torch.autograd.gradcheck(apply, (y, patch), eps=1e-6, atol=1e-4)
+
+        y_src = y0.clone().requires_grad_()
+        patch = patch0.clone().requires_grad_()
+        out = apply(y_src, patch)
+        loss = out.pow(2).sum() + out.sum() + out[:, 1:4].sum()
+        loss.backward()
+        y_ref = y0.clone().requires_grad_()
+        patch_ref = patch0.clone().requires_grad_()
+        scatter_idx = pos.view(1, -1, 1).expand(1, -1, dim)
+        out_ref = (y_ref * 1.0).scatter(1, scatter_idx, patch_ref.unsqueeze(0))
+        loss_ref = out_ref.pow(2).sum() + out_ref.sum() + out_ref[:, 1:4].sum()
+        loss_ref.backward()
+        torch.testing.assert_close(out, out_ref, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(y_src.grad, y_ref.grad, atol=1e-10, rtol=1e-10)
+        torch.testing.assert_close(patch.grad, patch_ref.grad, atol=1e-10, rtol=1e-10)
+
+    def test_full_patch_inplace_gradcheck_double(self):
+        meta, total = self._meta()
+        dim = 2
+        torch.manual_seed(23)
+        x0 = -torch.rand(1, total, dim, dtype=torch.float64) - 0.5
+        y0 = torch.randn(1, total, dim, dtype=torch.float64)
+        w0 = torch.randn(dim, 4, dtype=torch.float64)
+        b0 = torch.randn(dim, dtype=torch.float64)
+
+        def apply(y_src, x, w, b):
+            return apply_tree_conv1d_boundary_patch(y_src * 1.0, x, w, b, "silu", meta, inplace=True)
+
+        y = y0.clone().requires_grad_()
+        x = x0.clone().requires_grad_()
+        w = w0.clone().requires_grad_()
+        b = b0.clone().requires_grad_()
+        assert torch.autograd.gradcheck(apply, (y, x, w, b), eps=1e-6, atol=1e-4)
+
+    def test_inplace_leaf_fallback_and_no_grad(self):
+        meta, total = self._meta()
+        dim = 2
+        x = torch.randn(1, total, dim, requires_grad=True)
+        w = torch.randn(dim, 4, requires_grad=True)
+        y_leaf = torch.randn(1, total, dim, requires_grad=True)
+        out = apply_tree_conv1d_boundary_patch(
+            y_leaf, x, w, None, "silu", meta, inplace=True
+        )
+        assert out is not y_leaf
+        out.sum().backward()
+        assert y_leaf.grad is not None
+        with torch.no_grad():
+            y_base = torch.randn(1, total, dim)
+            out_ng = apply_tree_conv1d_boundary_patch(
+                y_base, x.detach(), w.detach(), None, "silu", meta, inplace=True
+            )
+            assert out_ng is y_base

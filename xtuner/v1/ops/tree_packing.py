@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -1047,12 +1047,13 @@ def pack_samples_to_tree(
     *,
     advantages_list: Sequence[float | Sequence[float] | torch.Tensor | None] | None = None,
     rollout_logprobs_list: Sequence[Sequence[float] | torch.Tensor | None] | None = None,
-    routed_experts_list: Sequence[torch.Tensor | None] | None = None,
+    routed_experts_list: Sequence[torch.Tensor | np.ndarray | None] | None = None,
     loss_reduction: Literal["token", "sample", "square"] = "token",
     ignore_idx: int = -100,
     pad_token_id: int = 0,
     index_kpool: int = 4,
     fallback_compression_ratio: float = DEFAULT_FALLBACK_COMPRESSION_RATIO,
+    pad_to_length_fn: Callable[[int], int] | None = None,
 ) -> TreePackedOutput:
     """Pack token-aligned samples into a level-order prefix forest with exact
     1-token forks.
@@ -1082,14 +1083,20 @@ def pack_samples_to_tree(
             Optional per-sample scalar or per-token advantages.
         rollout_logprobs_list (Sequence[Sequence[float] | torch.Tensor | None] | None):
             Optional per-sample token-aligned rollout logprobs.
-        routed_experts_list (Sequence[torch.Tensor | None] | None): Optional per-sample raw
-            routed experts ``(L, layers, topk)`` (or aligned ``(L - 1, layers, topk)``).
+        routed_experts_list (Sequence[torch.Tensor | np.ndarray | None] | None): Optional per-sample
+            raw routed experts ``(L, layers, topk)`` (or aligned ``(L - 1, layers, topk)``); input
+            integer dtype (e.g. ``uint16``) is preserved without an ``int64`` upcast.
         loss_reduction (Literal["token", "sample", "square"]): SFT loss weight reduction;
             multi-owner shared supervised nodes accumulate weights across passing samples.
         ignore_idx (int): Ignore label index. Defaults to -100.
         pad_token_id (int): Token id used for tail padding. Defaults to 0.
         index_kpool (int): KPool size used to precompute ``tree_meta.kpool_meta``. Defaults to 4.
         fallback_compression_ratio (float): Threshold below which ``suggest_fallback`` is set.
+        pad_to_length_fn (Callable[[int], int] | None): Optional callback mapping
+            ``num_real_tokens`` to the final padded pack length (within
+            ``[num_real_tokens, pack_max_length]``). Keeps real-token trie capacity on
+            ``pack_max_length`` while avoiding a full-capacity allocation when the caller
+            selects a dynamic coarse bucket.
 
     Returns:
         TreePackedOutput: Packed tensors and layout metadata.
@@ -1273,19 +1280,26 @@ def pack_samples_to_tree(
         linear_tokens += num_edges
     if total_real_tokens > pack_max_length:
         raise ValueError(f"Tree packed tokens ({total_real_tokens}) exceed pack_max_length ({pack_max_length})")
+    output_length = pack_max_length
+    if pad_to_length_fn is not None:
+        output_length = int(pad_to_length_fn(total_real_tokens))
+        if not total_real_tokens <= output_length <= pack_max_length:
+            raise ValueError(
+                f"pad_to_length_fn returned {output_length}, expected in [{total_real_tokens}, {pack_max_length}]"
+            )
 
     _compute_subtree_masses(root_segs)
     root_list = sorted(root_segs, key=_seg_sort_key)
-    tree_meta, phys_segs = _decompose_radix_layout(root_list, total_real_tokens, pack_max_length, index_kpool)
+    tree_meta, phys_segs = _decompose_radix_layout(root_list, total_real_tokens, output_length, index_kpool)
 
-    input_ids = torch.full((1, pack_max_length), pad_token_id, dtype=torch.long)
-    position_ids = torch.zeros((1, pack_max_length), dtype=torch.long)
-    shifted_labels_t = torch.full((1, pack_max_length), ignore_idx, dtype=torch.long)
-    loss_weight_t = torch.zeros((1, pack_max_length), dtype=torch.float32)
-    advantages_t = torch.zeros((1, pack_max_length), dtype=torch.float32)
-    rollout_logprobs_t = torch.zeros((1, pack_max_length), dtype=torch.float32) if has_logprobs else None
-    src_sample_t = torch.full((pack_max_length,), -1, dtype=torch.long)
-    src_offset_t = torch.full((pack_max_length,), -1, dtype=torch.long)
+    input_ids = torch.full((1, output_length), pad_token_id, dtype=torch.long)
+    position_ids = torch.zeros((1, output_length), dtype=torch.long)
+    shifted_labels_t = torch.full((1, output_length), ignore_idx, dtype=torch.long)
+    loss_weight_t = torch.zeros((1, output_length), dtype=torch.float32)
+    advantages_t = torch.zeros((1, output_length), dtype=torch.float32)
+    rollout_logprobs_t = torch.zeros((1, output_length), dtype=torch.float32) if has_logprobs else None
+    src_sample_t = torch.full((output_length,), -1, dtype=torch.long)
+    src_offset_t = torch.full((output_length,), -1, dtype=torch.long)
     expert_chunks: list[torch.Tensor] = []
 
     for seg in phys_segs:
@@ -1306,7 +1320,7 @@ def pack_samples_to_tree(
                 raise RuntimeError("Internal error: routed_experts missing on a real trie node")
             expert_chunks.append(seg.routed_experts)
 
-    num_padding = pack_max_length - total_real_tokens
+    num_padding = output_length - total_real_tokens
     routed_experts_t: torch.Tensor | None = None
     if has_experts:
         real_experts = torch.cat(expert_chunks, dim=0)
@@ -1411,7 +1425,7 @@ def _normalize_aux_array(
 
 
 def _normalize_routed_experts_array(
-    experts: torch.Tensor | None,
+    experts: torch.Tensor | np.ndarray | None,
     num_tokens: int,
     sample_idx: int,
 ) -> tuple[torch.Tensor | None, np.ndarray | None]:

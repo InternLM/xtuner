@@ -421,6 +421,35 @@ class TrainingController:
             "distillation_reward_observations": distillation_reward_observations,
         }
 
+    @staticmethod
+    def _fold_route_digest(
+        input_ids: Sequence[int],
+        route_block_hashes: Sequence[tuple[int, int]],
+        key_to_neg: dict[tuple[str, int, int, int], int],
+        *,
+        rollout_id: int | None = None,
+    ) -> tuple[tuple[int, ...], bool]:
+        num_edges = len(input_ids) - 1
+        if not route_block_hashes or sum(int(blk_len) for blk_len, _ in route_block_hashes) != num_edges:
+            raise ValueError(
+                f"Invalid route_block_hashes for rollout {rollout_id}: lengths must partition num_edges={num_edges}"
+            )
+        match_input_ids = list(input_ids)
+        cursor = 0
+        for entry in route_block_hashes:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ValueError(f"Invalid route_block_hashes entry for rollout {rollout_id}: {entry!r}")
+            blk_len, blk_hash = entry
+            if type(blk_len) is not int or blk_len <= 0 or cursor + blk_len > num_edges:
+                raise ValueError(
+                    f"Invalid route_block_hashes block length for rollout {rollout_id}: "
+                    f"blk_len={blk_len!r}, cursor={cursor}, num_edges={num_edges}"
+                )
+            key = ("r3blk", match_input_ids[cursor], blk_len, blk_hash)
+            match_input_ids[cursor] = key_to_neg.setdefault(key, -(len(key_to_neg) + 2))
+            cursor += blk_len
+        return tuple(match_input_ids), True
+
     def _build_pack_plan(
         self,
         rollout_items: list[RolloutState],
@@ -457,6 +486,7 @@ class TrainingController:
             if getattr(self.distillation, "config", None) is not None:
                 raise NotImplementedError("pack_strategy='tree' does not support distillation_config")
             tree_samples = []
+            key_to_neg: dict[tuple[str, int, int, int], int] = {}
             for state in rollout_items:
                 if state.mm_info and (
                     state.mm_info.get("pixel_values") is not None
@@ -480,13 +510,23 @@ class TrainingController:
                     raise ValueError(
                         "pack_strategy='tree' requires input_ids and labels published by set_training_fields"
                     )
+                has_routed_experts = state.routed_experts is not None or (
+                    state.train_meta is not None and state.train_meta.has_routed_experts
+                )
+                match_input_ids: tuple[int, ...] | None = None
+                has_r3_digest = False
+                if has_routed_experts and state.route_block_hashes is not None:
+                    match_input_ids, has_r3_digest = self._fold_route_digest(
+                        state.input_ids, state.route_block_hashes, key_to_neg, rollout_id=state.rollout_id
+                    )
                 tree_samples.append(
                     TreePackSample(
                         input_ids=tuple(state.input_ids),
                         labels=tuple(state.labels),
                         group_id=state.group_id,
-                        has_routed_experts=state.routed_experts is not None
-                        or (state.train_meta is not None and state.train_meta.has_routed_experts),
+                        has_routed_experts=has_routed_experts,
+                        match_input_ids=match_input_ids,
+                        has_r3_digest=has_r3_digest,
                     )
                 )
         data_packer = RLDataPacker(

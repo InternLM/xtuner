@@ -322,15 +322,21 @@ class GatedDeltaNet(nn.Module):
             query_base = self.causal_conv1d_fn(
                 x=query, weight=query_weight, bias=bias, activation=self.activation, seq_idx=seq_idx
             )
-            query = apply_tree_conv1d_boundary_patch(query_base, query, query_weight, bias, self.activation, tree_meta)
+            query = apply_tree_conv1d_boundary_patch(
+                query_base, query, query_weight, bias, self.activation, tree_meta, inplace=True
+            )
             key_base = self.causal_conv1d_fn(
                 x=key, weight=key_weight, bias=bias, activation=self.activation, seq_idx=seq_idx
             )
-            key = apply_tree_conv1d_boundary_patch(key_base, key, key_weight, bias, self.activation, tree_meta)
+            key = apply_tree_conv1d_boundary_patch(
+                key_base, key, key_weight, bias, self.activation, tree_meta, inplace=True
+            )
             value_base = self.causal_conv1d_fn(
                 x=value, weight=value_weight, bias=bias, activation=self.activation, seq_idx=seq_idx
             )
-            value = apply_tree_conv1d_boundary_patch(value_base, value, value_weight, bias, self.activation, tree_meta)
+            value = apply_tree_conv1d_boundary_patch(
+                value_base, value, value_weight, bias, self.activation, tree_meta, inplace=True
+            )
         else:
             query = self.causal_conv1d_fn(
                 x=query,
@@ -477,7 +483,7 @@ class GatedDeltaNet(nn.Module):
                 seq_idx=seq_idx,
             )
             mixed_qkv = apply_tree_conv1d_boundary_patch(
-                mixed_qkv_base, conv_input, weight, bias, self.activation, tree_meta
+                mixed_qkv_base, conv_input, weight, bias, self.activation, tree_meta, inplace=True
             )
         else:
             if seq_ctx.seq_idx is None:

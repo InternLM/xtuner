@@ -42,6 +42,35 @@ RoleName = Literal["actor", "critic"]
 _PackItem = tuple["SequenceContext", dict[str, "BaseLossContext"]]
 
 
+def _model_sub_configs(model_cfg: Any) -> list[Any]:
+    sub_cfgs = [model_cfg]
+    for name in ("text_config", "vision_config", "projector_config"):
+        sub_cfg = getattr(model_cfg, name, None)
+        if sub_cfg is not None:
+            sub_cfgs.append(sub_cfg)
+    return sub_cfgs
+
+
+def _has_torch_compile_enabled(model_cfg: Any) -> bool:
+    if hasattr(model_cfg, "compile_cfg") and model_cfg.compile_cfg is False:
+        return False
+    for cfg in _model_sub_configs(model_cfg):
+        if not hasattr(cfg, "compile_cfg"):
+            continue
+        compile_cfg = cfg.compile_cfg
+        if compile_cfg is None or compile_cfg is True or (isinstance(compile_cfg, dict) and compile_cfg):
+            return True
+    return False
+
+
+def _has_float8_enabled(model_cfg: Any) -> bool:
+    for cfg in _model_sub_configs(model_cfg):
+        float8_cfg = getattr(cfg, "float8_cfg", None)
+        if float8_cfg is not None and bool(getattr(float8_cfg, "enable_float8", False)):
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class RoleContext:
     """Process-local dependencies handed to a role at construction.
@@ -280,6 +309,37 @@ class RoleWorker(ABC):
             return None
         return {"lr_cfg": self.config.lr_cfg.model_dump(), "scheduler_steps": self.config.scheduler_steps}
 
+    def _dynamic_tree_pad_align(self) -> int | None:
+        """Return the coarse-bucket alignment for tree packs when dynamic
+        padding is safe."""
+        config = getattr(self, "config", None)
+        if config is None or getattr(config, "pack_strategy", "legacy") != "tree":
+            return None
+        model_cfg = getattr(config, "model_cfg", None)
+        if model_cfg is None:
+            return None
+        text_cfg = model_cfg.text_config if hasattr(model_cfg, "text_config") else model_cfg
+        if (
+            _has_torch_compile_enabled(model_cfg)
+            or _has_float8_enabled(model_cfg)
+            or getattr(text_cfg, "dispatcher", None) == "agrs"
+        ):
+            return None
+        pack_max_length = getattr(config, "pack_max_length", None)
+        if type(pack_max_length) is not int or pack_max_length <= 0:
+            return None
+        sp_mesh = getattr(self, "sp_mesh", None)
+        try:
+            sp_size = int(sp_mesh.size()) if sp_mesh is not None else 1
+        except AttributeError:
+            sp_size = 1
+        sp_size = max(sp_size, 1)
+        sp_base = sp_size * 128
+        for align in (max(sp_base, 512), sp_base, sp_size):
+            if pack_max_length >= align and pack_max_length % align == 0 and align % sp_size == 0:
+                return align
+        return None
+
     def _pack_spec(
         self,
         batch: TrainBatch,
@@ -309,6 +369,7 @@ class RoleWorker(ABC):
             require_teacher_targets=require_teacher_targets,
             sp_mesh=self.sp_mesh,
             device=self.device,
+            dynamic_tree_pad_align=self._dynamic_tree_pad_align(),
         )
 
     def _train_update(self, items: list[ModelItem]) -> WorkerTrainLogItem:

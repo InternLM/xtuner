@@ -88,7 +88,8 @@ def _resolve_tree_pack_routed_experts(
             raise ValueError(
                 f"Sample routed_experts rows ({aligned.shape[0]}) does not match sample tokens ({expected_len})"
             )
-        aligned_list.append(torch.from_numpy(aligned.astype(np.int64, copy=False)))
+        storage_np_dtype = np.uint16 if storage_dtype == torch.uint16 else np.int64
+        aligned_list.append(torch.from_numpy(aligned.astype(storage_np_dtype, copy=False)))
     return aligned_list, storage_dtype
 
 

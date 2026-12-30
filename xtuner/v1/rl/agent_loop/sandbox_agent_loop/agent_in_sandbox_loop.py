@@ -601,6 +601,7 @@ class AgentInSandboxLoop(AgentLoop):
             # indistinguishable from a dense trace; catching that would need the MoE-vs-dense signal the loop lacks
             # (session_server gates on ``enable_return_routed_experts``).
             segment_state.routed_experts = data["routed_experts"]
+            segment_state.route_block_hashes = data.get("route_block_hashes")
             segment_state.routed_experts_shared = data.get("routed_experts_shared", False)
             self.apply_trace_glm_tool_protocol(segment_state, data["tool_turns"] if self.tool_detector else [])
             if segment_state.response_ids:
@@ -646,6 +647,7 @@ class AgentInSandboxLoop(AgentLoop):
         rollout_state.response_ids = list(data["response_ids"])
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
+        rollout_state.route_block_hashes = data.get("route_block_hashes")
         rollout_state.routed_experts_shared = data.get("routed_experts_shared", False)
         self.apply_trace_glm_tool_protocol(rollout_state, data["tool_turns"] if self.tool_detector else [])
         rollout_state.response = (
@@ -688,6 +690,7 @@ class AgentInSandboxLoop(AgentLoop):
         rollout_state.response_ids = None
         rollout_state.logprobs = None
         rollout_state.routed_experts = None
+        rollout_state.route_block_hashes = None
         rollout_state.response_model_steps = None
         rollout_state.extra_fields["origin_data_source"] = item.data_source
         rollout_state.extra_fields["agent_status"] = item.status.value

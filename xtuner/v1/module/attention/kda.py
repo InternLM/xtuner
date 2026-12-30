@@ -612,6 +612,7 @@ class KimiDeltaAttention(nn.Module):
             conv.activation,
             tree_meta,
             round_weight_dtype=True,
+            inplace=True,
         )
 
     def _sp_short_conv(

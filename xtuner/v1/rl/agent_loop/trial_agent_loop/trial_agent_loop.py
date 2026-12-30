@@ -764,6 +764,7 @@ def materialize_training_segments(
             part.mm_info_shared = False
             part.position_ids = None
             part.routed_experts = None
+            part.route_block_hashes = None
             part.routed_experts_shared = False
             part.extra_fields = dict(source.extra_fields)
             # Register before attaching refs and validating fields: both the
@@ -771,6 +772,7 @@ def materialize_training_segments(
             segments.append(part)
             part.routed_experts_shared = True
             part.routed_experts = item["routed_experts"]
+            part.route_block_hashes = item.get("route_block_hashes")
             part.status = Status.COMPLETED
             # Preserve the terminal consumed by OverlongRLOO for every leaf.
             part.finish_reason = _finish_reason_for(terminal, trace_truncated=item["finish_reason"] == "length")
