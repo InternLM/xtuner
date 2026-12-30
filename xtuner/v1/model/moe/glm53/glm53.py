@@ -24,7 +24,7 @@ via a peer review of this exact expand/collapse boundary).
 
 import re
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import torch
 import torch.nn as nn
@@ -121,14 +121,26 @@ class Glm53TextMoE(MoE):
     def _collapse_hc(hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states.mean(dim=-2)
 
+    def _check_tree_mtp_guard(self, seq_ctx_list: list[Any]) -> None:
+        if not self._mtp_training_enabled:
+            return
+        for seq_ctx in seq_ctx_list:
+            if getattr(seq_ctx, "tree_meta", None) is not None:
+                raise NotImplementedError(
+                    "MTPBlock does not support tree-packed attention (active MTP with frozen=False and "
+                    "seq_ctx.tree_meta is set); build the model with mtp_config=None or frozen=True"
+                )
+
     @override
     def _decoder_stack(self, *, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+        self._check_tree_mtp_guard([kwargs.get("seq_ctx")])
         hidden_states = self._expand_hc(hidden_states)
         hidden_states = super()._decoder_stack(hidden_states=hidden_states, **kwargs)
         return self._collapse_hc(hidden_states)
 
     @override
     def _micro_batch_decoder_stack(self, *, hidden_states_list: list[torch.Tensor], **kwargs) -> list[torch.Tensor]:
+        self._check_tree_mtp_guard(list(kwargs.get("seq_ctx_list") or []))
         hidden_states_list = [self._expand_hc(h) for h in hidden_states_list]
         hidden_states_list = super()._micro_batch_decoder_stack(hidden_states_list=hidden_states_list, **kwargs)
         return [self._collapse_hc(h) for h in hidden_states_list]

@@ -21,7 +21,7 @@ def entrypoint(request, monkeypatch):
 @pytest.mark.parametrize("value", [torch.zeros(2), torch.tensor(0.0), torch.tensor(1.0)])
 def test_unsupported_tensor_options_raise_named_error(entrypoint, value):
     function, inputs, _ = entrypoint
-    options = ("residual", "initial_state") if function is causal_conv1d else ("initial_state", "A_log", "dt_bias")
+    options = ("residual",) if function is causal_conv1d else ("A_log", "dt_bias")
     for option in options:
         with pytest.raises(NotImplementedError, match=option):
             function(**inputs, **{option: value})
@@ -29,7 +29,13 @@ def test_unsupported_tensor_options_raise_named_error(entrypoint, value):
 
 @pytest.mark.parametrize("value", [True, torch.tensor(False), torch.tensor(True), torch.zeros(2)])
 def test_unsupported_final_state_raises_named_error(entrypoint, value):
-    function, inputs, _ = entrypoint
+    function, inputs, expected = entrypoint
+    if function is chunk_kda:
+        # chunk_kda now supports output_final_state natively; the mocked apply returns (x, None).
+        output, state = function(**inputs, output_final_state=value)
+        assert output is expected[0]
+        assert state is None
+        return
     with pytest.raises(NotImplementedError, match="output_final_state"):
         function(**inputs, output_final_state=value)
 

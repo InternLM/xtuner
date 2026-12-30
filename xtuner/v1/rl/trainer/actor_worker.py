@@ -324,6 +324,15 @@ class ActorWorker(RoleWorker):
             ref_output = self._ref_model(seq_ctx=seq_ctx, loss_ctx={"lm": loss_ctx})
         return ref_output["loss"]
 
+    @staticmethod
+    def _rollout_is_num_tokens(seq_ctx: SequenceContext) -> torch.Tensor:
+        # Tree packs are strictly token-level IS without veto (enforced by worker config).
+        # Collapsing tree segment lengths to [total_tokens] avoids [num_segments, max_seg_len]
+        # padded-tensor blowup while keeping token-level IS weights and masks bit-identical.
+        if seq_ctx.tree_meta is not None:
+            return seq_ctx.seq_lens_q.sum().unsqueeze(0)
+        return seq_ctx.seq_lens_q
+
     def _accumulate_policy_stats(
         self,
         stats: _OldPolicyStats,
@@ -378,7 +387,7 @@ class ActorWorker(RoleWorker):
             assert read_ctx is not None
             old_logprobs = self.engine.forward_only(seq_ctx=seq_ctx, loss_ctx=read_ctx)["loss"]
             ctx.loss_kwargs.old_logprobs = old_logprobs
-            self._accumulate_policy_stats(stats, ctx, seq_ctx.seq_lens_q)
+            self._accumulate_policy_stats(stats, ctx, self._rollout_is_num_tokens(seq_ctx))
             snapshots[pack.indices] = self._capture_snapshot(ctx)
 
         worker_log_item["packing_pack_time_s"] = time.perf_counter() - pack_time_begin
@@ -568,7 +577,7 @@ class ActorWorker(RoleWorker):
             ctx = cast(BaseRLLossContext, loss_ctx["lm"])
             # consume_* 只消费一次捕获并写回 old_logprobs，同时复位开关防止后续 step 累积。
             ctx.consume_captured_logprobs()
-            self._accumulate_policy_stats(stats, ctx, item["seq_ctx"].seq_lens_q)
+            self._accumulate_policy_stats(stats, ctx, self._rollout_is_num_tokens(item["seq_ctx"]))
         self._finalize_old_policy_metrics(
             rollout_idx=batch.attrs["rollout_idx"],
             stats=stats,

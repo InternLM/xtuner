@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, List, Literal, Mapping, Optional, Union, cast
 
 import httpx
+import numpy as np
 import ray
 import requests  # type: ignore[import-untyped]
 from cyclopts import Group, Parameter
@@ -48,7 +49,12 @@ from .health_manager import ROLLOUT_RAY_GET_TIMEOUT
 from .rollout_topology import RolloutTopology, ServerLaunchSpec
 from .session_routing import DEFAULT_SESSION_HTTP_MAX_BODY_BYTES
 from .session_server import SessionServerActor
-from .utils import PartialRolloutHandler, merge_incremental_routed_experts, routed_expert_row_count
+from .utils import (
+    PartialRolloutHandler,
+    _merge_incremental_routed_experts_with_hashes,
+    compute_route_block_hashes,
+    routed_expert_row_count,
+)
 
 
 if TYPE_CHECKING:
@@ -1336,6 +1342,7 @@ class RolloutWorker(SingleAcceleratorWorker):
         status: Status,
         meta: dict,
         routed_experts_start_len: int,
+        route_block_hashes: tuple[tuple[int, int], ...] | None = None,
     ) -> RolloutState:
         """Replace the current turn while preserving its already retained
         routes.
@@ -1360,12 +1367,15 @@ class RolloutWorker(SingleAcceleratorWorker):
                 if isinstance(ref, ray.ObjectRef):
                     free_object_refs([ref])
             routed_experts = None
+            route_block_hashes = None
         else:
-            routed_experts = await merge_incremental_routed_experts(
+            routed_experts, route_block_hashes = await _merge_incremental_routed_experts_with_hashes(
                 rollout_state.routed_experts,
                 routed_experts,
                 start_len=routed_experts_start_len,
                 total_len=routed_expert_row_count(meta["prompt_tokens"] + meta["completion_tokens"]),
+                current_hashes=route_block_hashes,
+                history_hashes=rollout_state.route_block_hashes,
             )
         rollout_state.extra_fields.pop("_r3_retained_num_rows", None)
         if routed_experts is not None:
@@ -1376,6 +1386,7 @@ class RolloutWorker(SingleAcceleratorWorker):
         rollout_state.response_ids = response_ids
         rollout_state.logprobs = logprobs
         rollout_state.routed_experts = routed_experts
+        rollout_state.route_block_hashes = route_block_hashes
         rollout_state.finish_reason = finish_reason
         rollout_state.status = status
         return rollout_state
@@ -1392,6 +1403,7 @@ class RolloutWorker(SingleAcceleratorWorker):
             response_ids: list[int] = []
             logprobs: list[float] = []
             routed_experts = None
+            route_block_hashes = None
             pending_ref = None
             returned_response = ""
             should_return_routed_experts = self.enable_return_routed_experts and sample_params.return_routed_experts
@@ -1491,6 +1503,10 @@ class RolloutWorker(SingleAcceleratorWorker):
 
                 # Transfer ownership only after validation. Failed samples retain history for reset_response.
                 if routed_experts is not None and pending_ref is None:
+                    if routed_experts_start_len == 0 and (
+                        isinstance(routed_experts, np.ndarray) or hasattr(routed_experts, "detach")
+                    ):
+                        route_block_hashes = await asyncio.to_thread(compute_route_block_hashes, routed_experts)
                     routed_experts = ray.put(routed_experts)
                 pending_ref = None
                 if self.enable_partial_rollout:
@@ -1505,6 +1521,7 @@ class RolloutWorker(SingleAcceleratorWorker):
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
                         routed_experts_start_len=routed_experts_start_len,
+                        route_block_hashes=route_block_hashes,
                     )
                 else:
                     rollout_state = await self._postprocess_full_rollout(
@@ -1517,6 +1534,7 @@ class RolloutWorker(SingleAcceleratorWorker):
                         status=rollout_status,
                         meta=response["meta_info"],
                         routed_experts_start_len=routed_experts_start_len,
+                        route_block_hashes=route_block_hashes,
                     )
                 return rollout_state
             except (ValueError, AssertionError) as e:

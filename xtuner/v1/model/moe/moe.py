@@ -1458,6 +1458,7 @@ class MoE(BaseModel):
         )
         self.precision.set_default_mp_policy(mp_policy)
         checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state
+        has_active_mtp = self._mtp_training_enabled
 
         for layer_idx, layer in tqdm(self.layers.items(), desc="[FSDP Sharding]"):
             layer_idx = int(layer_idx)
@@ -1471,7 +1472,7 @@ class MoE(BaseModel):
                 )
 
             self.layers[str(layer_idx)] = layer
-            if layer_idx >= len(self.layers) - 1 and self.mtp_block is None:
+            if layer_idx >= len(self.layers) - 1 and not has_active_mtp:
                 reshard_after_forward = False
             else:
                 reshard_after_forward = self.fsdp_config.reshard_after_forward
@@ -1793,8 +1794,9 @@ class MoE(BaseModel):
                 * Global 9 (MTP 2, last layer): no recompute (forced)
         """
         num_layers = self.config.num_hidden_layers
-        if self.config.mtp_config is not None:
-            mtp_layers = 1 if self.config.mtp_config.share_weights else self.config.mtp_config.num_layers
+        mtp_config = self.config.mtp_config
+        if mtp_config is not None and not mtp_config.frozen:
+            mtp_layers = 1 if mtp_config.share_weights else mtp_config.num_layers
         else:
             mtp_layers = 0
         recompute_ratio = self.fsdp_config.recompute_ratio if self.fsdp_config is not None else 0.0

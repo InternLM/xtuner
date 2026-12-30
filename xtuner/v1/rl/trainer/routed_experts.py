@@ -20,6 +20,79 @@ class _RoutedExpertsPadding:
     length: int
 
 
+@dataclass(frozen=True)
+class _TreeRoutedExperts:
+    """Compact CPU real-token routes of a prefix-tree pack; tail padding is
+    filled per SP shard."""
+
+    real_routes: torch.Tensor
+    total_len: int
+
+
+def _resolve_tree_pack_routed_experts(
+    raw_entries: Sequence[object],
+    *,
+    lengths: Sequence[int],
+    model_cfg: TransformerConfig | BaseComposeConfig,
+) -> tuple[list[torch.Tensor], torch.dtype] | None:
+    """Resolve one tree pack's per-sample Ray refs into aligned ``(L, layers,
+    topk)`` route tensors without mutating source samples."""
+    language_cfg = _language_cfg(model_cfg)
+    n_routed_experts = getattr(language_cfg, "n_routed_experts", 0)
+    if not n_routed_experts:
+        return None
+    if len(raw_entries) != len(lengths):
+        raise ValueError(f"Tree routed_experts count ({len(raw_entries)}) != sample count ({len(lengths)})")
+    num_layers = language_cfg.num_hidden_layers
+    num_experts = language_cfg.num_experts_per_tok
+    storage_dtype = _rollout_routed_experts_storage_dtype(n_routed_experts)
+
+    pending_refs: list[ray.ObjectRef] = []
+    for entry in raw_entries:
+        if isinstance(entry, ray.ObjectRef):
+            pending_refs.append(entry)
+        elif isinstance(entry, list):
+            for ref in entry:
+                if not isinstance(ref, ray.ObjectRef):
+                    raise ValueError(f"Invalid rollout_routed_expert_refs element type: {type(ref)}")
+                pending_refs.append(ref)
+        else:
+            raise ValueError(f"Invalid rollout_routed_expert_refs type: {type(entry)}")
+
+    resolved_refs = ray.get(pending_refs) if pending_refs else []
+    aligned_list: list[torch.Tensor] = []
+    ref_idx = 0
+    for entry, expected_len in zip(raw_entries, lengths):
+        if isinstance(entry, list):
+            n_chunks, drop = len(entry), 1
+        else:
+            n_chunks, drop = 1, 0
+        rows: list[np.ndarray] = []
+        for chunk in resolved_refs[ref_idx : ref_idx + n_chunks]:
+            arr = np.asarray(chunk).reshape(-1, num_layers, num_experts)
+            if drop:
+                n_drop = min(drop, arr.shape[0])
+                arr, drop = arr[n_drop:], drop - n_drop
+            if arr.shape[0] == 0:
+                continue
+            if storage_dtype == torch.uint16:
+                _validate_routed_experts_uint16_range(arr)
+            min_id = int(arr.min())
+            max_id = int(arr.max())
+            if min_id < 0 or max_id >= n_routed_experts:
+                raise ValueError(f"Routed-expert IDs out of range [0, {n_routed_experts}): min={min_id}, max={max_id}")
+            rows.append(arr)
+        ref_idx += n_chunks
+        aligned = np.concatenate(rows, axis=0) if rows else np.zeros((0, num_layers, num_experts), dtype=np.int64)
+        if aligned.shape[0] != expected_len:
+            raise ValueError(
+                f"Sample routed_experts rows ({aligned.shape[0]}) does not match sample tokens ({expected_len})"
+            )
+        storage_np_dtype = np.uint16 if storage_dtype == torch.uint16 else np.int64
+        aligned_list.append(torch.from_numpy(aligned.astype(storage_np_dtype, copy=False)))
+    return aligned_list, storage_dtype
+
+
 def _build_routed_experts_shard(
     raw_routed_experts: object,
     *,
@@ -50,6 +123,31 @@ def _build_routed_experts_shard(
     num_layers = language_cfg.num_hidden_layers
     num_experts = language_cfg.num_experts_per_tok
     storage_dtype = _rollout_routed_experts_storage_dtype(n_routed_experts)
+
+    if isinstance(raw_routed_experts, _TreeRoutedExperts):
+        if raw_routed_experts.total_len != total_len:
+            raise ValueError(
+                f"Tree routed_experts total_len ({raw_routed_experts.total_len}) != pack length ({total_len})"
+            )
+        real_routes = raw_routed_experts.real_routes
+        num_real = int(real_routes.shape[0])
+        if num_real > total_len:
+            raise ValueError(f"Tree real routed_experts rows ({num_real}) exceed pack length ({total_len})")
+        shard_end = shard_start + shard_size
+        out = torch.empty((shard_size, num_layers, num_experts), dtype=storage_dtype)
+        real_start, real_end = max(0, shard_start), min(num_real, shard_end)
+        if real_start < real_end:
+            out[real_start - shard_start : real_end - shard_start].copy_(real_routes[real_start:real_end])
+        pad_start, pad_end = max(num_real, shard_start), min(total_len, shard_end)
+        if pad_start < pad_end:
+            _fill_padding_routed_experts(
+                out[pad_start - shard_start : pad_end - shard_start],
+                global_start=pad_start,
+                n_routed_experts=n_routed_experts,
+            )
+        if shard_end > total_len:
+            out[max(0, total_len - shard_start) :].zero_()
+        return out
 
     if not isinstance(raw_routed_experts, (list, tuple)):
         raise ValueError(f"Invalid rollout_routed_expert_refs type: {type(raw_routed_experts)}")

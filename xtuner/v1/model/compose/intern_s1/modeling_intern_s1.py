@@ -128,6 +128,8 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
         input_ids = seq_ctx.input_ids
         pixel_values = seq_ctx.pixel_values
         sequence_parallel_mesh = seq_ctx.sequence_parallel_mesh
+        if getattr(seq_ctx, "visual_feature_indices", None) is not None:
+            raise NotImplementedError("InternS1 does not support visual_feature_indices deduplication")
 
         inputs_embeds = self.language_model.embed_tokens(input_ids)  # type: ignore
 
@@ -197,16 +199,7 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
             inputs_embeds = inputs_embeds + vit_embeds.sum() * 0
 
         # NOTE: 一定不要原地覆盖，否则第二次 forward 会缺少数据
-        lang_seq_ctx = SequenceContext(input_ids=None,
-                                       cu_seq_lens_q=seq_ctx.cu_seq_lens_q,
-                                       cu_seq_lens_k=seq_ctx.cu_seq_lens_k,
-                                       max_length_q=seq_ctx.max_length_q,
-                                       max_length_k=seq_ctx.max_length_k,
-                                       position_ids=seq_ctx.position_ids,
-                                       num_padding=seq_ctx.num_padding,
-                                       sequence_parallel_mesh=seq_ctx.sequence_parallel_mesh,
-                                       rollout_routed_experts=seq_ctx.rollout_routed_experts,
-                                       inputs_embeds=inputs_embeds)
+        lang_seq_ctx = seq_ctx.copy(input_ids=None, inputs_embeds=inputs_embeds)
 
         outputs = self.language_model(
             lang_seq_ctx,

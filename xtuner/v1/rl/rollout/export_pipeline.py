@@ -77,6 +77,24 @@ def _resolve_routed_experts(path: Sequence[TurnNode], session_id: str) -> list[A
     )
 
 
+def _route_block_hashes(path: Sequence[TurnNode], num_edges: int) -> tuple[tuple[int, int], ...] | None:
+    if not path or num_edges < 0:
+        return None
+    blocks: list[tuple[int, int]] = []
+    for node in path:
+        if node.route_block_hashes is None:
+            return None
+        blocks.extend(node.route_block_hashes)
+    last = path[-1]
+    if last.route_pending_rows:
+        if last.route_pending_hash is None:
+            return None
+        blocks.append((last.route_pending_rows, last.route_pending_hash))
+    if not blocks or sum(length for length, _ in blocks) != num_edges:
+        return None
+    return tuple(blocks)
+
+
 def _tool_turn_for_node(node: TurnNode, start: int, size: int) -> ToolTurn | None:
     """唯一 ToolTurn 采集规则（对齐 5b3ea5b1 _tool_turn_for_segment），同时服务新旧导出。"""
     if size <= 0 or node.finish_reason is None or not isinstance(node.tools, list) or not node.tools:
@@ -111,6 +129,7 @@ def _materialize_chain(
             "prompt_ids": [],
             "response_ids": [],
             "routed_experts": None,
+            "route_block_hashes": None,
             "routed_experts_shared": False,
             "tool_call_count": 0,
         }
@@ -165,6 +184,7 @@ def _materialize_chain(
     prompt_ids = list(path[0].prompt_delta_ids)
     response_ids = input_ids[len(prompt_ids) :]
     routed_experts = _resolve_routed_experts(path, session_id)
+    route_block_hashes = _route_block_hashes(path, len(input_ids) - 1) if routed_experts is not None else None
     # 有生成内容的节点若缺少 tool_call_count（历史/未知），整体报 None 而非静默漏计。
     unknown_tool_calls = any(n.tool_call_count is None and len(n.completion_ids) > 0 for n in path)
     tool_call_count = None if unknown_tool_calls else sum(n.tool_call_count or 0 for n in path)
@@ -175,6 +195,7 @@ def _materialize_chain(
         "prompt_ids": prompt_ids,
         "response_ids": response_ids,
         "routed_experts": routed_experts,
+        "route_block_hashes": route_block_hashes,
         "routed_experts_shared": path[0].routed_experts_shared,
         "tool_call_count": tool_call_count,
     }

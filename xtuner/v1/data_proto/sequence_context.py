@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
@@ -8,6 +8,10 @@ from torch.distributed.device_mesh import DeviceMesh
 from typing_extensions import Self
 
 from .utils import gather_for_sequence_parallel, pad_to_multiple_of, split_for_sequence_parallel
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.ops.tree_packing import TreeAttentionMeta
 
 
 # Avoid using dataclass decorator here to get rid of extra ops called in pytorch 2.8 and above
@@ -53,6 +57,7 @@ class SequenceContext:
     pixel_values: torch.FloatTensor | None
     inputs_embeds: torch.FloatTensor | None
     num_img_tokens: list[list[int]] | None
+    visual_feature_indices: torch.LongTensor | None
 
     # Glm53VL
     pixel_values_videos: torch.FloatTensor | None
@@ -62,6 +67,11 @@ class SequenceContext:
     # moe routed_experts
     rollout_routed_experts: torch.Tensor | None
     offload_rollout_routed_experts: bool
+
+    # Tree-Attention (prefix-tree packing) metadata; None on the linear path.
+    block_mask: Any | None
+    tree_attn_area: int | None
+    tree_meta: "TreeAttentionMeta | None"
 
     # Private backing attributes for SP shard reconstruction
     _raw_input_ids: torch.LongTensor | None
@@ -93,6 +103,7 @@ class SequenceContext:
         pixel_values: torch.FloatTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         num_img_tokens: list[list[int]] | None = None,
+        visual_feature_indices: torch.LongTensor | None = None,
         # Glm53VL
         pixel_values_videos: torch.FloatTensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
@@ -106,6 +117,9 @@ class SequenceContext:
         shard_size: int = 0,
         cu_seq_lens_q_cpu: torch.IntTensor | None = None,
         global_seq_len: int | None = None,
+        block_mask: Any | None = None,
+        tree_attn_area: int | None = None,
+        tree_meta: "TreeAttentionMeta | None" = None,
     ):
         # Only to distinguish parameters accepted by the constructor from attributes. For example, for `max_length_q`,
         # the argument can be an int, but as an attribute it can only be a tensor
@@ -136,11 +150,15 @@ class SequenceContext:
         self.pixel_values = pixel_values
         self.inputs_embeds = inputs_embeds
         self.num_img_tokens = num_img_tokens
+        self.visual_feature_indices = visual_feature_indices
         self.pixel_values_videos = pixel_values_videos
         self.video_grid_thw = video_grid_thw
         self.mm_token_type_ids = mm_token_type_ids
         self.rollout_routed_experts = rollout_routed_experts
         self.offload_rollout_routed_experts = offload_rollout_routed_experts
+        self.block_mask = block_mask
+        self.tree_attn_area = tree_attn_area
+        self.tree_meta = tree_meta
         self._raw_input_ids = raw_input_ids
         self._raw_inputs_embeds = raw_inputs_embeds
         self._shard_start = shard_start
@@ -369,6 +387,25 @@ class SequenceContext:
                     pad_rollout_routed_experts, dim=0, sp_mesh=sequence_parallel_mesh
                 )
 
+            # Ulysses SP gathers the full sequence inside attention, so submit the global
+            # tree mask (padded to the SP length) to every rank instead of sharding it.
+            padded_len = pad_input_ids.numel()
+            global_tree_meta = self.tree_meta
+            global_block_mask = self.block_mask
+            if global_tree_meta is not None:
+                if global_tree_meta.num_tokens < padded_len:
+                    global_tree_meta = global_tree_meta.pad_to(padded_len)
+                    global_block_mask = None
+                elif global_tree_meta.num_tokens != padded_len:
+                    raise ValueError(
+                        f"tree_meta length ({global_tree_meta.num_tokens}) does not match padded input_ids ({padded_len})"
+                    )
+                target_device = torch.device(pad_input_ids.device)
+                if global_block_mask is not None and (
+                    new_padding > 0 or global_block_mask.kv_num_blocks.device != target_device
+                ):
+                    global_block_mask = None
+
             sp_seq_ctx = self.__class__(
                 input_ids=sp_input_ids,
                 cu_seq_lens_q=new_cu_seq_lens,
@@ -386,6 +423,7 @@ class SequenceContext:
                 image_grid_thw=self.image_grid_thw,
                 inputs_embeds=self.inputs_embeds,
                 num_img_tokens=self.num_img_tokens,
+                visual_feature_indices=self.visual_feature_indices,
                 pixel_values_videos=self.pixel_values_videos,
                 video_grid_thw=self.video_grid_thw,
                 mm_token_type_ids=sp_mm_token_type_ids,
@@ -395,6 +433,9 @@ class SequenceContext:
                 shard_start=start,
                 shard_size=shard_size,
                 global_seq_len=global_seq_len,
+                block_mask=global_block_mask,
+                tree_attn_area=self.tree_attn_area,
+                tree_meta=global_tree_meta,
             )
             return sp_seq_ctx
         else:
@@ -417,6 +458,9 @@ class SequenceContext:
 
         image_grid_thw = []
         num_img_tokens = []
+        visual_feature_indices_list: list[torch.Tensor] = []
+        visual_feature_offset = 0
+        has_any_visual_feature_indices = any(ctx.visual_feature_indices is not None for ctx in sequence_context_list)
         position_ids = []
         rollout_routed_experts = []
         offload_rollout_routed_experts = False
@@ -425,6 +469,9 @@ class SequenceContext:
         pixel_values_videos = []
         video_grid_thw = []
         mm_token_type_ids = []
+        tree_metas: list["TreeAttentionMeta"] = []
+        has_tree_meta = any(ctx.tree_meta is not None for ctx in sequence_context_list)
+        tree_attn_area: int | None = None
         # 提前找到首个非空模态标记张量：pack 开头也可能是纯文本或 padding。
         # 后续补零沿用它的 dtype/device；若整个 pack 都没有模态标记，则保持原行为。
         mm_reference = next(
@@ -460,6 +507,16 @@ class SequenceContext:
                 image_grid_thw.append(seq_ctx.image_grid_thw)
             if seq_ctx.num_img_tokens is not None:
                 num_img_tokens.extend(seq_ctx.num_img_tokens)
+            if seq_ctx.visual_feature_indices is not None:
+                local_idx = seq_ctx.visual_feature_indices
+                visual_feature_indices_list.append(local_idx + visual_feature_offset)
+                visual_feature_offset += int(local_idx.max().item()) + 1 if local_idx.numel() else 0
+            elif has_any_visual_feature_indices and (
+                seq_ctx.pixel_values is not None or seq_ctx.pixel_values_videos is not None
+            ):
+                raise ValueError(
+                    "Cannot concatenate a visual SequenceContext with visual_feature_indices and one without it"
+                )
             if seq_ctx.pixel_values_videos is not None:
                 pixel_values_videos.append(seq_ctx.pixel_values_videos)
             if seq_ctx.video_grid_thw is not None:
@@ -470,7 +527,39 @@ class SequenceContext:
                 rollout_routed_experts.append(seq_ctx.rollout_routed_experts)
             offload_rollout_routed_experts = offload_rollout_routed_experts or seq_ctx.offload_rollout_routed_experts
             position_ids.append(seq_ctx.position_ids)
+            if has_tree_meta:
+                if seq_ctx.tree_meta is None:
+                    raise ValueError("Cannot concatenate tree-packed and non-tree SequenceContexts")
+                tree_metas.append(seq_ctx.tree_meta)
+                tree_attn_area = (tree_attn_area or 0) + (seq_ctx.tree_attn_area or 0)
         assert len(set(device)) == 1, f"All sequence contexts must be on the same device. Got {set(device)}"
+
+        merged_tree_meta: "TreeAttentionMeta | None" = None
+        merged_block_mask: Any | None = None
+        if has_tree_meta:
+            from xtuner.v1.ops.tree_packing import TreeAttentionMeta
+
+            total_input_tokens = 0
+            for ctx in sequence_context_list:
+                if ctx.input_ids is not None:
+                    total_input_tokens += ctx.input_ids.shape[1]
+                else:
+                    assert ctx.inputs_embeds is not None, "input_ids or inputs_embeds must be provided"
+                    total_input_tokens += ctx.inputs_embeds.shape[1]
+            for meta, ctx in zip(tree_metas, sequence_context_list):
+                if ctx.input_ids is not None:
+                    ctx_len = ctx.input_ids.shape[1]
+                else:
+                    assert ctx.inputs_embeds is not None, "input_ids or inputs_embeds must be provided"
+                    ctx_len = ctx.inputs_embeds.shape[1]
+                if meta.num_tokens != ctx_len:
+                    raise ValueError(f"tree_meta length ({meta.num_tokens}) does not match context tokens ({ctx_len})")
+            merged_tree_meta = TreeAttentionMeta.cat(tree_metas)
+            if merged_tree_meta.num_tokens != total_input_tokens:
+                raise ValueError(
+                    f"Merged tree_meta length ({merged_tree_meta.num_tokens}) does not match packed tokens "
+                    f"({total_input_tokens})"
+                )
 
         if pixel_values:
             if isinstance(pixel_values[0], torch.Tensor):
@@ -496,16 +585,38 @@ class SequenceContext:
             pixel_values=pixel_values,  # type: ignore
             image_grid_thw=torch.cat(image_grid_thw, dim=0) if image_grid_thw else None,  # type: ignore
             num_img_tokens=num_img_tokens if num_img_tokens else None,
+            visual_feature_indices=cast(
+                torch.LongTensor | None,
+                torch.cat(visual_feature_indices_list, dim=0) if visual_feature_indices_list else None,
+            ),
             pixel_values_videos=pixel_values_videos,  # type: ignore
             video_grid_thw=torch.cat(video_grid_thw, dim=0) if video_grid_thw else None,  # type: ignore
             mm_token_type_ids=torch.cat(mm_token_type_ids, dim=-1) if mm_token_type_ids else None,  # type: ignore
             position_ids=torch.cat(position_ids, dim=-1) if position_ids else None,  # type: ignore
             rollout_routed_experts=rollout_routed_experts if len(rollout_routed_experts) > 0 else None,  # type: ignore
             offload_rollout_routed_experts=offload_rollout_routed_experts,
+            block_mask=merged_block_mask,
+            tree_attn_area=tree_attn_area,
+            tree_meta=merged_tree_meta,
         )
 
     @property
     def mask(self) -> torch.BoolTensor:
+        if self.tree_meta is not None:
+            if self.input_ids is not None:
+                local_len = self.input_ids.shape[1]
+                device = self.input_ids.device
+            else:
+                assert self.inputs_embeds is not None, "input_ids or inputs_embeds must be provided"
+                local_len = self.inputs_embeds.shape[1]
+                device = self.inputs_embeds.device
+            start = self._shard_start
+            end = start + local_len
+            tok_tin = self.tree_meta.tok_tin
+            if end > tok_tin.numel():
+                raise ValueError(f"SequenceContext mask shard [{start}, {end}) exceeds tree length {tok_tin.numel()}")
+            tree_mask = (tok_tin[start:end] < self.tree_meta.num_segments).unsqueeze(0)
+            return cast(torch.BoolTensor, tree_mask.to(device))
         mask: torch.BoolTensor
         if self.input_ids is not None:
             mask = cast(torch.BoolTensor, torch.ones_like(self.input_ids, dtype=torch.bool))
@@ -671,6 +782,7 @@ class SequenceContext:
             pixel_values=overrides.get("pixel_values", self.pixel_values),
             inputs_embeds=overrides.get("inputs_embeds", self.inputs_embeds),
             num_img_tokens=overrides.get("num_img_tokens", self.num_img_tokens),
+            visual_feature_indices=overrides.get("visual_feature_indices", self.visual_feature_indices),
             pixel_values_videos=overrides.get("pixel_values_videos", self.pixel_values_videos),
             video_grid_thw=overrides.get("video_grid_thw", self.video_grid_thw),
             mm_token_type_ids=overrides.get("mm_token_type_ids", self.mm_token_type_ids),
@@ -683,6 +795,9 @@ class SequenceContext:
             shard_start=overrides.get("shard_start", self._shard_start),
             shard_size=overrides.get("shard_size", self._shard_size),
             global_seq_len=overrides.get("global_seq_len", self._global_seq_len),
+            block_mask=overrides.get("block_mask", self.block_mask),
+            tree_attn_area=overrides.get("tree_attn_area", self.tree_attn_area),
+            tree_meta=overrides.get("tree_meta", self.tree_meta),
         )
 
     def to(self, device: torch.device | str):
@@ -738,6 +853,9 @@ class SequenceContext:
         if self.image_grid_thw is not None and hasattr(self.image_grid_thw, "to"):
             self.image_grid_thw = self.image_grid_thw.to(device)  # type: ignore
 
+        if self.visual_feature_indices is not None and hasattr(self.visual_feature_indices, "to"):
+            self.visual_feature_indices = self.visual_feature_indices.to(device)  # type: ignore
+
         if self.video_grid_thw is not None and hasattr(self.video_grid_thw, "to"):
             self.video_grid_thw = self.video_grid_thw.to(device)  # type: ignore
 
@@ -752,6 +870,12 @@ class SequenceContext:
             and hasattr(self.rollout_routed_experts, "to")
         ):
             self.rollout_routed_experts = self.rollout_routed_experts.to(device)  # type: ignore
+
+        target_device = torch.device(device)
+        if self.tree_meta is not None:
+            self.tree_meta = self.tree_meta.to(device)
+            if self.block_mask is not None and self.block_mask.kv_num_blocks.device != target_device:
+                self.block_mask = None
 
         self.device = device
 
@@ -782,11 +906,15 @@ class SequenceContext:
             "pixel_values": self.pixel_values,
             "inputs_embeds": self.inputs_embeds,
             "num_img_tokens": self.num_img_tokens,
+            "visual_feature_indices": self.visual_feature_indices,
             "pixel_values_videos": self.pixel_values_videos,
             "video_grid_thw": self.video_grid_thw,
             "mm_token_type_ids": self.mm_token_type_ids,
             "rollout_routed_experts": self.rollout_routed_experts,
             "offload_rollout_routed_experts": self.offload_rollout_routed_experts,
+            "block_mask": self.block_mask,
+            "tree_attn_area": self.tree_attn_area,
+            "tree_meta": self.tree_meta,
         }
 
     @classmethod

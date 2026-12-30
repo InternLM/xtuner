@@ -17,8 +17,22 @@ from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import get_logger
 from xtuner.v1.utils.profile import timer
 
-from .pack import PackPlan, RLDataPacker, TokenBatchProto
-from .worker import TrainBatchAttr, TrainingWorker, WorkerConfig, WorkerLogItem
+from .pack import (
+    PackPlan,
+    RLDataPacker,
+    TokenBatchProto,
+    TreePackSample,
+    fold_route_block_hashes_into_match_ids,
+    fold_tree_match_input_ids,
+)
+from .train_batch import _visual_token_spec, extract_image_spans_and_keys
+from .worker import (
+    TrainBatchAttr,
+    TrainingWorker,
+    WorkerConfig,
+    WorkerLogItem,
+    validate_tree_packing_worker_config,
+)
 
 
 if TYPE_CHECKING:
@@ -409,10 +423,30 @@ class TrainingController:
                 "use_3d_position_ids": use_3d_position_ids,
                 "pack_loss_keys": pack_loss_keys,
                 "has_routed_experts": has_routed_experts,
+                "tree_packing": False,
             },
             "cluster_rewards": cluster_rewards_list,
             "distillation_reward_observations": distillation_reward_observations,
         }
+
+    @staticmethod
+    def _fold_route_digest(
+        input_ids: Sequence[int],
+        route_block_hashes: Sequence[tuple[int, int]],
+        key_to_neg: dict[Any, int],
+        *,
+        rollout_id: int | None = None,
+        match_ids: Sequence[int] | None = None,
+        image_spans: Sequence[tuple[int, int]] = (),
+    ) -> tuple[tuple[int, ...], bool]:
+        return fold_route_block_hashes_into_match_ids(
+            input_ids,
+            route_block_hashes,
+            key_to_neg,
+            rollout_id=rollout_id,
+            match_ids=match_ids,
+            image_spans=image_spans,
+        )
 
     def _build_pack_plan(
         self,
@@ -441,20 +475,116 @@ class TrainingController:
                 f"rollout_id={state.rollout_id}"
             )
             lengths.append(state.num_tokens)
+        strategy = getattr(worker_cfg, "pack_strategy", "legacy")
+        tree_samples: list[TreePackSample] | None = None
+        if strategy == "tree":
+            validate_tree_packing_worker_config(worker_cfg)
+            if getattr(self, "_has_critic", False):
+                raise NotImplementedError("pack_strategy='tree' does not support an attached critic (has_critic=True)")
+            if getattr(self.distillation, "config", None) is not None:
+                raise NotImplementedError("pack_strategy='tree' does not support distillation_config")
+            image_token_id, video_token_id, merge_unit = _visual_token_spec(getattr(worker_cfg, "model_cfg", None))
+            key_to_neg: dict[Any, int] = {}
+            tree_samples = []
+            for state in rollout_items:
+                if state.teacher_targets is not None:
+                    raise NotImplementedError("pack_strategy='tree' does not support distillation teacher_targets")
+                if state.input_ids is None or state.labels is None:
+                    raise ValueError(
+                        "pack_strategy='tree' requires input_ids and labels published by set_training_fields"
+                    )
+                has_routed_experts = state.routed_experts is not None or (
+                    state.train_meta is not None and state.train_meta.has_routed_experts
+                )
+                mm = state.mm_info or {}
+                prompt_ids = state.extra_fields.get("train_prompt_ids") or state.prompt_ids
+                prompt_length = (
+                    state.train_meta.prompt_length if state.train_meta is not None else len(prompt_ids or [])
+                )
+                spans = extract_image_spans_and_keys(
+                    state.input_ids[:-1],
+                    pixel_values=mm.get("pixel_values"),
+                    image_grid_thw=mm.get("image_grid_thw"),
+                    mm_token_type_ids=mm.get("mm_token_type_ids"),
+                    pixel_values_videos=mm.get("pixel_values_videos"),
+                    video_grid_thw=mm.get("video_grid_thw"),
+                    image_token_id=image_token_id,
+                    video_token_id=video_token_id,
+                    merge_unit=merge_unit,
+                    num_img_tokens=mm.get("num_img_tokens"),
+                    prompt_length=prompt_length,
+                )
+                if spans is None:
+                    is_mm = True
+                    match_ids: tuple[int, ...] | None = None
+                    has_r3_digest = False
+                    img_spans_meta: tuple[tuple[int, int, int], ...] = ()
+                    image_keys_meta: tuple[Any, ...] = ()
+                else:
+                    is_mm = False
+                    match_ids, has_r3_digest, img_spans_meta, invalid_position_layout = fold_tree_match_input_ids(
+                        state.input_ids,
+                        spans,
+                        state.route_block_hashes if has_routed_experts else None,
+                        state.position_ids,
+                        key_to_neg,
+                        rollout_id=state.rollout_id,
+                    )
+                    if invalid_position_layout:
+                        is_mm = True
+                        match_ids = None
+                        has_r3_digest = False
+                        img_spans_meta = ()
+                        image_keys_meta = ()
+                    else:
+                        image_keys_meta = tuple(img_key for _, _, img_key, _ in spans)
+                tree_samples.append(
+                    TreePackSample(
+                        input_ids=tuple(state.input_ids),
+                        labels=tuple(state.labels),
+                        group_id=state.group_id,
+                        has_routed_experts=has_routed_experts,
+                        match_input_ids=match_ids,
+                        has_r3_digest=has_r3_digest,
+                        is_multimodal=is_mm,
+                        image_spans=img_spans_meta,
+                        image_keys=image_keys_meta,
+                    )
+                )
         data_packer = RLDataPacker(
             pack_max_length=pack_max_length,
             world_size=len(self.workers),
             data_replicate_size=data_replicate_size,
             optimizer_steps=worker_cfg.optimizer_steps,
-            pack_strategy=worker_cfg.pack_strategy,
+            pack_strategy=cast(Literal["legacy", "greedy", "balance", "native", "lpt", "tree"], strategy),
             pack_seed=worker_cfg.pack_seed,
             pack_extra_buffer_size=worker_cfg.pack_extra_buffer_size,
         )
-        # Bypass balanced LPT for multi-step sample reduction to avoid introducing new
-        # Trial-splitting regressions relative to baseline LPT.
-        if not data_packer.supports_load_balance or (
-            worker_cfg.optimizer_steps > 1 and worker_cfg.loss_cfg.loss_reduction == "sample"
-        ):
+        # Bypass balanced multimodal scheduling for multi-step sample reduction and group
+        # segments by trial so every segment of a Trial lands in the same optimizer step.
+        loss_cfg = getattr(worker_cfg, "loss_cfg", None)
+        bypass_balance = worker_cfg.optimizer_steps > 1 and getattr(loss_cfg, "loss_reduction", None) == "sample"
+        if strategy == "tree":
+            loads = [count_mm_patches(state.mm_info) for state in rollout_items]
+            trial_ids: list[int] | None = None
+            if bypass_balance:
+                key_to_tid: dict[tuple[str, int], int] = {}
+                trial_ids = []
+                for idx, state in enumerate(rollout_items):
+                    if state.session_id is not None:
+                        tkey = ("session", state.session_id)
+                    elif state.rollout_id is not None:
+                        tkey = ("rollout", state.rollout_id)
+                    else:
+                        tkey = ("index", idx)
+                    trial_ids.append(key_to_tid.setdefault(tkey, len(key_to_tid)))
+            return data_packer.plan(
+                lengths,
+                mm_patch_counts=loads if any(loads) else None,
+                tree_samples=tree_samples,
+                trial_ids=trial_ids,
+            )
+        if not data_packer.supports_load_balance or bypass_balance:
             return data_packer.plan(lengths)
         loads = [count_mm_patches(state.mm_info) for state in rollout_items]
         return data_packer.plan(
@@ -649,6 +779,10 @@ class TrainingController:
 
         worker_cfg = ray.get(self.workers[0].get_worker_cfg.remote())  # type: ignore[attr-defined]
         data_replicate_size = ray.get(self.workers[0].get_data_replicate_size.remote())  # type: ignore[attr-defined]
+        strategy = getattr(worker_cfg, "pack_strategy", "legacy")
+        if strategy == "tree":
+            validate_tree_packing_worker_config(worker_cfg)
+        prepared["batch_attr"]["tree_packing"] = strategy == "tree"
 
         pack_plan = self._build_pack_plan(rollout_items, pack_max_length, worker_cfg, data_replicate_size)
 

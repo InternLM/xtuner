@@ -196,6 +196,8 @@ class RolloutState(BaseModel):
     logprobs: list[float] | None = None
     teacher_targets: TeacherTargets | None = None
     routed_experts: np.ndarray | RayObjectRef | list[RayObjectRef] | None = None
+    # Global 64-row-aligned digests of the aligned routed_experts rows (for tree packing).
+    route_block_hashes: tuple[tuple[int, int], ...] | None = None
     # request-aware trace refs are shared with sibling segments; cleanup detaches instead of freeing them.
     routed_experts_shared: bool = False
     # Single-image refs are shared with the process-local cache; cleanup detaches instead of freeing them.
@@ -238,6 +240,7 @@ class RolloutState(BaseModel):
         # 兼容早于 mm_info_shared 字段由 torch.save/pickle 落盘的历史 replay_buffer.pth：
         # Pydantic v2 的 __setstate__ 只恢复旧 __dict__，不会为新增字段回填默认值。
         self.__dict__.setdefault("mm_info_shared", False)
+        self.__dict__.setdefault("route_block_hashes", None)
 
     def clone_for_attempt(
         self,
@@ -356,6 +359,7 @@ class RolloutState(BaseModel):
                 free_object_refs(routed_experts)
         # Shared refs are owned by sibling segments too; detach only and let Ray reference counting release them.
         self.routed_experts = None
+        self.route_block_hashes = None
         self.routed_experts_shared = False
         prompt_ids = self.prompt_ids
         self.tokens = list(prompt_ids) if prompt_ids is not None else None
@@ -445,6 +449,7 @@ def free_rollout_state_refs(rollout_state: RolloutState) -> None:
     # rollout's explicit free contract for everything else.
     if rollout_state.routed_experts_shared:
         rollout_state.routed_experts = None
+        rollout_state.route_block_hashes = None
         rollout_state.routed_experts_shared = False
     # Single-image refs are shared with the process-local cache and sibling segments; detach only.
     if rollout_state.mm_info_shared:

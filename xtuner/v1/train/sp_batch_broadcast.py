@@ -4,6 +4,9 @@ NCCL uses the existing SP group; Gloo is supported for CPU tests. No field schem
 or coordinated error protocol: exceptions propagate and the launcher tears down peers.
 """
 
+from dataclasses import fields as dataclass_fields
+from dataclasses import is_dataclass
+
 import torch
 import torch.distributed as dist
 
@@ -73,6 +76,11 @@ def broadcast_batch(batch, group, *, epoch=0, seed_draw=False):
             return ("dict", [(extract(k), extract(v)) for k, v in value.items()])
         if isinstance(value, (list, tuple)):
             return ("list" if isinstance(value, list) else "tuple", [extract(v) for v in value])
+        if is_dataclass(value) and not isinstance(value, type):
+            return (
+                "dataclass",
+                (type(value), {field.name: extract(getattr(value, field.name)) for field in dataclass_fields(value)}),
+            )
         if value is None or isinstance(value, (bool, int, float, str, bytes, torch.dtype, torch.device)):
             return ("value", value)
         raise TypeError(f"Unsupported batch value type: {type(value).__name__}")
@@ -97,6 +105,9 @@ def broadcast_batch(batch, group, *, epoch=0, seed_draw=False):
         if kind in ("list", "tuple"):
             values = [restore(v) for v in value]
             return values if kind == "list" else tuple(values)
+        if kind == "dataclass":
+            cls, field_nodes = value
+            return cls(**{name: restore(node) for name, node in field_nodes.items()})
         return value
 
     metadata = None
@@ -106,7 +117,16 @@ def broadcast_batch(batch, group, *, epoch=0, seed_draw=False):
     tree, descriptors, epoch, seed_draw = broadcast_control(metadata, group)
     src, device = dist.get_process_group_ranks(group)[0], _device(group)
     for i, (shape, dtype) in enumerate(descriptors):
-        wire = tensors[i].to(device).contiguous() if leader else torch.empty(shape, dtype=dtype, device=device)
+        # Gloo/NCCL collectives do not all accept torch.uint16; ship the same bytes as uint8 on wire.
+        is_uint16 = dtype == torch.uint16
+        wire_shape = (int(torch.Size(shape).numel()) * 2,) if is_uint16 else shape
+        wire_dtype = torch.uint8 if is_uint16 else dtype
+        if leader:
+            wire = tensors[i].to(device).contiguous()
+            if is_uint16:
+                wire = wire.reshape(-1).view(torch.uint8)
+        else:
+            wire = torch.empty(wire_shape, dtype=wire_dtype, device=device)
         # 空 tensor 已由 shape/dtype 元信息表达，无内容需传；各 rank 一致跳过 collective。
         # Zero-element tensors are described by metadata; all ranks skip the empty payload.
         if wire.numel():
@@ -114,5 +134,8 @@ def broadcast_batch(batch, group, *, epoch=0, seed_draw=False):
         if not leader:
             # 当前版本回 CPU 以兼容原输入驻留/消费方式；同步 D2H 完成后再传下一个 tensor。
             # Restore the original CPU input residency; finish synchronous D2H before the next tensor.
-            tensors.append(wire.cpu())
+            restored = wire.cpu()
+            if is_uint16:
+                restored = restored.view(torch.uint16).reshape(shape)
+            tensors.append(restored)
     return (batch if leader else restore(tree)), epoch, seed_draw

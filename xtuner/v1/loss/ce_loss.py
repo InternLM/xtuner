@@ -66,8 +66,9 @@ class CELossConfig(BaseLossConfig):
         on. The input data is never modified.
 
         Args:
-            data (dict): Data dict containing ``shifted_labels`` and, for
-                sample/square reduction, ``seq_ctx`` with packed boundaries.
+            data (dict): Data dict containing ``shifted_labels``, optional precomputed
+                ``loss_weight`` and, for sample/square reduction, ``seq_ctx`` with packed
+                boundaries.
             sp_mesh (DeviceMesh | None): Sequence parallel mesh.
             device (str | torch.device): Device of the returned context.
             like (SequenceContext | None): Already split pack context; supplies the
@@ -81,7 +82,21 @@ class CELossConfig(BaseLossConfig):
             return None
         sp_mesh, device = self._resolve_build_target(sp_mesh, device, like, DEVICE)
         shifted_labels = data["shifted_labels"]
-        loss_weight = self._build_loss_weight(shifted_labels, data.get("seq_ctx") or like)
+        loss_weight = data.get("loss_weight")
+        if loss_weight is None:
+            loss_weight = self._build_loss_weight(shifted_labels, data.get("seq_ctx") or like)
+        else:
+            if self.mode == "liger":
+                raise ValueError(
+                    "Precomputed per-token loss_weight is not supported with mode='liger'; use mode='chunk' or 'eager'"
+                )
+            loss_weight = loss_weight.to(dtype=torch.float32)
+            if loss_weight.shape != shifted_labels.shape:
+                raise ValueError(
+                    f"Precomputed loss_weight shape {tuple(loss_weight.shape)} does not match "
+                    f"shifted_labels shape {tuple(shifted_labels.shape)}"
+                )
+            loss_weight = loss_weight.masked_fill(shifted_labels.eq(self.ignore_idx), 0.0)
         loss_kwargs = CELossKwargs(shifted_labels=shifted_labels, loss_weight=loss_weight)
         if sp_mesh is not None and sp_mesh.size() > 1:
             loss_kwargs = loss_kwargs.sp_split(sp_mesh)

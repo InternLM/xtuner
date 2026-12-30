@@ -71,6 +71,11 @@ class TurnNode:
     multimodal_prefix_eligible: bool = False
     # 多模态模板渲染失败时为 False；用于禁用增量 R3 偏移（替代旧 Trie 的渲染前缀键）。
     template_rendered: bool = True
+    # 本节点已完成的全局 64-row R3 块摘要及其未完成尾块（相对整条会话对齐）。
+    route_block_hashes: tuple[tuple[int, int], ...] | None = None
+    route_pending_bytes: bytes = b""
+    route_pending_rows: int = 0
+    route_pending_hash: int | None = None
 
     def __post_init__(self) -> None:
         if len(self.completion_ids) != len(self.completion_logprobs):
@@ -107,6 +112,10 @@ class PrefixMatch:
     has_committed_nodes: bool = field(default=False, compare=False)
     # 轻量分叉诊断摘要（不参与相等比较）：仅在非叶续写/失配时由分类器生成。
     mismatch_reason: str | None = field(default=None, compare=False)
+    # 路径末节点的全局块摘要未完成尾块（用于后继 turn 续算 64-row 对齐摘要）。
+    route_pending_bytes: bytes = field(default=b"", compare=False)
+    route_pending_rows: int = field(default=0, compare=False)
+    route_digest_valid: bool = field(default=True, compare=False)
 
     @classmethod
     def empty(cls, *, rejected_phase: SessionPhase | None = None) -> PrefixMatch:
@@ -315,6 +324,9 @@ class SessionForest:
         if require_multimodal_eligible and routed and not all(n.template_rendered for n in best_path):
             # 祖先链存在模板未渲染的多模态节点时禁用增量 R3 偏移，不受无关旁支/失败子节点干扰。
             routed = False
+        route_digest_valid = all(n.route_block_hashes is not None for n in best_path)
+        route_pending_bytes = best_path[-1].route_pending_bytes if route_digest_valid else b""
+        route_pending_rows = best_path[-1].route_pending_rows if route_digest_valid else 0
         return PrefixMatch(
             parent_seq=best_path[-1].seq,
             matched_message_count=msg_cnt,
@@ -329,6 +341,9 @@ class SessionForest:
             parent_finish_reason=best_path[-1].finish_reason,
             has_committed_nodes=bool(self.nodes),
             mismatch_reason=mismatch_reason,
+            route_pending_bytes=route_pending_bytes,
+            route_pending_rows=route_pending_rows,
+            route_digest_valid=route_digest_valid,
         )
 
     def match_exact_messages(

@@ -470,6 +470,22 @@ class TestCELossLikeBuild(TestCase):
         assert by_like is not None and legacy is not None
         torch.testing.assert_close(by_like.loss_kwargs.loss_weight, legacy.loss_kwargs.loss_weight)
 
+    def test_precomputed_loss_weight_with_like(self):
+        # 行为：tree-packed SFT 传入预计算 loss_weight 时无需 cu_seq_lens_q 边界，且自动清零 ignore_idx 并拒绝 liger。
+        labels = torch.tensor([[-100, 3, 4, -100]])
+        weights = torch.tensor([[9.0, 2.0, 1.0, 5.0]])
+        seq_ctx = SequenceContext.from_input_ids((torch.zeros(1, 4, dtype=torch.long),), device="cpu")
+
+        ctx = CELossConfig(mode="eager", loss_reduction="sample").build(
+            {"shifted_labels": labels, "loss_weight": weights},
+            like=seq_ctx,
+        )
+        assert ctx is not None
+        self.assertEqual(ctx.loss_kwargs.loss_weight.tolist(), [[0.0, 2.0, 1.0, 0.0]])
+
+        with pytest.raises(ValueError, match="liger"):
+            CELossConfig(mode="liger").build({"shifted_labels": labels, "loss_weight": weights}, like=seq_ctx)
+
 
 class _FakeSPMesh:
     def size(self) -> int:
