@@ -520,3 +520,167 @@ def test_kernel_backend_matches_the_torch_backend(layer_idx, monkeypatch):
     errors = {name: relative_l2(mine_grads[name], theirs_grads[name]) for name in theirs_grads}
     for name, error in errors.items():
         assert error <= KERNEL_GRADIENT_MAX_RELATIVE_L2, (name, error)
+
+
+# --------------------------------------------------------------------------- activation checkpointing
+
+
+def _run_checkpointed_csa2_chain(
+    seed: int,
+    *,
+    save_on_cpu: bool = False,
+) -> tuple[dict[int, int], torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """Run Full(2) -> Reuse(3) -> Full+Cand(4) -> Reindex(5) under
+    ``apply_activation_checkpointing``."""
+    import contextlib
+
+    from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
+
+    torch.manual_seed(seed)
+    layers = [build(layer_idx, sliding_window=4) for layer_idx in (2, 3, 4, 5)]
+    counts: dict[int, int] = {}
+    for layer_idx, layer in zip((2, 3, 4, 5), layers):
+        if layer.indexer is not None:
+            counts[layer_idx] = 0
+            original = layer.indexer.forward
+
+            def _counting(fn, idx):
+                def _wrapped(*args, **kwargs):
+                    counts[idx] += 1
+                    return fn(*args, **kwargs)
+
+                return _wrapped
+
+            layer.indexer.forward = _counting(original, layer_idx)  # type: ignore[method-assign]
+
+    wrapped = [apply_activation_checkpointing(layer) for layer in layers]
+    x = torch.randn(1, 12, HIDDEN, requires_grad=True)
+    ctx = seq_ctx(12)
+    offload_ctx = torch.autograd.graph.save_on_cpu(pin_memory=False) if save_on_cpu else contextlib.nullcontext()
+    with offload_ctx:
+        hidden = x
+        state = None
+        states_by_layer: dict[int, object] = {}
+        for layer_idx, layer in zip((2, 3, 4, 5), wrapped):
+            out = layer(hidden, None, ctx, csa2_state=state)
+            hidden = hidden + out["projected_output"]
+            state = out["csa2_state"]
+            states_by_layer[layer_idx] = state
+        loss = hidden.square().sum()
+        loss.backward()
+
+    assert x.grad is not None
+    grads = {"input": x.grad.clone()}
+    for layer_idx, layer in zip((2, 3, 4, 5), layers):
+        for name, param in layer.named_parameters():
+            if param.grad is not None:
+                grads[f"layer{layer_idx}.{name}"] = param.grad.clone()
+    final_state = states_by_layer[5]
+    state_tensors = {
+        "layer4.index_keys": states_by_layer[4].index_keys.detach().clone(),  # type: ignore[attr-defined]
+        "layer4.candidates": states_by_layer[4].candidates.detach().clone(),  # type: ignore[attr-defined]
+        "layer4.topk_indices": states_by_layer[4].topk_indices.detach().clone(),  # type: ignore[attr-defined]
+        "layer5.topk_indices": final_state.topk_indices.detach().clone(),  # type: ignore[attr-defined]
+    }
+    return counts, hidden.detach().clone(), state_tensors, grads
+
+
+@pytest.mark.parametrize("save_on_cpu", [False, True])
+def test_indexer_reuses_topk_during_activation_checkpoint_recompute(monkeypatch, save_on_cpu):
+    """Full + Reuse + Full(candidate_source) + Reindex chain runs each indexer
+    once under AC and matches recomputed gradients bit-for-bit."""
+    from xtuner.v1.model.utils import checkpointing
+
+    counts_reuse, out_reuse, states_reuse, grads_reuse = _run_checkpointed_csa2_chain(seed=13, save_on_cpu=save_on_cpu)
+    assert counts_reuse == {2: 1, 4: 1, 5: 1}
+
+    monkeypatch.setattr(checkpointing, "reuse_during_recompute", lambda fn, *args, **kwargs: fn(*args, **kwargs))
+    counts_base, out_base, states_base, grads_base = _run_checkpointed_csa2_chain(seed=13, save_on_cpu=save_on_cpu)
+    assert counts_base == {2: 2, 4: 2, 5: 2}
+
+    assert torch.equal(out_reuse, out_base)
+    assert set(states_reuse) == set(states_base)
+    for key in states_base:
+        assert torch.equal(states_reuse[key], states_base[key]), key
+    assert set(grads_reuse) == set(grads_base)
+    for key in grads_base:
+        assert torch.equal(grads_reuse[key], grads_base[key]), key
+
+
+def test_indexer_recompute_cache_pins_only_topk_indices(monkeypatch):
+    """Only integer ``topk_indices`` are saved in the checkpoint frame; neither
+    ``index_keys`` nor ``candidates`` are pinned."""
+    from xtuner.v1.model.utils.checkpointing import _ActivationCheckpointFrame
+
+    saved_items: list[object] = []
+    orig_save = _ActivationCheckpointFrame.save
+
+    def _recording_save(self, function, output):
+        saved_items.append(output)
+        return orig_save(self, function, output)
+
+    monkeypatch.setattr(_ActivationCheckpointFrame, "save", _recording_save)
+    counts, _, _, _ = _run_checkpointed_csa2_chain(seed=19)
+    assert counts == {2: 1, 4: 1, 5: 1}
+    assert len(saved_items) == 3
+    for item in saved_items:
+        assert isinstance(item, torch.Tensor)
+        assert item.dtype == torch.long
+        assert not item.requires_grad
+
+
+def test_indexer_recompute_reuse_fifo_within_shared_checkpoint_frame(monkeypatch):
+    """Multiple indexers inside a single checkpoint frame replay in FIFO order
+    with 0-bit identical gradients."""
+    from xtuner.v1.model.utils import checkpointing
+    from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
+
+    class _PairBlock(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.full = build(4, sliding_window=4)
+            self.reindex = build(5, sliding_window=4)
+
+        def forward(self, hidden: torch.Tensor, ctx: SequenceContext) -> torch.Tensor:
+            out_full = self.full(hidden, None, ctx)
+            mid = hidden + out_full["projected_output"]
+            out_reindex = self.reindex(mid, None, ctx, csa2_state=out_full["csa2_state"])
+            return mid + out_reindex["projected_output"]
+
+    def _run() -> tuple[dict[str, int], torch.Tensor, dict[str, torch.Tensor]]:
+        torch.manual_seed(29)
+        block = _PairBlock()
+        counts = {"full": 0, "reindex": 0}
+        for name, sub in (("full", block.full), ("reindex", block.reindex)):
+            assert sub.indexer is not None
+            orig = sub.indexer.forward
+
+            def _wrap(fn, key):
+                def _inner(*args, **kwargs):
+                    counts[key] += 1
+                    return fn(*args, **kwargs)
+
+                return _inner
+
+            sub.indexer.forward = _wrap(orig, name)  # type: ignore[method-assign]
+        wrapped = apply_activation_checkpointing(block)
+        x = torch.randn(1, 12, HIDDEN, requires_grad=True)
+        out = wrapped(x, seq_ctx(12))
+        out.square().sum().backward()
+        assert x.grad is not None
+        grads = {
+            "input": x.grad.clone(),
+            **{n: p.grad.clone() for n, p in block.named_parameters() if p.grad is not None},
+        }
+        return counts, out.detach().clone(), grads
+
+    counts_reuse, out_reuse, grads_reuse = _run()
+    assert counts_reuse == {"full": 1, "reindex": 1}
+
+    monkeypatch.setattr(checkpointing, "reuse_during_recompute", lambda fn, *args, **kwargs: fn(*args, **kwargs))
+    counts_base, out_base, grads_base = _run()
+    assert counts_base == {"full": 2, "reindex": 2}
+    assert torch.equal(out_reuse, out_base)
+    assert set(grads_reuse) == set(grads_base)
+    for key in grads_base:
+        assert torch.equal(grads_reuse[key], grads_base[key]), key
