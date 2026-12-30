@@ -13,7 +13,7 @@ from xtuner.v1.module.linear import build_linear
 from xtuner.v1.module.rms_norm import RMSNorm
 from xtuner.v1.ops.base import OpBackendConfig
 
-from ..ops import quantize_cache
+from ..ops import quantize_cache, quantize_fp8_ue8m0
 from .compressor import linear_as_input
 from .config import CSA2Config
 from .rope import apply_tail_rope
@@ -27,6 +27,7 @@ def indexer_scores(
     allowed: torch.Tensor,
     *,
     match_fused_indexer: bool = False,
+    fp32_scores: bool = False,
 ) -> torch.Tensor:
     """Score query rows against key positions with the released formula.
 
@@ -37,10 +38,16 @@ def indexer_scores(
         allowed (torch.Tensor): Bool visibility of shape ``[n_queries, n_keys]``.
         match_fused_indexer (bool): Match the fused indexer's key tile and FP32 head reduction
             for 8, 16, 32 or 64 BF16 heads. Other shapes and dtypes retain the PyTorch reduction.
+        fp32_scores (bool): Accumulate dot products and head reductions in FP32 to match LMDeploy
+            Hopper FP8 WGMMA / ``fp8_index`` MQA scoring.
 
     Returns:
         torch.Tensor: Scores of shape ``[1, n_queries, n_keys]``, ``-inf`` where not allowed.
     """
+    if fp32_scores:
+        scores = torch.einsum("bshd,btd->bsht", queries.float(), keys.float())
+        scores = (scores.relu() * weights.float().unsqueeze(-1)).sum(dim=2)
+        return scores.masked_fill(~allowed, float("-inf"))
     fused = (
         match_fused_indexer
         and queries.dtype == keys.dtype == weights.dtype == torch.bfloat16
@@ -134,7 +141,8 @@ def _csa2_select_indices(
     projection_rows: int | None = None,
     match_fused_indexer: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
-    """Compute frozen CSA² index keys, top-k positions, and optional candidate pool.
+    """Compute frozen CSA² index keys, top-k positions, and optional candidate
+    pool.
 
     Module-level stable callable passed to ``reuse_during_recompute`` so reentrant activation
     checkpointing matches the same bucket key on replay and caches only newly produced no-grad
@@ -148,7 +156,10 @@ def _csa2_select_indices(
         if latent is None:
             raise ValueError("A Full CSA2 layer must provide its unrotated main KV")
         keys = apply_tail_rope(indexer.k_norm(linear_as_input(indexer.wk, latent)), compressed_angles)
-        keys = quantize_cache(keys, format="mxfp4", block_size=32)
+        if indexer.cache_quant_profile == "lmdeploy_sm90":
+            keys = quantize_fp8_ue8m0(keys, block_size=indexer.head_dim, amax_min=1e-4)
+        else:
+            keys = quantize_cache(keys, format="mxfp4", block_size=32)
     if keys is None:
         raise ValueError("A Reindex CSA2 layer requires index keys from a preceding Full layer")
     batch, sequence, _ = hidden_states.shape
@@ -176,7 +187,11 @@ def _csa2_select_indices(
         query_latent = F.pad(query_latent, padding)
         hidden_states = F.pad(hidden_states, padding)
     queries = indexer.wq_b(query_latent)[:, :sequence].unflatten(-1, (indexer.num_heads, indexer.head_dim))
-    queries = quantize_cache(apply_tail_rope(queries, angles), format="mxfp4", block_size=32)
+    rotated_queries = apply_tail_rope(queries, angles)
+    if indexer.cache_quant_profile == "lmdeploy_sm90":
+        queries = quantize_fp8_ue8m0(rotated_queries, block_size=indexer.head_dim, amax_min=1e-6)
+    else:
+        queries = quantize_cache(rotated_queries, format="mxfp4", block_size=32)
     weights = linear_as_input(indexer.weights_proj, hidden_states)[:, :sequence]
     weights = weights * (indexer.head_dim**-0.5 * indexer.num_heads**-0.5)
     if indexer.is_candidate_source:
@@ -217,6 +232,7 @@ def _csa2_select_indices(
                 weights[:, local],
                 allowed,
                 match_fused_indexer=match_fused_indexer,
+                fp32_scores=(indexer.cache_quant_profile == "lmdeploy_sm90"),
             )
             if indexer.is_candidate_source:
                 assert candidates is not None, "allocated above for the candidate source"
@@ -273,6 +289,7 @@ class CSA2Indexer(nn.Module):
         self.topk = config.index_topk
         self.candidate_topk_blocks = config.candidate_topk_blocks
         self.candidate_block_size = config.candidate_block_size
+        self.cache_quant_profile = config.cache_quant_profile
         self.wq_b = build_linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
         self.weights_proj = build_linear(hidden_size, self.num_heads, bias=False)
         if self.owns_keys:

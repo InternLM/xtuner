@@ -27,7 +27,8 @@ def resolve_triton_unpermute_sum() -> tuple[
     Callable[[Tensor, Tensor, int, int], Tensor],
     Callable[[Tensor, Tensor, int, int], Tensor],
 ]:
-    """Pre-warm and cache the Triton FP32 unpermute-sum custom ops outside ``torch.compile``."""
+    """Pre-warm and cache the Triton FP32 unpermute-sum custom ops outside
+    ``torch.compile``."""
     global _unpermute_sum_triton_impl, _unpermute_from_map_triton_impl
     _TRITON_DEP.require()
     if _unpermute_sum_triton_impl is not None and _unpermute_from_map_triton_impl is not None:
@@ -53,7 +54,8 @@ def try_triton_unpermute_sum_fp32(
     *,
     k_major: bool = True,
 ) -> Tensor | None:
-    """Run the single-pass Triton FP32 unpermute-sum kernel when eligible, else return ``None``."""
+    """Run the single-pass Triton FP32 unpermute-sum kernel when eligible, else
+    return ``None``."""
     if (
         use_hf_oracle()
         or not input_act.is_cuda
@@ -216,39 +218,64 @@ def cuda_token_permute_torch(
 
 
 def token_unpermute_sum_fp32(
-    input_act: Tensor, row_of_slot: Tensor, topk: int, *, expert_order: bool = False
+    input_act: Tensor,
+    row_of_slot: Tensor,
+    topk: int,
+    *,
+    probs: Tensor | None = None,
+    expert_order: bool = False,
 ) -> Tensor:
     """The experts' outputs of every token added in float32 and rounded once.
 
     ``row_of_slot`` is flat, ``[tokens * topk]``: ``input_act[row_of_slot[token * topk + k]]`` is
     expert ``k``'s output for the token. The sum is taken in float32 whatever the dtype of
     ``input_act``, as a reference implementation does; ``cuda_token_unpermute`` adds in the input's
-    dtype, which in bfloat16 rounds after every expert. With ``expert_order`` accumulate in
-    increasing global expert ID, matching a reference scatter from expert-major rows.
+    dtype, which in bfloat16 rounds after every expert. When ``probs`` (``[tokens, topk]``) is
+    provided, each expert output is weighted in float32 before summing without intermediate BF16
+    rounding. With ``expert_order`` accumulate in increasing global expert ID, matching a reference
+    scatter from expert-major rows.
     """
     assert row_of_slot.dim() == 1 and row_of_slot.numel() == input_act.size(0) and row_of_slot.numel() % topk == 0
     if input_act.size(0) == 0:
         # An EP rank may receive zero expert rows; keep the empty shape and the autograd edge.
-        return input_act[:0].reshape(0, *input_act.shape[1:])
-    if not expert_order:
+        out = input_act[:0].reshape(0, *input_act.shape[1:])
+        if probs is not None:
+            out = out + (probs.sum() * 0).to(input_act.dtype)
+        return out
+    if probs is None and not expert_order:
         triton_out = try_triton_unpermute_sum_fp32(
             input_act, row_of_slot, input_act.size(0) // topk, topk, k_major=False
         )
         if triton_out is not None:
             return triton_out
     rows = row_of_slot.long().view(-1, topk)
+    if probs is not None:
+        assert probs.shape == rows.shape, f"Expected probs shape {tuple(rows.shape)}, got {tuple(probs.shape)}"
     if expert_order:
         # Permute orders the rows by global expert ID. After the return all-to-all they are in
         # that order again. A parallel reduction over router slots can round differently even
         # when all the terms are BF16 and the sum is FP32.
-        first, *others = input_act[rows.sort(dim=-1).values].float().unbind(1)
+        order = rows.argsort(dim=-1)
+        sorted_rows = rows.gather(-1, order)
+        terms = input_act[sorted_rows].float()
+        if probs is not None:
+            terms = terms * probs.float().gather(-1, order).unsqueeze(-1)
+        first, *others = terms.unbind(1)
         total = first
         for term in others:
             total = total + term
         return total.to(input_act.dtype)
     # gather in the input's dtype (exact), then the fixed-order sum in float32, so the result does
     # not depend on the schedule; gathering first halves the float32 temporary of upcasting first
-    return input_act[rows].float().sum(dim=1).to(input_act.dtype)
+    terms = input_act[rows].float()
+    if probs is not None:
+        terms = terms * probs.float().unsqueeze(-1)
+        first, *others = terms.unbind(1)
+        total = first
+        for term in others:
+            total = total + term
+        return total.to(input_act.dtype)
+    return terms.sum(dim=1).to(input_act.dtype)
 
 
 def token_unpermute_sum_fp32_from_map(
@@ -259,7 +286,8 @@ def token_unpermute_sum_fp32_from_map(
     *,
     is_cuda_permute: bool,
 ) -> Tensor:
-    """FP32 top-k sum for weights already applied in activation, from ``permute``'s ``row_ids_map``.
+    """FP32 top-k sum for weights already applied in activation, from
+    ``permute``'s ``row_ids_map``.
 
     Handles ``-1`` dropped/remote slots and empty local outputs without data-dependent control flow.
     """

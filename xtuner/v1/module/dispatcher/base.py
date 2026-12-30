@@ -85,8 +85,10 @@ class GenericDispatcher(
 ):
     _n_routed_experts: int
     _process_group: torch.distributed.ProcessGroup | None
-    # 仅作用于激活内加权路径：按全局专家 ID 顺序做 FP32 求和（参考实现对齐模式）。
+    # 仅作用于激活内加权或 fp32_combine 路径：按全局专家 ID 顺序做 FP32 求和（参考实现对齐模式）。
     sum_in_expert_order: bool = False
+    # 非激活内加权时，在 combine 侧按 FP32 乘 topk_weights 并单次舍入（对齐 DeepEP low_latency_combine，消除逐专家 BF16 预舍入）。
+    fp32_combine: bool = False
 
     def __init__(
         self,
@@ -430,7 +432,14 @@ class NaiveDispatcher(
             expert_ordered_backward=torch_permuted,
         )
         assert row_id_maps is not None
-        tokens_per_expert = torch.histc(topk_ids, bins=self._n_routed_experts, min=0, max=self._n_routed_experts)
+        if topk_ids.device.type == "cpu":
+            valid_ids = topk_ids.reshape(-1)
+            valid_ids = valid_ids[(valid_ids >= 0) & (valid_ids < self._n_routed_experts)]
+            tokens_per_expert = torch.bincount(valid_ids.to(torch.int64), minlength=self._n_routed_experts).to(
+                topk_ids.dtype
+            )
+        else:
+            tokens_per_expert = torch.histc(topk_ids, bins=self._n_routed_experts, min=0, max=self._n_routed_experts)
         if async_op:
             backward_previous_event = dispatched["backward_previous_event"]
             assert backward_previous_event is not None, "Use async_op=True for dispatch!"
@@ -478,6 +487,8 @@ class NaiveDispatcher(
                 num_tokens=num_tokens,
                 topk=topk,
                 probs=dispatched["topk_weights"],
+                sum_fp32=self.fp32_combine,
+                expert_order=self._use_expert_order() if self.fp32_combine else False,
             )
         elif num_slots == 0:
             # 0-token 切片保留 grad_fn，避免空输入走 unpermute 或全 1 probs 兜底

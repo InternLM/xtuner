@@ -74,7 +74,8 @@ ConfigT = TypeVar("ConfigT", bound=XTunerBaseModelConfig, default=XTunerBaseMode
 
 
 class BaseModel(nn.Module, Generic[ConfigT]):
-    """Pure execution-domain model facade over zero-backpointer precision, FSDP and compile services.
+    """Pure execution-domain model facade over zero-backpointer precision, FSDP
+    and compile services.
 
     HF checkpoint mapping and persistence state live exclusively in an injected
     ``CheckpointService`` (bound via ``Config.build`` or ``bind_checkpoint_io``).
@@ -124,7 +125,8 @@ class BaseModel(nn.Module, Generic[ConfigT]):
 
     @property
     def checkpoint_io(self) -> CheckpointService | None:
-        """Bound HF checkpoint service, or ``None`` for a pure execution-domain model."""
+        """Bound HF checkpoint service, or ``None`` for a pure execution-domain
+        model."""
         return self._checkpoint_io
 
     def bind_checkpoint_io(self, io: CheckpointService) -> None:
@@ -185,11 +187,13 @@ class BaseModel(nn.Module, Generic[ConfigT]):
     # --- Precision & Weight Rematerialization Synchronization ---
 
     def sync_precision(self) -> PrecisionPolicy:
-        """Scan and validate module-declared FP32 parameters/buffers into ``self.precision``."""
+        """Scan and validate module-declared FP32 parameters/buffers into
+        ``self.precision``."""
         return self.precision.scan(self)
 
     def _notify_weights_rematerialized(self) -> None:
-        """Refresh precision scan and bound ``CheckpointService`` metadata after weight changes."""
+        """Refresh precision scan and bound ``CheckpointService`` metadata
+        after weight changes."""
         self.sync_precision()
         if self._checkpoint_io is not None:
             self._checkpoint_io.on_weights_rematerialized()
@@ -200,7 +204,8 @@ class BaseModel(nn.Module, Generic[ConfigT]):
         self.hsdp_mesh = topology.hsdp_mesh
 
     def destroy_runtime_resources(self) -> None:
-        """Release model-owned runtime resources (e.g. EP buffers); never destroys cached DeviceMeshes."""
+        """Release model-owned runtime resources (e.g. EP buffers); never
+        destroys cached DeviceMeshes."""
         return None
 
     def trainable_parameters(self):
@@ -257,7 +262,8 @@ class BaseModel(nn.Module, Generic[ConfigT]):
         return clean_checkpoint_fqn(name.replace("_orig_mod.", ""))
 
     def collect_optim_param_roles(self) -> dict[str, str]:
-        """Return AC-cleaned FQN -> optimizer role from module hooks and explicit embedding/lm_head slots (F5)."""
+        """Return AC-cleaned FQN -> optimizer role from module hooks and
+        explicit embedding/lm_head slots (F5)."""
         owned = list(PrecisionPolicy.iter_owned_modules(self))
         fqns_by_param_id: dict[int, list[str]] = {}
         actual_fqns: set[str] = set()
@@ -319,7 +325,8 @@ class BaseModel(nn.Module, Generic[ConfigT]):
         return ()
 
     def _iter_direct_child_models(self) -> list[BaseModel[Any]]:
-        """Return direct owned child ``BaseModel`` instances, stopping recursion at each ``BaseModel`` boundary."""
+        """Return direct owned child ``BaseModel`` instances, stopping
+        recursion at each ``BaseModel`` boundary."""
         found: list[BaseModel[Any]] = []
         seen: set[int] = set()
 
@@ -641,7 +648,8 @@ class BaseModel(nn.Module, Generic[ConfigT]):
 
 
 class DecoderLayerDict(nn.ModuleDict):
-    """Compact repr for homogeneous decoder stacks without mutating global ``nn.ModuleDict.__repr__``."""
+    """Compact repr for homogeneous decoder stacks without mutating global
+    ``nn.ModuleDict.__repr__``."""
 
     def __repr__(self) -> str:
         reprs = [repr(item) for item in self.values()]
@@ -660,7 +668,8 @@ class DecoderLayerDict(nn.ModuleDict):
 
 
 class DTensorEmbedding(nn.Embedding):
-    """FSDP2/EP-safe Embedding unwrapping sharded weight DTensor without runtime MethodType patching."""
+    """FSDP2/EP-safe Embedding unwrapping sharded weight DTensor without
+    runtime MethodType patching."""
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
@@ -678,7 +687,8 @@ def resolve_rotary_pos_emb(
     cache: dict[str, PositionEmbeddings | None],
     layer: nn.Module | None = None,
 ) -> PositionEmbeddings | None:
-    """Resolve and cache ``(cos, sin)`` for single RoPE, per-``layer_type`` ``ModuleDict``, or ``None``/NoPE."""
+    """Resolve and cache ``(cos, sin)`` for single RoPE, per-``layer_type``
+    ``ModuleDict``, or ``None``/NoPE."""
     if rotary_emb is None:
         return None
     if not isinstance(rotary_emb, nn.ModuleDict):
@@ -726,7 +736,8 @@ class TowerExportReport:
 
 @dataclass(frozen=True)
 class ExportedWeightReport:
-    """Merged multi-tower export report and per-scope quantization provenance."""
+    """Merged multi-tower export report and per-scope quantization
+    provenance."""
 
     weight_map: dict[str, str] = field(default_factory=dict)
     quantized_keys_by_scope: dict[str, frozenset[str]] = field(default_factory=dict)
@@ -741,7 +752,8 @@ class HeadLoadPlan(NamedTuple):
 
 
 class CheckpointExtension(ABC):
-    """Explicit additive hook contract for model-specific checkpoint extensions (e.g. external tables)."""
+    """Explicit additive hook contract for model-specific checkpoint extensions
+    (e.g. external tables)."""
 
     def save_custom_param(
         self,
@@ -752,7 +764,8 @@ class CheckpointExtension(ABC):
         safetensors_prefix: str,
         save_dtype: torch.dtype,
     ) -> str | None:
-        """Return relative safetensors filename if streamed directly, else ``None`` for default bucket save."""
+        """Return relative safetensors filename if streamed directly, else
+        ``None`` for default bucket save."""
         return None
 
     def extra_tolerated_keys(
@@ -760,7 +773,8 @@ class CheckpointExtension(ABC):
         checkpoint_loader: HFCheckpointLoader,
         expected_keys: AbstractSet[str],
     ) -> AbstractSet[str]:
-        """Return extra tolerated HF checkpoint keys unioned into ``HeadLoadPlan.allowed_extra``."""
+        """Return extra tolerated HF checkpoint keys unioned into
+        ``HeadLoadPlan.allowed_extra``."""
         return frozenset()
 
     def load_custom_param(
@@ -769,7 +783,8 @@ class CheckpointExtension(ABC):
         load_spec: LoadSpec,
         checkpoint_loader: HFCheckpointLoader,
     ) -> list[str] | None:
-        """Return missing ``hf_key`` list (empty on success) if handled custom, else ``None`` for default load."""
+        """Return missing ``hf_key`` list (empty on success) if handled custom,
+        else ``None`` for default load."""
         return None
 
     def decode_loaded_tensor(
@@ -780,12 +795,31 @@ class CheckpointExtension(ABC):
         *,
         rows: tuple[int, int] | None = None,
     ) -> torch.Tensor:
-        """Post-process a loaded HF tensor (e.g. companion scale dequantization); defaults to identity."""
+        """Post-process a loaded HF tensor (e.g. companion scale
+        dequantization); defaults to identity."""
         return tensor
+
+    def include_in_weight_sync(
+        self,
+        param: torch.Tensor,
+        spec: LoadSpec,
+        *,
+        trainable_names: AbstractSet[str],
+    ) -> bool:
+        """Return whether ``spec`` should be streamed on online RL weight
+        sync."""
+        del param, spec, trainable_names
+        return True
+
+    def validate_layer_weight_sync(self) -> None:
+        """Validate whether layer-wise online weight sync
+        (``iter_layer_hf_batches``) is supported."""
+        return None
 
 
 class CheckpointService(ABC):
-    """Checkpoint I/O service injected into ``BaseModel`` by the HF ACL layer."""
+    """Checkpoint I/O service injected into ``BaseModel`` by the HF ACL
+    layer."""
 
     load_spec_mapping: dict[str, LoadSpec]
     hf_weight_adapter: object | None
@@ -840,7 +874,8 @@ class CheckpointService(ABC):
     def init_load_spec(self) -> None: ...
 
     def on_weights_rematerialized(self) -> None:
-        """Refresh checkpoint metadata after weights are rematerialized or resharded."""
+        """Refresh checkpoint metadata after weights are rematerialized or
+        resharded."""
         self.init_load_spec()
 
     @abstractmethod
@@ -892,12 +927,15 @@ class CheckpointService(ABC):
         target_fused_key_partition: tuple[int, int] | None = None,
         language_only: bool = False,
     ) -> Iterator[tuple[dict[str, torch.Tensor], bool]]:
-        """Yield ``(same_dtype_hf_state_dict, is_last_tower)`` buckets without exposing LoadSpec internals."""
+        """Yield ``(same_dtype_hf_state_dict, is_last_tower)`` buckets without
+        exposing LoadSpec internals."""
 
     @abstractmethod
     def iter_layer_hf_batches(self, *, save_dtype: torch.dtype) -> Iterator[dict[str, torch.Tensor]]:
-        """Yield per-layer then non-layer unsharded HF state_dicts using ``LoadSpec.global_hf_keys``."""
+        """Yield per-layer then non-layer unsharded HF state_dicts using
+        ``LoadSpec.global_hf_keys``."""
 
 
 class ComposeCheckpointService(CheckpointService):
-    """Multi-tower checkpoint service handling tower fan-out and merged index writes."""
+    """Multi-tower checkpoint service handling tower fan-out and merged index
+    writes."""

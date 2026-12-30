@@ -46,7 +46,8 @@ __all__ = [
 
 
 class DeepseekV41StaticMeta(CSA2StaticMeta):
-    """Plain ``__slots__`` per-forward metadata: never ``@dataclass`` nor a PyTree node.
+    """Plain ``__slots__`` per-forward metadata: never ``@dataclass`` nor a
+    PyTree node.
 
     Extends :class:`CSA2StaticMeta` with the row plan, embedding dtype, and DSpark capture config.
     """
@@ -82,7 +83,8 @@ class DeepseekV41StaticMeta(CSA2StaticMeta):
 
 
 class V41LayerCarry(NamedTuple):
-    """Pure-tensor cross-layer dynamic carry tracked by reentrant activation checkpointing.
+    """Pure-tensor cross-layer dynamic carry tracked by reentrant activation
+    checkpointing.
 
     ``engram_embeddings`` is populated only at Engram layers by ``StackHooks.before_layer`` outside
     ``CheckpointWrapper`` and cleared back to ``None`` in ``next_carry`` so downstream layers hold
@@ -128,7 +130,8 @@ def build_v41_layer_components(
     layer_type: str = "full_attention",
     vision_bias: bool | None = None,
 ) -> dict[str, Any]:
-    """Build the 8 component slots of one DeepSeek-V4.1 decoder layer from model config."""
+    """Build the 8 component slots of one DeepSeek-V4.1 decoder layer from
+    model config."""
     hc = hc_cfg or config.hc
     if hasattr(config, "to_moe_ffn_config"):
         moe_cfg = config.to_moe_ffn_config()
@@ -317,7 +320,8 @@ class DeepseekV41DecoderLayer(
 
     @property
     def gate(self) -> nn.Module:
-        """Router gate mounted inside ``self.mlp`` (alias for ``MoE`` helpers and callers)."""
+        """Router gate mounted inside ``self.mlp`` (alias for ``MoE`` helpers
+        and callers)."""
         return self.mlp.gate
 
     @property
@@ -357,7 +361,8 @@ class DeepseekV41DecoderLayer(
         V41LayerCarry,
         torch.Tensor | None,
     ]:
-        """Engram → DSpark 特征采样 → CSA² 注意力 → FFN HC ``pre`` + norm，返回扁平四元组供 ``BaseMoEDecoderLayer`` 编排。"""
+        """Engram → DSpark 特征采样 → CSA² 注意力 → FFN HC ``pre`` + norm，返回扁平四元组供
+        ``BaseMoEDecoderLayer`` 编排。"""
         cur_carry = carry if carry is not None else V41LayerCarry()
         streams = streams_in
         if self.engram is not None:
@@ -412,6 +417,7 @@ class DeepseekV41DecoderLayer(
                 router_kwargs={
                     "image_mask": None if static_meta is None else static_meta.image_mask,
                     "projection_block_size": projection_rows,
+                    "router_layout": router_layout,
                 },
             ),
             (ffn_state, router_layout),
@@ -427,7 +433,8 @@ class DeepseekV41DecoderLayer(
         next_carry: V41LayerCarry | None,
         tap_feature: torch.Tensor | None,
     ) -> LayerForwardOutput:
-        """把 ``MoEFFN`` 合并输出写回单遍 HC 残差流，并直出 ``next_carry`` 与 ``tap_feature``。"""
+        """把 ``MoEFFN`` 合并输出写回单遍 HC 残差流，并直出 ``next_carry`` 与
+        ``tap_feature``。"""
         ffn_state, router_layout = mlp_state
         out = self.mlp_hc.post(mlp_out, ffn_state)
         restored_rr = _restore_router_results(router_results, router_layout) if router_results is not None else None

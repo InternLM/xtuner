@@ -17,7 +17,7 @@ from xtuner.v1.ops.sparse_mla import SparseMLAOp
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
 
-from ..ops import quantize_cache
+from ..ops import quantize_cache, quantize_flashmla_kv_cache
 from .compressor import CSA2Compressor
 from .config import CSA2Config, resolve_csa2_sparse_mla_op
 from .indexer import CSA2Indexer
@@ -218,7 +218,13 @@ class CSA2Attention(nn.Module):
         projected = self.wkv(projected_input)
         if projected_input is not hidden_states:
             projected = projected[:, :sequence].contiguous()
-        window_kv = quantize_cache(apply_tail_rope(self.kv_norm(projected), angles), format="fp8", block_size=32)
+        rotated_window_kv = apply_tail_rope(self.kv_norm(projected), angles)
+        if self.config.cache_quant_profile == "lmdeploy_sm90":
+            window_kv = quantize_flashmla_kv_cache(
+                rotated_window_kv, nope_dim=self.head_dim - self.config.qk_rope_head_dim, tile_size=64
+            )
+        else:
+            window_kv = quantize_cache(rotated_window_kv, format="fp8", block_size=32)
         if parallel:
             assert shard is not None
             window_kv = all_gather_stretch(window_kv, shard)
@@ -261,10 +267,15 @@ class CSA2Attention(nn.Module):
                 assert row_valid is not None
                 complete_groups = row_valid[:, : main_width * self.compress_ratio]
                 complete_groups = complete_groups.unflatten(1, (main_width, self.compress_ratio)).all(dim=-1)
+                rotated_main_kv = apply_tail_rope(latent, compressed_angles)
+                if self.config.cache_quant_profile == "lmdeploy_sm90":
+                    quantized_main_kv = quantize_flashmla_kv_cache(
+                        rotated_main_kv, nope_dim=self.head_dim - self.config.qk_rope_head_dim, tile_size=64
+                    )
+                else:
+                    quantized_main_kv = quantize_cache(rotated_main_kv, format="nvfp4", block_size=16)
                 carry = CSA2Carry(
-                    compressed_kv=quantize_cache(
-                        apply_tail_rope(latent, compressed_angles), format="nvfp4", block_size=16
-                    ),
+                    compressed_kv=quantized_main_kv,
                     compressed_valid=complete_groups,
                     index_keys=None,
                     topk_indices=None,

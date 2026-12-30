@@ -19,7 +19,8 @@ from xtuner.v1.model.core.runtime_compile import clean_checkpoint_fqn, unwrap_ch
 
 @runtime_checkable
 class FSDPCastPolicyModule(Protocol):
-    """Explicit class-level contract declaring whether FSDP2 may cast forward inputs."""
+    """Explicit class-level contract declaring whether FSDP2 may cast forward
+    inputs."""
 
     fsdp_cast_forward_inputs: ClassVar[bool]
 
@@ -67,7 +68,8 @@ class PrecisionPolicy:
         cast_forward_inputs: bool = True,
         default_mp_policy: MixedPrecisionPolicy | None = None,
     ) -> Self:
-        """Build a ``PrecisionPolicy`` and scan ``root``'s owned module declarations."""
+        """Build a ``PrecisionPolicy`` and scan ``root``'s owned module
+        declarations."""
         return cls(
             cast_forward_inputs=cast_forward_inputs,
             default_mp_policy=default_mp_policy,
@@ -75,7 +77,8 @@ class PrecisionPolicy:
 
     @staticmethod
     def iter_owned_modules(root: nn.Module) -> Iterable[tuple[str, nn.Module]]:
-        """Yield ``(clean_path, unwrapped_module)`` owned by ``root``, stopping at nested ``BaseModel`` towers."""
+        """Yield ``(clean_path, unwrapped_module)`` owned by ``root``, stopping
+        at nested ``BaseModel`` towers."""
         from xtuner.v1.model.core.base import BaseModel
 
         def walk(module: nn.Module, path: str) -> Iterable[tuple[str, nn.Module]]:
@@ -90,7 +93,8 @@ class PrecisionPolicy:
         yield from walk(root, "")
 
     def scan(self, root: nn.Module) -> Self:
-        """Scan and validate ``fp32_param_names`` / ``fp32_buffer_names`` declared under ``root``."""
+        """Scan and validate ``fp32_param_names`` / ``fp32_buffer_names``
+        declared under ``root``."""
         actual_params: set[str] = set()
         actual_buffers: set[str] = set()
         declared_params: set[str] = set()
@@ -154,7 +158,8 @@ class PrecisionPolicy:
         self._fp32_units.add(module)
 
     def set_default_mp_policy(self, mp_policy: MixedPrecisionPolicy) -> None:
-        """Record the mixed precision shared by every unit that is not pinned."""
+        """Record the mixed precision shared by every unit that is not
+        pinned."""
         self._default_mp_policy = mp_policy
 
     def mp_policy(
@@ -186,7 +191,8 @@ class PrecisionPolicy:
         return self._default_mp_policy
 
     def to_world_replicate(self, name: str, param: nn.Parameter, world_mesh: DeviceMesh) -> nn.Parameter:
-        """Rebuild ``param`` as a world-wide ``Replicate`` DTensor (idempotent across layer/root shard passes)."""
+        """Rebuild ``param`` as a world-wide ``Replicate`` DTensor (idempotent
+        across layer/root shard passes)."""
         if isinstance(param, DTensor):
             if any(not isinstance(placement, Replicate) for placement in param.placements):
                 raise ValueError(
@@ -208,7 +214,8 @@ class PrecisionPolicy:
 def reduce_replicated_grads(
     params: Iterable[tuple[str, torch.Tensor]], *, accumulation_dtype: torch.dtype | None = None
 ) -> None:
-    """Mean-reduce gradients that FSDP leaves unreduced across Replicate mesh dimensions."""
+    """Mean-reduce gradients that FSDP leaves unreduced across Replicate mesh
+    dimensions."""
     restore: list[tuple[torch.Tensor, torch.Tensor]] = []
     grads_by_group: dict[dist.ProcessGroup, list[torch.Tensor]] = {}
     for _, param in params:
@@ -235,10 +242,26 @@ def reduce_replicated_grads(
         grad.div_(replica_size)
         grads_by_group.setdefault(group, []).append(grad)
 
+    # Bucket coalesced all-reduces at 512 MiB: a single ~9.7 GiB coalescing manager holds
+    # every replicated gradient at once and collides with the post-backward activation peak.
+    max_bucket_bytes = 512 * 1024**2
     for group, grads in grads_by_group.items():
-        with dist._coalescing_manager(group=group):
-            for grad in grads:
-                dist.all_reduce(grad, dist.ReduceOp.SUM, group=group)
+        bucket: list[torch.Tensor] = []
+        bucket_bytes = 0
+        for grad in grads:
+            grad_bytes = grad.numel() * grad.element_size()
+            if bucket and bucket_bytes + grad_bytes > max_bucket_bytes:
+                with dist._coalescing_manager(group=group):
+                    for bucketed in bucket:
+                        dist.all_reduce(bucketed, dist.ReduceOp.SUM, group=group)
+                bucket = []
+                bucket_bytes = 0
+            bucket.append(grad)
+            bucket_bytes += grad_bytes
+        if bucket:
+            with dist._coalescing_manager(group=group):
+                for bucketed in bucket:
+                    dist.all_reduce(bucketed, dist.ReduceOp.SUM, group=group)
     for original, work in restore:
         original.copy_(work)
 
@@ -248,7 +271,8 @@ def cast_trainable_params_to_fp32_preserving_ties(
     *,
     ignored_params: Iterable[nn.Parameter] = (),
 ) -> None:
-    """Cast trainable parameters to FP32 in place, preserving tied identity and skipping FP32 / ignored params."""
+    """Cast trainable parameters to FP32 in place, preserving tied identity and
+    skipping FP32 / ignored params."""
     ignored_ids = {id(p) for p in ignored_params}
     memo: dict[int, nn.Parameter] = {}
     for module in root.modules():

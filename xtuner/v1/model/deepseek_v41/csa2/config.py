@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 
 CSA2SparseAttnBackend = Literal["torch", "flash_mla_cudnn"]
+CSA2CacheQuantProfile = Literal["automodel", "lmdeploy_sm90"]
 
 # The kernel backend hands the head width to FlashMLA as the value width, and the kernel's value
 # width is 512: a head with a rope tail on top is not this backend's arithmetic.
@@ -106,6 +107,7 @@ class CSA2Config(SelfAttentionConfig):
     candidate_topk_blocks: int
     candidate_block_size: int
     sparse_attn_backend: CSA2SparseAttnBackend = "torch"
+    cache_quant_profile: CSA2CacheQuantProfile = "automodel"
 
     @model_validator(mode="after")
     def _validate(self) -> "CSA2Config":
@@ -233,7 +235,8 @@ class CSA2Config(SelfAttentionConfig):
 
 
 def resolve_csa2_sparse_mla_op(config: CSA2Config, *, op_cfg: OpBackendConfig | None = None) -> Any:
-    """Resolve and validate the CSA² ``SparseMLAOp`` under shape, sink, and determinism contracts."""
+    """Resolve and validate the CSA² ``SparseMLAOp`` under shape, sink, and
+    determinism contracts."""
     from xtuner.v1.ops.sparse_mla import (
         FLASH_MLA_CUDNN_SPARSE_MLA,
         TORCH_SPARSE_MLA,

@@ -763,6 +763,8 @@ class TorchAll2AllDispatcher(
             num_tokens=dispatched["topk_weights"].shape[0],
             topk=dispatched["topk_weights"].shape[1],
             probs=dispatched["topk_weights"],
+            sum_fp32=self.fp32_combine,
+            expert_order=self._use_expert_order() if self.fp32_combine else False,
         )
 
     def wait_comm_stream(self, event: torch.cuda.Event):

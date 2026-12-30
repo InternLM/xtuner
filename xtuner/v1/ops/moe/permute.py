@@ -34,7 +34,8 @@ __all__ = [
 
 
 class TorchMoEPermuteOp(MoEPermuteOp):
-    """Reference `MoEPermuteOp` oracle using `[T, K]` `dst -> src` map with `-1` EP drop filtering."""
+    """Reference `MoEPermuteOp` oracle using `[T, K]` `dst -> src` map with
+    `-1` EP drop filtering."""
 
     name = "torch"
 
@@ -99,7 +100,8 @@ class TorchMoEPermuteOp(MoEPermuteOp):
 
 
 class CudaGroupedGemmPermuteOp(MoEPermuteOp):
-    """Thin wrapper over `grouped_gemm` C++ permute/unpermute (`[K, T]` `src -> dst` opaque map)."""
+    """Thin wrapper over `grouped_gemm` C++ permute/unpermute (`[K, T]` `src ->
+    dst` opaque map)."""
 
     name = "cuda_grouped_gemm"
 
@@ -312,4 +314,9 @@ def _sum_rows_fp32(
     gathered = torch.where(valid.unsqueeze(-1), expert_out[safe_rows].float(), 0.0)
     if probs is not None:
         gathered = gathered * probs.float().unsqueeze(-1)
+        first, *others = gathered.unbind(1)
+        total = first
+        for term in others:
+            total = total + term
+        return total.to(expert_out.dtype)
     return gathered.sum(dim=1).to(expert_out.dtype)

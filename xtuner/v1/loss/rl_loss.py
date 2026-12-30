@@ -101,13 +101,26 @@ class LogProbContext(BaseLossContext):
         assert self.loss_cfg.chunk_size is not None, "chunk_size must be set in chunk mode"
 
         bs, seq_len = loss_kwargs.shifted_labels.shape
-        logprobs = torch.zeros((bs, seq_len), device=loss_kwargs.shifted_labels.device)
-        for i in range(0, seq_len, self.loss_cfg.chunk_size):
-            hidden_states_chunk = hidden_states[:, i : i + self.loss_cfg.chunk_size, :]
+        labels = loss_kwargs.shifted_labels
+        logprobs = torch.zeros((bs, seq_len), device=labels.device)
+        flat_labels = labels.reshape(-1)
+        # This context is forward-only: prompt/padding positions (label == ignore_idx) need no
+        # LM-head GEMM at all. Compacting them out gives 0 FLOPs on pure-prompt SP shards and
+        # skips ~80% of the FP32 lm_head compute on long RL trajectories; supervised positions
+        # keep the exact same log-prob values copied back in place.
+        valid_idx = torch.nonzero(flat_labels.ne(self.loss_cfg.ignore_idx), as_tuple=True)[0]
+        if valid_idx.numel() == 0:
+            return logprobs, (None, {})
+        flat_hidden = hidden_states.reshape(bs * seq_len, hidden_states.shape[-1])
+        flat_out = logprobs.view(-1)
+        chunk_size = self.loss_cfg.chunk_size
+        for i in range(0, valid_idx.numel(), chunk_size):
+            idx = valid_idx[i : i + chunk_size]
+            hidden_states_chunk = flat_hidden.index_select(0, idx)
             logits = F.linear(hidden_states_chunk, head_weight, head_bias).float()
-            chunked_labels = loss_kwargs.shifted_labels[:, i : i + self.loss_cfg.chunk_size]
-            chunked_logprobs = gather_logprobs(logits, chunked_labels)
-            logprobs[:, i : i + self.loss_cfg.chunk_size] = chunked_logprobs
+            chunked_labels = flat_labels.index_select(0, idx).unsqueeze(0)
+            chunked_logprobs = gather_logprobs(logits.unsqueeze(0), chunked_labels)
+            flat_out.index_copy_(0, idx, chunked_logprobs.reshape(-1))
         return logprobs, (None, {})
 
     def forward(
