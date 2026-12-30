@@ -143,6 +143,10 @@ class RolloutConfig(BaseModel):
             and the affinity router. Defaults to 16 MiB.
         trace_store_matcher (Literal["strict", "claude_code"]): MessageMatcher alias used by the shared
             RolloutTraceStore for prefix matching and rollback. Defaults to "strict".
+        tool_protocol_enforcement (Literal["off", "audit", "enforce"]): Online tool-call protocol enforcement
+            mode for SessionServer. Defaults to "off".
+        tool_protocol_family (Literal["none", "glm", "qwen3_5"]): Tool-call protocol family audited by
+            SessionServer. Defaults to "none".
         context_length (int): Context length for the rollout worker.
         launch_server_method (Literal["ray", "multiprocessing"]): Server launch method. Defaults to "ray".
         system_prompt (Optional[str]): System prompt to guide generation behavior. Defaults to None.
@@ -365,6 +369,20 @@ class RolloutConfig(BaseModel):
             help="MessageMatcher alias used by the shared RolloutTraceStore for prefix matching and rollback.",
         ),
     ] = "strict"
+    tool_protocol_enforcement: Annotated[
+        Literal["off", "audit", "enforce"],
+        Parameter(
+            group=infer_group,
+            help="Online tool-call protocol enforcement mode for SessionServer.",
+        ),
+    ] = "off"
+    tool_protocol_family: Annotated[
+        Literal["none", "glm", "qwen3_5"],
+        Parameter(
+            group=infer_group,
+            help="Tool-call protocol family audited by SessionServer.",
+        ),
+    ] = "none"
     cross_weight_update_rollout: Annotated[
         CrossWeightUpdateRolloutConfig | None,
         Parameter(
@@ -900,6 +918,8 @@ class RolloutWorker(SingleAcceleratorWorker):
                 run_id=self.config.model_name,
                 multimodal_trace_image_token_id=img_tid if type(img_tid) is int and img_tid >= 0 else None,
                 trace_store_matcher=self.config.trace_store_matcher,
+                tool_protocol_enforcement=self.config.tool_protocol_enforcement,
+                tool_protocol_family=self.config.tool_protocol_family,
             )
         )
         self.session_server_url = ray.get(

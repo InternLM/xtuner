@@ -30,6 +30,7 @@ from xtuner.v1.rl.observability.model import ModelRequest, current_model_request
 from xtuner.v1.rl.trace import close_trace, current_trace_runtime
 from xtuner.v1.utils import get_logger
 
+from ..tool_protocol import TurnProtocolAudit
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from .message_matcher import MessageMatcher
 from .multimodal import (
@@ -65,6 +66,7 @@ from .protocol_adapter import (
     request_uses_trace_store,
     resolve_render_options,
 )
+from .protocol_enforcer import ProtocolEnforcementMode, ToolProtocolEnforcer, ToolProtocolFamily
 from .request_gate import (
     FORWARD_TIMEOUT,
     PendingBackendError,
@@ -239,6 +241,7 @@ class _TraceOutcome:
     session_error_msg: str | None
     skip_done: bool
     trace_s: float
+    protocol_audit: TurnProtocolAudit | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -311,6 +314,10 @@ class SessionServer:
         supports_routed_experts_start_len (bool): Whether the worker accepts routing offsets.
         trace_store_matcher (MessageMatcher | Literal["strict", "claude_code"] | None): Explicit matcher
             used to verify or initialize the shared RolloutTraceStore singleton.
+        tool_protocol_enforcement (ProtocolEnforcementMode): Online tool-call protocol enforcement mode
+            ("off", "audit", or "enforce").
+        tool_protocol_family (ToolProtocolFamily): Tool-call protocol family audited online ("none", "glm",
+            or "qwen3_5").
     """
 
     enable_return_routed_experts: bool = False
@@ -322,6 +329,8 @@ class SessionServer:
     run_id: str | None = None
     stop_word: str = ""
     stop_words: tuple[str, ...] = ()
+    tool_protocol_enforcement: ProtocolEnforcementMode = "off"
+    tool_protocol_family: ToolProtocolFamily = "none"
     _lmdeploy_actor: Optional[ray.actor.ActorHandle] = None
 
     def __init__(
@@ -342,6 +351,8 @@ class SessionServer:
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
         multimodal_trace_image_token_id: int | None = None,
         trace_store_matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None,
+        tool_protocol_enforcement: ProtocolEnforcementMode = "off",
+        tool_protocol_family: ToolProtocolFamily = "none",
     ):
         self.client_max_size = validate_client_max_size(client_max_size)
         if multimodal_trace_image_token_id is not None and (
@@ -353,6 +364,10 @@ class SessionServer:
         self.observation_dir = observation_dir
         self.run_id = run_id
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
+        self.tool_protocol_enforcement = tool_protocol_enforcement
+        self.tool_protocol_family = tool_protocol_family
+        # 构造期预构建并校验协议执行器枚举，使非法 mode/family 在连接 Ray TraceStore 前立即暴露。
+        _ = self._protocol_enforcer
         self.host = host
         self.port = port
         self.request_timeout = request_timeout
@@ -431,6 +446,22 @@ class SessionServer:
         )
         self.__dict__["_turn_codec_cache"] = (key, codec)
         return codec
+
+    @property
+    def _protocol_enforcer(self) -> ToolProtocolEnforcer:
+        """按模式、协议族与 tokenizer 惰性缓存 ToolProtocolEnforcer，兼容 __new__ 单测。"""
+        tokenizer = getattr(self, "tokenizer", None)
+        key = (self.tool_protocol_enforcement, self.tool_protocol_family, id(tokenizer))
+        cached = self.__dict__.get("_protocol_enforcer_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        enforcer = ToolProtocolEnforcer(
+            mode=self.tool_protocol_enforcement,
+            family=self.tool_protocol_family,
+            tokenizer=tokenizer,
+        )
+        self.__dict__["_protocol_enforcer_cache"] = (key, enforcer)
+        return enforcer
 
     @cached_property
     def _merge_anthropic_system(self) -> bool:
@@ -668,6 +699,9 @@ class SessionServer:
                             parsed.pop("tools", None)
                     orig_req_body = parsed
                     trace_enabled = request_uses_trace_store(parsed)
+                    is_stream_req = bool_request_value(parsed.get("stream"), False)
+                    if trace_enabled:
+                        self._protocol_enforcer.validate_request(is_stream=is_stream_req)
                     orig_return_logprob = bool_request_value(
                         parsed.get("return_logprob", parsed.get("logprobs")), False
                     )
@@ -902,7 +936,7 @@ class SessionServer:
             return _TraceOutcome(None, False, err_msg, skip_done, 0.0)
 
         # D1-A: 默认 committed=True 以兼容 AsyncMock(on_response) 单测；真实 on_response 会覆写为 seq is not None。
-        response_meta: dict[str, Any] = {"committed": True}
+        response_meta: dict[str, Any] = {"audit": None, "committed": True}
         trace_start = time.perf_counter()
         try:
             await self.on_response(
@@ -917,7 +951,14 @@ class SessionServer:
                 response_meta=response_meta,
             )
             trace_s = time.perf_counter() - trace_start
-            return _TraceOutcome(response_data, bool(response_meta.get("committed", True)), None, skip_done, trace_s)
+            return _TraceOutcome(
+                response_data,
+                bool(response_meta.get("committed", True)),
+                None,
+                skip_done,
+                trace_s,
+                protocol_audit=response_meta.get("audit"),
+            )
         except Exception as exc:
             return _TraceOutcome(
                 response_data,
@@ -1088,6 +1129,7 @@ class SessionServer:
     ) -> web.Response:
         final_raw_response = upstream.raw_body
         parsed_non_stream = upstream.parsed_json
+        resp_headers = dict(upstream.headers)
         if (
             not trace_outcome.session_error_msg
             and upstream.is_success
@@ -1103,6 +1145,13 @@ class SessionServer:
             if settlement.inject_request_id and lease is not None:
                 parsed_non_stream["id"] = lease.request_id
                 modified = True
+            enforced = self._protocol_enforcer.enforce_response(
+                parsed_non_stream, fmt=plan.fmt, audit=trace_outcome.protocol_audit
+            )
+            if enforced.modified:
+                modified = True
+                for header_key, header_val in enforced.extra_headers:
+                    resp_headers[header_key] = header_val
             if modified:
                 final_raw_response = json.dumps(parsed_non_stream).encode("utf-8")
 
@@ -1116,7 +1165,7 @@ class SessionServer:
         if trace_outcome.session_error_msg:
             return web.json_response(error_payload(plan.fmt, trace_outcome.session_error_msg), status=500)
 
-        return web.Response(status=upstream.status, headers=upstream.headers, body=final_raw_response)
+        return web.Response(status=upstream.status, headers=resp_headers, body=final_raw_response)
 
     # -------------------------------------------------------------------------
     # Layer 3: 请求 Hook（RPC #1: prepare_turn）
@@ -1364,6 +1413,18 @@ class SessionServer:
             prepared=prepared,
         )
 
+        prompt_ids = (
+            worker_resp.get("prompt_token_ids")
+            or forwarded_input_ids
+            or [*prepared.prefix_token_ids, *prepared.delta_token_ids]
+        )
+        protocol_audit = self._protocol_enforcer.audit_turn(
+            output_ids=artifact.output_ids,
+            prompt_ids=prompt_ids,
+            tools=prepared.tools,
+            finish_reason=artifact.finish_reason,
+        )
+
         images = (
             []
             if is_multimodal is False
@@ -1378,6 +1439,7 @@ class SessionServer:
                 routed_experts_start_len=routed_experts_start_len,
                 artifact=artifact,
                 images=images,
+                protocol_audit=protocol_audit,
             )
         else:
             committed = await self._commit_text_turn(
@@ -1389,9 +1451,11 @@ class SessionServer:
                 routed_experts_start_len=routed_experts_start_len,
                 forwarded_input_ids=forwarded_input_ids,
                 artifact=artifact,
+                protocol_audit=protocol_audit,
             )
 
         if response_meta is not None:
+            response_meta["audit"] = protocol_audit
             response_meta["committed"] = committed
         pending = self.__dict__.get("_pending_prepared")
         if pending is not None:
@@ -1437,6 +1501,7 @@ class SessionServer:
         routed_experts_start_len: int,
         forwarded_input_ids: list[int] | None,
         artifact: AssistantTurnArtifact,
+        protocol_audit: TurnProtocolAudit | None = None,
     ) -> bool:
         """纯文本提交：解码 R3 -> 判定多模态资格 -> 计算共享停机符 -> 单次 commit_turn。"""
         delta_ids = list(prepared.delta_token_ids)
@@ -1513,6 +1578,7 @@ class SessionServer:
             shared_stop_text=shared_stop_text,
             committed_at=time.time(),
             multimodal_prefix_eligible=multimodal_prefix_eligible,
+            protocol_audit=protocol_audit,
         )
         seq = await self.store.commit_turn.remote(session_id, node_payload)
         return seq is not None
@@ -1527,6 +1593,7 @@ class SessionServer:
         routed_experts_start_len: int,
         artifact: AssistantTurnArtifact,
         images: list[str],
+        protocol_audit: TurnProtocolAudit | None = None,
     ) -> bool:
         """多模态提交：校验响应与图像 span -> 解码 3D R3 -> 决策父挂接 -> 渲染停机符 -> 单次
         commit_turn。"""
@@ -1603,6 +1670,7 @@ class SessionServer:
             committed_at=time.time(),
             multimodal_prefix_eligible=True,
             template_rendered=rendered_prompt is not None,
+            protocol_audit=protocol_audit,
         )
         seq = await self.store.commit_turn.remote(session_id, node_payload)
         return seq is not None
@@ -1869,6 +1937,8 @@ class SessionServerActor:
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
         multimodal_trace_image_token_id: int | None = None,
         trace_store_matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None,
+        tool_protocol_enforcement: ProtocolEnforcementMode = "off",
+        tool_protocol_family: ToolProtocolFamily = "none",
     ):
         self.client_max_size = validate_client_max_size(client_max_size)
         self.worker_base_url = worker_base_url
@@ -1884,6 +1954,8 @@ class SessionServerActor:
         self.run_id = run_id
         self.multimodal_trace_image_token_id = multimodal_trace_image_token_id
         self.trace_store_matcher = trace_store_matcher
+        self.tool_protocol_enforcement = tool_protocol_enforcement
+        self.tool_protocol_family = tool_protocol_family
         self.server: SessionServer | None = None
 
     @property
@@ -1909,6 +1981,8 @@ class SessionServerActor:
             client_max_size=self.client_max_size,
             multimodal_trace_image_token_id=self.multimodal_trace_image_token_id,
             trace_store_matcher=self.trace_store_matcher,
+            tool_protocol_enforcement=self.tool_protocol_enforcement,
+            tool_protocol_family=self.tool_protocol_family,
         )
         await self.server.start()
         return self.server.url

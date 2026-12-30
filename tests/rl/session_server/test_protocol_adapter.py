@@ -22,6 +22,8 @@
 - TestDataCleanerAndStreamParsing —— 响应清洗器与 SSE 流重建：
   - test_build_data_cleaner_strips_stop_words_and_respects_trailing_tool_use
   - test_parse_stream_response_reconstructs_openai_and_anthropic
+- TestSanitizeMalformedResponse —— 畸形工具调用响应剥离（Anthropic 空白块剥离与 OpenAI 对齐）：
+  - test_sanitize_malformed_response_strips_blank_anthropic_text_and_preserves_valid_blocks
 """
 
 import json
@@ -47,6 +49,7 @@ from xtuner.v1.rl.rollout.protocol_adapter import (
     is_lmdeploy_pre_generation_rejection,
     parse_stream_response,
     resolve_render_options,
+    sanitize_malformed_response,
 )
 
 
@@ -748,3 +751,72 @@ class TestDataCleanerAndStreamParsing:
                 b'data: {"type": "error", "error": {"message": "boom"}}\n\n',
                 FMT_ANTHROPIC,
             )
+
+
+class TestSanitizeMalformedResponse:
+    """畸形工具调用非流式响应剥离的公开行为测试。"""
+
+    def test_sanitize_malformed_response_strips_blank_anthropic_text_and_preserves_valid_blocks(self):
+        # Anthropic 剥离 tool_use 与纯空白 text 块后自动补齐 [PROTOCOL_VIOLATION]，浅拷贝保留 thinking 与非空 text
+        # 示例:
+        #   [{"type": "thinking", ...}, {"type": "text", "text": "\n  "}, {"type": "tool_use", ...}]
+        #   改前: 残留空白 text 块且漏补 [PROTOCOL_VIOLATION]
+        #   改后: 保留 thinking + 补 {"type": "text", "text": "[PROTOCOL_VIOLATION]"}, stop_reason="end_turn"
+        thinking_block = {"type": "thinking", "thinking": "plan"}
+        blank_payload = {
+            "stop_reason": "tool_use",
+            "content": [
+                thinking_block,
+                {"type": "text", "text": "\n  "},
+                {"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"command": "ls"}},
+            ],
+        }
+        sanitized = sanitize_malformed_response(blank_payload, fmt=FMT_ANTHROPIC)
+        assert sanitized["stop_reason"] == "end_turn"
+        assert sanitized["content"] == [
+            {"type": "thinking", "thinking": "plan"},
+            {"type": "text", "text": "[PROTOCOL_VIOLATION]"},
+        ]
+        # 浅拷贝保护：改写返回块不污染原 thinking 字典。
+        sanitized["content"][0]["thinking"] = "mutated"
+        assert thinking_block["thinking"] == "plan"
+
+        # 含非空 text 块时仅移除 tool_use 与纯空白 text，不覆盖/追加占位文本。
+        non_empty_text_block = {"type": "text", "text": "valid explanation"}
+        with_text_payload = {
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "thinking", "thinking": "reason"},
+                {"type": "text", "text": "   "},
+                non_empty_text_block,
+                {"type": "tool_use", "id": "toolu_2", "name": "bash", "input": {}},
+            ],
+        }
+        kept = sanitize_malformed_response(with_text_payload, fmt=FMT_ANTHROPIC)
+        assert kept["stop_reason"] == "end_turn"
+        assert kept["content"] == [
+            {"type": "thinking", "thinking": "reason"},
+            {"type": "text", "text": "valid explanation"},
+        ]
+        kept["content"][1]["text"] = "changed"
+        assert non_empty_text_block["text"] == "valid explanation"
+
+        # OpenAI 空/纯空白 content 同步注入 [PROTOCOL_VIOLATION] 并剥离 tool_calls / function_call。
+        openai_payload = {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "  \n",
+                        "tool_calls": [{"id": "c1"}],
+                        "function_call": {"name": "bash"},
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        }
+        sanitized_oai = sanitize_malformed_response(openai_payload, fmt=FMT_OPENAI)
+        msg = sanitized_oai["choices"][0]["message"]
+        assert "tool_calls" not in msg and "function_call" not in msg
+        assert msg["content"] == "[PROTOCOL_VIOLATION]"
+        assert sanitized_oai["choices"][0]["finish_reason"] == "stop"

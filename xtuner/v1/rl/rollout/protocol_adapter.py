@@ -795,3 +795,47 @@ def extract_assistant_turn(
         tool_call_count=len(assistant_msg.get("tool_calls") or ()),
         raw_routed_experts=raw_routes,
     )
+
+
+def sanitize_malformed_response(worker_resp: dict[str, Any], *, fmt: str) -> dict[str, Any]:
+    """按协议剥离畸形工具调用并改写终态为 stop/end_turn，同时保持 HTTP 200 可结算响应。"""
+    if fmt == FMT_ANTHROPIC:
+        content = worker_resp.get("content")
+        blocks = [
+            dict(block)
+            for block in (content if isinstance(content, list) else ())
+            if isinstance(block, dict)
+            and block.get("type") != "tool_use"
+            and not (block.get("type") == "text" and not str(block.get("text") or "").strip())
+        ]
+        if not any(block.get("type") == "text" for block in blocks):
+            blocks.append({"type": "text", "text": "[PROTOCOL_VIOLATION]"})
+        worker_resp["content"] = blocks
+        worker_resp["stop_reason"] = "end_turn"
+        return worker_resp
+
+    choices = worker_resp.get("choices")
+    if isinstance(choices, list):
+        sanitized_choices: list[Any] = []
+        for choice in choices:
+            if not isinstance(choice, dict):
+                sanitized_choices.append(choice)
+                continue
+            new_choice = dict(choice)
+            message = new_choice.get("message")
+            if isinstance(message, dict):
+                # 复制 message 避免原地修改影响本地进程内已提交的 TurnNode.delta_messages。
+                new_message = {k: v for k, v in message.items() if k not in ("tool_calls", "function_call")}
+                content = new_message.get("content")
+                is_blank = (
+                    content is None
+                    or (isinstance(content, str) and not content.strip())
+                    or (isinstance(content, list) and not content)
+                )
+                if is_blank:
+                    new_message["content"] = "[PROTOCOL_VIOLATION]"
+                new_choice["message"] = new_message
+            new_choice["finish_reason"] = "stop"
+            sanitized_choices.append(new_choice)
+        worker_resp["choices"] = sanitized_choices
+    return worker_resp

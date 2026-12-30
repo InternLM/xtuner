@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal, Sequence
 
+from ..tool_protocol import TurnProtocolAudit
 from .message_matcher import MessageMatcher
 
 
@@ -71,6 +72,7 @@ class TurnNode:
     multimodal_prefix_eligible: bool = False
     # 多模态模板渲染失败时为 False；用于禁用增量 R3 偏移（替代旧 Trie 的渲染前缀键）。
     template_rendered: bool = True
+    protocol_audit: TurnProtocolAudit | None = None
 
     def __post_init__(self) -> None:
         if len(self.completion_ids) != len(self.completion_logprobs):
@@ -85,6 +87,10 @@ class TurnNode:
     @property
     def total_tokens(self) -> int:
         return len(self.prompt_delta_ids) + len(self.completion_ids)
+
+    @property
+    def is_protocol_malformed(self) -> bool:
+        return bool(self.protocol_audit is not None and self.protocol_audit.is_malformed)
 
 
 @dataclass(frozen=True, slots=True)
