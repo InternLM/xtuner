@@ -467,6 +467,11 @@ class LMDeployWorker(RolloutWorker):
         if backend == "pytorch" and "language_model_only" in lmdeploy_config_kwargs:
             # serve(**kwargs) 不认识该键，必须传入 PytorchEngineConfig 才能跳过视觉塔加载。
             extra_engine_config["language_model_only"] = lmdeploy_config_kwargs.pop("language_model_only")
+        if backend == "pytorch" and "enable_deterministic" in lmdeploy_config_kwargs:
+            # serve(**kwargs) 不认识该键，传入 PytorchEngineConfig 以关闭 BF16x2 近似融合与 SWA 尾部截断。
+            extra_engine_config["enable_deterministic"] = lmdeploy_config_kwargs.pop("enable_deterministic")
+        if backend == "pytorch" and "swa_recovery_policy" in lmdeploy_config_kwargs:
+            extra_engine_config["swa_recovery_policy"] = lmdeploy_config_kwargs.pop("swa_recovery_policy")
         if backend == "pytorch":
             extra_engine_config.update(_build_ssm_prefix_cache_engine_config(self.config, PytorchEngineConfig))
 
