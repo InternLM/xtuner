@@ -254,6 +254,52 @@ class TreePackSample:
     has_r3_digest: bool = False
 
 
+def fold_route_block_hashes_into_match_ids(
+    input_ids: Sequence[int],
+    route_block_hashes: Sequence[tuple[int, int]],
+    key_to_neg: dict[tuple[str, int, int, int], int],
+    *,
+    rollout_id: int | None = None,
+) -> tuple[tuple[int, ...], bool]:
+    """Fold block-aligned R3 route digests onto the first token of each block.
+
+    Each ``route_block_hashes`` entry ``(blk_len, blk_hash)`` replaces the comparison token
+    at its block start with a shared negative sentinel derived from ``(token, blk_len, blk_hash)``,
+    so both the planner and the trie materializer fork at exactly the same block boundaries.
+
+    Args:
+        input_ids (Sequence[int]): Full unshifted token ids of one sample.
+        route_block_hashes (Sequence[tuple[int, int]]): ``(block_len, hash64)`` entries
+            partitioning ``len(input_ids) - 1`` edges.
+        key_to_neg (dict[tuple[str, int, int, int], int]): Shared mapping from folded key
+            to negative sentinel; identical keys map to identical sentinels.
+        rollout_id (int | None): Rollout id used in validation error messages.
+
+    Returns:
+        tuple[tuple[int, ...], bool]: Folded comparison token ids and ``True``.
+    """
+    num_edges = len(input_ids) - 1
+    if not route_block_hashes or sum(int(blk_len) for blk_len, _ in route_block_hashes) != num_edges:
+        raise ValueError(
+            f"Invalid route_block_hashes for rollout {rollout_id}: lengths must partition num_edges={num_edges}"
+        )
+    match_input_ids = list(input_ids)
+    cursor = 0
+    for entry in route_block_hashes:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise ValueError(f"Invalid route_block_hashes entry for rollout {rollout_id}: {entry!r}")
+        blk_len, blk_hash = entry
+        if type(blk_len) is not int or blk_len <= 0 or cursor + blk_len > num_edges:
+            raise ValueError(
+                f"Invalid route_block_hashes block length for rollout {rollout_id}: "
+                f"blk_len={blk_len!r}, cursor={cursor}, num_edges={num_edges}"
+            )
+        key = ("r3blk", match_input_ids[cursor], blk_len, blk_hash)
+        match_input_ids[cursor] = key_to_neg.setdefault(key, -(len(key_to_neg) + 2))
+        cursor += blk_len
+    return tuple(match_input_ids), True
+
+
 @dataclass
 class _TreePackState:
     """Compact RL merge-or-fork trie state mirroring ``pack_samples_to_tree``.

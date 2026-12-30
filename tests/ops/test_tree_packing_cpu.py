@@ -3266,6 +3266,30 @@ class TestTreeConvBoundaryPatchInplace:
         b = b0.clone().requires_grad_()
         assert torch.autograd.gradcheck(apply, (y, x, w, b), eps=1e-6, atol=1e-4)
 
+    def test_backward_never_mutates_shared_grad_out(self):
+        from xtuner.v1.ops.tree_linear_attn import _TreeConvBoundaryOverwrite
+
+        pos = torch.tensor([1], dtype=torch.long)
+        patch = torch.full((1, 1), 5.0)
+
+        # Sibling branch created before the overwrite output shares the AddBackward grad tensor;
+        # an in-place zero must not leak into ``2 * z``'s gradient.
+        z = torch.ones(1, 4, 1, requires_grad=True)
+        u = 2 * z
+        x = torch.ones(1, 4, 1, requires_grad=True)
+        y = _TreeConvBoundaryOverwrite.apply(x * 1.0, patch, pos)
+        (y + u).backward(torch.ones_like(y))
+        assert z.grad is not None
+        assert z.grad.flatten().tolist() == [2.0, 2.0, 2.0, 2.0]
+
+        # Caller-owned grad_outputs passed to autograd.grad must stay untouched.
+        x2 = torch.ones(1, 4, 1, requires_grad=True)
+        out = _TreeConvBoundaryOverwrite.apply(x2 * 1.0, patch, pos)
+        g = torch.ones_like(out)
+        grad_x = torch.autograd.grad(out, x2, grad_outputs=g)[0]
+        assert g.flatten().tolist() == [1.0, 1.0, 1.0, 1.0]
+        assert grad_x.flatten().tolist() == [1.0, 0.0, 1.0, 1.0]
+
     def test_inplace_leaf_fallback_and_no_grad(self):
         meta, total = self._meta()
         dim = 2

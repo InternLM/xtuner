@@ -665,6 +665,7 @@ class KimiDeltaAttention(nn.Module):
                 conv.activation,
                 tree_meta,
                 round_weight_dtype=True,
+                inplace=True,
             )
         out, _ = conv(x, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, weight=weight, bias=bias)
         return out

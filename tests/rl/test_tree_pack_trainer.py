@@ -35,6 +35,7 @@ from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.ops.tree_packing import pack_samples_to_tree
 from xtuner.v1.rl.distillation import DistillationConfig, RolloutTeacherConfig
 from xtuner.v1.rl.loss import DistillationLossConfig, GRPOLossConfig, GRPOLossContext
+from xtuner.v1.rl.rollout.utils import compute_route_block_hashes
 from xtuner.v1.rl.rollout_is import RolloutImportanceSampling
 from xtuner.v1.rl.trainer.controller import TrainingController
 from xtuner.v1.rl.trainer.pack import RankPlan, RLDataPacker, TreePackSample
@@ -1822,3 +1823,221 @@ class TestPartialRolloutAndPackSpecContract:
             ]
             is False
         )
+
+
+# ---------------------------------------------------------------------------
+# Tree packing R3 digest planner/materializer isomorphism
+# ---------------------------------------------------------------------------
+
+
+def _route_rows_from_scalars(values: list[int]) -> np.ndarray:
+    rows = np.repeat(np.asarray(values, dtype=np.uint16)[:, None, None], NUM_LAYERS, axis=1)
+    return np.repeat(rows, TOPK, axis=2)
+
+
+def _make_r3_digest_state(
+    uid: int,
+    tokens: list[int],
+    labels: list[int],
+    routes: np.ndarray | None,
+    *,
+    group_id: int = 0,
+    prompt_len: int | None = None,
+):
+    prompt_ids = tokens[: (prompt_len if prompt_len is not None else 1)]
+    response_ids = tokens[len(prompt_ids) :]
+    state = _make_state(
+        uid,
+        prompt_ids=prompt_ids,
+        response_ids=response_ids,
+        labels=labels,
+        routed_experts=_ROUTE_STORE.put(routes) if routes is not None else None,
+        tokens=tokens,
+        group_id=group_id,
+    )
+    if routes is not None:
+        state.route_block_hashes = compute_route_block_hashes(routes)
+    return state
+
+
+def _pack_tree_states(
+    states: list[RolloutState],
+    *,
+    pack_max_length: int,
+    need_routed_experts: bool,
+):
+    plan, _, _ = _make_tree_batch(states, pack_max_length=pack_max_length)
+    rank_plan = plan.ranks[0]
+    local_states = [states[index] for index in rank_plan.global_indices]
+    attrs = {
+        "rollout_idx": 0,
+        "use_3d_position_ids": False,
+        "pack_loss_keys": [],
+        "has_routed_experts": any(state.routed_experts is not None for state in local_states),
+        "tree_packing": True,
+    }
+    batch = TrainBatch(
+        local_states,
+        rank_plan,
+        attrs,
+        _distillation_adapter(),
+        pack_max_length=pack_max_length,
+        model_cfg=MODEL_CFG,
+        teacher_loss_keys=[],
+        distillation_config=None,
+    )
+    spec = _cpu_spec(need_routed_experts=need_routed_experts)
+    packs = [batch.pack(tuple(pack_indices), spec) for pack_indices in rank_plan.steps[0]]
+    actual_tokens = 0
+    for pack in packs:
+        meta = pack.seq_ctx.tree_meta
+        real_tokens = meta.num_real_tokens if meta is not None else sum(pack.lengths)
+        assert real_tokens <= pack_max_length
+        if meta is not None:
+            assert pack.seq_ctx.input_ids is not None
+            assert bool((pack.seq_ctx.input_ids[0, :real_tokens] >= 0).all())
+        actual_tokens += real_tokens
+    return plan, packs, actual_tokens
+
+
+class TestTreePackDigestPlannerMaterializer:
+    def test_codex_three_sample_r3_block_digest_counterexample(self):
+        tokens = [1] * 65
+        routes_a = np.zeros((64, NUM_LAYERS, TOPK), dtype=np.uint16)
+        routes_b = np.zeros((64, NUM_LAYERS, TOPK), dtype=np.uint16)
+        routes_b[3] = 1
+        routes_c = np.zeros((64, NUM_LAYERS, TOPK), dtype=np.uint16)
+        labels_a = [IGNORE_IDX] * 65
+        labels_a[1] = 1
+        labels_b = [IGNORE_IDX] * 65
+        labels_b[1] = 1
+        labels_c = [IGNORE_IDX] * 65
+        labels_c[64] = 1
+        states = [
+            _make_r3_digest_state(0, tokens, labels_a, routes_a),
+            _make_r3_digest_state(1, tokens, labels_b, routes_b),
+            _make_r3_digest_state(2, tokens, labels_c, routes_c),
+        ]
+        plan, packs, actual_tokens = _pack_tree_states(states, pack_max_length=128, need_routed_experts=True)
+        assert plan.metrics["tree_packed_tokens"] == 128.0
+        assert len(packs) == 1
+        assert packs[0].seq_ctx.tree_meta is not None
+        assert packs[0].seq_ctx.tree_meta.num_real_tokens == actual_tokens == 128
+
+    def test_claude_lab_five_sample_r3_block_digest_counterexample(self):
+        raw = [
+            ([2, 2, 2, 1, 1, 0, 0, 0], [-100, -100, 2, 1, -100, -100, 0, -100], [3, 0, 2, 0, 0, 1, 3]),
+            ([2, 2, 1, 2, 1, 1, 0], [-100, -100, 1, -100, 1, -100, 0], [3, 0, 3, 3, 2, 3]),
+            ([2, 2, 1, 2, 1, 1, 0], [-100, -100, -100, 2, 1, 1, 0], [3, 0, 3, 3, 2, 3]),
+            ([2, 2, 1, 2, 1, 1], [-100, -100, -100, 2, -100, 1], [3, 0, 3, 3, 2]),
+            ([2, 2, 1, 2, 1, 1], [-100, -100, 1, -100, -100, -100], [3, 0, 3, 3, 2]),
+        ]
+        states = [
+            _make_r3_digest_state(uid, tokens, labels, _route_rows_from_scalars(routes))
+            for uid, (tokens, labels, routes) in enumerate(raw)
+        ]
+        plan, packs, actual_tokens = _pack_tree_states(states, pack_max_length=21, need_routed_experts=True)
+        assert plan.metrics["tree_packed_tokens"] == 21.0
+        assert len(packs) == 1
+        assert packs[0].seq_ctx.tree_meta is not None
+        assert packs[0].seq_ctx.tree_meta.num_real_tokens == actual_tokens == 21
+
+    def test_randomized_planner_materializer_digest_isomorphism(self):
+        rng = np.random.default_rng(20261230)
+        for case_idx in range(500):
+            num_samples = int(rng.integers(1, 5))
+            prompt_len = int(rng.integers(1, 20))
+            if case_idx % 7 == 0:
+                prompt_len = int(rng.integers(60, 72))
+            prompt = rng.integers(2, 12, size=prompt_len).tolist()
+            shared_resp = rng.integers(2, 6, size=4).tolist()
+            dual_supervision = rng.random() < 0.55
+            use_digest = rng.random() < 0.65
+
+            tokens_list: list[list[int]] = []
+            for _ in range(num_samples):
+                resp_len = int(rng.integers(2, 12))
+                share_len = int(rng.integers(0, min(len(shared_resp), resp_len) + 1))
+                resp = shared_resp[:share_len]
+                resp = resp + rng.integers(2, 12, size=resp_len - share_len).tolist()
+                tokens_list.append(prompt + resp)
+
+            shared_edge = None
+            if dual_supervision:
+                min_len = min(len(tokens) for tokens in tokens_list)
+                shared_edge = int(rng.integers(0, max(1, min_len - 1)))
+            labels_list: list[list[int]] = []
+            for tokens in tokens_list:
+                labels = [IGNORE_IDX] * len(tokens)
+                if shared_edge is not None and shared_edge < len(tokens) - 1 and rng.random() < 0.8:
+                    labels[shared_edge + 1] = tokens[shared_edge + 1]
+                keep_prob = float(rng.uniform(0.15, 0.85))
+                for edge in range(len(tokens) - 1):
+                    if labels[edge + 1] != IGNORE_IDX:
+                        continue
+                    is_prompt_edge = edge < prompt_len - 1
+                    if rng.random() < (0.15 if is_prompt_edge else keep_prob):
+                        labels[edge + 1] = tokens[edge + 1]
+                labels_list.append(labels)
+
+            routes_list: list[np.ndarray | None] = []
+            for tokens in tokens_list:
+                if not use_digest:
+                    routes_list.append(None)
+                    continue
+                routes = _r3_rows(tokens).astype(np.uint16)
+                if rng.random() < 0.55 and len(routes) > 0:
+                    offset = int(rng.integers(0, len(routes)))
+                    delta = int(rng.integers(1, N_EXPERTS))
+                    routes[offset] = ((routes[offset].astype(np.int64) + delta) % N_EXPERTS).astype(np.uint16)
+                routes_list.append(routes)
+
+            states = []
+            for uid, (tokens, labels, routes) in enumerate(zip(tokens_list, labels_list, routes_list)):
+                state_prompt_len = min(prompt_len, len(tokens) - 1)
+                states.append(
+                    _make_r3_digest_state(
+                        uid,
+                        tokens,
+                        labels,
+                        routes,
+                        group_id=int(rng.integers(0, 2)),
+                        prompt_len=state_prompt_len,
+                    )
+                )
+            data_lengths = [len(tokens) - 1 for tokens in tokens_list]
+            max_len = max(data_lengths)
+            pack_max_length = max_len + int(rng.integers(0, max_len + 1))
+            need_routed_experts = use_digest and rng.random() < 0.85
+            plan, _, actual_tokens = _pack_tree_states(
+                states, pack_max_length=pack_max_length, need_routed_experts=need_routed_experts
+            )
+            assert plan.metrics["tree_packed_tokens"] == float(actual_tokens), f"case {case_idx}"
+            assert actual_tokens <= pack_max_length * int(plan.metrics["packing/num_packs"]), f"case {case_idx}"
+
+    def test_mixed_batch_none_routed_subpack_with_has_routed_experts_true(self):
+        states = _make_grpo_states(n=2, with_r3=False)
+        plan, _, _ = _make_tree_batch(states, pack_max_length=32)
+        rank_plan = plan.ranks[0]
+        local_states = [states[index] for index in rank_plan.global_indices]
+        attrs = {
+            "rollout_idx": 0,
+            "use_3d_position_ids": False,
+            "pack_loss_keys": ["rollout_logprobs"],
+            "has_routed_experts": True,
+            "tree_packing": True,
+        }
+        batch = TrainBatch(
+            local_states,
+            rank_plan,
+            attrs,
+            _distillation_adapter(),
+            pack_max_length=32,
+            model_cfg=MODEL_CFG,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch.set_advantages([0.1, -0.2])
+        pack = batch.pack(rank_plan.steps[0][0], _cpu_spec(need_routed_experts=True))
+        assert pack.seq_ctx.tree_meta is not None
+        assert pack.seq_ctx.rollout_routed_experts is None

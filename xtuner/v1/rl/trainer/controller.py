@@ -17,7 +17,13 @@ from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import get_logger
 from xtuner.v1.utils.profile import timer
 
-from .pack import PackPlan, RLDataPacker, TokenBatchProto, TreePackSample
+from .pack import (
+    PackPlan,
+    RLDataPacker,
+    TokenBatchProto,
+    TreePackSample,
+    fold_route_block_hashes_into_match_ids,
+)
 from .worker import (
     TrainBatchAttr,
     TrainingWorker,
@@ -429,26 +435,7 @@ class TrainingController:
         *,
         rollout_id: int | None = None,
     ) -> tuple[tuple[int, ...], bool]:
-        num_edges = len(input_ids) - 1
-        if not route_block_hashes or sum(int(blk_len) for blk_len, _ in route_block_hashes) != num_edges:
-            raise ValueError(
-                f"Invalid route_block_hashes for rollout {rollout_id}: lengths must partition num_edges={num_edges}"
-            )
-        match_input_ids = list(input_ids)
-        cursor = 0
-        for entry in route_block_hashes:
-            if not isinstance(entry, tuple) or len(entry) != 2:
-                raise ValueError(f"Invalid route_block_hashes entry for rollout {rollout_id}: {entry!r}")
-            blk_len, blk_hash = entry
-            if type(blk_len) is not int or blk_len <= 0 or cursor + blk_len > num_edges:
-                raise ValueError(
-                    f"Invalid route_block_hashes block length for rollout {rollout_id}: "
-                    f"blk_len={blk_len!r}, cursor={cursor}, num_edges={num_edges}"
-                )
-            key = ("r3blk", match_input_ids[cursor], blk_len, blk_hash)
-            match_input_ids[cursor] = key_to_neg.setdefault(key, -(len(key_to_neg) + 2))
-            cursor += blk_len
-        return tuple(match_input_ids), True
+        return fold_route_block_hashes_into_match_ids(input_ids, route_block_hashes, key_to_neg, rollout_id=rollout_id)
 
     def _build_pack_plan(
         self,

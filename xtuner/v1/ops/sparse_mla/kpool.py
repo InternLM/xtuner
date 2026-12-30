@@ -526,10 +526,10 @@ def _tree_kpool_topk_indices(
         chunk_flat_lo = chunk[0][3]
         chunk_flat_hi = chunk[-1][4]
         bases = torch.tensor([entry[3] - chunk_flat_lo for entry in chunk], device=device, dtype=torch.long)
-        q_seg_start = torch.repeat_interleave(seg_starts, counts)
-        q_start_depth = torch.repeat_interleave(start_depths, counts)
-        q_anc_num = torch.repeat_interleave(anc_nums, counts)
-        q_base = torch.repeat_interleave(bases, counts)
+        q_seg_start = torch.repeat_interleave(seg_starts, counts, output_size=q_chunk.shape[0])
+        q_start_depth = torch.repeat_interleave(start_depths, counts, output_size=q_chunk.shape[0])
+        q_anc_num = torch.repeat_interleave(anc_nums, counts, output_size=q_chunk.shape[0])
+        q_base = torch.repeat_interleave(bases, counts, output_size=q_chunk.shape[0])
         local_pos = query_global - q_seg_start
         own_complete = (q_start_depth + local_pos + 1) // index_kpool - (q_start_depth // index_kpool)
         starts = q_base.to(torch.int32)

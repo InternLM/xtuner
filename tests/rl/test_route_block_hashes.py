@@ -314,3 +314,152 @@ class TestControllerRouteDigestPacking:
             TrainingController._fold_route_digest([1, 2, 3], ((4, 7),), {})
         with pytest.raises(ValueError, match="Invalid route_block_hashes"):
             TrainingController._fold_route_digest([1, 2, 3], (), {})
+
+
+class TestIncrementalRouteDigest:
+    @pytest.mark.parametrize("history_len, suffix_len", [(1, 1), (63, 1), (64, 1), (70, 100), (128, 64), (70, 0)])
+    def test_partial_postprocess_extends_history_digest_bit_exact(self, history_len: int, suffix_len: int) -> None:
+        rng = np.random.default_rng(history_len * 1000 + suffix_len)
+        history = rng.integers(0, 8, size=(history_len, 2, 2), dtype=np.uint16)
+        suffix = rng.integers(0, 8, size=(suffix_len, 2, 2), dtype=np.uint16)
+        history_hashes = compute_route_block_hashes(history)
+        merged = np.concatenate([history, suffix], axis=0)
+        expected = _reference_block_hashes(merged)
+        state = RolloutState(
+            message=[],
+            response="old",
+            response_ids=[1, 2],
+            logprobs=[0.1, 0.2],
+            routed_experts=history,
+            route_block_hashes=history_hashes,
+            status=Status.ABORTED,
+        )
+        with (
+            patch("xtuner.v1.rl.rollout.utils.ray.put", side_effect=lambda value: value),
+            patch(
+                "xtuner.v1.rl.rollout.utils.compute_route_block_hashes",
+                side_effect=AssertionError("full-prefix rehash must not run"),
+            ),
+        ):
+            out = asyncio.run(
+                PartialRolloutHandler().postprocess(
+                    state,
+                    response="new",
+                    response_ids=[3],
+                    logprobs=[0.3],
+                    routed_experts=suffix,
+                    finish_reason="abort",
+                    status=Status.ABORTED,
+                    prompt_tokens=history_len + 1,
+                    completion_tokens=suffix_len,
+                    routed_experts_start_len=history_len,
+                )
+            )
+        assert np.array_equal(out.routed_experts, merged)
+        assert out.route_block_hashes == expected
+
+    @pytest.mark.parametrize("history_len, suffix_len", [(70, 100), (64, 64), (7, 1)])
+    def test_merge_incremental_extends_history_digest_bit_exact(self, history_len: int, suffix_len: int) -> None:
+        from xtuner.v1.rl.rollout.utils import _merge_incremental_routed_experts_with_hashes
+
+        rng = np.random.default_rng(history_len * 2000 + suffix_len)
+        history = rng.integers(0, 8, size=(history_len, 2, 2), dtype=np.uint16)
+        suffix = rng.integers(0, 8, size=(suffix_len, 2, 2), dtype=np.uint16)
+        history_hashes = compute_route_block_hashes(history)
+        merged_ref = np.concatenate([history, suffix], axis=0)
+        expected = _reference_block_hashes(merged_ref)
+        with (
+            patch("xtuner.v1.rl.rollout.utils.ray.put", side_effect=lambda value: value),
+            patch(
+                "xtuner.v1.rl.rollout.utils.compute_route_block_hashes",
+                side_effect=AssertionError("full-prefix rehash must not run"),
+            ),
+        ):
+            merged, hashes = asyncio.run(
+                _merge_incremental_routed_experts_with_hashes(
+                    history,
+                    suffix,
+                    start_len=history_len,
+                    total_len=history_len + suffix_len,
+                    history_hashes=history_hashes,
+                )
+            )
+        assert np.array_equal(merged, merged_ref)
+        assert hashes == expected
+
+    def test_chained_incremental_extension_matches_full_digest(self) -> None:
+        from xtuner.v1.rl.rollout.utils import _extend_history_route_block_hashes
+
+        rng = np.random.default_rng(99)
+        first = rng.integers(0, 8, size=(70, 2, 2), dtype=np.uint16)
+        second = rng.integers(0, 8, size=(30, 2, 2), dtype=np.uint16)
+        third = rng.integers(0, 8, size=(100, 2, 2), dtype=np.uint16)
+        combined = np.concatenate([first, second], axis=0)
+        hashes = _extend_history_route_block_hashes(first, second, compute_route_block_hashes(first))
+        assert hashes == _reference_block_hashes(combined)
+        hashes = _extend_history_route_block_hashes(combined, third, hashes)
+        assert hashes == _reference_block_hashes(np.concatenate([combined, third], axis=0))
+
+
+class TestAsyncRouteHashOffload:
+    def test_worker_offloads_full_route_hash_to_thread(self) -> None:
+        import time
+
+        from xtuner.v1.rl.rollout import worker as worker_module
+
+        worker = RolloutWorker.__new__(RolloutWorker)
+        worker.enable_return_routed_experts = True
+        worker.supports_routed_experts_start_len = False
+        worker.enable_partial_rollout = False
+        worker.receive_abort_request = MagicMock()
+        worker.receive_abort_request.is_set.return_value = False
+        worker.logger = MagicMock()
+        worker._decode_routed_experts = AsyncMock()
+        routes = (np.arange(8, dtype=np.uint16).reshape(2, 2, 2) % 4).astype(np.uint16)
+        worker._decode_routed_experts.return_value = routes
+        state = RolloutState(
+            message=[],
+            prompt_ids=[1, 2],
+            tokens=[1, 2],
+            sample_params=SampleParams(max_tokens=8, return_token_ids=True, return_logprob=True),
+        )
+        body = httpx.Response(
+            200,
+            json={
+                "text": "text",
+                "output_ids": [3],
+                "meta_info": {
+                    "finish_reason": {"type": "stop"},
+                    "prompt_tokens": 2,
+                    "completion_tokens": 1,
+                    "output_token_logprobs": [[-0.1, 3]],
+                    "routed_experts": "store-key",
+                },
+            },
+        )
+        order: list[str] = []
+        original_hash = compute_route_block_hashes
+
+        def slow_hash(value: np.ndarray) -> tuple[tuple[int, int], ...]:
+            time.sleep(0.1)
+            order.append("hash_done")
+            return original_hash(value)
+
+        async def run() -> RolloutState:
+            async def ticker() -> None:
+                await asyncio.sleep(0.01)
+                order.append("tick")
+
+            tick_task = asyncio.create_task(ticker())
+            with (
+                patch.object(worker_module, "compute_route_block_hashes", new=slow_hash),
+                patch("xtuner.v1.rl.rollout.worker.ray.put", side_effect=lambda value: value),
+            ):
+                out = await worker._safe_handle_response(state, body)
+            await tick_task
+            return out
+
+        out = asyncio.run(run())
+        assert out.status == Status.COMPLETED
+        assert order == ["tick", "hash_done"]
+        assert out.route_block_hashes == original_hash(routes)

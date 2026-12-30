@@ -183,6 +183,70 @@ def extend_route_block_hashes(
     return tuple(emitted), b"", 0, None
 
 
+def _valid_history_route_block_hashes(
+    history_hashes: tuple[tuple[int, int], ...] | None,
+    num_history: int,
+    block_size: int,
+) -> bool:
+    if not history_hashes:
+        return False
+    try:
+        lengths = [entry[0] for entry in history_hashes]
+    except (TypeError, IndexError):
+        return False
+    if any(type(length) is not int or length <= 0 for length in lengths):
+        return False
+    if any(length != block_size for length in lengths[:-1]):
+        return False
+    if lengths[-1] > block_size:
+        return False
+    return sum(lengths) == num_history
+
+
+def _extend_history_route_block_hashes(
+    history_array: Any,
+    appended_array: Any,
+    history_hashes: tuple[tuple[int, int], ...] | None,
+    *,
+    merged_array: np.ndarray | None = None,
+    block_size: int = _ROUTE_BLOCK_SIZE,
+) -> tuple[tuple[int, int], ...]:
+    """Extend retained route digests without re-hashing the full prefix.
+
+    Reuses every complete block digest from ``history_hashes`` and only
+    re-hashes the trailing partial ``< block_size`` block plus ``appended_array``.
+    Falls back to a full digest when history metadata is missing or non-``uint16``.
+    """
+    canonical_history = _canonical_route_array(history_array)
+    num_history = int(canonical_history.shape[0])
+    if canonical_history.dtype != np.uint16 or not _valid_history_route_block_hashes(
+        history_hashes, num_history, block_size
+    ):
+        merged = merged_array if merged_array is not None else np.concatenate([history_array, appended_array], axis=0)
+        return compute_route_block_hashes(merged, block_size=block_size)
+    assert history_hashes is not None
+    pending_rows = int(history_hashes[-1][0])
+    if pending_rows == block_size:
+        pending_rows = 0
+    if pending_rows:
+        rows = canonical_history.reshape(num_history, -1)
+        pending_bytes = memoryview(rows[num_history - pending_rows :].data).tobytes()
+    else:
+        pending_bytes = b""
+    extended = extend_route_block_hashes(pending_bytes, pending_rows, appended_array, block_size=block_size)
+    if extended is None:
+        merged = merged_array if merged_array is not None else np.concatenate([history_array, appended_array], axis=0)
+        return compute_route_block_hashes(merged, block_size=block_size)
+    emitted, _pending_bytes, new_pending_rows, new_pending_hash = extended
+    hashes = list(history_hashes[:-1] if pending_rows else history_hashes)
+    hashes.extend(emitted)
+    if new_pending_rows:
+        if new_pending_hash is None:
+            raise RuntimeError("Streaming route digest returned pending rows without a hash")
+        hashes.append((new_pending_rows, new_pending_hash))
+    return tuple(hashes)
+
+
 async def fetch_lmdeploy_routes(client: Any, key: str) -> np.ndarray:
     """Claim once.
 
@@ -365,6 +429,7 @@ async def merge_incremental_routed_experts(
     *,
     start_len: int,
     total_len: int,
+    history_hashes: tuple[tuple[int, int], ...] | None = None,
 ) -> np.ndarray | RayObjectRef | None:
     """Restore full routes while keeping per-turn responses unchanged.
 
@@ -374,6 +439,8 @@ async def merge_incremental_routed_experts(
             otherwise the suffix returned by the engine.
         start_len (int): Requested number of leading rows to skip.
         total_len (int): Expected number of rows after concatenation.
+        history_hashes (tuple[tuple[int, int], ...] | None): Block digests of
+            ``history`` used to extend the merged digest incrementally.
 
     Returns:
         np.ndarray | RayObjectRef | None: Unchanged current payload for offset zero,
@@ -385,6 +452,7 @@ async def merge_incremental_routed_experts(
         current,
         start_len=start_len,
         total_len=total_len,
+        history_hashes=history_hashes,
     )
     return merged
 
@@ -396,12 +464,13 @@ async def _merge_incremental_routed_experts_with_hashes(
     start_len: int,
     total_len: int,
     current_hashes: tuple[tuple[int, int], ...] | None = None,
+    history_hashes: tuple[tuple[int, int], ...] | None = None,
 ) -> tuple[np.ndarray | RayObjectRef | None, tuple[tuple[int, int], ...] | None]:
     if start_len == 0:
         if isinstance(history, RayObjectRef):
             free_object_refs([history])
         if current_hashes is None and isinstance(current, np.ndarray):
-            current_hashes = compute_route_block_hashes(current)
+            current_hashes = await asyncio.to_thread(compute_route_block_hashes, current)
         return current, current_hashes
     if history is None or current is None:
         if isinstance(current, RayObjectRef):
@@ -415,7 +484,14 @@ async def _merge_incremental_routed_experts_with_hashes(
     merged = ray.put(merged_array)
     if isinstance(history, RayObjectRef):
         free_object_refs([history])
-    return merged, compute_route_block_hashes(merged_array)
+    merged_hashes = await asyncio.to_thread(
+        _extend_history_route_block_hashes,
+        history_array,
+        current_array,
+        history_hashes,
+        merged_array=merged_array,
+    )
+    return merged, merged_hashes
 
 
 class PartialRolloutHandler:
@@ -487,6 +563,7 @@ class PartialRolloutHandler:
         rollout_state.logprobs = history_logprobs + current_logprobs
 
         history_routed_experts = rollout_state.routed_experts
+        history_route_block_hashes = rollout_state.route_block_hashes
         if history_routed_experts is not None and routed_experts is not None:
             routed_experts_expect_len = routed_expert_row_count(prompt_tokens + completion_tokens)
             history_routed_experts_expect_len = routed_expert_row_count(prompt_tokens)
@@ -524,7 +601,13 @@ class PartialRolloutHandler:
                 f"prompt_tokens={prompt_tokens}, completion_tokens={completion_tokens}"
             )
             rollout_state.routed_experts = ray.put(concat_routed_experts)
-            rollout_state.route_block_hashes = compute_route_block_hashes(concat_routed_experts)
+            rollout_state.route_block_hashes = await asyncio.to_thread(
+                _extend_history_route_block_hashes,
+                history_routed_experts,
+                cur_routed_experts,
+                history_route_block_hashes,
+                merged_array=concat_routed_experts,
+            )
             if isinstance(history_ref, RayObjectRef):
                 free_object_refs([history_ref])
             end_time = time.perf_counter()
@@ -543,7 +626,7 @@ class PartialRolloutHandler:
                 )
             rollout_state.routed_experts = routed_experts
             if route_block_hashes is None and isinstance(routed_experts, np.ndarray):
-                route_block_hashes = compute_route_block_hashes(routed_experts)
+                route_block_hashes = await asyncio.to_thread(compute_route_block_hashes, routed_experts)
             rollout_state.route_block_hashes = route_block_hashes
         elif history_routed_experts is not None and routed_experts is None:
             # case3: 本次推理为超发的任务, token 还未生成时就被 abort了，所以本次 routed_experts 为空，并且response_ids, logprobs 需要也为空

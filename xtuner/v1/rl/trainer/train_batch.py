@@ -21,7 +21,7 @@ from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 from .compact_teacher_targets import CompactTeacherTargets
-from .pack import RankPlan, TokenBatchProto
+from .pack import RankPlan, TokenBatchProto, fold_route_block_hashes_into_match_ids
 from .routed_experts import (
     _build_routed_experts_shard,
     _language_cfg,
@@ -1025,6 +1025,9 @@ class TrainBatch:
                 ignore_idx=self._teacher_ignore_idx,
                 expected_top_k=self._teacher_top_k,
             )
+        has_routed_experts = state.routed_experts is not None or (
+            state.train_meta is not None and state.train_meta.has_routed_experts
+        )
         return TrainSample(
             seq_ctx=seq_ctx,
             shifted_labels=shifted_labels_t,
@@ -1036,6 +1039,7 @@ class TrainBatch:
             if state.reward is not None and "score" in state.reward
             else None,
             last_token_id=int(input_ids[-1]),
+            route_block_hashes=state.route_block_hashes if has_routed_experts else None,
         )
 
     def _validate_tree_packing_batch(self, states: list[RolloutState]) -> None:
@@ -1131,7 +1135,7 @@ class TrainBatch:
                 all_lp_present=all(lp_present),
                 batch_has_logprobs=batch_has_logprobs,
                 requested_keys=requested_keys,
-                need_routed_experts=need_routed_experts,
+                need_routed_experts=need_routed_experts and all(r3_flags),
                 dynamic_pad_align=dynamic_pad_align,
             )
 
@@ -1197,7 +1201,8 @@ class TrainBatch:
 
         routed_experts_list: list[torch.Tensor] | None = None
         storage_dtype: torch.dtype | None = None
-        if need_routed_experts:
+        r3_flags = [sample.seq_ctx.rollout_routed_experts is not None for sample in samples]
+        if need_routed_experts and all(r3_flags):
             resolved = _resolve_tree_pack_routed_experts(
                 [sample.seq_ctx.rollout_routed_experts for sample in samples],
                 lengths=lengths,
@@ -1205,6 +1210,20 @@ class TrainBatch:
             )
             if resolved is not None:
                 routed_experts_list, storage_dtype = resolved
+
+        match_input_ids_list: list[tuple[int, ...] | torch.Tensor] | None = None
+        folded_matches: list[tuple[int, ...] | torch.Tensor] = []
+        key_to_neg: dict[tuple[str, int, int, int], int] = {}
+        for sample, tokens in zip(samples, full_tokens):
+            if sample.route_block_hashes is not None:
+                folded, _ = fold_route_block_hashes_into_match_ids(
+                    tokens.tolist(), sample.route_block_hashes, key_to_neg
+                )
+                folded_matches.append(folded)
+            else:
+                folded_matches.append(tokens)
+        if any(sample.route_block_hashes is not None for sample in samples):
+            match_input_ids_list = folded_matches
 
         # Always keep RL fork-on-dual-supervision semantics even when a stage requests
         # loss_keys=() (no advantages), so the packed sequence layout matches RLDataPacker.
@@ -1226,6 +1245,7 @@ class TrainBatch:
             advantages_list=tree_advantages,
             rollout_logprobs_list=([sample.rollout_logprobs for sample in samples] if all_lp_present else None),
             routed_experts_list=routed_experts_list,
+            match_input_ids_list=match_input_ids_list,
             loss_reduction="token",
             index_kpool=index_kpool,
             pad_to_length_fn=pad_to_length_fn,

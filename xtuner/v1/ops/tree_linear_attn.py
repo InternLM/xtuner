@@ -55,12 +55,10 @@ class _TreeConvBoundaryOverwrite(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         (pos,) = ctx.saved_tensors
         grad_patch = grad_out[0, pos].clone()
-        if grad_out.is_contiguous() and grad_out._base is None:
-            grad_out[0, pos] = 0
-            grad_base = grad_out
-        else:
-            grad_base = grad_out.clone()
-            grad_base[0, pos] = 0
+        # ``grad_out`` may be shared with sibling branches or owned by the caller
+        # (e.g. ``torch.autograd.grad(..., grad_outputs=g)``); always clone before zeroing.
+        grad_base = grad_out.clone()
+        grad_base[0, pos] = 0
         return grad_base, grad_patch, None
 
 

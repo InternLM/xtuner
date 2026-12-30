@@ -1375,6 +1375,7 @@ class RolloutWorker(SingleAcceleratorWorker):
                 start_len=routed_experts_start_len,
                 total_len=routed_expert_row_count(meta["prompt_tokens"] + meta["completion_tokens"]),
                 current_hashes=route_block_hashes,
+                history_hashes=rollout_state.route_block_hashes,
             )
         rollout_state.extra_fields.pop("_r3_retained_num_rows", None)
         if routed_experts is not None:
@@ -1502,8 +1503,10 @@ class RolloutWorker(SingleAcceleratorWorker):
 
                 # Transfer ownership only after validation. Failed samples retain history for reset_response.
                 if routed_experts is not None and pending_ref is None:
-                    if isinstance(routed_experts, np.ndarray) or hasattr(routed_experts, "detach"):
-                        route_block_hashes = compute_route_block_hashes(routed_experts)
+                    if routed_experts_start_len == 0 and (
+                        isinstance(routed_experts, np.ndarray) or hasattr(routed_experts, "detach")
+                    ):
+                        route_block_hashes = await asyncio.to_thread(compute_route_block_hashes, routed_experts)
                     routed_experts = ray.put(routed_experts)
                 pending_ref = None
                 if self.enable_partial_rollout:

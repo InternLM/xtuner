@@ -138,6 +138,8 @@ class _RadixSeg:
         "length",
         "tok_in",
         "tok_next",
+        "match_in",
+        "match_next",
         "exp_u8",
         "routed_experts",
         "shifted_label",
@@ -162,6 +164,8 @@ class _RadixSeg:
         depth: int,
         tok_in: np.ndarray,
         tok_next: np.ndarray,
+        match_in: np.ndarray,
+        match_next: np.ndarray,
         exp_u8: np.ndarray | None,
         routed_experts: torch.Tensor | None,
         ignore_idx: int,
@@ -175,6 +179,8 @@ class _RadixSeg:
         self.length = length
         self.tok_in = tok_in
         self.tok_next = tok_next
+        self.match_in = match_in
+        self.match_next = match_next
         self.exp_u8 = exp_u8
         self.routed_experts = routed_experts
         self.shifted_label = np.full(length, ignore_idx, dtype=np.int64)
@@ -211,8 +217,8 @@ def _seg_edge_key(seg: _RadixSeg, rl_mode: bool, has_experts: bool) -> tuple:
         exp_key: bytes | None = seg.exp_u8[0].tobytes()
     else:
         exp_key = None
-    tok_next = 0 if rl_mode else int(seg.tok_next[0])
-    return _edge_key_value(int(seg.tok_in[0]), tok_next, exp_key, rl_mode, has_experts)
+    tok_next = 0 if rl_mode else int(seg.match_next[0])
+    return _edge_key_value(int(seg.match_in[0]), tok_next, exp_key, rl_mode, has_experts)
 
 
 def _split_radix_seg(seg: _RadixSeg, k: int, rl_mode: bool, has_experts: bool) -> _RadixSeg:
@@ -224,6 +230,10 @@ def _split_radix_seg(seg: _RadixSeg, k: int, rl_mode: bool, has_experts: bool) -
     seg.tok_in = seg.tok_in[:k]
     suffix.tok_next = seg.tok_next[k:]
     seg.tok_next = seg.tok_next[:k]
+    suffix.match_in = seg.match_in[k:]
+    seg.match_in = seg.match_in[:k]
+    suffix.match_next = seg.match_next[k:]
+    seg.match_next = seg.match_next[:k]
     if seg.exp_u8 is not None:
         suffix.exp_u8 = seg.exp_u8[k:]
         seg.exp_u8 = seg.exp_u8[:k]
@@ -1048,6 +1058,7 @@ def pack_samples_to_tree(
     advantages_list: Sequence[float | Sequence[float] | torch.Tensor | None] | None = None,
     rollout_logprobs_list: Sequence[Sequence[float] | torch.Tensor | None] | None = None,
     routed_experts_list: Sequence[torch.Tensor | np.ndarray | None] | None = None,
+    match_input_ids_list: Sequence[Sequence[int] | torch.Tensor] | None = None,
     loss_reduction: Literal["token", "sample", "square"] = "token",
     ignore_idx: int = -100,
     pad_token_id: int = 0,
@@ -1086,6 +1097,10 @@ def pack_samples_to_tree(
         routed_experts_list (Sequence[torch.Tensor | np.ndarray | None] | None): Optional per-sample
             raw routed experts ``(L, layers, topk)`` (or aligned ``(L - 1, layers, topk)``); input
             integer dtype (e.g. ``uint16``) is preserved without an ``int64`` upcast.
+        match_input_ids_list (Sequence[Sequence[int] | torch.Tensor] | None): Optional per-sample
+            comparison tokens (length ``L`` or ``L - 1``) used for trie edge lookup and splitting;
+            real ``full_tokens_list`` values are always written to the packed output. ``None``
+            compares raw ``full_tokens_list`` on every sample.
         loss_reduction (Literal["token", "sample", "square"]): SFT loss weight reduction;
             multi-owner shared supervised nodes accumulate weights across passing samples.
         ignore_idx (int): Ignore label index. Defaults to -100.
@@ -1119,6 +1134,8 @@ def pack_samples_to_tree(
         raise ValueError("rollout_logprobs_list length mismatch")
     if routed_experts_list is not None and len(routed_experts_list) != num_samples:
         raise ValueError("routed_experts_list length mismatch")
+    if match_input_ids_list is not None and len(match_input_ids_list) != num_samples:
+        raise ValueError("match_input_ids_list length mismatch")
     has_logprobs = rollout_logprobs_list is not None and all(lp is not None for lp in rollout_logprobs_list)
     if rollout_logprobs_list is not None and any(lp is not None for lp in rollout_logprobs_list) and not has_logprobs:
         raise ValueError("rollout_logprobs must be all-present or all-absent")
@@ -1142,6 +1159,19 @@ def pack_samples_to_tree(
         num_edges = num_tokens - 1
         ids_in = ids_all[:num_edges]
         ids_next = ids_all[1:]
+        if match_input_ids_list is None:
+            match_all = ids_all
+        else:
+            match_all = _as_int_array(match_input_ids_list[b_idx])
+            if int(match_all.shape[0]) == num_edges:
+                match_all = np.concatenate([match_all, ids_all[-1:]], axis=0)
+            if int(match_all.shape[0]) != num_tokens:
+                raise ValueError(
+                    f"Sample {b_idx} match_input_ids length {int(match_all.shape[0])} must be "
+                    f"{num_tokens} or {num_edges}"
+                )
+        match_in = match_all[:num_edges]
+        match_next = match_all[1:]
         shifted_labels = labels_all[1:]
         sup_mask = shifted_labels != ignore_idx
         n_grad = int(np.count_nonzero(sup_mask))
@@ -1192,8 +1222,8 @@ def pack_samples_to_tree(
             supervised = bool(sup_mask[t])
             exp_bytes_t = exp_u8_all[t].tobytes() if exp_u8_all is not None else None
             key0 = _edge_key_value(
-                int(ids_in[t]),
-                int(ids_next[t]) if not rl_mode else 0,
+                int(match_in[t]),
+                int(match_next[t]) if not rl_mode else 0,
                 exp_bytes_t,
                 rl_mode,
                 has_experts,
@@ -1207,12 +1237,12 @@ def pack_samples_to_tree(
                             cand = bucket[0]
                         else:
                             if t + 1 < num_edges:
-                                next_tok = int(ids_in[t + 1])
+                                next_tok = int(match_in[t + 1])
                                 next_exp_bytes = exp_u8_all[t + 1].tobytes() if exp_u8_all is not None else None
                                 next_key = _edge_key_value(next_tok, 0, next_exp_bytes, True, has_experts)
                                 for c in reversed(bucket):
                                     if c.length > 1:
-                                        if int(c.tok_in[1]) != next_tok:
+                                        if int(c.match_in[1]) != next_tok:
                                             continue
                                         if exp_u8_all is not None:
                                             assert c.exp_u8 is not None
@@ -1241,6 +1271,8 @@ def pack_samples_to_tree(
                     depth=t,
                     tok_in=ids_in[t:],
                     tok_next=ids_next[t:],
+                    match_in=match_in[t:],
+                    match_next=match_next[t:],
                     exp_u8=exp_u8_all[t:] if exp_u8_all is not None else None,
                     routed_experts=expert_tensor[t:] if expert_tensor is not None else None,
                     ignore_idx=ignore_idx,
@@ -1256,12 +1288,12 @@ def pack_samples_to_tree(
                 break
             remaining = num_edges - t
             m = min(cand.length, remaining)
-            eq = cand.tok_in[:m] == ids_in[t : t + m]
+            eq = cand.match_in[:m] == match_in[t : t + m]
             if exp_u8_all is not None:
                 assert cand.exp_u8 is not None
                 eq &= np.all(cand.exp_u8[:m] == exp_u8_all[t : t + m], axis=1)
             if not rl_mode:
-                eq &= cand.tok_next[:m] == ids_next[t : t + m]
+                eq &= cand.match_next[:m] == match_next[t : t + m]
             else:
                 eq &= ~((cand.owner_count[:m] > 0) & sup_mask[t : t + m])
             mismatch = np.flatnonzero(~eq)

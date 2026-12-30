@@ -125,7 +125,7 @@ class PreparedTurn:
     route_digest_valid: bool = True
 
 
-def _extend_turn_route_digest(
+async def _extend_turn_route_digest(
     routes: Any,
     *,
     route_base: int,
@@ -138,7 +138,7 @@ def _extend_turn_route_digest(
         return None, b"", 0, None
     chunk = routes[route_base:]
     aligned = chunk[1:] if route_base == 0 and not routed_experts_start_len else chunk
-    extended = extend_route_block_hashes(parent_pending_bytes, parent_pending_rows, aligned)
+    extended = await asyncio.to_thread(extend_route_block_hashes, parent_pending_bytes, parent_pending_rows, aligned)
     if extended is None:
         return None, b"", 0, None
     return extended
@@ -703,7 +703,12 @@ class SessionServer:
         )
         route_base = 0 if routed_experts_start_len else matched_len
         parent_for_node = prepared.parent_seq if use_parent else None
-        route_block_hashes, route_pending_bytes, route_pending_rows, route_pending_hash = _extend_turn_route_digest(
+        (
+            route_block_hashes,
+            route_pending_bytes,
+            route_pending_rows,
+            route_pending_hash,
+        ) = await _extend_turn_route_digest(
             routes,
             route_base=route_base,
             routed_experts_start_len=routed_experts_start_len,
@@ -822,7 +827,12 @@ class SessionServer:
                 output_ids=output_token_ids,
                 finish_reason=turn_finish,
             )
-        route_block_hashes, route_pending_bytes, route_pending_rows, route_pending_hash = _extend_turn_route_digest(
+        (
+            route_block_hashes,
+            route_pending_bytes,
+            route_pending_rows,
+            route_pending_hash,
+        ) = await _extend_turn_route_digest(
             routes,
             route_base=route_base if routes is not None else 0,
             routed_experts_start_len=routed_experts_start_len,

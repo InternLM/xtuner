@@ -509,7 +509,7 @@ class vLLMWorker(RolloutWorker):
                     routed_experts = ray.cloudpickle.loads(data)
                 if not isinstance(routed_experts, ray.ObjectRef):
                     routed_experts = np.asarray(routed_experts)
-                    route_block_hashes = compute_route_block_hashes(routed_experts)
+                    route_block_hashes = await asyncio.to_thread(compute_route_block_hashes, routed_experts)
                     routed_experts = ray.put(routed_experts)
 
         rollout_status = update_status_from_finish_reason(finish_reason)

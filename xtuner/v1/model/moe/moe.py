@@ -1458,9 +1458,7 @@ class MoE(BaseModel):
         )
         self.precision.set_default_mp_policy(mp_policy)
         checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state
-        has_active_mtp = (
-            self.mtp_block is not None and self.config.mtp_config is not None and not self.config.mtp_config.frozen
-        )
+        has_active_mtp = self._mtp_training_enabled
 
         for layer_idx, layer in tqdm(self.layers.items(), desc="[FSDP Sharding]"):
             layer_idx = int(layer_idx)
