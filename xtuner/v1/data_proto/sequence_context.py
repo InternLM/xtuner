@@ -57,6 +57,7 @@ class SequenceContext:
     pixel_values: torch.FloatTensor | None
     inputs_embeds: torch.FloatTensor | None
     num_img_tokens: list[list[int]] | None
+    visual_feature_indices: torch.LongTensor | None
 
     # Glm53VL
     pixel_values_videos: torch.FloatTensor | None
@@ -102,6 +103,7 @@ class SequenceContext:
         pixel_values: torch.FloatTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         num_img_tokens: list[list[int]] | None = None,
+        visual_feature_indices: torch.LongTensor | None = None,
         # Glm53VL
         pixel_values_videos: torch.FloatTensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
@@ -148,6 +150,7 @@ class SequenceContext:
         self.pixel_values = pixel_values
         self.inputs_embeds = inputs_embeds
         self.num_img_tokens = num_img_tokens
+        self.visual_feature_indices = visual_feature_indices
         self.pixel_values_videos = pixel_values_videos
         self.video_grid_thw = video_grid_thw
         self.mm_token_type_ids = mm_token_type_ids
@@ -420,6 +423,7 @@ class SequenceContext:
                 image_grid_thw=self.image_grid_thw,
                 inputs_embeds=self.inputs_embeds,
                 num_img_tokens=self.num_img_tokens,
+                visual_feature_indices=self.visual_feature_indices,
                 pixel_values_videos=self.pixel_values_videos,
                 video_grid_thw=self.video_grid_thw,
                 mm_token_type_ids=sp_mm_token_type_ids,
@@ -454,6 +458,9 @@ class SequenceContext:
 
         image_grid_thw = []
         num_img_tokens = []
+        visual_feature_indices_list: list[torch.Tensor] = []
+        visual_feature_offset = 0
+        has_any_visual_feature_indices = any(ctx.visual_feature_indices is not None for ctx in sequence_context_list)
         position_ids = []
         rollout_routed_experts = []
         offload_rollout_routed_experts = False
@@ -500,6 +507,16 @@ class SequenceContext:
                 image_grid_thw.append(seq_ctx.image_grid_thw)
             if seq_ctx.num_img_tokens is not None:
                 num_img_tokens.extend(seq_ctx.num_img_tokens)
+            if seq_ctx.visual_feature_indices is not None:
+                local_idx = seq_ctx.visual_feature_indices
+                visual_feature_indices_list.append(local_idx + visual_feature_offset)
+                visual_feature_offset += int(local_idx.max().item()) + 1 if local_idx.numel() else 0
+            elif has_any_visual_feature_indices and (
+                seq_ctx.pixel_values is not None or seq_ctx.pixel_values_videos is not None
+            ):
+                raise ValueError(
+                    "Cannot concatenate a visual SequenceContext with visual_feature_indices and one without it"
+                )
             if seq_ctx.pixel_values_videos is not None:
                 pixel_values_videos.append(seq_ctx.pixel_values_videos)
             if seq_ctx.video_grid_thw is not None:
@@ -568,6 +585,10 @@ class SequenceContext:
             pixel_values=pixel_values,  # type: ignore
             image_grid_thw=torch.cat(image_grid_thw, dim=0) if image_grid_thw else None,  # type: ignore
             num_img_tokens=num_img_tokens if num_img_tokens else None,
+            visual_feature_indices=cast(
+                torch.LongTensor | None,
+                torch.cat(visual_feature_indices_list, dim=0) if visual_feature_indices_list else None,
+            ),
             pixel_values_videos=pixel_values_videos,  # type: ignore
             video_grid_thw=torch.cat(video_grid_thw, dim=0) if video_grid_thw else None,  # type: ignore
             mm_token_type_ids=torch.cat(mm_token_type_ids, dim=-1) if mm_token_type_ids else None,  # type: ignore
@@ -761,6 +782,7 @@ class SequenceContext:
             pixel_values=overrides.get("pixel_values", self.pixel_values),
             inputs_embeds=overrides.get("inputs_embeds", self.inputs_embeds),
             num_img_tokens=overrides.get("num_img_tokens", self.num_img_tokens),
+            visual_feature_indices=overrides.get("visual_feature_indices", self.visual_feature_indices),
             pixel_values_videos=overrides.get("pixel_values_videos", self.pixel_values_videos),
             video_grid_thw=overrides.get("video_grid_thw", self.video_grid_thw),
             mm_token_type_ids=overrides.get("mm_token_type_ids", self.mm_token_type_ids),
@@ -831,6 +853,9 @@ class SequenceContext:
         if self.image_grid_thw is not None and hasattr(self.image_grid_thw, "to"):
             self.image_grid_thw = self.image_grid_thw.to(device)  # type: ignore
 
+        if self.visual_feature_indices is not None and hasattr(self.visual_feature_indices, "to"):
+            self.visual_feature_indices = self.visual_feature_indices.to(device)  # type: ignore
+
         if self.video_grid_thw is not None and hasattr(self.video_grid_thw, "to"):
             self.video_grid_thw = self.video_grid_thw.to(device)  # type: ignore
 
@@ -881,6 +906,7 @@ class SequenceContext:
             "pixel_values": self.pixel_values,
             "inputs_embeds": self.inputs_embeds,
             "num_img_tokens": self.num_img_tokens,
+            "visual_feature_indices": self.visual_feature_indices,
             "pixel_values_videos": self.pixel_values_videos,
             "video_grid_thw": self.video_grid_thw,
             "mm_token_type_ids": self.mm_token_type_ids,

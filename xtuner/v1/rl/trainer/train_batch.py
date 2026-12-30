@@ -997,6 +997,7 @@ class TrainBatch:
             seq_ctx.video_grid_thw = None
             seq_ctx.mm_token_type_ids = None
             seq_ctx.num_img_tokens = None
+            seq_ctx.visual_feature_indices = None
 
     def _resolve_linear_routes_sp(
         self,
@@ -1244,6 +1245,9 @@ class TrainBatch:
                 if full_pack is None:
                     payload = {"status": "fallback"}
                 else:
+                    # Resolve pixel refs on SP rank 0 before broadcast so no Ray ObjectRef
+                    # enters broadcast_batch and leaders fetch every media ref only once.
+                    resolve_mm_inputs(full_pack.seq_ctx, sp_mesh=None)
                     payload = {
                         "status": "ok",
                         "pack": (
@@ -1409,11 +1413,15 @@ class TrainBatch:
         pixel_values_out: Any = None
         image_grid_thw_out: torch.Tensor | None = None
         num_img_tokens_out: list[list[int]] | None = None
+        visual_feature_indices: torch.LongTensor | None = None
         mm_token_type_ids_out = out.mm_token_type_ids
         if out.surviving_images:
             grids: list[torch.Tensor] = []
             selected_refs: list[Any] = []
             selected_tensors: list[torch.Tensor] = []
+            unique_key_to_span: dict[Hashable, tuple[int, int]] = {}
+            gather_indices: list[int] = []
+            unique_feat_total = 0
             uses_refs = False
             uses_tensors = False
             for _, src_b, src_m in out.surviving_images:
@@ -1421,42 +1429,57 @@ class TrainBatch:
                 assert src_ctx.image_grid_thw is not None
                 num_src_imgs = int(src_ctx.image_grid_thw.shape[0])
                 grid_row = src_ctx.image_grid_thw[src_m]
-                grids.append(grid_row)
-                raw_px = src_ctx.pixel_values
-                src_px = raw_px[0] if isinstance(raw_px, list) and len(raw_px) == 1 and num_src_imgs > 1 else raw_px
-                if isinstance(src_px, list):
-                    elem = src_px[src_m]
-                    if isinstance(elem, (torch.Tensor, np.ndarray)):
-                        uses_tensors = True
-                        selected_tensors.append(torch.as_tensor(elem))
-                    else:
+                img_key = sample_img_specs[src_b][src_m][2]
+                span = unique_key_to_span.get(img_key)
+                if span is None:
+                    feat_len = int(grid_row.prod().item()) // merge_unit
+                    span = (unique_feat_total, feat_len)
+                    unique_key_to_span[img_key] = span
+                    unique_feat_total += feat_len
+                    grids.append(grid_row)
+                    raw_px = src_ctx.pixel_values
+                    src_px = (
+                        raw_px[0] if isinstance(raw_px, list) and len(raw_px) == 1 and num_src_imgs > 1 else raw_px
+                    )
+                    if isinstance(src_px, list):
+                        elem = src_px[src_m]
+                        if isinstance(elem, (torch.Tensor, np.ndarray)):
+                            uses_tensors = True
+                            selected_tensors.append(torch.as_tensor(elem))
+                        else:
+                            uses_refs = True
+                            selected_refs.append(elem)
+                    elif isinstance(src_px, ray.ObjectRef):
                         uses_refs = True
-                        selected_refs.append(elem)
-                elif isinstance(src_px, ray.ObjectRef):
-                    uses_refs = True
-                    if num_src_imgs == 1:
-                        selected_refs.append(src_px)
-                    else:
+                        if num_src_imgs == 1:
+                            selected_refs.append(src_px)
+                        else:
+                            row_patches = src_ctx.image_grid_thw.prod(dim=-1).tolist()
+                            p0 = int(sum(row_patches[:src_m]))
+                            p1 = p0 + int(row_patches[src_m])
+                            selected_refs.append(_SliceObjectRef(src_px, p0, p1))
+                    elif isinstance(src_px, (torch.Tensor, np.ndarray)):
+                        uses_tensors = True
+                        px_tensor = torch.as_tensor(src_px)
                         row_patches = src_ctx.image_grid_thw.prod(dim=-1).tolist()
                         p0 = int(sum(row_patches[:src_m]))
                         p1 = p0 + int(row_patches[src_m])
-                        selected_refs.append(_SliceObjectRef(src_px, p0, p1))
-                elif isinstance(src_px, (torch.Tensor, np.ndarray)):
-                    uses_tensors = True
-                    px_tensor = torch.as_tensor(src_px)
-                    row_patches = src_ctx.image_grid_thw.prod(dim=-1).tolist()
-                    p0 = int(sum(row_patches[:src_m]))
-                    p1 = p0 + int(row_patches[src_m])
-                    selected_tensors.append(px_tensor[p0:p1])
-                else:
-                    raise TypeError(f"Unsupported pixel_values type in tree pack: {type(src_px)}")
+                        selected_tensors.append(px_tensor[p0:p1])
+                    else:
+                        raise TypeError(f"Unsupported pixel_values type in tree pack: {type(src_px)}")
+                gather_indices.extend(range(span[0], span[0] + span[1]))
             if uses_refs and uses_tensors:
                 raise TypeError("Cannot mix Ray ObjectRef and Tensor pixel_values in one tree pack")
             image_grid_thw_out = torch.stack(grids, dim=0)
             num_img_tokens_out = [[int(g.prod().item()) for g in image_grid_thw_out]]
             pixel_values_out = selected_refs if uses_refs else torch.cat(selected_tensors, dim=0)
+            if len(grids) < len(out.surviving_images):
+                visual_feature_indices = cast(torch.LongTensor, torch.tensor(gather_indices, dtype=torch.long))
             # Fail loudly before model forward (prevents Qwen3VL's silent except swallow).
-            expected_vis_toks = int((image_grid_thw_out.prod(dim=-1) // merge_unit).sum().item())
+            if visual_feature_indices is not None:
+                expected_vis_toks = int(visual_feature_indices.numel())
+            else:
+                expected_vis_toks = int((image_grid_thw_out.prod(dim=-1) // merge_unit).sum().item())
             if mm_token_type_ids_out is not None:
                 actual_vis_toks = int((mm_token_type_ids_out == 1).sum().item())
             elif image_token_id is not None:
@@ -1483,6 +1506,7 @@ class TrainBatch:
             pixel_values=pixel_values_out,
             image_grid_thw=cast(torch.LongTensor | None, image_grid_thw_out),
             num_img_tokens=num_img_tokens_out,
+            visual_feature_indices=visual_feature_indices,
             mm_token_type_ids=cast(torch.LongTensor | None, mm_token_type_ids_out),
             block_mask=None,
             tree_attn_area=out.visible_kv_area,

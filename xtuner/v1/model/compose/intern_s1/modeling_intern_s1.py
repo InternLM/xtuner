@@ -128,6 +128,8 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
         input_ids = seq_ctx.input_ids
         pixel_values = seq_ctx.pixel_values
         sequence_parallel_mesh = seq_ctx.sequence_parallel_mesh
+        if getattr(seq_ctx, "visual_feature_indices", None) is not None:
+            raise NotImplementedError("InternS1 does not support visual_feature_indices deduplication")
 
         inputs_embeds = self.language_model.embed_tokens(input_ids)  # type: ignore
 
