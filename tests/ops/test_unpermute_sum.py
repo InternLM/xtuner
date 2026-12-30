@@ -1,11 +1,16 @@
-"""FP32 expert-output combine primitives (``router_weight_in_activation`` local reduction).
+"""FP32 expert-output combine primitives (``router_weight_in_activation`` local
+reduction).
 
 TestTokenUnpermuteSumFP32:
   - test_sums_in_float32_and_rounds_once: 逐次舍入到 BF16 会丢的和在 FP32 求和一次后不丢
+  - test_weighted_sum_avoids_per_expert_bf16_prerounding: probs 在 FP32 内加权求和并单次舍入且回传双方梯度
   - test_expert_order_rounds_after_each_fp32_add: expert_order=True 按全局专家顺序累加且梯度回行
   - test_gradient_goes_back_to_the_experts_rows: 梯度精确回到每个置换行
   - test_permutation_repeats_input_gradients_in_expert_order: expert_ordered_backward 按专家序聚合重复索引梯度
   - test_empty_input_preserves_shape_and_autograd_before_triton_dispatch: 0 行输入保留形状与梯度图且不触发 Triton 除零
+
+TestFp32CombineDispatcher:
+  - test_naive_dispatcher_fp32_combine_matches_single_rounding: NaiveDispatcher 开启 fp32_combine 对齐单次舍入并回传路由梯度
 
 TestTokenUnpermuteSumFp32FromMap:
   - test_kmajor_minus_one_dropped_slots: k-major row_ids_map 中 -1 丢弃槽位被跳过
@@ -52,6 +57,23 @@ class TestTokenUnpermuteSumFP32:
         out = token_unpermute_sum_fp32(input_act, row_of_slot, topk=5)
         assert out.dtype == torch.bfloat16
         torch.testing.assert_close(out.float(), torch.full((1, hidden.numel()), 130.0), rtol=0, atol=0)
+
+    def test_weighted_sum_avoids_per_expert_bf16_prerounding(self):
+        # probs 在 FP32 内乘入无权 BF16 专家输出后一次舍入，避免逐专家 BF16 预舍入并向 input_act 与 probs 回传梯度
+        input_act = torch.full((6, 2), 16.0, dtype=torch.bfloat16, requires_grad=True)
+        probs = torch.full((1, 6), 0.1274, dtype=torch.float32, requires_grad=True)
+        row_of_slot = torch.tensor([4, 1, 5, 0, 3, 2], dtype=torch.int32)
+        prerounded = (input_act.detach().float() * probs.detach().reshape(-1, 1)).to(torch.bfloat16).float().sum(0)
+        assert prerounded[0].item() == 12.1875
+        out = token_unpermute_sum_fp32(input_act, row_of_slot, topk=6, probs=probs)
+        assert out.dtype == torch.bfloat16
+        torch.testing.assert_close(out.float(), torch.full((1, 2), 12.25), rtol=0, atol=0)
+        out.float().sum().backward()
+        assert input_act.grad is not None and probs.grad is not None
+        torch.testing.assert_close(
+            input_act.grad.float(), torch.full((6, 2), 0.1274).to(torch.bfloat16).float(), rtol=0, atol=0
+        )
+        torch.testing.assert_close(probs.grad, torch.full((1, 6), 32.0), rtol=0, atol=0)
 
     def test_expert_order_rounds_after_each_fp32_add(self):
         # 两个 token 的专家行交错，槽位次序会改变一次 FP32 舍入。
@@ -350,9 +372,7 @@ print("OK")
 """
         env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
         env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
-        result = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300
-        )
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "OK" in result.stdout
 
@@ -410,3 +430,38 @@ print("OK")
         assert torch.equal(out_comp.detach(), triton_out.detach())
         out_comp.sum().backward()
         assert x_comp.grad is not None and bool((x_comp.grad[0] == 0.0).all())
+
+
+class TestFp32CombineDispatcher:
+    """Dispatcher fp32_combine 单次舍入与路由梯度回传测试。"""
+
+    def test_naive_dispatcher_fp32_combine_matches_single_rounding(self):
+        # NaiveDispatcher 开启 fp32_combine 时按 FP32 加权累加单次舍入，并同时回传专家与路由权重梯度
+        from xtuner.v1.module.dispatcher.base import NaiveDispatcher
+
+        disp = NaiveDispatcher(
+            n_routed_experts=6,
+            training_dtype="bf16",
+            router_weight_in_activation=False,
+            moe_permute_backend="torch",
+            device="cpu",
+        )
+        disp.fp32_combine = True
+        hidden = torch.full((1, 4), 16.0, dtype=torch.bfloat16, requires_grad=True)
+        topk_ids = torch.tensor([[5, 3, 1, 0, 4, 2]], dtype=torch.int64)
+        topk_weights = torch.full((1, 6), 0.1274, dtype=torch.float32, requires_grad=True)
+        pre = disp.dispatch_preprocess(hidden_states=hidden, topk_ids=topk_ids, topk_weights=topk_weights)
+        d = disp.dispatch(pre_dispatched=pre, topk_weights=topk_weights)
+        post = disp.dispatch_postprocess(pre_dispatched=pre, dispatched=d)
+        assert post["permuted_weights"] is None
+        pre_c = disp.combine_preprocess(
+            hidden_states=post["hidden_states"], pre_dispatched=pre, dispatched=d, post_dispatched=post
+        )
+        comb = disp.combine(pre_dispatched=pre, dispatched=d, post_dispatched=post, pre_combined=pre_c)
+        out = disp.combine_postprocess(
+            pre_dispatched=pre, dispatched=d, post_dispatched=post, pre_combined=pre_c, combined=comb
+        )["hidden_states"]
+        torch.testing.assert_close(out.float(), torch.full((1, 4), 12.25), rtol=0, atol=0)
+        out.float().sum().backward()
+        assert hidden.grad is not None and topk_weights.grad is not None
+        torch.testing.assert_close(topk_weights.grad, torch.full((1, 6), 64.0), rtol=0, atol=0)
