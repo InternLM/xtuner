@@ -78,9 +78,10 @@ def _permute_topk_weights(
         # grouped_gemm 的 row_ids_map 按 k-major (m = k*N + n) 存放原槽位的置换行号，-1 表示 DeepEP 丢弃槽位
         w_km = topk_weights.t().reshape(-1) if topk_weights.dim() == 2 else w_flat
         if row_ids_map.numel() != num_out_tokens:
-            valid = row_ids_map >= 0
-            row_ids_map = row_ids_map[valid]
-            w_km = w_km[valid]
+            # 将 -1 丢弃槽位重定向到尾部 1 个哨兵位再切片丢弃，避开布尔掩码的 aten::nonzero / IndexBackward0 同步
+            idx = row_ids_map.reshape(-1).to(torch.int64)
+            safe_idx = torch.where(idx >= 0, idx, num_out_tokens)
+            return w_km.new_zeros(num_out_tokens + 1).scatter(0, safe_idx, w_km)[:num_out_tokens]
         return torch.index_copy(w_km.new_zeros(num_out_tokens), 0, row_ids_map.to(torch.int64), w_km)
     # 纯 torch fallback / NPU 的 row_ids_map[p] 是置换第 p 行对应的原行主序扁平槽位号
     return w_flat.index_select(0, row_ids_map.to(torch.int64))
