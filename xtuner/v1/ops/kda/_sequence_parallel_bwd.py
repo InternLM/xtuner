@@ -24,7 +24,10 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp, exp2
 from fla.utils import autotune_cache_kwargs, check_shared_mem
 
-from ..fla_compat import fla_state_layout_kwargs, use_cuda_graph
+from ..fla_compat import fla_state_layout_kwargs, install_fla_tilelang_guards, use_cuda_graph
+
+
+install_fla_tilelang_guards()
 
 
 @triton.heuristics(

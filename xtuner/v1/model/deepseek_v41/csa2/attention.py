@@ -261,7 +261,7 @@ class CSA2Attention(nn.Module):
                 assert row_valid is not None
                 complete_groups = row_valid[:, : main_width * self.compress_ratio]
                 complete_groups = complete_groups.unflatten(1, (main_width, self.compress_ratio)).all(dim=-1)
-                carry = carry._replace(
+                carry = CSA2Carry(
                     compressed_kv=quantize_cache(
                         apply_tail_rope(latent, compressed_angles), format="nvfp4", block_size=16
                     ),

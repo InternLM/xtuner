@@ -6,6 +6,7 @@ own entry point, which is the numerical reference but breaks the graph when comp
 """
 
 from xtuner.v1.ops.base import use_hf_oracle
+from xtuner.v1.ops.fla_compat import install_fla_tilelang_guards
 
 
 def _hf_impl_enabled() -> bool:
@@ -23,6 +24,7 @@ def get_fused_kda_gate_fn():
 
 
 def get_chunk_kda_fn():
+    install_fla_tilelang_guards()
     if _hf_impl_enabled():
         from fla.ops.kda import chunk_kda as _fla_chunk_kda
 

@@ -17,6 +17,7 @@ XTuner path (compile-friendly custom_op wraps).
 """
 
 from xtuner.v1.ops.base import use_hf_oracle
+from xtuner.v1.ops.fla_compat import install_fla_tilelang_guards
 
 
 def _hf_impl_enabled() -> bool:
@@ -24,6 +25,7 @@ def _hf_impl_enabled() -> bool:
 
 
 def get_chunk_gated_delta_rule_fn():
+    install_fla_tilelang_guards()
     if _hf_impl_enabled():
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _hf_chunk_gated_delta_rule
 

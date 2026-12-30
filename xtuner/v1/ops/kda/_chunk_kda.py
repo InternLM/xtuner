@@ -27,9 +27,12 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
-from ..fla_compat import fla_state_layout_kwargs
+from ..fla_compat import fla_state_layout_kwargs, install_fla_tilelang_guards
 from ..l2norm import l2norm_bwd, l2norm_fwd
 from ._chunk_cumsum import chunk_cumsum
+
+
+install_fla_tilelang_guards()
 
 
 LIBRARY_NAME = "xtuner_kda"

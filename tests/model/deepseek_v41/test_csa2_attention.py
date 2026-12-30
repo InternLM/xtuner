@@ -5,6 +5,7 @@ compressor.
 - TestCSA2AttentionZeroSyncAndACStack
   - test_attention_zero_tolist_with_aligned_and_partial_static_meta
   - test_reentrant_ac_full_reuse_reindex_stack_matches_eager_and_runs_indexer_once
+  - test_torch_compile_full_layer_with_compressor_and_indexer_matches_eager
 """
 
 from typing import cast
@@ -696,3 +697,53 @@ class TestCSA2AttentionZeroSyncAndACStack:
             assert g_ckpt is not None and g_eager is not None
             assert float(g_ckpt.abs().sum()) > 0
             torch.testing.assert_close(g_ckpt, g_eager, atol=1e-5, rtol=1e-5)
+
+    def test_torch_compile_full_layer_with_compressor_and_indexer_matches_eager(self) -> None:
+        # Full 层同时含 compressor 与 @torch.compiler.disable indexer 时，torch.compile 跨断图不触发 Dynamo NamedTuple._replace 崩溃，且前反向梯度与 eager 一致
+        # 示例:
+        #   改前: carry = carry._replace(...) 在 self.indexer graph break 处抛 side_effects.py AssertionError
+        #   改后: carry = CSA2Carry(...) 跨 graph break 正常编译，loss_diff 与全参数 grad_diff 匹配 eager
+        torch.manual_seed(13)
+        eager_layer = self._build_l20_like_stack()[0]
+        comp_layer = self._build_l20_like_stack()[0]
+        comp_layer.load_state_dict(eager_layer.state_dict())
+        assert eager_layer.compressor is not None and eager_layer.indexer is not None
+
+        layout = compression_aligned_row(self._packed_ctx(), alignment=2)
+        assert layout is not None
+        x_base = torch.randn(1, 12, HIDDEN)
+        x_eager = x_base.clone().requires_grad_(True)
+        x_comp = x_base.clone().requires_grad_(True)
+
+        out_eager = eager_layer(x_eager, None, layout.context, static_meta=layout.state).projected_output
+        loss_eager = out_eager.square().sum()
+        loss_eager.backward()
+
+        torch._dynamo.reset()
+
+        def _entry(inp: torch.Tensor) -> torch.Tensor:
+            return comp_layer(inp, None, layout.context, static_meta=layout.state).projected_output
+
+        compiled_entry = torch.compile(_entry, fullgraph=False, dynamic=False, backend="aot_eager")
+        try:
+            out_comp = compiled_entry(x_comp)
+            loss_comp = out_comp.square().sum()
+            loss_comp.backward()
+        finally:
+            torch._dynamo.reset()
+
+        torch.testing.assert_close(out_comp, out_eager, atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(loss_comp, loss_eager, atol=1e-6, rtol=1e-5)
+        assert x_comp.grad is not None and x_eager.grad is not None
+        torch.testing.assert_close(x_comp.grad, x_eager.grad, atol=1e-5, rtol=1e-5)
+        comp_params = dict(comp_layer.named_parameters())
+        matched = 0
+        for name, pe in eager_layer.named_parameters():
+            pc = comp_params[name]
+            if pe.grad is None:
+                assert pc.grad is None, name
+                continue
+            assert pc.grad is not None, name
+            torch.testing.assert_close(pc.grad, pe.grad, atol=1e-5, rtol=1e-5, msg=f"grad mismatch: {name}")
+            matched += 1
+        assert matched > 0

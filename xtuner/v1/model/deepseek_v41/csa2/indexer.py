@@ -353,4 +353,10 @@ class CSA2Indexer(nn.Module):
         else:
             index_keys = carry.index_keys
         candidates = new_candidates if new_candidates is not None else carry.candidates
-        return carry._replace(index_keys=index_keys, topk_indices=indices, candidates=candidates)
+        return CSA2Carry(
+            compressed_kv=carry.compressed_kv,
+            index_keys=index_keys,
+            compressed_valid=carry.compressed_valid,
+            topk_indices=indices,
+            candidates=candidates,
+        )

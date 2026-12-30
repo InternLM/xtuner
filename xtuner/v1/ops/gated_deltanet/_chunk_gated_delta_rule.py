@@ -15,8 +15,11 @@ from fla.ops.gated_delta_rule.chunk import (
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
-from ..fla_compat import fla_state_layout_kwargs
+from ..fla_compat import fla_state_layout_kwargs, install_fla_tilelang_guards
 from ..l2norm import l2norm_bwd, l2norm_fwd
+
+
+install_fla_tilelang_guards()
 
 
 @torch.library.custom_op(
