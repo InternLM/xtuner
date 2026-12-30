@@ -431,6 +431,18 @@ table stays where the other parameters are).
   them back with a third. The backward sends the row gradients back the same
   way, adds them into the local rows and divides by the number of ranks: the
   mean over the ranks, which is the reduction FSDP gives its own shards.
+- **Optional two-hop lookup.** Set `engram.lookup_inner_group_size = 8` on the text
+  model for 32 hosts of eight GPUs with contiguous ranks per host. This builds
+  a separate `(32, 8)` lookup mesh. A request for rank 83 from rank 0 travels
+  via rank 3 within the host, then across hosts to rank 83. Each hop gathers
+  counts in its subgroup and exchanges only requested IDs or rows. Replies
+  retrace the path and gradients follow the requests, with one division by
+  256. The weight mesh and checkpoint layout stay unchanged. This bounds
+  lookup group sizes at the cost of extra sorting and a second exchange.
+  The first hop groups contiguous ranks. Its size must divide the world size,
+  with at least two groups of at least two ranks. Both SFT examples read only
+  `V41_ENGRAM_LOOKUP_INNER_GROUP_SIZE` for this setting. Set it to `8` for this
+  layout or leave it unset for direct lookup.
 - **Loading.** A rank reads its rows only: `HFCheckpointLoader.load_rows`
   reads a range of rows of a safetensors tensor, and `DeepseekV41._load_hf_param`
   routes the tables there, with the rows of their scales. A released table is
