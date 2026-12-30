@@ -31,4 +31,5 @@ Agent RL 数据集使用 `datasets/rl_tokenize_fn/task_metadata_tokenize_fn.py` 
 
 - 修改 chat template 或多模态 token 展开逻辑必须同步覆盖 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 两条协议；畸形或非 `dict` 元素的 `messages` 须在入口归一化前拒收为 HTTP 400。
 - 真实 token / logprob / 权重版本 / MoE routed experts 不可用文本重新 tokenize 替代。
-- **验证入口**：`pytest tests/rl/session_server/ tests/rl/test_session_server_multimodal.py tests/rl/test_session_response_payload.py tests/rl/test_tool_protocol_qwen35.py --durations=0`。
+- `LMDeployWorker` 默认向服务端注入 `generation_config="lmdeploy"`（可通过 `extra_rollout_config["lmdeploy_generation_config"]` 覆写），防止隐式继承 HF `generation_config.json` 采样参数导致与 `raw_logprobs` / RolloutIS 失配；`run_lmdeploy_server_wrapper` 会按 `serve` 签名兼容旧版 LMDeploy。
+- **验证入口**：`pytest tests/rl/session_server/ tests/rl/test_session_server_multimodal.py tests/rl/test_session_response_payload.py tests/rl/test_tool_protocol_qwen35.py tests/rl/test_lmdeploy_trust_remote_code.py --durations=0`。

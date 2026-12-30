@@ -1,6 +1,25 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Tests for LMDeploy rollout server configuration."""
+"""Tests for LMDeploy rollout server configuration.
 
+- TestLMDeployPrefixCaching
+  - test_legacy_engine_accepts_default_ssm_settings
+  - test_legacy_engine_accepts_disabled_ssm_controls
+  - test_legacy_engine_warns_about_all_five_ignored_options
+  - test_partial_engine_accepts_supported_ssm_setting
+  - test_partial_engine_warns_only_about_ignored_options
+  - test_supported_engine_receives_rollout_defaults
+  - test_supported_engine_receives_all_five_settings
+- TestLMDeployLanguageModelOnly
+  - test_language_model_only_reaches_pytorch_engine_config
+  - test_language_model_only_defaults_to_false
+- TestLMDeployGenerationConfig
+  - test_defaults_generation_config_to_lmdeploy
+  - test_respects_explicit_generation_config_override
+  - test_wrapper_strips_generation_config_for_legacy_serve_without_mutating_namespace
+  - test_wrapper_forwards_generation_config_when_serve_accepts_it
+"""
+
+import importlib
 import json
 from argparse import Namespace
 from dataclasses import dataclass
@@ -8,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from xtuner.v1.rl.rollout.lmdeploy import LMDeployWorker, _model_dir_declares_custom_code
+from xtuner.v1.rl.rollout.lmdeploy import LMDeployWorker, _model_dir_declares_custom_code, run_lmdeploy_server_wrapper
 from xtuner.v1.rl.rollout.worker import RolloutConfig
 from xtuner.v1.utils import get_logger
 
@@ -246,3 +265,75 @@ class TestLMDeployLanguageModelOnly:
         server = _server_config(tmp_path, with_auto_map=False, extra={"lmdeploy_backend": "pytorch"})
         assert server.backend_config.language_model_only is False
         assert "language_model_only" not in vars(server)
+
+
+class TestLMDeployGenerationConfig:
+    """LMDeploy 服务端 generation_config 默认值、覆写与旧版 serve 签名兼容测试。"""
+
+    def test_defaults_generation_config_to_lmdeploy(self, tmp_path):
+        # 未显式配置时默认注入 generation_config="lmdeploy"，禁止隐式继承 HF generation_config.json 采样参数。
+        # 示例:
+        #   extra_rollout_config: {}
+        #   改前: Namespace 无 generation_config 字段 (LMDeploy 默认 "auto")
+        #   改后: server.generation_config == "lmdeploy"
+        server = _server_config(tmp_path, with_auto_map=False)
+        assert server.generation_config == "lmdeploy"
+
+    def test_respects_explicit_generation_config_override(self, tmp_path):
+        # 调用方通过 extra_rollout_config["lmdeploy_generation_config"] 显式指定 "auto" 或文件路径时必须尊重覆写。
+        # 示例:
+        #   extra={"lmdeploy_generation_config": "auto"} -> server.generation_config == "auto"
+        #   extra={"lmdeploy_generation_config": "/tmp/gen.json"} -> server.generation_config == "/tmp/gen.json"
+        custom_path = str(tmp_path / "custom_generation_config.json")
+        auto_server = _server_config(tmp_path, with_auto_map=False, extra={"lmdeploy_generation_config": "auto"})
+        custom_server = _server_config(
+            tmp_path, with_auto_map=False, extra={"lmdeploy_generation_config": custom_path}
+        )
+        assert auto_server.generation_config == "auto"
+        assert custom_server.generation_config == custom_path
+
+    def test_wrapper_strips_generation_config_for_legacy_serve_without_mutating_namespace(self, monkeypatch):
+        # 旧版 LMDeploy serve 既无 generation_config 形参也无 **kwargs 时优雅剥离且不原地污染调用方 Namespace。
+        # 示例:
+        #   serve(model_path, backend) + Namespace(generation_config="lmdeploy")
+        #   改前: 抛出 TypeError: unexpected keyword argument 'generation_config'
+        #   改后: 剥离后正常调用，且 ns.generation_config 保持 "lmdeploy"
+        api_server = importlib.import_module("lmdeploy.serve.openai.api_server")
+
+        captured = []
+
+        def legacy_serve(model_path, backend):
+            captured.append({"model_path": model_path, "backend": backend})
+
+        monkeypatch.setattr(api_server, "serve", legacy_serve)
+        ns = Namespace(model_path="/tmp/model", backend="pytorch", generation_config="lmdeploy")
+
+        run_lmdeploy_server_wrapper(ns)
+
+        assert captured == [{"model_path": "/tmp/model", "backend": "pytorch"}]
+        assert ns.generation_config == "lmdeploy"
+
+    @pytest.mark.parametrize("serve_kind", ["explicit_param", "var_keyword"])
+    def test_wrapper_forwards_generation_config_when_serve_accepts_it(self, monkeypatch, serve_kind):
+        # 新版 LMDeploy serve 声明 generation_config 形参或接收 **kwargs 时精确透传 "lmdeploy"。
+        # 示例:
+        #   serve(..., generation_config="auto") 或 serve(..., **kwargs)
+        #   调用后上游收到 generation_config == "lmdeploy"
+        api_server = importlib.import_module("lmdeploy.serve.openai.api_server")
+
+        captured = []
+
+        def explicit_serve(model_path, backend, generation_config="auto"):
+            captured.append({"model_path": model_path, "backend": backend, "generation_config": generation_config})
+
+        def varkw_serve(model_path, backend, **kwargs):
+            captured.append({"model_path": model_path, "backend": backend, **kwargs})
+
+        serve_stub = explicit_serve if serve_kind == "explicit_param" else varkw_serve
+        monkeypatch.setattr(api_server, "serve", serve_stub)
+        ns = Namespace(model_path="/tmp/model", backend="pytorch", generation_config="lmdeploy")
+
+        run_lmdeploy_server_wrapper(ns)
+
+        assert captured == [{"model_path": "/tmp/model", "backend": "pytorch", "generation_config": "lmdeploy"}]
+        assert ns.generation_config == "lmdeploy"

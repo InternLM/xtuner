@@ -64,11 +64,18 @@ _SAMPLING_FIELDS = {
         "temperature": "temperature",
         "top_p": "top_p",
         "top_k": "top_k",
+        "repetition_penalty": "repetition_penalty",
         "sampling_seed": "seed",
         "stops": "stop",
         "min_tokens": "min_new_tokens",
     },
-    "anthropic": {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "stops": "stop_sequences"},
+    "anthropic": {
+        "temperature": "temperature",
+        "top_p": "top_p",
+        "top_k": "top_k",
+        "repetition_penalty": "repetition_penalty",
+        "stops": "stop_sequences",
+    },
 }
 
 
@@ -102,7 +109,19 @@ def prepare_generation_request(
     body = responses_to_chat(native_req, history) if protocol == "responses" else dict(native_req)
     if isinstance(body, Failure):
         return body
-    for key in ("temperature", "top_p", "top_k", "seed", "stop", "min_new_tokens", "max_completion_tokens"):
+    for key in (
+        "temperature",
+        "top_p",
+        "top_k",
+        "repetition_penalty",
+        "presence_penalty",
+        "frequency_penalty",
+        "min_p",
+        "seed",
+        "stop",
+        "min_new_tokens",
+        "max_completion_tokens",
+    ):
         body.pop(key, None)
     body.update(
         model=req.model.name, session_id=req.model.session_id, stream=False, max_tokens=resolve_max_tokens(req.model)

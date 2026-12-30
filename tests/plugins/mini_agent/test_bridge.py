@@ -4,6 +4,9 @@
   - test_context_limit_allows_compact_and_continues_to_complete
   - test_unrecovered_context_limit_settles_with_or_without_history
   - test_real_failure_after_context_limit_latches_and_blocks_followup
+- TestSamplingPenaltyAlignment
+  - test_strips_client_penalty_and_min_p_fields_when_experiment_omits_repetition_penalty
+  - test_forwards_experiment_repetition_penalty_and_overrides_client_penalties
 """
 
 import asyncio
@@ -1068,3 +1071,120 @@ def test_bridge_outbound_socket_enables_tcp_keepalive_and_ignores_env_ssl(monkey
         assert seen_opts == [(1, 60, 15, 4)]
 
     asyncio.run(scenario())
+
+
+class TestSamplingPenaltyAlignment:
+    """三协议采样惩罚对齐：剥离客户端私带惩罚与 min_p，实验侧 repetition_penalty 精确透传。"""
+
+    @staticmethod
+    def _protocol_io(protocol: str) -> tuple[str, str, dict[str, Any]]:
+        if protocol == "anthropic":
+            return "/v1/messages", "/v1/messages", {"messages": [{"role": "user", "content": "hi"}]}
+        if protocol == "responses":
+            return "/v1/responses", "/v1/chat/completions", {"input": "hi"}
+        return "/v1/chat/completions", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}
+
+    @staticmethod
+    def _ok_reply(protocol: str) -> web.Response:
+        if protocol == "anthropic":
+            return _anthropic_message("msg-sampling")
+        return web.json_response(
+            {
+                "id": "chat-sampling",
+                "object": "chat.completion",
+                "model": "actual-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            }
+        )
+
+    @pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
+    def test_strips_client_penalty_and_min_p_fields_when_experiment_omits_repetition_penalty(self, protocol):
+        # 实验未设置 repetition_penalty 时，三条协议均剥离客户端私带的惩罚与 min_p 字段。
+        # 示例:
+        #   client body: {repetition_penalty: 1.2, presence_penalty: 0.5, frequency_penalty: 0.5, min_p: 0.05}
+        #   改前 (chat/anthropic): 上游收到全部客户端惩罚字段
+        #   改后 (chat/responses/anthropic): 上游请求体不含上述任意字段
+        bridge_path, upstream_path, base_payload = self._protocol_io(protocol)
+        client_penalties = {
+            "repetition_penalty": 1.2,
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.5,
+            "min_p": 0.05,
+        }
+
+        async def scenario():
+            calls: list[dict[str, Any]] = []
+
+            async def model(req):
+                calls.append(await req.json())
+                return self._ok_reply(protocol)
+
+            async with model_server(model, upstream_path) as url, SessionBridge(request(url), protocol) as bridge:
+                headers = (
+                    {"x-api-key": bridge.token}
+                    if protocol == "anthropic"
+                    else {"Authorization": "Bearer " + bridge.token}
+                )
+                async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+                    response = await client.post(
+                        bridge.url + bridge_path,
+                        headers=headers,
+                        json={**base_payload, **client_penalties},
+                    )
+                assert response.status_code == 200, response.text
+            assert len(calls) == 1
+            for forbidden in ("repetition_penalty", "presence_penalty", "frequency_penalty", "min_p"):
+                assert forbidden not in calls[0]
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
+    def test_forwards_experiment_repetition_penalty_and_overrides_client_penalties(self, protocol):
+        # 实验设置 repetition_penalty=1.0 时，三条协议均将客户端的 1.2 覆写为 1.0 并剥离其余惩罚字段。
+        # 示例:
+        #   experiment sampling: {..., repetition_penalty: 1.0}
+        #   client body: {repetition_penalty: 1.2, presence_penalty: 0.5, frequency_penalty: 0.5, min_p: 0.05}
+        #   改前: chat/anthropic 泄漏 1.2，responses 丢弃 repetition_penalty
+        #   改后: 上游 body["repetition_penalty"] == 1.0 且不含 presence_penalty/frequency_penalty/min_p
+        from dataclasses import replace
+
+        bridge_path, upstream_path, base_payload = self._protocol_io(protocol)
+        client_penalties = {
+            "repetition_penalty": 1.2,
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.5,
+            "min_p": 0.05,
+        }
+
+        async def scenario():
+            calls: list[dict[str, Any]] = []
+
+            async def model(req):
+                calls.append(await req.json())
+                return self._ok_reply(protocol)
+
+            async with model_server(model, upstream_path) as url:
+                base_req = request(url)
+                req = replace(
+                    base_req,
+                    model=replace(base_req.model, sampling={**base_req.model.sampling, "repetition_penalty": 1.0}),
+                )
+                async with SessionBridge(req, protocol) as bridge:
+                    headers = (
+                        {"x-api-key": bridge.token}
+                        if protocol == "anthropic"
+                        else {"Authorization": "Bearer " + bridge.token}
+                    )
+                    async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+                        response = await client.post(
+                            bridge.url + bridge_path,
+                            headers=headers,
+                            json={**base_payload, **client_penalties},
+                        )
+                    assert response.status_code == 200, response.text
+            assert len(calls) == 1
+            assert calls[0]["repetition_penalty"] == 1.0
+            for forbidden in ("presence_penalty", "frequency_penalty", "min_p"):
+                assert forbidden not in calls[0]
+
+        asyncio.run(scenario())

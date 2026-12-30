@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 from argparse import Namespace
@@ -72,7 +73,14 @@ def run_lmdeploy_server_wrapper(lmdeploy_config_namespace: Namespace):
     # unload_module("torch")
     from lmdeploy.serve.openai.api_server import serve
 
-    lmdeploy_serve_kwargs = vars(lmdeploy_config_namespace)
+    lmdeploy_serve_kwargs = dict(vars(lmdeploy_config_namespace))
+    serve_params = inspect.signature(serve).parameters
+    if (
+        "generation_config" in lmdeploy_serve_kwargs
+        and "generation_config" not in serve_params
+        and not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in serve_params.values())
+    ):
+        lmdeploy_serve_kwargs.pop("generation_config")
     env = lmdeploy_serve_kwargs.get("env", {})
     if lmdeploy_serve_kwargs.get("backend") == "pytorch":
         for k, v in env.items():
@@ -438,6 +446,10 @@ class LMDeployWorker(RolloutWorker):
         # detected default in either direction.
         default_trust = _model_dir_declares_custom_code(self.config.model_path)
         lmdeploy_config_kwargs["trust_remote_code"] = lmdeploy_config_kwargs.pop("trust_remote_code", default_trust)
+        # RL rollout requires exact sampling-logprob alignment with RolloutIS
+        # (LMDeploy raw_logprobs is computed before repetition_penalty). Disable
+        # implicit HF generation_config.json sampling defaults unless overridden.
+        lmdeploy_config_kwargs["generation_config"] = lmdeploy_config_kwargs.pop("generation_config", "lmdeploy")
 
         speculative_config = None
         speculative_algorithm = lmdeploy_config_kwargs.pop("speculative_algorithm", None)
