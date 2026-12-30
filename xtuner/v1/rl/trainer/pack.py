@@ -542,7 +542,8 @@ class _TreePackState:
                             cur_p = found
                         if ok:
                             matched_path = path
-                            break
+                            if not is_supervised:
+                                break
                     child = next_sibling[child]
                 if matched_path is not None:
                     for offset, node_id in enumerate(matched_path):
