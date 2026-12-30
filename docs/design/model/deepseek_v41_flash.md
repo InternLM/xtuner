@@ -440,9 +440,9 @@ table stays where the other parameters are).
   256. The weight mesh and checkpoint layout stay unchanged. This bounds
   lookup group sizes at the cost of extra sorting and a second exchange.
   The first hop groups contiguous ranks. Its size must divide the world size,
-  with at least two groups of at least two ranks. In the text and VL SFT
-  examples, set `V41_ENGRAM_LOOKUP_INNER_GROUP_SIZE=8` for this layout. Leave it
-  unset for direct lookup.
+  with at least two groups of at least two ranks. Both SFT examples read only
+  `V41_ENGRAM_LOOKUP_INNER_GROUP_SIZE` for this setting. Set it to `8` for this
+  layout or leave it unset for direct lookup.
 - **Loading.** A rank reads its rows only: `HFCheckpointLoader.load_rows`
   reads a range of rows of a safetensors tensor, and `DeepseekV41._load_hf_param`
   routes the tables there, with the rows of their scales. A released table is

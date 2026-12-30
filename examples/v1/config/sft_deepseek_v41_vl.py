@@ -162,11 +162,7 @@ text.lm_loss_cfg = loss_cfg
 text.ep_size = EP_SIZE
 text.freeze_engram_tables = _get_bool_env("FREEZE_ENGRAM_TABLES", True)
 # Use contiguous ranks for the first lookup hop. Unset keeps direct lookup.
-lookup_inner_group_size = (
-    os.environ.get("V41_ENGRAM_LOOKUP_INNER_GROUP_SIZE")
-    or os.environ.get("V41_ENGRAM_LOOKUP_GROUP_SIZE")
-    or os.environ.get("V41_ENGRAM_LOCAL_SIZE")
-)
+lookup_inner_group_size = os.environ.get("V41_ENGRAM_LOOKUP_INNER_GROUP_SIZE")
 if lookup_inner_group_size and text.engram is not None:
     text.engram.lookup_inner_group_size = int(lookup_inner_group_size)
 text.freeze_backbone = _get_bool_env("FREEZE_BACKBONE")

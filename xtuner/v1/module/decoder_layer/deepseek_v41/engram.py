@@ -351,7 +351,9 @@ def _route_rows(
     else:
         incoming = torch.empty_like(asked)
         dist.all_to_all_single(incoming, asked, group=group)
-    route = _RowRoute(group, asked.tolist(), incoming.tolist())
+    # Read both split lists in one device-to-host transfer per hop.
+    send_sizes, recv_sizes = torch.stack((asked, incoming)).cpu().tolist()
+    route = _RowRoute(group, send_sizes, recv_sizes)
     return route.exchange(requests[order]), order, route
 
 
