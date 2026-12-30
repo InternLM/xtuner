@@ -397,12 +397,14 @@ class TestF4LoadRawHFConfigAndHeadPolicyAndDCP:
         lang_cio.hf_key_mapping = {r"^model\.": "model.language_model."}
         for spec in compose.named_towers():
             assert spec.module is not None
-            spec.module._init_load_spec()
+            spec.module._notify_weights_rematerialized()
         merged = compose.collect_merged_hf_keys()
         expected_from_specs: set[str] = set()
         for spec in compose.named_towers():
             if spec.module is not None:
-                for mspec in spec.module.load_spec_mapping.values():
+                cio = spec.module.checkpoint_io
+                assert cio is not None
+                for mspec in cio.load_spec_mapping.values():
                     expected_from_specs.update(mspec.global_hf_keys)
         assert set(merged.keys()) == expected_from_specs
         assert "model.language_model.blocks.0.weight" in merged

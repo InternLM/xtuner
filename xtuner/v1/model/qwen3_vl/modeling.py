@@ -14,7 +14,7 @@ from xtuner.v1.loss import CELossContext
 from xtuner.v1.model_core import (
     DEFAULT_FLOAT8_CFG,
     BaseComposeModel,
-    CompileResolver,
+    ModuleCompiler,
     MoEModelOutputs,
     TorchCompileOption,
     TowerSpec,
@@ -28,7 +28,7 @@ from .vision import Qwen3VLVisionLayer
 
 
 if Version(torch.__version__) >= Version("2.9.1"):
-    QWEN3VL_COMPILE_CFG: dict[str, TorchCompileOption] = CompileResolver.normalize_compile_cfg(
+    QWEN3VL_COMPILE_CFG: dict[str, TorchCompileOption] = ModuleCompiler.normalize_compile_cfg(
         {
             Qwen3VLProjector.forward: TorchCompileOption(fullgraph=True),
             Qwen3VLVisionLayer.forward: TorchCompileOption(fullgraph=True),

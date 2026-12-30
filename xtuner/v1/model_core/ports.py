@@ -158,6 +158,10 @@ class CheckpointService(ABC):
     @abstractmethod
     def init_load_spec(self) -> None: ...
 
+    def on_weights_rematerialized(self) -> None:
+        """Refresh checkpoint metadata after weights are rematerialized or resharded."""
+        self.init_load_spec()
+
     @abstractmethod
     def ensure_load_spec_initialized(self) -> None: ...
 

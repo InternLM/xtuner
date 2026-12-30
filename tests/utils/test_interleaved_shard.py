@@ -105,10 +105,7 @@ class TestInterleavedShard2D(DeterministicDDPTestCase):
                 super().__init__(_ToyConfig())
                 bind_hf_checkpoint_io(self)
                 self.weight = nn.Parameter(weight)
-                self._init_load_spec()
-
-            def to_hf_key_list(self, key: str) -> list[str]:
-                return [key]
+                self._notify_weights_rematerialized()
 
         self.create_pg("cuda")
         mesh = init_device_mesh("cuda", (2, 2), mesh_dim_names=("ep", "tp"))

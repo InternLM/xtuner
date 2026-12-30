@@ -4,7 +4,8 @@
   - test_r13_no_model_private_dirs_in_module_core, test_r13_ops_module_model_hf_pure_cross_package_shims_banned
   - test_r15_unfrozen_shim_and_test_shim_import, test_r15_non_shim_files_never_import_legacy_shims
   - test_r15_non_allowlisted_model_shim_trees_rejected, test_r11_to_r15_wired_into_run_all_checks
-  - test_r14_moe_spec_classification_and_omitted_supports_ep, test_core_deep2_moe_ffn_purity_positive_and_negative
+  - test_r14_moe_spec_classification_and_omitted_supports_ep, test_core_deep1_zero_backpointer_and_base_proxies_positive_and_negative
+  - test_core_deep2_moe_ffn_purity_positive_and_negative
 - TestModelBoundaryCheckerEndToEnd
   - test_run_all_checks_on_live_repo_is_clean, test_cli_main_pass_table_and_failure_format
   - test_checker_stdlib_only_and_executable, test_pre_commit_config_wires_model_boundaries
@@ -45,6 +46,63 @@ class TestModelBoundaryCheckerR13R15Rules:
         self._tmp.cleanup()
 
     """验证 R13/R15 shim 卫生、冻结垫片白名单与 R11-R15 接线。"""
+
+    def test_core_deep1_zero_backpointer_and_base_proxies_positive_and_negative(self) -> None:
+        # 验证 CORE-DEEP-1 放行真实仓库与零反向指针深模块，拦截 self._model/self.model、私有钩子回调与 BaseModel HF 代理回流
+        mod = _load_checker()
+        assert mod.check_core_deep1_zero_backpointer_and_base_proxies(REPO_ROOT) == []
+
+        clean_root = Path(self._tmp.name) / "clean"
+        _write(
+            clean_root,
+            "xtuner/v1/model_core/precision.py",
+            "class PrecisionPolicy:\n    def __init__(self, *, cast_forward_inputs: bool = True) -> None:\n        self.cast_forward_inputs = cast_forward_inputs\n",
+        )
+        _write(
+            clean_root,
+            "xtuner/v1/model_core/base.py",
+            "class BaseModel:\n    @property\n    def checkpoint_io(self):\n        return self._checkpoint_io\n    def from_hf(self, path):\n        return None\n",
+        )
+        assert mod.check_core_deep1_zero_backpointer_and_base_proxies(clean_root) == []
+
+        bad_root = Path(self._tmp.name) / "bad"
+        _write(
+            bad_root,
+            "xtuner/v1/model_core/fsdp_topology.py",
+            "class BadSharder:\n"
+            "    def __init__(self, m):\n"
+            "        self._model = m\n"
+            "    def run(self, m):\n"
+            "        m._before_fsdp_shard(None)\n"
+            "        m._fsdp_ignored_params(m)\n"
+            "        m._init_load_spec()\n",
+        )
+        _write(
+            bad_root,
+            "xtuner/v1/model_core/compile_resolver.py",
+            "class BadCompiler:\n    def __init__(self, m):\n        self.model = m\n",
+        )
+        _write(
+            bad_root,
+            "xtuner/v1/model_core/base.py",
+            "class BaseModel:\n"
+            "    def to_hf_key_list(self, k):\n        return [k]\n"
+            "    def _model_hf_keys(self, k):\n        return [k]\n"
+            "    def _init_load_spec(self):\n        pass\n"
+            "    @property\n"
+            "    def load_spec_mapping(self):\n        return {}\n",
+        )
+        violations = mod.check_core_deep1_zero_backpointer_and_base_proxies(bad_root)
+        joined = "\n".join(violations)
+        assert "self._model" in joined
+        assert "self.model" in joined
+        assert "._before_fsdp_shard" in joined
+        assert "._fsdp_ignored_params" in joined
+        assert "._init_load_spec" in joined
+        assert "'to_hf_key_list'" in joined
+        assert "'_model_hf_keys'" in joined
+        assert "'load_spec_mapping'" in joined
+        assert "'_init_load_spec'" in joined
 
     def test_core_deep2_moe_ffn_purity_positive_and_negative(self) -> None:
         # 验证 CORE-DEEP-2 放行真实仓库与合法 MoEFFN，拦截 PreMLPStep/forward_domino_moe_layer/prepare_single_input/before_mlp/after_mlp/Callable 回调
@@ -717,7 +775,9 @@ class TestMergedRuntimeBoundaryBehaviors:
         from xtuner.v1.module_core.decoder_layer import BaseMoEDecoderLayer, LayerForwardOutput, MoEInput
         from xtuner.v1.module_core.decoder_layer.moe_ffn import DispatchTicket
 
-        assert issubclass(LayerForwardOutput, tuple) and issubclass(DispatchTicket, tuple) and issubclass(MoEInput, tuple)
+        assert (
+            issubclass(LayerForwardOutput, tuple) and issubclass(DispatchTicket, tuple) and issubclass(MoEInput, tuple)
+        )
         assert not dataclasses.is_dataclass(LayerForwardOutput) and not dataclasses.is_dataclass(DispatchTicket)
         assert not dataclasses.is_dataclass(MoEInput)
         assert LayerForwardOutput._fields == ("hidden_states", "router_results", "next_carry", "tap_feature")

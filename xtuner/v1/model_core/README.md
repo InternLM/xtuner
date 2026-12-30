@@ -8,8 +8,9 @@ model(7)`。层契约见 [module_core/README.md](../module_core/README.md)，HF 
 
 - 任意位置（含函数体与 `TYPE_CHECKING` 均零导入）：禁 `transformers`/`safetensors`/`model_hf`（`R11`）；零模型族
   import 或模型名比较（`R9`）；`base.py` 禁 HF 字段/`model_hf`、`model/base.py` 纯垫片（`R5`）。
-- `BaseModel`（`base.py`）零 HF 字段，仅存 `_checkpoint_io`；`bind_checkpoint_io(io)` 注入端口，`from_hf`/`save_hf`/
-  `prepare_hf`/`async_save_hf` 委托 `_require_checkpoint_io()`；`destroy_runtime_resources()` 释放运行期资源（禁毁缓存 `DeviceMesh`）。
+- `BaseModel`（`base.py`）零 HF 字段与代理（`CORE-DEEP-1`），仅暴露 `checkpoint_io`/`bind_checkpoint_io`/`from_hf`/
+  `save_hf`/`async_save_hf`/`prepare_hf`/`materialize_prepared_hf`/`set_hf`；子类 FSDP 收敛为
+  `before_fsdp_shard`/`fsdp_ignored_params`/`fsdp_block_groups`。
 - `ports.py` 持纯端口与冻结 `TowerExportReport`/`ExportedWeightReport`；`HeadConfig`/`HFSaveCfg` 留 `types.py`；
   `ModelForwardExtraLogInfo` 归 `utils/log_info.py`。
 
@@ -22,25 +23,23 @@ model(7)`。层契约见 [module_core/README.md](../module_core/README.md)，HF 
   `extract_draft_context`）与 `LayerForwardOutput` 传递；`static_meta`/`stack_acc` 不进 AC，单批与 Domino 共用
   `_finalize_backbone_outputs`；禁覆写 `_decoder_stack`/`_forward`。
 - 草稿/MTP 头走 `DraftHead`（`module_core` ABC，`backbone.py` 托管 `merge_draft_output` 与主干 `no_grad`），
-  `FSDPTopology` 统一分片/预取/AC 并保证 `layers[-1]` reshard；冻结主干 `freeze_backbone=True`，选择性重算走
-  `activation_checkpoint_override`。
+  `FSDPSharder` + `FSDPBlockGroup` 统一分片/预取/AC 并保 `layers[-1]` reshard；冻结主干 `freeze_backbone=True`。
 
 ## 3. Compose、FSDP 拓扑、精度与 AC/Offload
 
-- `BaseComposeModel`（`compose.py`）纯多塔容器：`named_towers()` 声明 `TowerSpec`；`prefetch_chain()` 跳过 `None` 塔；
-  `destroy_runtime_resources()` 级联各塔释放；`iter_weight_sync_towers` 供 RL 使用。
+- `BaseComposeModel`（`compose.py`）纯多塔容器：`named_towers()` 声明 `TowerSpec`；`prefetch_chain()` 从各塔
+  `fsdp_block_groups()` 推导并跳过 `None` 塔；`destroy_runtime_resources()` 级联释放；`iter_weight_sync_towers` 供 RL。
 - Compose HF 读写委托 `ComposeCheckpointIO`；`collect_merged_hf_keys()` 拒绝跨塔重复键；空图回退跑
-  `attach_zero_dummy_visual`；`image_grid_thw` 留 CPU；视觉 SP 复用 `vision_sp.py` 的 `ImageFrameSharder`/
-  `PatchSequenceSharder`。
-- `FSDPTopology`（`fsdp_topology.py`）支持 `(fsdp, ep)`/`(fsdp, ep, etp)` mesh 与 HSDP；MoE 按 `layer_schedule` 收集
-  `MoEBlock` 并在 `shard_backbone` 驱动 `EPExecutionRuntime`；专家梯度按 `ep_size * expert_tp_size` 缩放；
-  `materialize_meta_preserving_ties` 保留绑权身份与 FSDP2 分片参数。
-- `PrecisionPolicy`（`precision.py`）`pin_unit` 固定 FP32 计算、落盘默认 BF16，FP32 落盘走 `fp32_param_names`；
-  Offload 传 0-based `block_idx`，末消费者 `storage().resize_(0)`，主干 `inputs_embeds.clone()` 保留。
+  `attach_zero_dummy_visual`；`image_grid_thw` 留 CPU；视觉 SP 复用 `vision_sp.py`。
+- 零 `self._model` 四深模块（`CORE-DEEP-1`）：`ParallelTopology` 单次切分 `(fsdp, ep[, etp])`/HSDP；`FSDPSharder`
+  消费 `FSDPShardPlan`+`FSDPBlockGroup` 并单跳 `reduce_gradients`；`PrecisionPolicy`（`scan`/`from_module`）经
+  `sync_precision()` 同步；`ModuleCompiler`（`compile_resolver.py`）显式传 `root`。
+- `PrecisionPolicy`（`precision.py`）`pin_unit` 固定 FP32 计算，FP32 落盘走 `fp32_param_names`；视觉块 FP32 RoPE 须声明
+  `fsdp_cast_forward_inputs=False`；Offload 传 0-based `block_idx`，主干 `inputs_embeds.clone()` 保留。
 
-## 4. `CompileResolver`（F4/D5）与 F5 参数角色
+## 4. `ModuleCompiler`（F4/D5）与 F5 参数角色
 
-- `CompileResolver`（`compile_resolver.py`）`compile_cfg` 键收方法符号/字符串、值收 `TorchCompileOption`/dict；
+- `ModuleCompiler`（`compile_resolver.py`）`compile_cfg` 键收方法符号/字符串、值收 `TorchCompileOption`/dict；
   `default_compile_cfg()` 写直接方法符号，旧路径经 `LEGACY_COMPILE_TARGET_ALIASES` 映射，未知目标抛 `KeyError`。
 - 编译结果按实例绑定 `types.MethodType`，禁 `setattr(cls, ...)`（`R8`）；注意力敏感方法遇子树
   `supports_fullgraph_compile=False` 仅对该实例降级 `fullgraph=False`；`compile_cfg=False` 递归关闭、NPU 自动关闭。

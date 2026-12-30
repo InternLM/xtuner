@@ -286,7 +286,7 @@ class ModelConformanceSuite:
         assert isinstance(model_a, BaseModel), (
             f"{spec.name}: M1 requires build_model_from_hf/build_tiny_config to return a BaseModel"
         )
-        source_hf = getattr(model_a, "_hf_path", None)
+        source_hf = model_a.checkpoint_io.hf_path if model_a.checkpoint_io is not None else None
         source_dir = Path(source_hf) if source_hf is not None else None
         if spec.build_model_from_hf is None:
             _fill_asymmetric_weights(model_a, spec.seed)
@@ -392,9 +392,9 @@ class ModelConformanceSuite:
             _fill_asymmetric_weights(model, spec.seed + 3)
         if isinstance(model, BaseComposeModel):
             for _, tower_mod in model.iter_weight_sync_towers(language_only=False):
-                tower_mod._init_load_spec()
+                tower_mod._notify_weights_rematerialized()
         else:
-            model._init_load_spec()
+            model._notify_weights_rematerialized()
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -751,9 +751,7 @@ class ModelConformanceSuite:
             elif spec.build_reduced_hf_twin is not None:
                 _m2_twin_default_check(spec, hf_dir)
             else:
-                raise AssertionError(
-                    f"{spec.name}: strict F3 M2 requires build_reduced_hf_twin (no skip)"
-                )
+                raise AssertionError(f"{spec.name}: strict F3 M2 requires build_reduced_hf_twin (no skip)")
         finally:
             if prev is None:
                 os.environ.pop("XTUNER_HF_IMPL", None)
@@ -1039,13 +1037,15 @@ def _collect_fp32_pinned_params(model: BaseModel) -> tuple[set[str], set[str]]:
     pinned_runtime_names: set[str] = set()
     pinned_hf_keys: set[str] = set()
     for prefix, owner in owners:
-        owner._init_load_spec()
+        owner._notify_weights_rematerialized()
         pinned_names = owner.precision.param_names
         if not pinned_names:
             continue
+        cio = owner.checkpoint_io
+        assert cio is not None
         for pname in pinned_names:
-            load_spec = owner.load_spec_mapping.get(pname)
-            hf_keys = load_spec.global_hf_keys if load_spec is not None else owner.to_hf_key_list(pname)
+            load_spec = cio.load_spec_mapping.get(pname)
+            hf_keys = load_spec.global_hf_keys if load_spec is not None else cio.to_hf_key_list(pname)
             pinned_hf_keys.update(hf_keys)
         for pname, _param in owner.named_parameters():
             if owner._clean_param_name(pname) in pinned_names:
@@ -1585,8 +1585,10 @@ def _load_safetensors_dir(hf_dir: Path) -> dict[str, torch.Tensor]:
 
 def _expected_hf_keys(tower: nn.Module) -> set[str]:
     assert isinstance(tower, BaseModel)
-    tower._init_load_spec()
-    return {k for s in tower.load_spec_mapping.values() for k in s.global_hf_keys}
+    tower._notify_weights_rematerialized()
+    cio = tower.checkpoint_io
+    assert cio is not None
+    return {k for s in cio.load_spec_mapping.values() for k in s.global_hf_keys}
 
 
 def _make_weight_iterator(
@@ -1764,17 +1766,18 @@ def _auto_key_probes(xt_model: Any, hf_grads: Mapping[str, torch.Tensor]) -> tup
     if isinstance(root, BaseComposeModel):
         for ts in root.named_towers():
             tower = ts.module
-            if tower is None or tower is root or not hasattr(tower, "_init_load_spec"):
+            if tower is None or tower is root or tower.checkpoint_io is None:
                 continue
-            tower._init_load_spec()
+            tower._notify_weights_rematerialized()
             prefix = f"{ts.name}."
-            for local_name, load_spec in tower.load_spec_mapping.items():
+            for local_name, load_spec in tower.checkpoint_io.load_spec_mapping.items():
                 full = prefix + local_name
                 if full in named and len(load_spec.global_hf_keys) == 1:
                     raw_pairs.append((full, load_spec.global_hf_keys[0]))
     else:
-        root._init_load_spec()
-        for local_name, load_spec in root.load_spec_mapping.items():
+        root._notify_weights_rematerialized()
+        assert root.checkpoint_io is not None
+        for local_name, load_spec in root.checkpoint_io.load_spec_mapping.items():
             if local_name in named and len(load_spec.global_hf_keys) == 1:
                 raw_pairs.append((local_name, load_spec.global_hf_keys[0]))
 

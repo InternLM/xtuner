@@ -164,7 +164,7 @@ class TestQwen35SplitPrefix:
         config = _qwen3_5_split_text_config()
         with torch.device("meta"):
             model = config.build()
-        keys = {key for spec in model.load_spec_mapping.values() for key in spec.global_hf_keys}
+        keys = {key for spec in model.checkpoint_io.load_spec_mapping.values() for key in spec.global_hf_keys}
 
         assert "model.language_model.layers.0.mlp.experts.0.gate_proj.weight" in keys
         assert "model.language_model.norm.weight" in keys

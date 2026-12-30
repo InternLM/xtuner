@@ -1,8 +1,9 @@
 import os
+from collections.abc import Sequence
 from functools import partial
 from math import ceil
 from pathlib import Path
-from typing import Callable, cast
+from typing import Callable, ClassVar, cast
 
 import torch
 import torch.distributed as dist
@@ -10,19 +11,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 from packaging.version import Version
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy
-from tqdm import tqdm
 from typing_extensions import override
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.utils import pad_to_max_length, split_for_sequence_parallel
 from xtuner.v1.model_core import (
     BaseModel,
-    CompileResolver,
+    FSDPBlockGroup,
+    ModuleCompiler,
     TorchCompileOption,
-    apply_activation_checkpointing,
 )
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
 from xtuner.v1.ops import (
     AttnBackendName,
@@ -255,6 +254,9 @@ class Qwen3VLVisionAttention(nn.Module):
 
 
 class Qwen3VLVisionLayer(nn.Module):
+    # 保护 FP32 视觉 RoPE (cos, sin) 不被 FSDP2 pre_forward 截断为 BF16
+    fsdp_cast_forward_inputs: ClassVar[bool] = False
+
     def __init__(self, config: Qwen3VLVisionConfig) -> None:
         super().__init__()
         self.norm1 = nn.LayerNorm(config.hidden_size, eps=1e-6)
@@ -286,6 +288,9 @@ class Qwen3VLVisionLayer(nn.Module):
 
 class Qwen3VLVisionModel(BaseModel):
     config: Qwen3VLVisionConfig
+    fsdp_cast_forward_inputs: ClassVar[bool] = False
+    fsdp_root_reshard_after_forward: ClassVar[bool | None] = True
+    _hf_prefix: ClassVar[str] = "model.visual."
 
     def __init__(self, config: Qwen3VLVisionConfig) -> None:
         super().__init__(config)
@@ -305,16 +310,18 @@ class Qwen3VLVisionModel(BaseModel):
 
         self.deepstack_visual_indexes = config.deepstack_visual_indexes
 
-        self._hf_prefix = "model.visual."
-        bind_hf_checkpoint_io(self)
-        self._init_load_spec()
+        bind_hf_checkpoint_io(
+            self,
+            adapter=StandardHFWeightAdapter(prefix=self._hf_prefix, unprefixed_roots=()),
+        )
+        self._notify_weights_rematerialized()
 
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
         if Version(torch.__version__) < Version("2.9.1"):
             return {}
-        return CompileResolver.normalize_compile_cfg({Qwen3VLVisionLayer.forward: TorchCompileOption(fullgraph=True)})
+        return ModuleCompiler.normalize_compile_cfg({Qwen3VLVisionLayer.forward: TorchCompileOption(fullgraph=True)})
 
     def build_rotary_embedding(self, config: Qwen3VLVisionConfig) -> Qwen3VLVisionRotaryEmbedding:
         # 视觉 RoPE 直接本地构造，避免 module.rope 反向依赖 model 包
@@ -359,9 +366,6 @@ class Qwen3VLVisionModel(BaseModel):
         if missing := expected_param_name - initialized_params:
             raise RuntimeError(f"{missing} is not initialized")
 
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [self._hf_prefix + key]
-
     @override
     def from_hf(
         self,
@@ -376,69 +380,19 @@ class Qwen3VLVisionModel(BaseModel):
         return loaded_keys, unloaded_keys, missing_keys
 
     @override
-    def fully_shard(
-        self,
-        fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
-    ):
-        self.fsdp_config = fsdp_config
-
-        mp_policy = MixedPrecisionPolicy(
-            param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype, cast_forward_inputs=False
-        )
-        self.precision.set_default_mp_policy(mp_policy)
-
-        # NOTE: 在 cpu_offload 模式下，mesh 应该是 cuda 的，在 meta fully_shard 后在调用 .to_empty(device=cpu)
-        self.fsdp_mesh = init_world_mesh()
-        assert self.fsdp_mesh is not None
-
-        if fsdp_config.requires_grad:
-            for module in self.modules():
-                for p_name, param in module.named_parameters(recurse=False):
-                    if param.requires_grad:
-                        param_fp32 = torch.nn.Parameter(param.to(dtype=torch.float32))
-                        setattr(module, p_name, param_fp32)
-        else:
-            for param in self.parameters():
-                param.requires_grad = False
-
-        checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state
-        num_recompute_layers = int(len(self.blocks) * fsdp_config.vision_recompute_ratio)
-        for layer_idx in tqdm(list(range(len(self.blocks))), desc="[Vision Fully Shard]"):
-            layer = self.blocks[layer_idx]
-
-            if layer_idx < num_recompute_layers:
-                layer = apply_activation_checkpointing(
-                    layer,
-                    preserve_rng_state=checkpoint_preserve_rng_state,
-                )
-                if self.compile_cfg:
-                    # The PyTree checkpoint adapter is an intentional graph break; model compute
-                    # inside it keeps the independently configured full-graph compilation.
-                    compiled_forward = torch.compile(type(layer).forward, fullgraph=False)
-                    layer.forward = compiled_forward.__get__(layer, type(layer))
-
-            self.blocks[layer_idx] = layer
-
-            if self.config.fully_shard:
-                self._fsdp.shard_module(
-                    mesh=self.fsdp_mesh,
-                    reshard_after_forward=True,
-                    offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
-                    module=layer,
-                )
-
-        if self.config.fully_shard:
-            for layer_cur, layer_next in zip(self.blocks[:-1], self.blocks[1:]):
-                cast(FSDPModule, layer_cur).set_modules_to_forward_prefetch([cast(FSDPModule, layer_next)])
-
-            self._fsdp.shard_module(
-                mesh=self.fsdp_mesh,
+    def fsdp_block_groups(self, fsdp_config: FSDPConfig) -> Sequence[FSDPBlockGroup]:
+        return (
+            FSDPBlockGroup(
+                blocks=self.blocks,
+                recompute_ratio=fsdp_config.vision_recompute_ratio,
+                shard_each_block=bool(self.config.fully_shard),
+                cast_forward_inputs=False,
                 reshard_after_forward=True,
-                offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
-            )
-        return self
+                prefetch=True,
+                compile_ac_fullgraph_false=bool(self.compile_cfg),
+                progress_desc="[Vision Fully Shard]",
+            ),
+        )
 
     # copy from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3_vl.py#L474
     def fast_pos_embed_interpolate(self, grid_thw: torch.Tensor) -> torch.Tensor:

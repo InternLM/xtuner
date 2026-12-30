@@ -366,7 +366,7 @@ class TestHFLoadPlan:
         )
         target = torch.empty(4, 3, dtype=packed.dtype)
 
-        spec.plan_hf_load().load_into([packed], target, model.hf_tensor_to_canonical)
+        spec.plan_hf_load().load_into([packed], target, model.checkpoint_io.hf_tensor_to_canonical)
 
         torch.testing.assert_close(target, canonical[(0, 2, 4, 6), :])
 
@@ -398,7 +398,7 @@ class TestHFLoadPlan:
         )
         target = torch.empty(4, 3, dtype=packed.dtype)
 
-        spec.plan_hf_load().load_into([packed], target, model.hf_tensor_to_canonical)
+        spec.plan_hf_load().load_into([packed], target, model.checkpoint_io.hf_tensor_to_canonical)
 
         torch.testing.assert_close(target, canonical[(0, 2, 4, 6), :])
 
@@ -418,7 +418,7 @@ class TestHFLoadPlan:
             hf_weight_adapter=GptOssWeightAdapter(n_routed_experts=2, tie_word_embeddings=False),
         )
         packed = torch.arange(2 * 3 * 4).reshape(2, 3, 4)
-        canonical = model.hf_tensor_to_canonical("layers.0.mlp.experts.fused_w1w3.weight", packed)
+        canonical = model.checkpoint_io.hf_tensor_to_canonical("layers.0.mlp.experts.fused_w1w3.weight", packed)
         spec = LoadSpec(
             name="layers.0.mlp.experts.fused_w1w3.weight",
             global_hf_keys=["model.layers.0.mlp.experts.gate_up_proj"],
@@ -427,7 +427,7 @@ class TestHFLoadPlan:
         )
         target = torch.empty(4, 3, dtype=packed.dtype)
 
-        spec.plan_hf_load().load_into([packed], target, model.hf_tensor_to_canonical)
+        spec.plan_hf_load().load_into([packed], target, model.checkpoint_io.hf_tensor_to_canonical)
 
         torch.testing.assert_close(target, canonical[(0, 2, 4, 6), :])
 
@@ -457,7 +457,7 @@ class TestHFLoadPlan:
         )
         target = torch.empty(4, 3, dtype=packed.dtype)
 
-        spec.plan_hf_load().load_into([packed[:1], packed[1:]], target, model.hf_tensor_to_canonical)
+        spec.plan_hf_load().load_into([packed[:1], packed[1:]], target, model.checkpoint_io.hf_tensor_to_canonical)
 
         torch.testing.assert_close(target, canonical[(0, 2, 4, 6), :])
 
@@ -765,18 +765,12 @@ class TestBaseModelHFSave:
                 super().__init__(XTunerBaseModelConfig())
                 bind_hf_checkpoint_io(self)
                 self.register_buffer("rotary_coef", torch.tensor([1.25], dtype=torch.float32), persistent=True)
-                self._init_load_spec()
-
-            def to_hf_key_list(self, key: str) -> list[str]:
-                return [key]
-
-            def _model_hf_keys(self, key: str) -> list[str]:
-                return [key]
+                self._notify_weights_rematerialized()
 
         model = BufferModel()
 
         [(names, tensors)] = list(
-            model._get_hf_param(
+            model.checkpoint_io.get_hf_param(
                 getattr(model._require_checkpoint_io(), "_load_spec_params")(),
                 dtype=torch.bfloat16,
                 distributed_save=True,

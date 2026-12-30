@@ -113,9 +113,6 @@ class _ConfigHookTower(CoreBaseModel):
         self._hf_prefix = prefix
         self.proj = nn.Linear(4, 4, bias=False)
 
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [f"{self._hf_prefix}{key}"]
-
 
 class _ConfigHookCompose(BaseComposeModel):
     """带真实 Compose Config 与单塔的最小组合模型，用于验证 ComposeCheckpointIO 配置钩子。"""

@@ -282,7 +282,7 @@ class DSAMLAConfig(MLAConfig):
 
 
 class DSAMultiLatentAttention(MultiLatentAttention):
-    # DSA indexer/top-k 与稀疏注意力内核在 Dynamo 下含不可追踪断点；由 CompileResolver 自动将外层降级 fullgraph=False
+    # DSA indexer/top-k 与稀疏注意力内核在 Dynamo 下含不可追踪断点；由 ModuleCompiler 自动将外层降级 fullgraph=False
     supports_fullgraph_compile: bool = False
     accepts_carry: ClassVar[bool] = True
 

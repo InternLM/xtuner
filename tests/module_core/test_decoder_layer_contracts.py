@@ -7,7 +7,7 @@
   - test_single_operator_mode_no_dangling_keys 验证 attention=None / mlp=None 时强制清空传入的对应 norm/残差，state_dict 无悬空键且前向走通
   - test_hyperconnection_residual_math_parity 验证 HyperConnection 作为 attn_residual/mlp_residual 时与 GLM-5.3 mHC hc_pre/hc_post 参考流程数值一致
   - test_carry_forwarding_and_next_carry 验证声明 accepts_carry=True 的 self_attn 收到 carry 且 layer_extra 进入 LayerForwardOutput.next_carry，未声明者不传该形参
-  - test_compile_fullgraph_and_resolver_downgrade 验证三个编译目标 fullgraph=True 可追踪执行，且 CompileResolver 对含 GDN/KDA 子树实例自动降级 fullgraph=False
+  - test_compile_fullgraph_and_resolver_downgrade 验证三个编译目标 fullgraph=True 可追踪执行，且 ModuleCompiler 对含 GDN/KDA 子树实例自动降级 fullgraph=False
   - test_true_async_domino_hyperconnection_parity 验证绕过 NaiveDispatcher 同步回退的真实异步 Domino（pre_dispatch async_op=True + forward_domino）与 HyperConnection 前反向一致
   - test_domino_shared_non_list_carry 验证 MoE Domino 路径对非 list 共享 carry 广播到每个微批并逐微批回传 next_carry
   - test_init_guards_and_dense_hidden_factor 验证空层与 MoE hidden_factor 非法组合 fail-fast，以及 Dense hidden_factor 缩放分支输出
@@ -25,7 +25,7 @@ from test_moe_and_router_contracts import _apply_cpu_moe_kernel_shims
 from torch import nn
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model_core.compile_resolver import CompileResolver
+from xtuner.v1.model_core.compile_resolver import ModuleCompiler
 from xtuner.v1.module.attention.gated_deltanet import GatedDeltaNet
 from xtuner.v1.module.attention.kda import KimiDeltaAttention
 from xtuner.v1.module.attention.mha import MHAConfig, MultiHeadAttention
@@ -386,7 +386,12 @@ class TestStandardDecoderLayer:
                 self.seen: list[Any] = []
 
             def forward(
-                self, hidden_states: torch.Tensor, *, position_embeddings: Any = None, seq_ctx: Any = None, carry: Any = "UNSET"
+                self,
+                hidden_states: torch.Tensor,
+                *,
+                position_embeddings: Any = None,
+                seq_ctx: Any = None,
+                carry: Any = "UNSET",
             ) -> AttentionOutput:
                 self.seen.append(carry)
                 return AttentionOutput(projected_output=self.proj(hidden_states))
@@ -477,7 +482,7 @@ class TestStandardDecoderLayer:
                 self.layers = nn.ModuleList(mods)
 
         holder = _Holder([plain, l_gdn, l_kda])
-        resolver = CompileResolver(holder)
+        compiler = ModuleCompiler()
         unbound = StandardDecoderLayer._forward_non_moe
         compiled_by_fullgraph: dict[bool, Any] = {}
 
@@ -496,7 +501,7 @@ class TestStandardDecoderLayer:
         clear_compiled_method_cache()
         monkeypatch.setattr(torch, "compile", spy_compile)
         canonical = f"{StandardDecoderLayer.__module__}.{StandardDecoderLayer.__qualname__}._forward_non_moe"
-        resolver.compile_overwrite(canonical, {"fullgraph": True})
+        compiler.compile_overwrite(holder, canonical, {"fullgraph": True})
         assert StandardDecoderLayer.__dict__["_forward_non_moe"] is unbound  # 类属性未被污染
         for inst in (plain, l_gdn, l_kda):
             bound = inst.__dict__["_forward_non_moe"]

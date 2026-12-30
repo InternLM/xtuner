@@ -495,11 +495,12 @@ class TestInternS1VisionContracts:
         )
 
     def test_iter_fsdp_blocks_returns_encoder_layers(self) -> None:
-        # 验证 InternS1VisionModel 覆写 iter_fsdp_blocks 返回已注册 encoder.layer，供跨塔预取使用
+        # 验证 InternS1VisionModel 覆写 fsdp_block_groups 返回已注册 encoder.layer，供 FSDP 分片与跨塔预取使用
         model = self._tiny_vision_config().build()
-        blocks = model.iter_fsdp_blocks()
-        assert blocks is model.encoder.layer
-        assert len(blocks) == 2
+        groups = model.fsdp_block_groups(FSDPConfig())
+        assert len(groups) == 1
+        assert groups[0].blocks is model.encoder.layer
+        assert len(groups[0].blocks) == 2
 
     def test_attention_caches_production_op_and_dispatches_live_oracle(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证构造期缓存生产注意力算子，前向按 XTUNER_HF_IMPL 实时切 oracle_op

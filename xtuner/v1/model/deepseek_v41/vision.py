@@ -9,7 +9,7 @@ final norm; the aligner that merges the patches into tokens is
 """
 
 from collections.abc import Sequence
-from typing import Callable, Self, cast
+from typing import Callable, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -18,9 +18,8 @@ from torch.distributed.tensor import DTensor
 from typing_extensions import override
 
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model_core import BaseModel, TorchCompileOption
-from xtuner.v1.model_core.compose import init_world_mesh, shard_vision_tower
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model_core import BaseModel, FSDPBlockGroup, TorchCompileOption
+from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.ops import AttnBackendName, AttnOp, AttnOpOutputs, resolve_attn_op, use_hf_oracle
 from xtuner.v1.utils import XTUNER_DETERMINISTIC
 
@@ -226,6 +225,9 @@ class DeepseekV41VisionMLP(nn.Module):
 
 
 class DeepseekV41VisionBlock(nn.Module):
+    # 保护 FP32 2D RoPE (cos, sin) 不被 FSDP2 pre_forward 截断为 BF16
+    fsdp_cast_forward_inputs: ClassVar[bool] = False
+
     def __init__(self, config: DeepseekV41VisionConfig) -> None:
         super().__init__()
         self.norm1 = DeepseekV41VisionRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -247,20 +249,20 @@ class DeepseekV41VisionBlock(nn.Module):
 
 class DeepseekV41VisionModel(BaseModel):
     config: DeepseekV41VisionConfig
+    fsdp_cast_forward_inputs: ClassVar[bool] = False
+    fsdp_root_reshard_after_forward: ClassVar[bool | None] = True
+    _hf_prefix: ClassVar[str] = "vision."
 
     def __init__(self, config: DeepseekV41VisionConfig) -> None:
         super().__init__(config)
-        bind_hf_checkpoint_io(self)
+        bind_hf_checkpoint_io(
+            self,
+            adapter=StandardHFWeightAdapter(prefix=self._hf_prefix, unprefixed_roots=()),
+        )
         self.patch_embed = DeepseekV41VisionPatchEmbed(config)
         self.blocks = nn.ModuleList([DeepseekV41VisionBlock(config) for _ in range(config.num_hidden_layers)])
         self.norm = DeepseekV41VisionRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-        self._hf_prefix = "vision."
-        self._init_load_spec()
-
-    def iter_fsdp_blocks(self) -> Sequence[nn.Module]:
-        """The registered transformer block sequence for FSDP sharding and cross-tower prefetch."""
-        return cast(Sequence[nn.Module], self.blocks)
+        self._notify_weights_rematerialized()
 
     @property
     @override
@@ -269,23 +271,18 @@ class DeepseekV41VisionModel(BaseModel):
         # forward on the class, which reaches every tower built later in the process.
         return {}
 
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [self._hf_prefix + key]
-
     @override
-    def fully_shard(
-        self,
-        fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
-    ) -> Self:
-        shard_vision_tower(
-            self,
-            fsdp_config,
-            blocks=self.iter_fsdp_blocks(),
-            fsdp_mesh=init_world_mesh(),
+    def fsdp_block_groups(self, fsdp_config: FSDPConfig) -> Sequence[FSDPBlockGroup]:
+        return (
+            FSDPBlockGroup(
+                blocks=self.blocks,
+                recompute_ratio=fsdp_config.vision_recompute_ratio,
+                shard_each_block=bool(self.config.fully_shard),
+                cast_forward_inputs=False,
+                reshard_after_forward=True,
+                prefetch=True,
+            ),
         )
-        return self
 
     def __call__(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
         # Narrow BaseModel's SequenceContext __call__ overloads to this tower's signature.

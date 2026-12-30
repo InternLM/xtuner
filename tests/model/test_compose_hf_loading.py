@@ -24,7 +24,7 @@ class _TinyTower(BaseModel):
         super().__init__(config)
         self.proj = nn.Linear(config.width, config.width, bias=False)
         bind_hf_checkpoint_io(self, adapter=StandardHFWeightAdapter(prefix=config.hf_prefix, unprefixed_roots=()))
-        self._init_load_spec()
+        self._notify_weights_rematerialized()
 
 
 class _TinyTowerConfig(XTunerBaseModelConfig):

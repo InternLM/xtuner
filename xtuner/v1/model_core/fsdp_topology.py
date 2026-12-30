@@ -1,9 +1,10 @@
-"""FSDP2 sharding, activation checkpointing, prefetch, and gradient reduction service."""
+"""Zero-backpointer parallel topology, declarative ``FSDPBlockGroup``, and ``FSDPSharder`` service."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import dataclass
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -18,222 +19,339 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.float8.float8_handler import Float8Handler
 from xtuner.v1.model_core import checkpointing as ckpt_utils
 from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn, unwrap_checkpoint
-from xtuner.v1.model_core.types import DEVICE_MODULE, MoEConfig
+from xtuner.v1.model_core.compile_resolver import ModuleCompiler
+from xtuner.v1.model_core.precision import (
+    PrecisionPolicy,
+    cast_trainable_params_to_fp32_preserving_ties,
+    reduce_replicated_grads,
+)
+from xtuner.v1.model_core.types import DEVICE_MODULE
 from xtuner.v1.module_core.grouped_linear import MoEBlock
-from xtuner.v1.utils import get_device, get_logger, is_sharded_placement, log_rank0
+from xtuner.v1.utils import get_device, get_logger, is_sharded_placement
 from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.dtensor import chunked_l2_norm
-
-
-if TYPE_CHECKING:
-    from xtuner.v1.model_core.base import BaseModel
 
 
 logger = get_logger()
 DEVICE = get_device()
 
 
-def _is_moe_model(model: Any) -> bool:
-    """Resolve whether ``model`` uses MoE FSDP topology from ``model.is_moe`` (fallback: ``MoEConfig``)."""
-    return bool(getattr(model, "is_moe", isinstance(getattr(model, "config", None), MoEConfig)))
+@dataclass(frozen=True)
+class ParallelTopology:
+    """Immutable single-source parallel ``DeviceMesh`` slice built via process-cached ``get_device_mesh``."""
 
-
-def reduce_replicated_grads(
-    params: Iterable[tuple[str, torch.Tensor]], *, accumulation_dtype: torch.dtype | None = None
-) -> None:
-    """Mean-reduce the gradients that FSDP leaves unreduced.
-
-    Parameters kept outside FSDP's param groups exist as one full copy per rank, so PyTorch never
-    all-reduces their gradients. Replicas are grouped by their target process group and reduced with
-    one coalesced collective per group. Plain FSDP shards have no Replicate dimension and are skipped.
-
-    Args:
-        params (Iterable[tuple[str, torch.Tensor]]): Runtime names and the parameters to reduce; entries
-            whose ``grad`` is ``None`` are ignored.
-        accumulation_dtype: Optional higher precision for the collective. The result
-            is stored in the original gradient dtype.
-    """
-    restore: list[tuple[torch.Tensor, torch.Tensor]] = []
-    grads_by_group: dict[dist.ProcessGroup, list[torch.Tensor]] = {}
-    for _, param in params:
-        if param.grad is None or not isinstance(param, DTensor):
-            continue
-        replicate_dims = [i for i, placement in enumerate(param.placements) if isinstance(placement, Replicate)]
-        if not replicate_dims:
-            continue
-
-        mesh = param.device_mesh
-        if mesh.ndim == 1:
-            # The single dimension is the replica dimension: a world mesh (Dense) or an EP sub-mesh.
-            group, replica_size = mesh.get_group(), mesh.size()
-        else:
-            assert mesh.mesh_dim_names is not None
-            dim_names = tuple(mesh.mesh_dim_names[i] for i in replicate_dims)
-            # `DeviceMesh.get_group()` only supports a single mesh dimension, so calling it directly on
-            # a multi-dim sub-mesh raises. `_flatten()` collapses all Replicate dims into a 1D mesh
-            # whose process group covers every rank across those dimensions, allowing a single
-            # all_reduce regardless of how many Replicate dims exist.
-            flat_mesh = mesh[dim_names]._flatten() if len(dim_names) > 1 else mesh[dim_names[0]]
-            group, replica_size = flat_mesh.get_group(), flat_mesh.size()
-
-        grad = param.grad.to_local() if isinstance(param.grad, DTensor) else param.grad
-        if accumulation_dtype is not None and grad.dtype != accumulation_dtype:
-            work = grad.to(accumulation_dtype)
-            restore.append((grad, work))
-            grad = work
-        # Pre-scale locally so the SUM all_reduce below yields the mean across replicas.
-        grad.div_(replica_size)
-        grads_by_group.setdefault(group, []).append(grad)
-
-    for group, grads in grads_by_group.items():
-        with dist._coalescing_manager(group=group):
-            for grad in grads:
-                dist.all_reduce(grad, dist.ReduceOp.SUM, group=group)
-    for original, work in restore:
-        original.copy_(work)
-
-
-def _cast_trainable_params_to_fp32_preserving_ties(root: nn.Module) -> None:
-    """Cast trainable parameters to FP32 while keeping tied ``nn.Parameter`` objects identical."""
-    memo: dict[int, nn.Parameter] = {}
-    for module in root.modules():
-        for p_name, param in list(module.named_parameters(recurse=False)):
-            if param.requires_grad and param.dtype != torch.float32:
-                if id(param) not in memo:
-                    memo[id(param)] = nn.Parameter(param.to(dtype=torch.float32), requires_grad=True)
-                setattr(module, p_name, memo[id(param)])
-
-
-class FSDPTopology:
-    """Service owning FSDP2 sharding, AC wrapping, prefetch wiring, and grad reduction."""
-
-    _cast_trainable_params_to_fp32_preserving_ties = staticmethod(_cast_trainable_params_to_fp32_preserving_ties)
-
-    def __init__(self, model: BaseModel[Any]) -> None:
-        self._model: Any = model
-        self._world_mesh: DeviceMesh | None = None
+    world_mesh: DeviceMesh | None
+    fsdp_mesh: DeviceMesh | None
+    hsdp_mesh: DeviceMesh | None = None
+    ep_mesh: DeviceMesh | None = None
+    expert_tp_mesh: DeviceMesh | None = None
+    ep_tp_mesh: DeviceMesh | None = None
+    ep_size: int = 1
+    expert_tp_size: int = 1
+    hsdp_sharding_size: int | None = None
+    mesh_prefix: str = "default"
+    is_moe: bool = False
 
     @property
-    def world_mesh(self) -> DeviceMesh | None:
-        if self._world_mesh is None:
-            self._world_mesh = self._init_world_mesh()
-        return self._world_mesh
+    def shard_mesh(self) -> DeviceMesh:
+        mesh = self.hsdp_mesh if self.hsdp_mesh is not None else self.fsdp_mesh
+        assert mesh is not None, "ParallelTopology has no initialized FSDP/HSDP mesh"
+        return mesh
 
-    @world_mesh.setter
-    def world_mesh(self, mesh: DeviceMesh | None) -> None:
-        self._world_mesh = mesh
+    @property
+    def expert_parallel_size(self) -> int:
+        return (self.ep_mesh.size() if self.ep_mesh is not None else 1) * max(self.expert_tp_size, 1)
 
-    def _init_world_mesh(self) -> DeviceMesh:
-        return get_device_mesh(DEVICE, (dist.get_world_size(),))
-
-    def cast_trainable_params_to_fp32(self, root: nn.Module | None = None) -> None:
-        """Cast trainable parameters to FP32 in place, preserving tied parameter identity."""
-        _cast_trainable_params_to_fp32_preserving_ties(self._model if root is None else root)
-
-    def materialize_meta(self, device: torch.device | str | None = None) -> None:
-        """Materialize remaining meta tensors on ``device`` after sharding."""
-        model = self._model
-        materialize_device = (
-            torch.device(device) if device is not None else torch.device(getattr(model, "device", DEVICE))
+    @property
+    def has_model_parallel(self) -> bool:
+        return (self.ep_mesh is not None and self.ep_mesh.size() > 1) or (
+            self.expert_tp_mesh is not None and self.expert_tp_mesh.size() > 1
         )
-        if materialize_device.type == "meta":
+
+    def matches(
+        self,
+        *,
+        is_moe: bool,
+        ep_size: int,
+        expert_tp_size: int,
+        hsdp_sharding_size: int | None,
+        mesh_prefix: str,
+    ) -> bool:
+        return (
+            self.is_moe == is_moe
+            and self.ep_size == max(int(ep_size or 1), 1)
+            and self.expert_tp_size == max(int(expert_tp_size or 1), 1)
+            and self.hsdp_sharding_size == hsdp_sharding_size
+            and self.mesh_prefix == mesh_prefix
+            and self.fsdp_mesh is not None
+        )
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        is_moe: bool = False,
+        ep_size: int = 1,
+        expert_tp_size: int = 1,
+        hsdp_sharding_size: int | None = None,
+        mesh_prefix: str = "default",
+        device: str | None = None,
+        world_size: int | None = None,
+        simple_1d: bool = False,
+    ) -> ParallelTopology:
+        """Build a canonical parallel mesh topology in a single pass via ``get_device_mesh``."""
+        dev = DEVICE if device is None else device
+        ws = dist.get_world_size() if world_size is None else world_size
+        ep = max(int(ep_size or 1), 1)
+        etp = max(int(expert_tp_size or 1), 1)
+        if ws <= 0:
+            raise ValueError(f"world_size must be positive, got {ws}")
+        if hsdp_sharding_size is not None and hsdp_sharding_size <= 0:
+            raise ValueError(f"hsdp_sharding_size must be positive, got {hsdp_sharding_size}")
+
+        if simple_1d:
+            world = get_device_mesh(dev, (ws,))
+            return cls(
+                world_mesh=world,
+                fsdp_mesh=world,
+                hsdp_sharding_size=None,
+                mesh_prefix=mesh_prefix,
+                is_moe=False,
+            )
+
+        if not is_moe:
+            if hsdp_sharding_size is not None and ws % hsdp_sharding_size != 0:
+                raise ValueError(f"world_size ({ws}) must be divisible by hsdp_sharding_size ({hsdp_sharding_size})")
+            world = get_device_mesh(dev, (ws,))
+            if hsdp_sharding_size is None:
+                model_mesh = get_device_mesh(
+                    dev,
+                    (ws, 1),
+                    mesh_dim_names=(f"{mesh_prefix}.fsdp", f"{mesh_prefix}.others"),
+                )
+                return cls(
+                    world_mesh=world,
+                    fsdp_mesh=model_mesh[f"{mesh_prefix}.fsdp"],
+                    hsdp_mesh=None,
+                    hsdp_sharding_size=None,
+                    mesh_prefix=mesh_prefix,
+                    is_moe=False,
+                )
+            hsdp_mesh = get_device_mesh(
+                dev,
+                (ws // hsdp_sharding_size, hsdp_sharding_size),
+                mesh_dim_names=(f"{mesh_prefix}.hsdp_replicate", f"{mesh_prefix}.hsdp_shard"),
+            )
+            return cls(
+                world_mesh=world,
+                fsdp_mesh=hsdp_mesh[f"{mesh_prefix}.hsdp_shard"],
+                hsdp_mesh=hsdp_mesh,
+                hsdp_sharding_size=hsdp_sharding_size,
+                mesh_prefix=mesh_prefix,
+                is_moe=False,
+            )
+
+        if hsdp_sharding_size is not None and etp > 1:
+            raise NotImplementedError("HSDP with ExpertTP is not supported")
+
+        if ws % (ep * etp) != 0:
+            raise ValueError(
+                f"world_size ({ws}) must be divisible by ep_size * expert_tp_size ({ep} * {etp} = {ep * etp})"
+            )
+        experts_fsdp_size = ws // (ep * etp)
+        if hsdp_sharding_size is None:
+            dim_names: tuple[str, ...] = (
+                (f"{mesh_prefix}.fsdp", f"{mesh_prefix}.ep", f"{mesh_prefix}.etp")
+                if etp > 1
+                else (f"{mesh_prefix}.fsdp", f"{mesh_prefix}.ep")
+            )
+            shape: tuple[int, ...] = (experts_fsdp_size, ep, etp) if etp > 1 else (experts_fsdp_size, ep)
+            model_mesh = get_device_mesh(dev, shape, mesh_dim_names=dim_names)
+            return cls(
+                world_mesh=model_mesh,
+                fsdp_mesh=model_mesh[f"{mesh_prefix}.fsdp"],
+                hsdp_mesh=None,
+                ep_mesh=model_mesh[f"{mesh_prefix}.ep"],
+                expert_tp_mesh=model_mesh[f"{mesh_prefix}.etp"] if etp > 1 else None,
+                ep_tp_mesh=model_mesh[f"{mesh_prefix}.ep", f"{mesh_prefix}.etp"] if etp > 1 else None,
+                ep_size=ep,
+                expert_tp_size=etp,
+                hsdp_sharding_size=None,
+                mesh_prefix=mesh_prefix,
+                is_moe=True,
+            )
+
+        assert ep == 1, "Currently, HSDP requires expert parallel size to be 1"
+        if experts_fsdp_size % hsdp_sharding_size != 0:
+            raise ValueError(
+                f"experts_fsdp_size ({experts_fsdp_size}) must be divisible by hsdp_sharding_size ({hsdp_sharding_size})"
+            )
+        world = get_device_mesh(dev, (ws,))
+        ep_mesh = get_device_mesh(dev, (ws, 1), mesh_dim_names=("_", f"{mesh_prefix}.ep"))[f"{mesh_prefix}.ep"]
+        hsdp_mesh = get_device_mesh(
+            dev,
+            (experts_fsdp_size // hsdp_sharding_size, hsdp_sharding_size),
+            mesh_dim_names=(f"{mesh_prefix}.hsdp_replicate", f"{mesh_prefix}.hsdp_shard"),
+        )
+        return cls(
+            world_mesh=world,
+            fsdp_mesh=hsdp_mesh[f"{mesh_prefix}.hsdp_shard"],
+            hsdp_mesh=hsdp_mesh,
+            ep_mesh=ep_mesh,
+            ep_size=ep,
+            expert_tp_size=etp,
+            hsdp_sharding_size=hsdp_sharding_size,
+            mesh_prefix=mesh_prefix,
+            is_moe=True,
+        )
+
+
+@dataclass(frozen=True)
+class FSDPBlockGroup:
+    """Declarative FSDP2 block-group sharding, activation checkpointing, and prefetch specification."""
+
+    blocks: nn.ModuleList | nn.ModuleDict | Sequence[nn.Module]
+    recompute_ratio: float = 0.0
+    shard_each_block: bool = True
+    cast_forward_inputs: bool | None = None
+    reshard_after_forward: bool | None = None
+    last_block_reshard_after_forward: bool | None = None
+    prefetch: bool = True
+    compile_ac_fullgraph_false: bool = False
+    shuffle_shard_order: bool = False
+    preserve_rng_state: bool | None = None
+    recompute_block_indices: frozenset[int] | None = None
+    schedule_keys: tuple[str, ...] | None = None
+    layer_idx_offset: int = 0
+    replace_in_parent: bool = False
+    progress_desc: str | None = None
+
+
+@dataclass(frozen=True)
+class FSDPShardPlan:
+    """Immutable sharding plan consumed by ``FSDPSharder.shard(root, plan)``."""
+
+    fsdp_config: FSDPConfig
+    topology: ParallelTopology
+    precision: PrecisionPolicy
+    block_groups: tuple[FSDPBlockGroup, ...] = ()
+    extra_units: tuple[tuple[nn.Module, bool], ...] = ()
+    ignored_params_fn: Callable[[nn.Module], set[nn.Parameter]] | None = None
+    activation_checkpoint_override: Callable[[int, nn.Module], Any] | None = None
+    activation_checkpoint_policy_fn: Callable[..., Any] | None = None
+    ep_runtime: Any | None = None
+    ordered_moe_blocks: tuple[tuple[str, MoEBlock], ...] = ()
+    pad_float8: bool = False
+    on_pad_callback: Callable[[], None] | None = None
+    shard_root: bool = True
+    root_reshard_after_forward: bool | None = None
+    chain_groups_prefetch: bool = False
+    root_prefetch_extra: tuple[nn.Module, ...] = ()
+    materialize_device: torch.device | str | None = None
+    should_materialize_meta: bool = True
+    rebind_tied_head: bool = False
+    on_rematerialized: Callable[[], None] | None = None
+
+
+def iter_block_group_modules(group: FSDPBlockGroup) -> list[nn.Module]:
+    """Return the current modules inside ``group.blocks`` in declaration order."""
+    if isinstance(group.blocks, nn.ModuleDict):
+        return list(group.blocks.values())
+    return list(group.blocks)
+
+
+def ordered_moe_blocks(
+    root: nn.Module,
+    *,
+    layers: nn.ModuleDict | None = None,
+    layer_schedule: Sequence[str] | None = None,
+    draft_stages: Sequence[nn.Module] = (),
+) -> list[tuple[str, MoEBlock]]:
+    """Return non-deduplicated ``(fqn, MoEBlock)`` pairs ordered by ``layer_schedule`` then ``draft_stages``."""
+    fqn_by_id = {id(m): clean_checkpoint_fqn(fqn) for fqn, m in root.named_modules() if isinstance(m, MoEBlock)}
+    if layers is None:
+        return [(fqn, m) for fqn, m in root.named_modules() if isinstance(m, MoEBlock)]
+
+    scheduled = list(layer_schedule) if layer_schedule is not None else list(layers.keys())
+    ordered: list[tuple[str, MoEBlock]] = []
+
+    def collect(module: nn.Module, prefix: str) -> None:
+        for sub, m in unwrap_checkpoint(module).named_modules():
+            if isinstance(m, MoEBlock):
+                fqn = fqn_by_id.get(id(m)) or (f"{prefix}.{sub}" if sub else prefix)
+                ordered.append((fqn, m))
+
+    for key in scheduled:
+        if key in layers:
+            collect(layers[key], f"layers.{key}")
+    for idx, stage in enumerate(draft_stages):
+        collect(stage, f"draft.{idx}")
+    return ordered
+
+
+def _wire_prefetch_edge(cur: nn.Module, targets: Sequence[nn.Module]) -> None:
+    setter = getattr(cur, "set_modules_to_forward_prefetch", None)
+    fsdp_targets = [
+        t
+        for t in targets
+        if isinstance(t, FSDPModule) or callable(getattr(t, "set_modules_to_forward_prefetch", None))
+    ]
+    if callable(setter) and fsdp_targets and all(cur is not t for t in fsdp_targets):
+        setter(fsdp_targets)
+
+
+def _replace_submodule_ref(root: nn.Module, old: nn.Module, new: nn.Module) -> bool:
+    if old is new:
+        return True
+    for parent in root.modules():
+        if isinstance(parent, CheckpointWrapper):
+            continue
+        for name, child in list(parent._modules.items()):
+            if child is old:
+                parent._modules[name] = new
+                return True
+    return False
+
+
+class FSDPSharder:
+    """Stateless, zero-backpointer FSDP2 sharding, AC wrapping, prefetch, and grad reduction service."""
+
+    _cast_trainable_params_to_fp32_preserving_ties = staticmethod(cast_trainable_params_to_fp32_preserving_ties)
+
+    @staticmethod
+    def cast_trainable_params_to_fp32(
+        root: nn.Module,
+        *,
+        ignored_params: Iterable[nn.Parameter] = (),
+    ) -> None:
+        cast_trainable_params_to_fp32_preserving_ties(root, ignored_params=ignored_params)
+
+    @staticmethod
+    def materialize_meta(root: nn.Module, device: torch.device | str | None = None) -> None:
+        """Materialize remaining meta tensors on ``device`` while preserving tied weights."""
+        target = torch.device(device) if device is not None else torch.device(getattr(root, "device", DEVICE))
+        if target.type == "meta":
             return
-        materialize_meta_preserving_ties(model, materialize_device)
-        if materialize_device.type != "cpu" and hasattr(DEVICE_MODULE, "synchronize"):
+        materialized = materialize_meta_preserving_ties(root, target)
+        if materialized and target.type != "cpu" and hasattr(DEVICE_MODULE, "synchronize"):
             DEVICE_MODULE.synchronize()
 
-    def fully_shard_base(
-        self, fsdp_config: FSDPConfig, *, materialize_device: torch.device | str | None = None
-    ) -> Any:
-        model = self._model
-        model.fsdp_config = fsdp_config
-        model._lock_activation_offload(fsdp_config)
-        model._before_fsdp_shard(fsdp_config)
-        self._world_mesh = self._init_world_mesh()
-        model.fsdp_mesh = self._world_mesh
-
-        if fsdp_config.requires_grad:
-            self.cast_trainable_params_to_fp32(model)
-        else:
-            for param in model.parameters():
-                param.requires_grad = False
-
-        mp_policy = MixedPrecisionPolicy(param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype)
-        model.precision.set_default_mp_policy(mp_policy)
-
-        from xtuner.v1.model_core.base import BaseModel as CoreBaseModel
-
-        for module in model.modules():
-            if module is not model and isinstance(module, CoreBaseModel):
-                module.fully_shard(fsdp_config, materialize_device=materialize_device)
-
-        self.shard_module(
-            mesh=model.fsdp_mesh,
-            reshard_after_forward=fsdp_config.reshard_after_forward,
-            offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
-        )
-        model._init_load_spec()
-        return model
-
-    def shard_module(
-        self,
-        mesh: DeviceMesh | None = None,
-        reshard_after_forward: bool = True,
-        offload_policy: CPUOffloadPolicy | None = None,
-        module: nn.Module | None = None,
-    ) -> None:
-        """Shard one FSDP unit (exact legacy ``BaseModel._fully_shard`` signature)."""
-        model = self._model
-        target = module or model
-        resolved_mesh = mesh if mesh is not None else model.fsdp_mesh
-        ignored_params: set[nn.Parameter] = set()
-        pinned = model.precision.param_names
-        world_mesh = self.world_mesh
-        if pinned and world_mesh is not None:
-            names_by_id: dict[int, list[str]] = {}
-            for name, param in model.named_parameters(remove_duplicate=False):
-                cleaned = clean_checkpoint_fqn(name.replace("_orig_mod.", ""))
-                names_by_id.setdefault(id(param), []).append(cleaned)
-
-            def traverse(mod: nn.Module) -> None:
-                for local_name, param in mod.named_parameters(recurse=False):
-                    names = names_by_id[id(param)]
-                    if not any(name in pinned for name in names):
-                        continue
-                    dist_param = model.precision.to_world_replicate(names[0], param, world_mesh)
-                    if dist_param is not param:
-                        mod.register_parameter(local_name, dist_param)
-                    ignored_params.add(dist_param)
-                for child in mod.children():
-                    traverse(child)
-
-            traverse(target)
-
-        ignored_params |= model._fsdp_ignored_params(target)
-        fully_shard(
-            target,
-            mesh=resolved_mesh,
-            mp_policy=model.precision.mp_policy(target),
-            reshard_after_forward=reshard_after_forward,
-            offload_policy=cast(Any, offload_policy),
-            ignored_params=ignored_params if ignored_params else None,
-        )
-
+    @staticmethod
     def apply_activation_checkpointing(
-        self,
         layer: nn.Module,
         *,
         layer_idx: int | None = None,
         should_recompute: bool = False,
         preserve_rng_state: bool = True,
         policy_fn: Callable[..., Any] | None = None,
+        activation_checkpoint_override: Callable[[int, nn.Module], Any] | None = None,
+        compile_ac_fullgraph_false: bool = False,
     ) -> nn.Module:
-        """Apply AC honoring ``layer.activation_checkpoint_override`` and ``policy_fn``."""
+        """Apply AC honoring ``activation_checkpoint_override``, per-layer flag, and ``policy_fn``."""
         # 预留接缝：Selective AC / 自定义重计算扩展点（当前仅整层 checkpoint；支持按层传入 policy_fn 或通过 activation_checkpoint_override 覆写为 SAC，切勿绕过此入口直接包 checkpoint_wrapper）
         should_ac = should_recompute
-        cfg_override = getattr(self._model.config, "activation_checkpoint_override", None)
-        if callable(cfg_override) and layer_idx is not None:
-            custom = cfg_override(layer_idx, layer)
+        if callable(activation_checkpoint_override) and layer_idx is not None:
+            custom = activation_checkpoint_override(layer_idx, layer)
             if isinstance(custom, nn.Module):
                 return custom
             if isinstance(custom, bool):
@@ -254,460 +372,70 @@ class FSDPTopology:
             preserve_rng_state=preserve_rng_state,
             policy_fn=policy_fn,
         )
-        from xtuner.v1.model_core.compile_resolver import CompileResolver
-
-        CompileResolver.wrap_checkpoint_wrapper_for_compile(wrapped, self._model.compile_cfg)
+        if compile_ac_fullgraph_false:
+            ModuleCompiler.wrap_checkpoint_wrapper_for_compile(wrapped, True)
         return wrapped
 
-    def iter_draft_stages(self, model: Any = None) -> list[nn.Module]:
-        # 预留接缝：草稿/MTP 阶段统一 FSDP 分片、重计算、layers[-1] reshard_after_forward=True 保护、layers[-1]->stage[0]->... prefetch 与 MoERuntime 顺序注册入口
-        model = model if model is not None else self._model
-        mtp_block = getattr(model, "mtp_block", None)
-        mtp_cfg = getattr(model.config, "mtp_config", None)
-        # Dense 冻结推理用 mtp_block 不参与前向：不作为活跃草稿阶段占用 AC 预算或强制 layers[-1] reshard
-        if (
-            mtp_block is not None
-            and not _is_moe_model(model)
-            and mtp_cfg is not None
-            and bool(getattr(mtp_cfg, "frozen", False))
-        ):
-            return []
-        get_draft_head = getattr(model, "get_draft_head", None)
-        draft_head = get_draft_head() if callable(get_draft_head) else None
-        if draft_head is not None and callable(getattr(draft_head, "iter_stages", None)):
-            stages = list(draft_head.iter_stages())
-            if stages:
-                return stages
-        if mtp_block is not None:
-            return list(mtp_block.layers) if hasattr(mtp_block, "layers") else [mtp_block]
-        mtp = getattr(model, "mtp", None)
-        if mtp is not None:
-            return list(mtp)
-        return []
-
-    def setup_device_mesh(self, fsdp_config: FSDPConfig) -> None:
-        model = self._model
-        model.fsdp_config = fsdp_config
-        device = DEVICE
-        world_size = dist.get_world_size()
-        config = model.config
-        expert_tp_size = getattr(config, "expert_tp_size", 1)
-        expert_tp_size = expert_tp_size if expert_tp_size > 1 else 1
-        mesh_prefix = getattr(config, "mesh_prefix", "default")
-
-        if not _is_moe_model(model):
-            if fsdp_config.hsdp_sharding_size is None:
-                model_mesh = get_device_mesh(
-                    device,
-                    (world_size, 1),
-                    mesh_dim_names=(f"{mesh_prefix}.fsdp", f"{mesh_prefix}.others"),
-                )
-                model.fsdp_mesh = model_mesh[f"{mesh_prefix}.fsdp"]
-            else:
-                model.hsdp_mesh = get_device_mesh(
-                    device,
-                    (world_size // fsdp_config.hsdp_sharding_size, fsdp_config.hsdp_sharding_size),
-                    mesh_dim_names=(f"{mesh_prefix}.hsdp_replicate", f"{mesh_prefix}.hsdp_shard"),
-                )
-                model.fsdp_mesh = model.hsdp_mesh[f"{mesh_prefix}.hsdp_shard"]
-            return
-
-        experts_fsdp_size = world_size // (fsdp_config.ep_size * expert_tp_size)
-        if fsdp_config.hsdp_sharding_size is None:
-            dim_names = (
-                (f"{mesh_prefix}.fsdp", f"{mesh_prefix}.ep", f"{mesh_prefix}.etp")
-                if expert_tp_size > 1
-                else (f"{mesh_prefix}.fsdp", f"{mesh_prefix}.ep")
-            )
-            shape = (
-                (experts_fsdp_size, fsdp_config.ep_size, expert_tp_size)
-                if expert_tp_size > 1
-                else (
-                    experts_fsdp_size,
-                    fsdp_config.ep_size,
-                )
-            )
-            model_mesh = get_device_mesh(device, shape, mesh_dim_names=dim_names)
-            self._world_mesh = model_mesh
-            if getattr(model, "ep_mesh", None) is not None:
-                new_ep = model_mesh[f"{mesh_prefix}.ep"]
-                assert new_ep.mesh_dim_names == model.ep_mesh.mesh_dim_names
-                assert torch.equal(model.ep_mesh.mesh, new_ep.mesh)
-            else:
-                model.ep_mesh = model_mesh[f"{mesh_prefix}.ep"]
-            if expert_tp_size > 1:
-                new_etp = model_mesh[f"{mesh_prefix}.etp"]
-                if getattr(model, "expert_tp_mesh", None) is not None:
-                    assert new_etp.mesh_dim_names == model.expert_tp_mesh.mesh_dim_names
-                    assert torch.equal(model.expert_tp_mesh.mesh, new_etp.mesh)
-                else:
-                    model.expert_tp_mesh = new_etp
-            model.fsdp_mesh = model_mesh[f"{mesh_prefix}.fsdp"]
-        else:
-            assert fsdp_config.ep_size == 1, "Currently, HSDP requires expert parallel size to be 1"
-            ep_mesh = get_device_mesh(device, (world_size, 1), mesh_dim_names=("_", f"{mesh_prefix}.ep"))[
-                f"{mesh_prefix}.ep"
-            ]
-            if getattr(model, "ep_mesh", None) is not None:
-                assert model.ep_mesh == ep_mesh
-            model.ep_mesh = ep_mesh
-            model.hsdp_mesh = get_device_mesh(
-                device,
-                (experts_fsdp_size // fsdp_config.hsdp_sharding_size, fsdp_config.hsdp_sharding_size),
-                mesh_dim_names=(f"{mesh_prefix}.hsdp_replicate", f"{mesh_prefix}.hsdp_shard"),
-            )
-            model.fsdp_mesh = model.hsdp_mesh[f"{mesh_prefix}.hsdp_shard"]
-
-    def shard_backbone(
-        self,
-        fsdp_config: FSDPConfig,
+    @staticmethod
+    def shard_module(
+        root: nn.Module,
+        target: nn.Module,
         *,
-        materialize_device: torch.device | str | None = None,
-    ) -> Any:
-        """Unified ``fully_shard`` for ``TransformerBackbone`` (Dense, MoE, custom stacks)."""
-        model = self._model
-        config = model.config
-        is_moe = _is_moe_model(model)
-        expert_tp_size = getattr(config, "expert_tp_size", 1)
-        if is_moe and fsdp_config.hsdp_sharding_size is not None and expert_tp_size > 1:
-            raise NotImplementedError("HSDP with ExpertTP is not supported")
-
-        model.fsdp_config = fsdp_config
-        model._lock_activation_offload(fsdp_config)
-        model._before_fsdp_shard(fsdp_config)
-        if isinstance(config, MoEConfig):
-            assert fsdp_config.ep_size == config.ep_size
-        if config.head_fp32(fsdp_config):
-            model.precision.pin_unit(model.lm_head)
-            if config.tie_head:
-                model.precision.pin_unit(model.embed_tokens)
-
-        self.setup_device_mesh(fsdp_config)
-
-        if config.float8_cfg is not None:
-            Float8Handler.pad_for_fsdp(
-                model, cast(DeviceMesh, model.fsdp_mesh), callback_after_pad=model._init_load_spec
-            )
-
-        assert model.fsdp_mesh is not None
-
-        if fsdp_config.requires_grad:
-            self.cast_trainable_params_to_fp32(model)
-        else:
-            for param in model.parameters():
-                param.requires_grad = False
-
-        mp_policy = MixedPrecisionPolicy(param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype)
-        model.precision.set_default_mp_policy(mp_policy)
-        checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state
-        dropout = getattr(getattr(config, "attention", None), "dropout", 0.0)
-        if not checkpoint_preserve_rng_state and dropout > 0.0:
-            checkpoint_preserve_rng_state = True
-            log_rank0.warning("When using dropout, checkpoint_preserve_rng_state is set to True to avoid issues.")
-
-        moe_runtime = getattr(model, "moe_runtime", None)
-        if moe_runtime is not None:
-            moe_blocks = self._ordered_moe_blocks(self.iter_draft_stages())
-            moe_runtime.ep_runtime.register_moe_blocks(moe_blocks)
-            moe_runtime.ep_runtime.shard_and_attach(model, fsdp_config, moe_blocks=moe_blocks)
-        if is_moe and (
-            (model.ep_mesh is not None and model.ep_mesh.size() > 1)
-            or (getattr(model, "expert_tp_mesh", None) is not None and model.expert_tp_mesh.size() > 1)
-        ):
-            self._replicate_other_params(model)
-
-        mesh = model.fsdp_mesh if model.hsdp_mesh is None else model.hsdp_mesh
-        offload_policy = CPUOffloadPolicy() if fsdp_config.cpu_offload else None
-        stages = self.iter_draft_stages()
-        num_layers = len(model.layers)
-
-        layer_items = list(model.layers.items())
-        if not is_moe:
-            generator = torch.Generator()
-            generator.manual_seed(dist.get_rank() if dist.is_initialized() else 0)
-            perm = torch.randperm(len(layer_items), generator=generator).tolist()
-            layer_items = [layer_items[i] for i in perm]
-
-        for key, layer in tqdm(layer_items, desc="[FSDP Sharding]"):
-            layer_idx = int(key)
-            should_ac = self._should_recompute(layer_idx=layer_idx, mtp_idx=None, stages=stages, is_moe=is_moe)
-            layer = self.apply_activation_checkpointing(
-                layer,
-                layer_idx=layer_idx,
-                should_recompute=should_ac,
-                preserve_rng_state=checkpoint_preserve_rng_state,
-                policy_fn=getattr(model, "activation_checkpoint_policy_fn", None),
-            )
-            model.layers[key] = layer
-            if layer_idx >= num_layers - 1:
-                reshard = True if stages else (False if is_moe else fsdp_config.reshard_after_forward)
-            else:
-                reshard = fsdp_config.reshard_after_forward
-            self.shard_module(
-                mesh=mesh,
-                reshard_after_forward=reshard,
-                offload_policy=offload_policy,
-                module=layer,
-            )
-
-        self._shard_submodules(fsdp_config, fsdp_config.reshard_after_forward, is_moe)
-        self._shard_draft_stages(fsdp_config, stages, checkpoint_preserve_rng_state, is_moe)
-
-        self.shard_module(
-            mesh=mesh,
-            reshard_after_forward=fsdp_config.reshard_after_forward,
-            offload_policy=offload_policy,
-        )
-
-        self._wire_prefetch(stages, is_moe)
-        # 先物化残留 meta 参数并恢复 tie，再建 load_spec：F1 双射校验要求 tie_head 共享同一 Parameter
-        self.materialize_meta(materialize_device)
-        if config.tie_head:
-            model.lm_head.weight = model.embed_tokens.weight
-        model._init_load_spec()
-        return model
-
-    def _shard_submodules(self, fsdp_config: FSDPConfig, default_reshard: bool, is_moe: bool) -> None:
-        model = self._model
-        mesh = model.fsdp_mesh if model.hsdp_mesh is None else model.hsdp_mesh
-        offload_policy = CPUOffloadPolicy() if fsdp_config.cpu_offload else None
-        embed_reshard = (
-            getattr(model.config, "embed_reshard_after_forward", default_reshard) if is_moe else default_reshard
-        )
-        self.shard_module(
-            mesh=mesh, reshard_after_forward=embed_reshard, offload_policy=offload_policy, module=model.embed_tokens
-        )
-        self.shard_module(
-            mesh=mesh, reshard_after_forward=default_reshard, offload_policy=offload_policy, module=model.norm
-        )
-        self.shard_module(
-            mesh=mesh,
-            reshard_after_forward=False if is_moe else default_reshard,
-            offload_policy=offload_policy,
-            module=model.lm_head,
-        )
-
-    def _ordered_moe_blocks(self, stages: list[nn.Module]) -> list[tuple[str, MoEBlock]]:
-        """Return non-deduplicated MoEBlocks ordered by ``layer_schedule()`` then draft stages."""
-        model = self._model
-        hooks = getattr(model, "stack_hooks", None)
-        layer_keys = list(model.layers.keys())
-        scheduled = list(hooks.layer_schedule(layer_keys)) if hooks is not None else layer_keys
-        fqn_by_id = {id(m): clean_checkpoint_fqn(fqn) for fqn, m in model.named_modules() if isinstance(m, MoEBlock)}
-        ordered: list[tuple[str, MoEBlock]] = []
-
-        def collect(module: nn.Module, prefix: str) -> None:
-            for sub, m in unwrap_checkpoint(module).named_modules():
-                if isinstance(m, MoEBlock):
-                    fqn = fqn_by_id.get(id(m)) or (f"{prefix}.{sub}" if sub else prefix)
-                    ordered.append((fqn, m))
-
-        for key in scheduled:
-            if key in model.layers:
-                collect(model.layers[key], f"layers.{key}")
-        for idx, stage in enumerate(stages):
-            collect(stage, f"draft.{idx}")
-        return ordered
-
-    def _shard_draft_stages(
-        self,
-        fsdp_config: FSDPConfig,
-        stages: list[nn.Module],
-        preserve_rng: bool,
-        is_moe: bool,
+        mesh: DeviceMesh,
+        world_mesh: DeviceMesh | None,
+        precision: PrecisionPolicy,
+        reshard_after_forward: bool = True,
+        offload_policy: CPUOffloadPolicy | None = None,
+        ignored_params_fn: Callable[[nn.Module], set[nn.Parameter]] | None = None,
+        cast_forward_inputs: bool | None = None,
     ) -> None:
-        model = self._model
-        mesh = model.fsdp_mesh if model.hsdp_mesh is None else model.hsdp_mesh
-        offload_policy = CPUOffloadPolicy() if fsdp_config.cpu_offload else None
-        policy_fn = getattr(model, "activation_checkpoint_policy_fn", None)
-        mtp_block = getattr(model, "mtp_block", None)
-        mtp = getattr(model, "mtp", None)
-        if mtp_block is not None:
-            if is_moe and hasattr(mtp_block, "layers"):
-                mtp_config = getattr(model.config, "mtp_config", None)
-                for mtp_idx, mtp_layer in enumerate(mtp_block.layers):
-                    should_ac = self._should_recompute(None, mtp_idx=mtp_idx, stages=stages, is_moe=is_moe) or bool(
-                        mtp_config is not None and getattr(mtp_config, "share_weights", False)
-                    )
-                    wrapped = self.apply_activation_checkpointing(
-                        mtp_layer,
-                        layer_idx=mtp_idx,
-                        should_recompute=should_ac,
-                        preserve_rng_state=preserve_rng,
-                        policy_fn=policy_fn,
-                    )
-                    mtp_block.layers[mtp_idx] = wrapped
-                    self.shard_module(
-                        mesh=mesh,
-                        reshard_after_forward=mtp_idx != len(mtp_block.layers) - 1
-                        and fsdp_config.reshard_after_forward,
-                        offload_policy=offload_policy,
-                        module=wrapped,
-                    )
-            else:
-                self.shard_module(
-                    mesh=mesh,
-                    reshard_after_forward=fsdp_config.reshard_after_forward,
-                    offload_policy=offload_policy,
-                    module=mtp_block,
-                )
-        elif mtp is not None and len(mtp) > 0 and stages:
-            for stage_idx, stage in enumerate(stages):
-                should_ac = self._should_recompute(None, mtp_idx=stage_idx, stages=stages, is_moe=is_moe)
-                wrapped = self.apply_activation_checkpointing(
-                    stage,
-                    layer_idx=len(model.layers) + stage_idx,
-                    should_recompute=should_ac,
-                    preserve_rng_state=preserve_rng,
-                    policy_fn=policy_fn,
-                )
-                model.mtp[stage_idx] = wrapped
-                self.shard_module(
-                    mesh=mesh,
-                    reshard_after_forward=stage_idx != len(stages) - 1 and fsdp_config.reshard_after_forward,
-                    offload_policy=offload_policy,
-                    module=wrapped,
-                )
-        elif stages:
-            # 自定义 DraftHead.iter_stages() 返回的任意注册子模块草稿阶段：同样应用 AC 预算与 FSDP 分片
-            for stage_idx, stage in enumerate(stages):
-                should_ac = self._should_recompute(None, mtp_idx=stage_idx, stages=stages, is_moe=is_moe)
-                wrapped = self.apply_activation_checkpointing(
-                    stage,
-                    layer_idx=len(model.layers) + stage_idx,
-                    should_recompute=should_ac,
-                    preserve_rng_state=preserve_rng,
-                    policy_fn=policy_fn,
-                )
-                self._replace_submodule_ref(stage, wrapped)
-                stages[stage_idx] = wrapped
-                self.shard_module(
-                    mesh=mesh,
-                    reshard_after_forward=stage_idx != len(stages) - 1 and fsdp_config.reshard_after_forward,
-                    offload_policy=offload_policy,
-                    module=wrapped,
-                )
+        """Shard one FSDP2 unit, remeshing declared FP32 params to world-wide Replicate outside FSDP."""
+        ignored_params: set[nn.Parameter] = set()
+        pinned = precision.param_names
+        if pinned and world_mesh is not None:
+            names_by_id: dict[int, list[str]] = {}
+            for name, param in root.named_parameters(remove_duplicate=False):
+                cleaned = clean_checkpoint_fqn(name.replace("_orig_mod.", ""))
+                names_by_id.setdefault(id(param), []).append(cleaned)
 
-    def _replace_submodule_ref(self, old: nn.Module, new: nn.Module) -> bool:
-        model = self._model
-        if old is new:
-            return True
-        for parent in model.modules():
-            if isinstance(parent, CheckpointWrapper):
-                continue
-            for name, child in list(parent._modules.items()):
-                if child is old:
-                    parent._modules[name] = new
-                    return True
-        return False
+            def traverse(mod: nn.Module) -> None:
+                for local_name, param in mod.named_parameters(recurse=False):
+                    names = names_by_id.get(id(param))
+                    if not names or not any(name in pinned for name in names):
+                        continue
+                    dist_param = precision.to_world_replicate(names[0], param, world_mesh)
+                    if dist_param is not param:
+                        mod.register_parameter(local_name, dist_param)
+                    ignored_params.add(dist_param)
+                for child in mod.children():
+                    traverse(child)
 
-    def _wire_prefetch(self, stages: Sequence[nn.Module] | None = None, is_moe: bool = False) -> None:
-        # 预留接缝：支持 StackHooks.layer_schedule() 的共享/循环物理层调度（非单调/重复索引时跳过静态线性 prefetch 连线，防止跨循环边界 prefetch 错位；动态步号供 activation_offload 稠密 0-based 使用）
-        model = self._model
-        resolved_stages = list(stages) if stages is not None else self.iter_draft_stages()
-        layer_keys = list(model.layers.keys())
+            traverse(target)
 
-        def _prefetch(cur: nn.Module, targets: list[nn.Module]) -> None:
-            setter = getattr(cur, "set_modules_to_forward_prefetch", None)
-            fsdp_targets = [
-                t
-                for t in targets
-                if isinstance(t, FSDPModule) or callable(getattr(t, "set_modules_to_forward_prefetch", None))
-            ]
-            if callable(setter) and fsdp_targets and all(cur is not t for t in fsdp_targets):
-                setter(fsdp_targets)
+        if ignored_params_fn is not None:
+            ignored_params |= ignored_params_fn(target)
+        fully_shard(
+            target,
+            mesh=mesh,
+            mp_policy=precision.mp_policy(target, cast_forward_inputs=cast_forward_inputs),
+            reshard_after_forward=reshard_after_forward,
+            offload_policy=cast(Any, offload_policy),
+            ignored_params=ignored_params if ignored_params else None,
+        )
 
-        hooks = getattr(model, "stack_hooks", None)
-        scheduled = list(hooks.layer_schedule(layer_keys)) if hooks is not None else layer_keys
-        order_pos = {k: pos for pos, k in enumerate(layer_keys)}
-        successors: dict[str, set[str]] = {}
-        predecessors: dict[str, set[str]] = {}
-        for a, b in zip(scheduled, scheduled[1:]):
-            successors.setdefault(a, set()).add(b)
-            predecessors.setdefault(b, set()).add(a)
-        wired_sources: set[str] = set()
-        for a, b in zip(scheduled, scheduled[1:]):
-            # 仅当源-目标在全局调度中互为唯一相邻节点且单调前进时才挂静态预取，避免循环/多分支错连
-            if (
-                a != b
-                and a not in wired_sources
-                and a in order_pos
-                and b in order_pos
-                and order_pos[b] > order_pos[a]
-                and len(successors[a]) == 1
-                and len(predecessors[b]) == 1
-            ):
-                _prefetch(model.layers[a], [model.layers[b]])
-                wired_sources.add(a)
-
-        # Looped 调度末层仍有后继（回绕到首层）时不把末层静态连向草稿阶段
-        schedule_ends_cleanly = bool(scheduled) and len(successors.get(scheduled[-1], ())) == 0
-        last_key = scheduled[-1] if scheduled else None
-        mtp_block = getattr(model, "mtp_block", None)
-        is_seq_mtp = mtp_block is not None and (not is_moe or not hasattr(mtp_block, "layers"))
-        if resolved_stages and not is_seq_mtp:
-            last_layer = model.layers[last_key] if last_key in model.layers else None
-            if last_layer is not None and last_key not in wired_sources and schedule_ends_cleanly:
-                _prefetch(last_layer, [resolved_stages[0]])
-            for cur, nxt in zip(resolved_stages[:-1], resolved_stages[1:]):
-                if cur is not nxt:
-                    _prefetch(cur, [nxt])
-        elif mtp_block is not None and is_moe and hasattr(mtp_block, "layers") and last_key is not None:
-            last_layer = model.layers[last_key]
-            layers = list(mtp_block.layers)
-            if layers and last_key not in wired_sources and schedule_ends_cleanly:
-                _prefetch(last_layer, [layers[0]])
-            for cur, nxt in zip(layers[:-1], layers[1:]):
-                _prefetch(cur, [nxt])
-
-        if layer_keys and callable(getattr(model, "set_modules_to_forward_prefetch", None)):
-            model.set_modules_to_forward_prefetch([model.embed_tokens, model.layers[layer_keys[0]]])
-
-    def cal_grad_norm_expert_tp(self, grads: list[DTensor], dtype: torch.dtype = torch.float32) -> Any:
-        # Keep the established reduction order (and therefore FP8 training
-        # baseline) when Expert TP is disabled. This path is only needed for
-        # Expert TP's additional interleaved shard placement.
-        model = self._model
-        from xtuner.v1.utils.grad_norm import group_tensors_by_device_mesh_and_placements
-
-        grouped_grads = group_tensors_by_device_mesh_and_placements(grads)
-        if len(grads) == 0:
-            return torch.tensor(0.0, dtype=dtype), grouped_grads
-
-        total_norm_squared = torch.zeros((), dtype=dtype, device=grads[0].device)
-        for name, param in model.trainable_parameters():
-            del name
-            grad = param.grad
-            if grad is None:
-                continue
-
-            local_grad = grad.to_local() if isinstance(grad, DTensor) else grad
-            local_norm_squared = chunked_l2_norm(local_grad, dtype=dtype) ** 2
-            if isinstance(grad, DTensor):
-                for i, placement in enumerate(grad.placements):
-                    if is_sharded_placement(placement):
-                        dist.all_reduce(local_norm_squared, group=grad.device_mesh.get_group(i))
-                    elif isinstance(placement, Replicate):
-                        pass
-                    else:
-                        raise ValueError(f"Unsupported placement type {placement} in clip_grad_norm")
-
-            total_norm_squared += local_norm_squared
-
-        grad_norm = total_norm_squared**0.5
-        grad_norm = grad_norm.to(grads[0].dtype)
-        return grad_norm, grouped_grads
-
-    def _replicate_other_params(self, model: nn.Module | None = None) -> None:
-        model_ref = self._model
-        target = model_ref if model is None else model
+    @staticmethod
+    def replicate_other_params(
+        root: nn.Module,
+        topology: ParallelTopology,
+        *,
+        ignored_params_fn: Callable[[nn.Module], set[nn.Parameter]] | None = None,
+    ) -> None:
+        """Replicate non-MoEBlock, non-DTensor, non-ignored parameters across EP(/ETP) dimensions."""
         memo: dict[int, nn.Parameter] = {}
-        # 已在其他 mesh 上分片的参数（如自定义 mesh 上的分片大表）或 FSDP 忽略参数不能再次 distribute。
-        ignored_ids = {id(param) for param in model_ref._fsdp_ignored_params(target)}
+        ignored_ids = {id(p) for p in ignored_params_fn(root)} if ignored_params_fn is not None else set()
 
         def traverse(module: nn.Module) -> None:
             if isinstance(module, MoEBlock):
-                # Expert params are already partitioned by build_grouped_linear.
                 return
             for name, param in module.named_parameters(recurse=False):
                 if id(param) in memo:
@@ -716,16 +444,12 @@ class FSDPTopology:
                 if isinstance(param, DTensor) or id(param) in ignored_ids:
                     memo[id(param)] = param
                     continue
-                assert model_ref.ep_mesh is not None
-                replicate_mesh = model_ref.ep_mesh
+                assert topology.ep_mesh is not None
+                replicate_mesh = topology.ep_mesh
                 placements = [Replicate()]
-                if model_ref.expert_tp_mesh is not None and model_ref.expert_tp_mesh.size() > 1:
-                    assert self._world_mesh is not None
-                    # Keep both model-parallel dimensions attached to the FSDP
-                    # root mesh. A separately flattened mesh is cached globally
-                    # by PyTorch and can lose that parent on a later model build.
-                    mesh_prefix = getattr(model_ref.config, "mesh_prefix", "default")
-                    replicate_mesh = self._world_mesh[(f"{mesh_prefix}.ep", f"{mesh_prefix}.etp")]
+                if topology.expert_tp_mesh is not None and topology.expert_tp_mesh.size() > 1:
+                    assert topology.world_mesh is not None
+                    replicate_mesh = topology.world_mesh[(f"{topology.mesh_prefix}.ep", f"{topology.mesh_prefix}.etp")]
                     placements = [Replicate(), Replicate()]
                 dist_param = nn.Parameter(
                     distribute_tensor(param, replicate_mesh, placements),
@@ -736,58 +460,277 @@ class FSDPTopology:
             for child in module.children():
                 traverse(child)
 
-        traverse(target)
+        traverse(root)
 
-    def _should_recompute(
-        self,
-        layer_idx: int | None = None,
-        mtp_idx: int | None = None,
-        *,
-        stages: Sequence[nn.Module] | None = None,
-        is_moe: bool | None = None,
-    ) -> bool:
-        """Determine if a layer should use gradient checkpointing (recomputation)."""
-        model = self._model
-        num_layers = len(model.layers)
-        draft_stages = self.iter_draft_stages() if stages is None else list(stages)
-        if is_moe is None:
-            is_moe = _is_moe_model(model)
-        total_layers = num_layers + len(draft_stages)
-        recompute_ratio = model.fsdp_config.recompute_ratio if model.fsdp_config is not None else 0.0
-        num_recompute_layers = int(total_layers * recompute_ratio)
-        if layer_idx is not None:
-            global_idx = layer_idx
+    def shard(self, root: nn.Module, plan: FSDPShardPlan) -> None:
+        """Execute the canonical FSDP2 sharding pipeline on ``root`` according to ``plan``."""
+        cfg = plan.fsdp_config
+        topo = plan.topology
+        precision = plan.precision
+
+        # 严格保持 Commit 3 Engram v2 顺序不变量：
+        # before_fsdp_shard (由调用方前置执行) -> ParallelTopology -> Float8Handler.pad_for_fsdp
+        # -> cast_trainable_params_to_fp32 (跳过 FP32 与 ignored_params) -> ep_runtime
+        # -> replicate_other_params -> AC + fsdp_block_groups + extra_units + root shard
+        # -> prefetch -> materialize_meta -> rebind lm_head.weight -> on_rematerialized
+        if plan.pad_float8:
+            assert topo.fsdp_mesh is not None
+            Float8Handler.pad_for_fsdp(root, topo.fsdp_mesh, callback_after_pad=plan.on_pad_callback)
+
+        if cfg.requires_grad:
+            root_ignored = plan.ignored_params_fn(root) if plan.ignored_params_fn is not None else ()
+            self.cast_trainable_params_to_fp32(root, ignored_params=root_ignored)
         else:
-            assert mtp_idx is not None, "Either layer_idx or mtp_idx must be provided"
-            global_idx = num_layers + mtp_idx
-        # MoE 与存在草稿阶段的模型保留末层不重计算语义；纯 Dense 无草稿保持原 recompute_ratio 行为（含 ratio=1.0）
-        if (is_moe or draft_stages) and global_idx == total_layers - 1:
-            return False
-        return global_idx < num_recompute_layers
+            for param in root.parameters():
+                param.requires_grad = False
 
+        mp_policy = MixedPrecisionPolicy(param_dtype=cfg.param_dtype, reduce_dtype=cfg.reduce_dtype)
+        precision.set_default_mp_policy(mp_policy)
+        precision.scan(root)
+
+        if plan.ep_runtime is not None:
+            plan.ep_runtime.register_moe_blocks(plan.ordered_moe_blocks)
+            plan.ep_runtime.shard_and_attach(root, cfg, moe_blocks=list(plan.ordered_moe_blocks))
+
+        if topo.is_moe and topo.has_model_parallel:
+            self.replicate_other_params(root, topo, ignored_params_fn=plan.ignored_params_fn)
+
+        mesh = topo.shard_mesh
+        offload_policy = CPUOffloadPolicy() if cfg.cpu_offload else None
+        group_results: list[tuple[FSDPBlockGroup, list[tuple[str, nn.Module]]]] = []
+        for group in plan.block_groups:
+            entries = self._shard_block_group(
+                root,
+                group,
+                plan=plan,
+                mesh=mesh,
+                offload_policy=offload_policy,
+            )
+            group_results.append((group, entries))
+
+        for unit, unit_reshard in plan.extra_units:
+            self.shard_module(
+                root,
+                unit,
+                mesh=mesh,
+                world_mesh=topo.world_mesh,
+                precision=precision,
+                reshard_after_forward=unit_reshard,
+                offload_policy=offload_policy,
+                ignored_params_fn=plan.ignored_params_fn,
+            )
+
+        if plan.shard_root:
+            root_reshard = (
+                cfg.reshard_after_forward
+                if plan.root_reshard_after_forward is None
+                else plan.root_reshard_after_forward
+            )
+            self.shard_module(
+                root,
+                root,
+                mesh=mesh,
+                world_mesh=topo.world_mesh,
+                precision=precision,
+                reshard_after_forward=root_reshard,
+                offload_policy=offload_policy,
+                ignored_params_fn=plan.ignored_params_fn,
+            )
+
+        self._wire_group_prefetches(root, group_results, plan)
+
+        if plan.should_materialize_meta:
+            self.materialize_meta(root, plan.materialize_device)
+
+        if plan.rebind_tied_head:
+            lm_head = getattr(root, "lm_head", None)
+            embed_tokens = getattr(root, "embed_tokens", None)
+            if isinstance(lm_head, nn.Module) and isinstance(embed_tokens, nn.Module):
+                lm_head.weight = embed_tokens.weight  # type: ignore[assignment]
+
+        if plan.on_rematerialized is not None:
+            plan.on_rematerialized()
+
+    def _shard_block_group(
+        self,
+        root: nn.Module,
+        group: FSDPBlockGroup,
+        *,
+        plan: FSDPShardPlan,
+        mesh: DeviceMesh,
+        offload_policy: CPUOffloadPolicy | None,
+    ) -> list[tuple[str, nn.Module]]:
+        cfg = plan.fsdp_config
+        blocks = group.blocks
+        if isinstance(blocks, nn.ModuleDict):
+            entries: list[tuple[str, nn.Module]] = list(blocks.items())
+            is_mutable_container = True
+        elif isinstance(blocks, nn.ModuleList):
+            entries = [(str(i), mod) for i, mod in enumerate(blocks)]
+            is_mutable_container = True
+        else:
+            entries = [(str(i), mod) for i, mod in enumerate(blocks)]
+            is_mutable_container = False
+
+        n_blocks = len(entries)
+        if n_blocks == 0:
+            return []
+
+        if group.recompute_block_indices is not None:
+            ac_indices = group.recompute_block_indices
+        else:
+            num_recompute = int(n_blocks * group.recompute_ratio)
+            ac_indices = frozenset(range(num_recompute))
+
+        if ac_indices and not is_mutable_container and not group.replace_in_parent:
+            raise TypeError(
+                f"FSDPBlockGroup requires blocks to be nn.ModuleList or nn.ModuleDict when activation "
+                f"checkpointing selects {len(ac_indices)} blocks, got {type(blocks).__name__}; "
+                "pass the model's registered block container"
+            )
+
+        order = list(range(n_blocks))
+        if group.shuffle_shard_order and n_blocks > 1:
+            gen = torch.Generator()
+            gen.manual_seed(dist.get_rank() if dist.is_initialized() else 0)
+            order = torch.randperm(n_blocks, generator=gen).tolist()
+
+        preserve_rng = (
+            cfg.checkpoint_preserve_rng_state if group.preserve_rng_state is None else group.preserve_rng_state
+        )
+        default_reshard = (
+            cfg.reshard_after_forward if group.reshard_after_forward is None else group.reshard_after_forward
+        )
+        last_reshard = (
+            default_reshard
+            if group.last_block_reshard_after_forward is None
+            else group.last_block_reshard_after_forward
+        )
+
+        iterator: Iterable[int] = tqdm(order, desc=group.progress_desc) if group.progress_desc else order
+        updated: list[tuple[str, nn.Module]] = list(entries)
+        for pos in iterator:
+            key, layer = entries[pos]
+            logical_idx = int(key) if key.isdigit() else pos
+            wrapped = self.apply_activation_checkpointing(
+                layer,
+                layer_idx=group.layer_idx_offset + logical_idx,
+                should_recompute=pos in ac_indices,
+                preserve_rng_state=preserve_rng,
+                policy_fn=plan.activation_checkpoint_policy_fn,
+                activation_checkpoint_override=plan.activation_checkpoint_override,
+                compile_ac_fullgraph_false=group.compile_ac_fullgraph_false,
+            )
+            if isinstance(blocks, nn.ModuleDict):
+                blocks[key] = wrapped
+            elif isinstance(blocks, nn.ModuleList):
+                blocks[pos] = wrapped
+            elif group.replace_in_parent and wrapped is not layer:
+                _replace_submodule_ref(root, layer, wrapped)
+            updated[pos] = (key, wrapped)
+
+            if group.shard_each_block:
+                reshard = last_reshard if pos >= n_blocks - 1 else default_reshard
+                self.shard_module(
+                    root,
+                    wrapped,
+                    mesh=mesh,
+                    world_mesh=plan.topology.world_mesh,
+                    precision=plan.precision,
+                    reshard_after_forward=reshard,
+                    offload_policy=offload_policy,
+                    ignored_params_fn=plan.ignored_params_fn,
+                    cast_forward_inputs=group.cast_forward_inputs,
+                )
+        return updated
+
+    @staticmethod
+    def _wire_group_prefetches(
+        root: nn.Module,
+        group_results: Sequence[tuple[FSDPBlockGroup, list[tuple[str, nn.Module]]]],
+        plan: FSDPShardPlan,
+    ) -> None:
+        # 记录每个可预取组的首块、末块及调度末节点是否无回绕（用于安全连接下一组草稿阶段）
+        group_endpoints: list[tuple[nn.Module, nn.Module, bool]] = []
+        for group, entries in group_results:
+            if not group.prefetch or not group.shard_each_block or not entries:
+                continue
+            by_key = dict(entries)
+            keys = [k for k, _ in entries]
+            scheduled = list(group.schedule_keys) if group.schedule_keys is not None else keys
+            order_pos = {k: pos for pos, k in enumerate(keys)}
+            successors: dict[str, set[str]] = {}
+            predecessors: dict[str, set[str]] = {}
+            for a, b in zip(scheduled, scheduled[1:]):
+                successors.setdefault(a, set()).add(b)
+                predecessors.setdefault(b, set()).add(a)
+            wired_sources: set[str] = set()
+            for a, b in zip(scheduled, scheduled[1:]):
+                # 仅当源-目标在全局调度中互为唯一相邻节点且单调前进时才挂静态预取，避免循环/多分支错连
+                if (
+                    a != b
+                    and a not in wired_sources
+                    and a in order_pos
+                    and b in order_pos
+                    and order_pos[b] > order_pos[a]
+                    and len(successors[a]) == 1
+                    and len(predecessors[b]) == 1
+                ):
+                    _wire_prefetch_edge(by_key[a], [by_key[b]])
+                    wired_sources.add(a)
+            last_key = scheduled[-1] if scheduled else keys[-1]
+            ends_cleanly = bool(scheduled) and len(successors.get(last_key, ())) == 0 and last_key not in wired_sources
+            first_mod = by_key[keys[0]]
+            last_mod = by_key[last_key] if last_key in by_key else by_key[keys[-1]]
+            group_endpoints.append((first_mod, last_mod, ends_cleanly))
+
+        if plan.chain_groups_prefetch:
+            for (_, prev_last, prev_clean), (next_first, _, _) in zip(group_endpoints[:-1], group_endpoints[1:]):
+                if prev_clean and prev_last is not next_first:
+                    _wire_prefetch_edge(prev_last, [next_first])
+
+        if plan.root_prefetch_extra and group_endpoints:
+            first_block = group_endpoints[0][0]
+            _wire_prefetch_edge(root, [*plan.root_prefetch_extra, first_block])
+
+    @staticmethod
     @torch.no_grad()
-    def scale_and_reduce_grad(self) -> None:
-        model = self._model
-        is_moe = _is_moe_model(model)
+    def reduce_gradients(
+        root: nn.Module,
+        *,
+        topology: ParallelTopology | None,
+        precision: PrecisionPolicy,
+        is_moe: bool = False,
+        ep_runtime: Any | None = None,
+        replica_reduce_dtype: torch.dtype | None = None,
+        ep_size_override: int | None = None,
+    ) -> None:
+        """Single-hop linear gradient scaling (expert params) and replicated-grad all-reduce."""
+        if ep_runtime is not None:
+            ep_runtime.scale_and_reduce_grad(root)
         if not is_moe:
-            pinned = model.precision.param_names
+            pinned = precision.param_names
             if not pinned:
                 return
             reduce_replicated_grads(
                 (name, param)
-                for name, param in model.trainable_parameters()
-                if param.grad is not None and clean_checkpoint_fqn(name.replace("_orig_mod.", "")) in pinned
+                for name, param in root.named_parameters()
+                if param.requires_grad
+                and param.grad is not None
+                and clean_checkpoint_fqn(name.replace("_orig_mod.", "")) in pinned
             )
             return
 
-        expert_parallel_size = (model.ep_mesh.size() if model.ep_mesh is not None else 1) * getattr(
-            model.config, "expert_tp_size", 1
+        expert_parallel_size = (
+            ep_size_override
+            if ep_size_override is not None
+            else (topology.expert_parallel_size if topology is not None else 1)
         )
-        expert_param_ids = {id(p) for blk in model.modules() if isinstance(blk, MoEBlock) for p in blk.parameters()}
+        expert_param_ids = {id(p) for blk in root.modules() if isinstance(blk, MoEBlock) for p in blk.parameters()}
 
-        def jobs():
-            for name, param in model.trainable_parameters():
-                if param.grad is None:
+        def jobs() -> Iterable[tuple[str, torch.Tensor]]:
+            for name, param in root.named_parameters():
+                if not param.requires_grad or param.grad is None:
                     continue
                 clean_name = clean_checkpoint_fqn(name)
                 if expert_parallel_size > 1 and (id(param) in expert_param_ids or ".experts" in clean_name):
@@ -795,13 +738,44 @@ class FSDPTopology:
                     continue
                 yield name, param
 
-        reduce_replicated_grads(jobs(), accumulation_dtype=getattr(model, "replica_reduce_dtype", None))
+        reduce_replicated_grads(jobs(), accumulation_dtype=replica_reduce_dtype)
+
+    @staticmethod
+    def cal_grad_norm_expert_tp(root: nn.Module, grads: list[DTensor], dtype: torch.dtype = torch.float32) -> Any:
+        """Compute global L2 grad norm when Expert TP interleaved placements are present."""
+        from xtuner.v1.utils.grad_norm import group_tensors_by_device_mesh_and_placements
+
+        grouped_grads = group_tensors_by_device_mesh_and_placements(grads)
+        if len(grads) == 0:
+            return torch.tensor(0.0, dtype=dtype), grouped_grads
+
+        total_norm_squared = torch.zeros((), dtype=dtype, device=grads[0].device)
+        for _, param in root.named_parameters():
+            if not param.requires_grad or param.grad is None:
+                continue
+            grad = param.grad
+            local_grad = grad.to_local() if isinstance(grad, DTensor) else grad
+            local_norm_squared = chunked_l2_norm(local_grad, dtype=dtype) ** 2
+            if isinstance(grad, DTensor):
+                for i, placement in enumerate(grad.placements):
+                    if is_sharded_placement(placement):
+                        dist.all_reduce(local_norm_squared, group=grad.device_mesh.get_group(i))
+                    elif isinstance(placement, Replicate):
+                        pass
+                    else:
+                        raise ValueError(f"Unsupported placement type {placement} in clip_grad_norm")
+            total_norm_squared += local_norm_squared
+
+        grad_norm = (total_norm_squared**0.5).to(grads[0].dtype)
+        return grad_norm, grouped_grads
 
 
-def materialize_meta_preserving_ties(root: nn.Module, device: torch.device | str) -> None:
+def materialize_meta_preserving_ties(root: nn.Module, device: torch.device | str) -> bool:
+    """Materialize remaining meta parameters/buffers on ``device`` while preserving tied weights."""
     target_device = torch.device(device)
     if target_device.type == "meta":
-        return
+        return False
+    materialized = False
     param_memo: dict[int, nn.Parameter] = {}
     buf_memo: dict[int, torch.Tensor] = {}
     for module in root.modules():
@@ -809,6 +783,7 @@ def materialize_meta_preserving_ties(root: nn.Module, device: torch.device | str
         meta_buffers = [(name, b) for name, b in list(module._buffers.items()) if b is not None and b.is_meta]
         if not meta_params and not meta_buffers:
             continue
+        materialized = True
         meta_tensors = [p for _, p in meta_params] + [b for _, b in meta_buffers]
         if isinstance(module, FSDPModule) or any(isinstance(t, DTensor) for t in meta_tensors):
             # FSDP2 分片参数只能经模块内 to_empty 原地同步 FSDPParam.sharded_param
@@ -836,3 +811,98 @@ def materialize_meta_preserving_ties(root: nn.Module, device: torch.device | str
             and hasattr(embed_tokens, "weight")
         ):
             lm_head.weight = embed_tokens.weight
+    return materialized
+
+
+def build_backbone_block_groups(
+    *,
+    layers: nn.ModuleDict,
+    stages: Sequence[nn.Module],
+    mtp_block: nn.Module | None,
+    mtp: nn.ModuleList | None,
+    fsdp_config: FSDPConfig,
+    is_moe: bool,
+    compile_ac: bool,
+    share_weights: bool,
+    preserve_rng: bool,
+    schedule_keys: tuple[str, ...],
+) -> tuple[FSDPBlockGroup, ...]:
+    """Build declarative FSDPBlockGroup sequence for transformer layers and optional draft/MTP stages."""
+    num_layers, total_layers = len(layers), len(layers) + len(stages)
+    num_recompute = int(total_layers * fsdp_config.recompute_ratio)
+    skip_last = is_moe or bool(stages)
+
+    def _ac_indices(count: int, offset: int) -> frozenset[int]:
+        return frozenset(
+            i
+            for i in range(count)
+            if (offset + i) < num_recompute and not (skip_last and offset + i == total_layers - 1)
+        )
+
+    default_reshard = fsdp_config.reshard_after_forward
+    groups: list[FSDPBlockGroup] = [
+        FSDPBlockGroup(
+            blocks=layers,
+            recompute_block_indices=_ac_indices(num_layers, 0),
+            reshard_after_forward=default_reshard,
+            last_block_reshard_after_forward=True if stages else (False if is_moe else default_reshard),
+            prefetch=True,
+            compile_ac_fullgraph_false=compile_ac,
+            shuffle_shard_order=not is_moe,
+            preserve_rng_state=preserve_rng,
+            schedule_keys=schedule_keys,
+            progress_desc="[FSDP Sharding]",
+        )
+    ]
+
+    stage_ac = _ac_indices(len(stages), num_layers)
+    if mtp_block is not None and not (is_moe and hasattr(mtp_block, "layers")):
+        groups.append(
+            FSDPBlockGroup(
+                blocks=(mtp_block,),
+                recompute_block_indices=frozenset(),
+                reshard_after_forward=default_reshard,
+                prefetch=False,
+            )
+        )
+        return tuple(groups)
+
+    draft_spec: tuple[nn.ModuleList | Sequence[nn.Module], frozenset[int], int, bool] | None = None
+    if mtp_block is not None and is_moe and hasattr(mtp_block, "layers"):
+        mtp_layers = cast(nn.ModuleList, mtp_block.layers)
+        mtp_ac = frozenset(range(len(mtp_layers))) if share_weights else stage_ac
+        draft_spec = (mtp_layers, mtp_ac, 0, False)
+    elif mtp is not None and len(mtp) > 0 and stages:
+        draft_spec = (mtp, stage_ac, num_layers, False)
+    elif stages:
+        draft_spec = (tuple(stages), stage_ac, num_layers, True)
+    if draft_spec is not None:
+        draft_blocks, draft_ac, offset, replace = draft_spec
+        groups.append(
+            FSDPBlockGroup(
+                blocks=draft_blocks,
+                recompute_block_indices=draft_ac,
+                reshard_after_forward=default_reshard,
+                last_block_reshard_after_forward=False,
+                prefetch=True,
+                compile_ac_fullgraph_false=compile_ac,
+                preserve_rng_state=preserve_rng,
+                layer_idx_offset=offset,
+                replace_in_parent=replace,
+            )
+        )
+    return tuple(groups)
+
+
+__all__ = [
+    "FSDPBlockGroup",
+    "FSDPShardPlan",
+    "FSDPSharder",
+    "ParallelTopology",
+    "build_backbone_block_groups",
+    "cast_trainable_params_to_fp32_preserving_ties",
+    "iter_block_group_modules",
+    "materialize_meta_preserving_ties",
+    "ordered_moe_blocks",
+    "reduce_replicated_grads",
+]

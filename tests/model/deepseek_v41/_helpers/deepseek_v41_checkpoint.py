@@ -194,14 +194,14 @@ def released_from_xtuner(model, *, quantized=True):
     stores them.
 
     Every parameter of ``model`` is cut into the pieces its released names stand for, in the order
-    of ``model.to_hf_key_list``: a fused expert weight becomes one tensor per expert. The tensors
+    of ``model.checkpoint_io.to_hf_key_list``: a fused expert weight becomes one tensor per expert. The tensors
     XTuner does not build are added, so that strict loading has to tell them apart.
     """
     checkpoint = {}
     for name, parameter in model.state_dict().items():
         if name.startswith("engram_hash."):
             continue
-        keys = model.to_hf_key_list(name)
+        keys = model.checkpoint_io.to_hf_key_list(name)
         # The pieces of a fused parameter are equal blocks of its first axis, in the order of the keys.
         for key, piece in zip(keys, parameter.chunk(len(keys), dim=0)):
             if quantized:

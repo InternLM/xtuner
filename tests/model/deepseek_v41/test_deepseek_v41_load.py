@@ -104,7 +104,7 @@ def test_quantized_checkpoint_loads_strictly_and_intact(tmp_path):
     for name, parameter in mine.state_dict().items():
         if name.startswith("engram_hash."):
             continue
-        keys = mine.to_hf_key_list(name)
+        keys = mine.checkpoint_io.to_hf_key_list(name)
         expected = expected_value(checkpoint, keys)
         assert torch.equal(
             parameter.reshape(parameter.shape[0], -1).to(torch.bfloat16), expected.reshape(expected.shape[0], -1)
@@ -169,7 +169,7 @@ def test_unquantized_layout_loads_intact(tmp_path):
     for name, parameter in mine.state_dict().items():
         if name.startswith("engram_hash."):
             continue
-        expected = expected_value(checkpoint, mine.to_hf_key_list(name))
+        expected = expected_value(checkpoint, mine.checkpoint_io.to_hf_key_list(name))
         assert torch.equal(
             parameter.reshape(parameter.shape[0], -1).to(torch.bfloat16), expected.reshape(expected.shape[0], -1)
         ), name

@@ -1,4 +1,4 @@
-"""BaseComposeModel 多塔基础设施与共享 shard_vision_tower 的行为测试。
+"""BaseComposeModel 多塔基础设施与声明式 FSDPBlockGroup 分片的行为测试。
 
 TestNamedTowersAndPrefetchChain
     test_default_three_tower_named_and_prefetch  默认 3 塔声明顺序、hf_save_prefix 与预取边精确串接
@@ -7,7 +7,7 @@ TestNamedTowersAndPrefetchChain
     test_iter_weight_sync_towers_language_only  language_only 仅保留 is_language 塔且跳过 None 塔
     test_prefetch_chain_no_embed_tokens_self_prefetch_guard  语言塔无 embed_tokens 时不产生 (lang, [lang]) 自预取边
 TestShardVisionTowerGuards
-    test_shard_vision_tower_list_blocks_ac_fail_fast  非 ModuleList 且 vision_recompute_ratio 触发 AC 时立即 TypeError 无副作用
+    test_shard_vision_tower_list_blocks_ac_fail_fast  FSDPBlockGroup 非 ModuleList 且触发 AC 时立即 TypeError 无副作用
 TestBaseComposeModelLifecycle
     test_multitower_save_and_from_hf_roundtrip  多塔 save_hf 前缀/索引与 from_hf 精确还原、跳过 None 塔
     test_async_save_hf_skips_none_tower  异步 save_hf 按 named_towers 与 hf_save_prefix 导出并跳过 None 塔
@@ -20,7 +20,7 @@ TestAttachZeroDummyVisual
     test_zero_dummy_casts_to_inputs_dtype  dummy 输出不同 dtype 时乘积转换回 inputs_embeds dtype 保持数值不变
     test_only_llm_forward_skips_dummy  only_llm_forward=True 时跳过 dummy 前向
 TestShardVisionTowerAndFSDPSymmetry (2-GPU distributed via mp.spawn)
-    test_shard_vision_tower_fp32_ac_fsdp_forward_backward  fp32 主权重、vision AC、DTensor 分片、legacy blocks 预取回退及 list+ratio=0 正控
+    test_shard_vision_tower_fp32_ac_fsdp_forward_backward  FSDPSharder+FSDPBlockGroup 下 fp32 主权重、vision AC、DTensor 分片及 list+ratio=0 正控
     test_compose_fully_shard_none_tower_and_dummy_symmetry  含 None 塔的 compose fully_shard 成功且空媒体 dummy 保证 FSDP 对称
 """
 
@@ -50,11 +50,14 @@ from xtuner.v1.model_core import (
     BaseComposeConfig,
     BaseComposeModel,
     BaseModel,
+    FSDPBlockGroup,
+    FSDPSharder,
+    FSDPShardPlan,
+    ParallelTopology,
     TowerSpec,
     XTunerBaseModelConfig,
-    shard_vision_tower,
 )
-from xtuner.v1.model_hf import bind_compose_checkpoint_io, bind_hf_checkpoint_io
+from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_compose_checkpoint_io, bind_hf_checkpoint_io
 
 
 class _TowerConfig(XTunerBaseModelConfig):
@@ -73,16 +76,16 @@ class _TowerConfig(XTunerBaseModelConfig):
 class _TinyTower(BaseModel):
     def __init__(self, config: _TowerConfig) -> None:
         super().__init__(config)
-        bind_hf_checkpoint_io(self)
+        bind_hf_checkpoint_io(
+            self,
+            adapter=StandardHFWeightAdapter(prefix=config.hf_prefix, unprefixed_roots=()),
+        )
         self.config: _TowerConfig = config
         self.blocks = nn.ModuleList(
             [nn.Linear(config.hidden, config.hidden, bias=False) for _ in range(config.n_blocks)]
         )
         self.proj = nn.Linear(config.hidden, config.hidden, bias=False)
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [self.config.hf_prefix + key]
+        self._notify_weights_rematerialized()
 
     @torch.no_grad()
     def init_weights(self) -> None:
@@ -98,8 +101,17 @@ class _TinyTower(BaseModel):
 
 
 class _BlockTower(_TinyTower):
-    def iter_fsdp_blocks(self) -> Sequence[nn.Module]:
-        return cast(Sequence[nn.Module], self.blocks)
+    def fsdp_block_groups(self, fsdp_config: FSDPConfig) -> Sequence[FSDPBlockGroup]:
+        return (
+            FSDPBlockGroup(
+                blocks=self.blocks,
+                recompute_ratio=fsdp_config.vision_recompute_ratio,
+                shard_each_block=bool(self.config.fully_shard),
+                cast_forward_inputs=False,
+                reshard_after_forward=True,
+                prefetch=True,
+            ),
+        )
 
 
 class _BareLangModel(BaseModel):
@@ -107,11 +119,8 @@ class _BareLangModel(BaseModel):
 
     def __init__(self) -> None:
         super().__init__(XTunerBaseModelConfig())
-        bind_hf_checkpoint_io(self)
+        bind_hf_checkpoint_io(self, adapter=StandardHFWeightAdapter(prefix="model.", unprefixed_roots=()))
         self.w = nn.Linear(4, 4, bias=False)
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return ["model." + key]
 
 
 class _LanguageTower(_BlockTower):
@@ -121,21 +130,27 @@ class _LanguageTower(_BlockTower):
         self.layers = nn.ModuleDict({"0": nn.Linear(config.hidden, config.hidden, bias=False)})
 
     def fully_shard(self, fsdp_config: FSDPConfig, *, materialize_device: Any = None) -> Any:
-        from xtuner.v1.model_core.compose import init_world_mesh
-
+        topo = ParallelTopology.build(simple_1d=True)
         self.fsdp_config = fsdp_config
-        self.fsdp_mesh = init_world_mesh()
+        self._apply_topology(topo)
         mp_policy = torch.distributed.fsdp.MixedPrecisionPolicy(
             param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype
         )
         self.precision.set_default_mp_policy(mp_policy)
-        fully_shard(self.embed_tokens, mesh=self.fsdp_mesh, mp_policy=mp_policy)
+        self.sync_precision()
+        fully_shard(self.embed_tokens, mesh=topo.shard_mesh, mp_policy=mp_policy)
         for blk in self.blocks:
-            fully_shard(blk, mesh=self.fsdp_mesh, mp_policy=mp_policy)
+            fully_shard(blk, mesh=topo.shard_mesh, mp_policy=mp_policy)
         for layer in self.layers.values():
-            fully_shard(layer, mesh=self.fsdp_mesh, mp_policy=mp_policy)
-        self._fsdp.shard_module(
-            mesh=self.fsdp_mesh, reshard_after_forward=fsdp_config.reshard_after_forward, offload_policy=None
+            fully_shard(layer, mesh=topo.shard_mesh, mp_policy=mp_policy)
+        self._sharder.shard_module(
+            self,
+            self,
+            mesh=topo.shard_mesh,
+            world_mesh=topo.world_mesh,
+            precision=self.precision,
+            reshard_after_forward=fsdp_config.reshard_after_forward,
+            offload_policy=None,
         )
         return self
 
@@ -258,7 +273,7 @@ class TestNamedTowersAndPrefetchChain:
         assert [n for n, _ in compose_all_none.iter_weight_sync_towers()] == ["language_model"]
 
     def test_four_tower_omni_prefetch_chain(self) -> None:
-        # 4+ 塔 Omni 按 named_towers 声明顺序串接非语言塔首尾块，无 iter_fsdp_blocks 的塔整塔接入，None 塔跳过
+        # 4+ 塔 Omni 按 named_towers 声明顺序串接非语言塔首尾块，无 fsdp_block_groups 的塔整塔接入，None 塔跳过
         cfg = _OmniComposeConfig(
             text_config=_tiny_lm_cfg(),
             audio_tower_config=_TowerConfig(kind="block", n_blocks=3),
@@ -268,7 +283,7 @@ class TestNamedTowersAndPrefetchChain:
         )
         omni = _OmniComposeModel(cfg)
         assert omni.vision_tower is None
-        # 无 iter_fsdp_blocks 整塔接入：用 _TinyTower（有）与 _PlainTower（无）核对差异
+        # 无 fsdp_block_groups 整塔接入：用 _TinyTower（有）与 _PlainTower（无）核对差异
         named_edges = _named_module_names(omni.prefetch_chain(), omni)
         assert named_edges == [
             ("language_model.embed_tokens", ["audio_tower.blocks.0"]),
@@ -325,15 +340,29 @@ class TestNamedTowersAndPrefetchChain:
 
 
 class TestShardVisionTowerGuards:
-    """shard_vision_tower 的 AC 容器 fail-fast 守卫。"""
+    """FSDPBlockGroup 的 AC 容器 fail-fast 守卫。"""
 
     def test_shard_vision_tower_list_blocks_ac_fail_fast(self) -> None:
-        # 传入普通 list 且 vision_recompute_ratio>0 时立即抛 TypeError，且不修改 tower 状态或生成孤儿 AC 包装
+        # 传入普通 list 且 recompute_ratio>0 时 FSDPSharder 立即抛 TypeError，且不修改 tower 块容器
         tower = _TinyTower(_TowerConfig(kind="plain", n_blocks=4))
         fsdp_cfg = FSDPConfig(vision_recompute_ratio=0.5, torch_compile=False)
         blocks_copy = list(tower.blocks)
+        plan = FSDPShardPlan(
+            fsdp_config=fsdp_cfg,
+            topology=ParallelTopology(world_mesh=None, fsdp_mesh=cast(DeviceMesh, object())),
+            precision=tower.precision,
+            block_groups=(
+                FSDPBlockGroup(
+                    blocks=blocks_copy,
+                    recompute_ratio=fsdp_cfg.vision_recompute_ratio,
+                    shard_each_block=False,
+                ),
+            ),
+            shard_root=False,
+            should_materialize_meta=False,
+        )
         with pytest.raises(TypeError, match="nn.ModuleList"):
-            shard_vision_tower(tower, fsdp_cfg, blocks=blocks_copy, fsdp_mesh=cast(DeviceMesh, None))
+            FSDPSharder().shard(tower, plan)
         assert tower.fsdp_config is None
         assert list(tower.blocks) == blocks_copy
 
@@ -382,7 +411,7 @@ class TestBaseComposeModelLifecycle:
             assert any(fn.startswith("model-projector-") for fn in files)
             assert any(fn.startswith("model-audio-") for fn in files)
             assert not any(fn.startswith("model-audio-proj-") for fn in files)
-            # 各塔自身 HF 参数前缀互不串扰（视觉与音频用各自 _model_hf_keys）
+            # 各塔自身 HF 参数前缀互不串扰（视觉与音频用各自 StandardHFWeightAdapter）
             assert any(k.startswith("model.visual.") for k in weight_map)
             assert any(k.startswith("model.audio_tower.") for k in weight_map)
 
@@ -515,16 +544,18 @@ class TestBaseComposeModelLifecycle:
             ]
             assert [n for n, _ in m.iter_weight_sync_towers(language_only=True)] == ["language_model"]
             vt: Any = m.vision_tower
+            groups = vt.fsdp_block_groups(FSDPConfig())
+            assert len(groups) == 1
             if m is m_intern:
-                # InternS1 视觉塔声明 encoder.layer 为 FSDP 单元，预取链按首末 vision block 衔接
-                assert list(vt.iter_fsdp_blocks()) == list(vt.encoder.layer)
+                # InternS1 视觉塔声明 encoder.layer 为 FSDPBlockGroup，预取链按首末 vision block 衔接
+                assert groups[0].blocks is vt.encoder.layer
                 assert chain[0] == (m.language_model.embed_tokens, [vt.encoder.layer[0]])
                 assert chain[1] == (vt.encoder.layer[-1], [m.multi_modal_projector])
             else:
-                # Qwen3-VL / GLM-5.3 存量视觉塔返回空 iter_fsdp_blocks -> 整塔接入预取链
-                assert list(vt.iter_fsdp_blocks()) == []
-                assert chain[0] == (m.language_model.embed_tokens, [vt])
-                assert chain[1] == (vt, [m.multi_modal_projector])
+                # Qwen3-VL / GLM-5.3 视觉塔统一经 fsdp_block_groups 声明 self.blocks，预取链直连首末 block
+                assert groups[0].blocks is vt.blocks
+                assert chain[0] == (m.language_model.embed_tokens, [vt.blocks[0]])
+                assert chain[1] == (vt.blocks[-1], [m.multi_modal_projector])
 
 
 class TestAttachZeroDummyVisual:
@@ -603,9 +634,9 @@ def _shard_vision_worker(rank: int, port: int) -> None:
 
         for ratio in (1.0, 0.0):
             cfg = _TowerConfig(hidden=16, n_blocks=4, hf_prefix="model.vision_tower.")
-            tower: Any = _TinyTower(cfg)
+            tower: Any = _BlockTower(cfg)
             tower.load_state_dict(ref_tower.state_dict())
-            # 以 bf16 初始权重构建，验证 shard_vision_tower 转成 fp32 主权重
+            # 以 bf16 初始权重构建，验证声明式 FSDPBlockGroup 转成 fp32 主权重
             tower.to(torch.bfloat16)
             fsdp_cfg = FSDPConfig(
                 vision_recompute_ratio=ratio,
@@ -614,7 +645,7 @@ def _shard_vision_worker(rank: int, port: int) -> None:
                 requires_grad=True,
                 torch_compile=False,
             )
-            shard_vision_tower(tower, fsdp_cfg, blocks=tower.blocks, fsdp_mesh=mesh)
+            tower.fully_shard(fsdp_cfg)
 
             # fp32 主权重 + DTensor 分片
             for p in tower.parameters():
@@ -622,17 +653,15 @@ def _shard_vision_worker(rank: int, port: int) -> None:
                 assert isinstance(p, DTensor), "Vision block/root params should be sharded DTensors"
             assert all(isinstance(b, FSDPModule) for b in tower.blocks)
 
-            # 回归 Fix 1：iter_fsdp_blocks 为空但 blocks 已是 FSDPModule 时回退 .blocks[0]/.blocks[-1] 保持 legacy 重叠预取
-            assert list(tower.iter_fsdp_blocks()) == []
+            # 声明 fsdp_block_groups 的塔自动首末块接入预取链，未声明的 plain 塔整塔接入
             probe = _build_compose(None, _TowerConfig(kind="plain"))
             probe.vision_tower = tower
             probe_chain = probe.prefetch_chain()
             assert probe_chain[0] == (probe.language_model.embed_tokens, [tower.blocks[0]])
             assert probe_chain[1] == (tower.blocks[-1], [probe.multi_modal_projector])
-            # 未分片的 .blocks（非 FSDPModule）仍回退整塔
-            unsharded_t = _TinyTower(cfg)
-            probe.vision_tower = unsharded_t
-            assert probe.prefetch_chain()[0] == (probe.language_model.embed_tokens, [unsharded_t])
+            plain_t = _TinyTower(cfg)
+            probe.vision_tower = plain_t
+            assert probe.prefetch_chain()[0] == (probe.language_model.embed_tokens, [plain_t])
             probe.vision_tower = None
 
             x = torch.randn(2, 16, device="cuda", dtype=torch.bfloat16)
@@ -647,22 +676,21 @@ def _shard_vision_worker(rank: int, port: int) -> None:
 
         # 2) requires_grad=False 分支关闭参数梯度
         frozen_cfg = _TowerConfig(hidden=16, n_blocks=2)
-        frozen_tower: Any = _TinyTower(frozen_cfg)
-        shard_vision_tower(
-            frozen_tower,
-            FSDPConfig(requires_grad=False, torch_compile=False),
-            blocks=frozen_tower.blocks,
-            fsdp_mesh=mesh,
-        )
+        frozen_tower: Any = _BlockTower(frozen_cfg)
+        frozen_tower.fully_shard(FSDPConfig(requires_grad=False, torch_compile=False))
         assert all(not p.requires_grad for p in frozen_tower.parameters())
 
-        # 正控：vision_recompute_ratio=0.0 不需要 AC 时，普通 list（引用已注册 block）允许正常分片
+        # 正控：recompute_ratio=0.0 不需要 AC 时，普通 list（引用已注册 block）允许正常分片
         list_tower: Any = _TinyTower(_TowerConfig(hidden=16, n_blocks=2))
-        shard_vision_tower(
+        topo = ParallelTopology(world_mesh=mesh, fsdp_mesh=mesh)
+        FSDPSharder().shard(
             list_tower,
-            FSDPConfig(vision_recompute_ratio=0.0, torch_compile=False),
-            blocks=list(list_tower.blocks),
-            fsdp_mesh=mesh,
+            FSDPShardPlan(
+                fsdp_config=FSDPConfig(vision_recompute_ratio=0.0, torch_compile=False),
+                topology=topo,
+                precision=list_tower.precision,
+                block_groups=(FSDPBlockGroup(blocks=list(list_tower.blocks), recompute_ratio=0.0),),
+            ),
         )
         assert isinstance(list_tower.blocks[0], FSDPModule)
         dist.barrier()
@@ -719,10 +747,10 @@ def _compose_none_and_dummy_fsdp_worker(rank: int, port: int) -> None:
 
 
 class TestShardVisionTowerAndFSDPSymmetry:
-    """真实 2-GPU NCCL 下验证 shard_vision_tower 与 None 塔/dummy 的 FSDP 集合通信对称性。"""
+    """真实 2-GPU NCCL 下验证 FSDPSharder+FSDPBlockGroup 与 None 塔/dummy 的 FSDP 集合通信对称性。"""
 
     def test_shard_vision_tower_fp32_ac_fsdp_forward_backward(self) -> None:
-        # 2 卡执行 shard_vision_tower：fp32 主权重、vision_recompute_ratio=1.0/0.0 前后向数值正确
+        # 2 卡执行 FSDPSharder+FSDPBlockGroup：fp32 主权重、vision_recompute_ratio=1.0/0.0 前后向数值正确
         if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
             pytest.skip("Requires 2 CUDA devices")
         mp.spawn(_shard_vision_worker, args=(_free_port(),), nprocs=2, join=True)

@@ -81,6 +81,40 @@ _DELETED_LEGACY_SYMBOLS = frozenset(
         "PreMoEOutput",
     }
 )
+_CORE_DEEP1_INTERNAL_DEEPCLASS_PATHS = (
+    "xtuner/v1/model_core/fsdp_topology.py",
+    "xtuner/v1/model_core/precision.py",
+    "xtuner/v1/model_core/compile_resolver.py",
+    "xtuner/v1/model_core/fsdp_sharder.py",
+    "xtuner/v1/model_core/parallel_topology.py",
+    "xtuner/v1/model_core/module_compiler.py",
+    "xtuner/v1/model/core/fsdp.py",
+    "xtuner/v1/model/core/precision.py",
+    "xtuner/v1/model/core/runtime_compile.py",
+)
+_CORE_DEEP1_FORBIDDEN_OWNER_ATTRS = frozenset({"_model", "model", "_owner"})
+_CORE_DEEP1_FORBIDDEN_PRIVATE_HOOKS = frozenset({"_before_fsdp_shard", "_fsdp_ignored_params", "_init_load_spec"})
+_CORE_DEEP1_BASEMODEL_PATHS = (
+    "xtuner/v1/model_core/base.py",
+    "xtuner/v1/model/core/base.py",
+)
+_CORE_DEEP1_FORBIDDEN_BASEMODEL_HF_PROXIES = frozenset(
+    {
+        "to_hf_key_list",
+        "_model_hf_keys",
+        "hf_tensor_to_canonical",
+        "param_to_safetensor",
+        "_get_hf_param",
+        "_read_hf_tensor",
+        "_read_hf_tensors",
+        "_collect_full_state_dict",
+        "load_spec_mapping",
+        "hf_weight_adapter",
+        "_hf_path",
+        "_init_load_spec",
+        "weight_dequantizer",
+    }
+)
 _CORE_DEEP2_MOE_FFN_PATHS = (
     "xtuner/v1/module_core/decoder_layer/moe_ffn.py",
     "xtuner/v1/module/decoder_layer/moe_ffn.py",

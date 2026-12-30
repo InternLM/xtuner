@@ -15,7 +15,7 @@ from xtuner.v1.model import (
     Qwen3VLMoE30BA3Config,
 )
 from xtuner.v1.model.qwen3_5.text_moe import Qwen3_5_VLTextMoE, Qwen3_5_VLTextMoE35BA3BConfig
-from xtuner.v1.model_core.compile_resolver import CompileResolver
+from xtuner.v1.model_core.compile_resolver import ModuleCompiler
 from xtuner.v1.model_core.moe import MOE_BLOCK_FORWARD, MoE
 from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFN
 from xtuner.v1.module_core.decoder_layer.standard_decoder_layer import StandardDecoderLayer
@@ -112,7 +112,7 @@ def test_moe_default_compile_cfg_unified_across_ep(ep_size, expert_tp_size):
         assert cfg.get(target) == {"fullgraph": True}, target
 
     # 验证直接方法符号（F4 callable）规范化后与字符串键完全一致
-    symbol_cfg = CompileResolver.normalize_compile_cfg(
+    symbol_cfg = ModuleCompiler.normalize_compile_cfg(
         {
             StandardDecoderLayer._before_mlp: {"fullgraph": True},
             MoEFFN.route: {"fullgraph": True},
@@ -137,7 +137,7 @@ def test_qwen35_moe_default_compile_cfg_handles_gdn_via_resolver(ep_size, expert
 
 def test_pre_8a_compile_alias_and_canonical_module_core_paths():
     # 验证仅保留 pre-8A 的 moe_decoder_layer.MoEBlock.forward 别名，其余路径统一走 module_core 规范 FQN
-    assert list(CompileResolver.LEGACY_COMPILE_TARGET_ALIASES) == [
+    assert list(ModuleCompiler.LEGACY_COMPILE_TARGET_ALIASES) == [
         "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEBlock.forward"
     ]
     targets = {
@@ -145,7 +145,7 @@ def test_pre_8a_compile_alias_and_canonical_module_core_paths():
         f"{STD_PREFIX}._before_mlp": f"{STD_PREFIX}._before_mlp",
         f"{MOE_FFN_PREFIX}.route": f"{MOE_FFN_PREFIX}.route",
     }
-    normalized = CompileResolver.normalize_compile_cfg({k: {"fullgraph": True} for k in targets})
+    normalized = ModuleCompiler.normalize_compile_cfg({k: {"fullgraph": True} for k in targets})
     for raw_key, canonical_key in targets.items():
         assert normalized[canonical_key] == {"fullgraph": True}, raw_key
         assert raw_key not in normalized or raw_key == canonical_key

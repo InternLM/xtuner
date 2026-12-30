@@ -33,11 +33,11 @@ from xtuner.v1.data_proto import ModalityId, SequenceContext
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT, V41ImageMarkersExtra
 from xtuner.v1.model_core import (
     BatchForwardInfo,
-    CompileResolver,
     DataBatchInfo,
     DecoderLayerDict,
     ModelItem,
     ModelOutputs,
+    ModuleCompiler,
     StackHooks,
     TorchCompileOption,
     unwrap_checkpoint,
@@ -168,9 +168,7 @@ class DeepseekV41StackHooks(StackHooks[DeepseekV41StaticMeta, V41LayerCarry, _V4
             return False
         return True
 
-    def _launch_engram_prefetch(
-        self, layer_idx: int, static_meta: DeepseekV41StaticMeta
-    ) -> LookupPrefetchHandle:
+    def _launch_engram_prefetch(self, layer_idx: int, static_meta: DeepseekV41StaticMeta) -> LookupPrefetchHandle:
         assert self._get_engram_table is not None and static_meta.engram_hash_ids is not None
         table = self._get_engram_table(layer_idx)
         rows = static_meta.engram_hash_ids[:, :, self._engram_hash_index[layer_idx]]
@@ -333,7 +331,7 @@ class DeepseekV41StackHooks(StackHooks[DeepseekV41StaticMeta, V41LayerCarry, _V4
 # router, CSA2 indexer, row-sharded Engram lookup) are guarded with ``@torch.compiler.disable``
 # while these six inner primitives compile with ``fullgraph=True`` without graph breaks or
 # routing drift.
-DEEPSEEK_V41_COMPILE_CFG: dict[str, TorchCompileOption] = CompileResolver.normalize_compile_cfg(
+DEEPSEEK_V41_COMPILE_CFG: dict[str, TorchCompileOption] = ModuleCompiler.normalize_compile_cfg(
     {
         MoEBlock.forward: TorchCompileOption(fullgraph=True),
         MoEMLP.forward: TorchCompileOption(fullgraph=True),
@@ -835,7 +833,7 @@ class DeepseekV41(MoE):
         super().destroy_runtime_resources()
 
     @override
-    def _before_fsdp_shard(self, fsdp_config: FSDPConfig) -> None:
+    def before_fsdp_shard(self, fsdp_config: FSDPConfig) -> None:
         if fsdp_config.cpu_offload:
             raise NotImplementedError(
                 "CPU offload is not supported: the Engram tables are split outside FSDP and stay on the device"
@@ -844,7 +842,7 @@ class DeepseekV41(MoE):
         self._shard_engram_tables()
 
     @override
-    def _fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
+    def fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
         """Leave the row-split Engram tables out of FSDP sharding and dtype casts."""
         split = {id(table.weight) for table in self._engram_tables() if table.is_sharded}
         return {parameter for parameter in module.parameters() if id(parameter) in split}

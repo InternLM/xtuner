@@ -254,6 +254,7 @@ class TestSinglePassHCConnector:
         )
         model = BaseModel(cfg)
         model.hc = SinglePassHC(16, SinglePassHCConfig(hc_mult=4), norm_eps=1e-5)
+        model.sync_precision()
         names = model.precision.param_names
         assert {"hc.fn", "hc.base", "hc.scale"} <= names
         assert model.precision.save_dtype("hc.fn", torch.bfloat16, is_buffer=False) == torch.float32

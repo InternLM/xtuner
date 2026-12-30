@@ -1,21 +1,19 @@
 import os
 from collections.abc import Sequence
 from functools import partial
-from typing import Callable, Optional, Self, Union, cast
+from typing import Callable, ClassVar, Optional, Union
 
 import numpy as np
 import torch
 import torch.distributed as dist
 from torch import nn
-from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
-from tqdm import tqdm
 from typing_extensions import override
 
 from transformers.modeling_outputs import BaseModelOutput
 from transformers.models.internvl.modeling_internvl import InternVLVisionEmbeddings
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model_core import BaseModel, apply_activation_checkpointing
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model_core import BaseModel, FSDPBlockGroup
+from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
 from xtuner.v1.module_core.rms_norm import RMSNorm
 from xtuner.v1.ops import AttnBackendName, AttnOp, AttnOpOutputs, resolve_attn_op, use_hf_oracle
@@ -302,9 +300,14 @@ class InternS1VisionEmbeddings(InternVLVisionEmbeddings):
 
 class InternS1VisionModel(BaseModel):
     config: InternS1VisionConfig
+    fsdp_root_reshard_after_forward: ClassVar[bool | None] = True
+    _hf_prefix: ClassVar[str] = "model.vision_tower."
 
     def __init__(self, config: InternS1VisionConfig) -> None:
-        checkpoint_io = bind_hf_checkpoint_io(self)
+        checkpoint_io = bind_hf_checkpoint_io(
+            self,
+            adapter=StandardHFWeightAdapter(prefix=self._hf_prefix, unprefixed_roots=()),
+        )
         super().__init__(config, checkpoint_io=checkpoint_io)
         self.config = config
 
@@ -314,9 +317,7 @@ class InternS1VisionModel(BaseModel):
         self.layernorm = (
             nn.Identity() if config.use_mean_pooling else nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         )
-
-        self._hf_prefix = "model.vision_tower."
-        self._init_load_spec()
+        self._notify_weights_rematerialized()
 
     @torch.no_grad()
     def init_weights(self) -> None:
@@ -382,90 +383,32 @@ class InternS1VisionModel(BaseModel):
             hidden_states=encoder_outputs.hidden_states,
         )
 
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [self._hf_prefix + key]
-
     @override
-    def iter_fsdp_blocks(self) -> Sequence[nn.Module]:
-        return cast(Sequence[nn.Module], self.encoder.layer)
-
-    @override
-    def fully_shard(
-        self,
-        fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
-    ) -> Self:
-        self.fsdp_config = fsdp_config
-        self._lock_activation_offload(fsdp_config)
-        checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state
-        if not checkpoint_preserve_rng_state and self.config.drop_path_rate > 0.0:
-            checkpoint_preserve_rng_state = True
+    def fsdp_block_groups(self, fsdp_config: FSDPConfig) -> Sequence[FSDPBlockGroup]:
+        preserve_rng = fsdp_config.checkpoint_preserve_rng_state
+        if not preserve_rng and self.config.drop_path_rate > 0.0:
+            preserve_rng = True
             log_rank0.warning("When using drop_path, checkpoint_preserve_rng_state is set to True to avoid issues.")
-        if not checkpoint_preserve_rng_state and self.config.dropout > 0.0:
-            checkpoint_preserve_rng_state = True
+        if not preserve_rng and self.config.dropout > 0.0:
+            preserve_rng = True
             log_rank0.warning(
                 f"When using dropout[{self.config.dropout}], checkpoint_preserve_rng_state is set to True to avoid issues."
             )
-        if not checkpoint_preserve_rng_state and self.config.attention_dropout > 0.0:
-            checkpoint_preserve_rng_state = True
+        if not preserve_rng and self.config.attention_dropout > 0.0:
+            preserve_rng = True
             log_rank0.warning(
                 f"When using dropout[{self.config.attention_dropout}], checkpoint_preserve_rng_state is set to True to avoid issues."
             )
-
-        mp_policy = MixedPrecisionPolicy(param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype)
-        self.precision.set_default_mp_policy(mp_policy)
-
-        # NOTE: 在 cpu_offload 模式下，mesh 应该是 cuda 的，在 meta fully_shard 后在调用 .to_empty(device=cpu)
-        self.fsdp_mesh = init_world_mesh()
-        assert self.fsdp_mesh is not None
-
-        if fsdp_config.requires_grad:
-            for module in self.modules():
-                for p_name, param in module.named_parameters(recurse=False):
-                    if param.requires_grad:
-                        param_fp32 = torch.nn.Parameter(param.to(dtype=torch.float32))
-                        setattr(module, p_name, param_fp32)
-        else:
-            for param in self.parameters():
-                param.requires_grad = False
-
-        recompute_ratio = fsdp_config.vision_recompute_ratio
-        num_recompute_layers = int(len(self.encoder.layer) * recompute_ratio)
-
-        generator = torch.Generator()
-        generator.manual_seed(dist.get_rank())
-        shuffled_layers_idxs = torch.randperm(len(self.encoder.layer), generator=generator)
-
-        for layer_idx in tqdm(shuffled_layers_idxs, desc="[Vision Fully Shard]"):
-            layer = self.encoder.layer[layer_idx]
-
-            if layer_idx < num_recompute_layers:
-                layer = apply_activation_checkpointing(
-                    layer,
-                    preserve_rng_state=checkpoint_preserve_rng_state,
-                )
-                if self.config.drop_path_rate == 0.0 and self.compile_cfg:
-                    # The PyTree checkpoint adapter is an intentional graph break; model compute
-                    # inside it keeps the independently configured full-graph compilation.
-                    compiled_forward = torch.compile(type(layer).forward, fullgraph=False)
-                    layer.forward = compiled_forward.__get__(layer, type(layer))
-
-            self.encoder.layer[layer_idx] = layer
-
-            self._fsdp.shard_module(
-                mesh=self.fsdp_mesh,
+        return (
+            FSDPBlockGroup(
+                blocks=self.encoder.layer,
+                recompute_ratio=fsdp_config.vision_recompute_ratio,
+                shard_each_block=True,
                 reshard_after_forward=True,
-                offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
-                module=layer,
-            )
-
-        for layer_cur, layer_next in zip(self.encoder.layer[:-1], self.encoder.layer[1:]):
-            layer_cur.set_modules_to_forward_prefetch([layer_next])  # type: ignore[operator]
-
-        self._fsdp.shard_module(
-            mesh=self.fsdp_mesh,
-            reshard_after_forward=True,
-            offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
+                prefetch=True,
+                compile_ac_fullgraph_false=(self.config.drop_path_rate == 0.0 and bool(self.compile_cfg)),
+                shuffle_shard_order=True,
+                preserve_rng_state=preserve_rng,
+                progress_desc="[Vision Fully Shard]",
+            ),
         )
-        return self

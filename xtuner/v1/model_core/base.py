@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from concurrent.futures import Future
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generic, cast, overload
+from typing import Any, ClassVar, Generic, cast, overload
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 from pydantic import ConfigDict
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
@@ -19,9 +20,15 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.float8_handler import Float8Handler
 from xtuner.v1.loss import BaseLossConfig, BaseLossContext
-from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn
-from xtuner.v1.model_core.compile_resolver import CompileResolver
-from xtuner.v1.model_core.fsdp_topology import FSDPTopology, reduce_replicated_grads
+from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn, unwrap_checkpoint
+from xtuner.v1.model_core.compile_resolver import ModuleCompiler
+from xtuner.v1.model_core.fsdp_topology import (
+    FSDPBlockGroup,
+    FSDPSharder,
+    FSDPShardPlan,
+    ParallelTopology,
+    reduce_replicated_grads,
+)
 from xtuner.v1.model_core.ports import CheckpointService, ExportedWeightReport, TowerExportReport
 from xtuner.v1.model_core.precision import PrecisionPolicy
 from xtuner.v1.model_core.types import (
@@ -41,29 +48,25 @@ from xtuner.v1.model_core.types import (
 )
 from xtuner.v1.module_core.decoder_layer.contract import DecoderLayerContract, PositionEmbeddings
 from xtuner.v1.module_core.rope import DefaultRoPEConfig, RoPEConfig
-from xtuner.v1.ops_core.quant import WeightDequantizer
 from xtuner.v1.utils import profile_time_and_memory as profile_time_and_memory
-from xtuner.v1.utils.load_spec import LoadSpec
+from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.log_info import ModelForwardExtraLogInfo
 
 
-if TYPE_CHECKING:
-    from xtuner.v1.utils.loader import HFCheckpointLoader
-
-
 __all__ = [
-    "BaseModel", "BatchForwardInfo", "CheckpointService", "CompileResolver", "ConfigDict",
-    "DEFAULT_FLOAT8_CFG", "DEVICE", "DEVICE_MODULE", "DataBatchInfo", "DecoderLayerContract",
-    "FSDPTopology", "HFSaveCfg", "HeadConfig", "ModelItem", "ModelOutputs", "PositionEmbeddings",
-    "PrecisionPolicy", "TorchCompileOption", "TransformerConfig", "XTunerBaseModelConfig",
-    "is_float8_weight", "reduce_replicated_grads",
+    "BaseModel", "BatchForwardInfo", "CheckpointService", "ConfigDict",
+    "DEFAULT_FLOAT8_CFG", "DEVICE", "DEVICE_MODULE", "DTensorEmbedding", "DataBatchInfo",
+    "DecoderLayerContract", "DecoderLayerDict", "FSDPBlockGroup", "FSDPShardPlan", "FSDPSharder",
+    "HFSaveCfg", "HeadConfig", "ModelItem", "ModelOutputs", "ModuleCompiler", "ParallelTopology",
+    "PositionEmbeddings", "PrecisionPolicy", "TorchCompileOption", "TransformerConfig",
+    "XTunerBaseModelConfig", "is_float8_weight", "reduce_replicated_grads", "resolve_rotary_pos_emb",
 ]  # fmt: skip
 
 ConfigT = TypeVar("ConfigT", bound=XTunerBaseModelConfig, default=XTunerBaseModelConfig)
 
 
 class BaseModel(nn.Module, Generic[ConfigT]):
-    """Pure execution-domain model facade over precision, FSDP and compile services.
+    """Pure execution-domain model facade over zero-backpointer precision, FSDP and compile services.
 
     HF checkpoint mapping and persistence state live exclusively in an injected
     ``CheckpointService`` (bound via ``Config.build`` or ``bind_checkpoint_io``).
@@ -75,6 +78,7 @@ class BaseModel(nn.Module, Generic[ConfigT]):
     config: ConfigT
 
     FSDP_SHARD_DIM = 0
+    fsdp_root_reshard_after_forward: ClassVar[bool | None] = None
 
     def __init__(
         self,
@@ -84,11 +88,12 @@ class BaseModel(nn.Module, Generic[ConfigT]):
     ) -> None:
         super().__init__()
         self.config = config
-        self.precision = PrecisionPolicy(self)
+        self.precision = PrecisionPolicy()
         self._checkpoint_io: CheckpointService | None = checkpoint_io
-        self._fsdp = FSDPTopology(self)
-        self._compiler = CompileResolver(self)
-        self._compile_cfg = self._compiler.resolve_compile_cfg(self.config)
+        self._sharder = FSDPSharder()
+        self._compiler = ModuleCompiler()
+        self._topology: ParallelTopology | None = None
+        self._compile_cfg = self._compiler.resolve(self.config, self.default_compile_cfg)
         self._float8_handler: Float8Handler | None = None
         self._activation_offload_cached: bool | None = None
 
@@ -107,8 +112,18 @@ class BaseModel(nn.Module, Generic[ConfigT]):
             return self._activation_offload_cached
         return os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0") == "1"
 
+    # --- Narrow HF Checkpoint Entrypoints ---
+
+    @property
+    def checkpoint_io(self) -> CheckpointService | None:
+        """Bound HF checkpoint service, or ``None`` for a pure execution-domain model."""
+        return self._checkpoint_io
+
     def bind_checkpoint_io(self, io: CheckpointService) -> None:
         self._checkpoint_io = io
+        # 仅在 BaseModel.__init__ 完成后同步扫描 precision（子类可在 super().__init__ 前预先绑定 io）
+        if "precision" in self.__dict__:
+            self.sync_precision()
 
     def _require_checkpoint_io(self) -> CheckpointService:
         if self._checkpoint_io is None:
@@ -117,24 +132,6 @@ class BaseModel(nn.Module, Generic[ConfigT]):
                 "call bind_checkpoint_io() or build the model from an HF-aware Config before HF I/O."
             )
         return self._checkpoint_io
-
-    @property
-    def load_spec_mapping(self) -> dict[str, LoadSpec]:
-        return self._require_checkpoint_io().load_spec_mapping
-
-    @property
-    def hf_weight_adapter(self) -> object | None:
-        return self._require_checkpoint_io().hf_weight_adapter
-
-    @property
-    def _hf_path(self) -> Path | None:
-        return self._require_checkpoint_io().hf_path
-
-    @property
-    def weight_dequantizer(self) -> WeightDequantizer | None:
-        if self._checkpoint_io is not None:
-            return self._checkpoint_io.weight_dequantizer
-        return None
 
     def set_hf(self, hf_path: str | Path) -> None:
         self._require_checkpoint_io().set_hf(hf_path)
@@ -154,6 +151,7 @@ class BaseModel(nn.Module, Generic[ConfigT]):
         save_dtype: torch.dtype = torch.bfloat16,
         safetensors_prefix: str = "model",
     ) -> TowerExportReport | ExportedWeightReport:
+        self.sync_precision()
         return self._require_checkpoint_io().save_hf(hf_dir, save_dtype, safetensors_prefix)
 
     def prepare_hf(self, hf_path: str | Path, strict: bool = True) -> object:
@@ -170,10 +168,28 @@ class BaseModel(nn.Module, Generic[ConfigT]):
         save_dtype: torch.dtype = torch.bfloat16,
         safetensors_prefix: str = "model",
     ) -> Future[Path]:
+        self.sync_precision()
         return self._require_checkpoint_io().async_save_hf(hf_dir, save_dtype, safetensors_prefix)
 
     def destroy_async_hf_resources(self) -> None:
         self._require_checkpoint_io().destroy_async_hf_resources()
+
+    # --- Precision & Weight Rematerialization Synchronization ---
+
+    def sync_precision(self) -> PrecisionPolicy:
+        """Scan and validate module-declared FP32 parameters/buffers into ``self.precision``."""
+        return self.precision.scan(self)
+
+    def _notify_weights_rematerialized(self) -> None:
+        """Refresh precision scan and bound ``CheckpointService`` metadata after weight changes."""
+        self.sync_precision()
+        if self._checkpoint_io is not None:
+            self._checkpoint_io.on_weights_rematerialized()
+
+    def _apply_topology(self, topology: ParallelTopology) -> None:
+        self._topology = topology
+        self.fsdp_mesh = topology.fsdp_mesh
+        self.hsdp_mesh = topology.hsdp_mesh
 
     def destroy_runtime_resources(self) -> None:
         """Release model-owned runtime resources (e.g. EP buffers); never destroys cached DeviceMeshes."""
@@ -195,7 +211,15 @@ class BaseModel(nn.Module, Generic[ConfigT]):
 
     @property
     def world_mesh(self) -> DeviceMesh | None:
-        return self._fsdp.world_mesh
+        if self._topology is not None and self._topology.world_mesh is not None:
+            return self._topology.world_mesh
+        if dist.is_initialized():
+            return get_device_mesh(DEVICE, (dist.get_world_size(),))
+        return None
+
+    @property
+    def topology(self) -> ParallelTopology | None:
+        return self._topology
 
     @property
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
@@ -221,31 +245,12 @@ class BaseModel(nn.Module, Generic[ConfigT]):
                 self._float8_handler.build_reduce_mesh(self, self.fsdp_mesh)
         return self._float8_handler
 
-    def to_hf_key_list(self, key: str) -> list[str]:
-        if self._checkpoint_io is not None:
-            return self._checkpoint_io.to_hf_key_list(key)
-        return self._model_hf_keys(self._clean_param_name(key))
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [key]
-
-    def hf_tensor_to_canonical(self, name: str, loaded_tensor: torch.Tensor) -> torch.Tensor:
-        return self._require_checkpoint_io().hf_tensor_to_canonical(name, loaded_tensor)
-
-    def param_to_safetensor(self, safetensor: torch.Tensor, hf_param_name: str) -> torch.Tensor:
-        return self._require_checkpoint_io().param_to_safetensor(safetensor, hf_param_name)
-
     def _clean_param_name(self, name: str) -> str:
         return clean_checkpoint_fqn(name.replace("_orig_mod.", ""))
 
-    def _init_load_spec(self) -> None:
-        # 纯执行模型未绑定 CheckpointService 时无需构建 HF 权重映射，保证 checkpoint_io=None 可直接前反向与分片。
-        if self._checkpoint_io is not None:
-            self._checkpoint_io.init_load_spec()
-
     def collect_optim_param_roles(self) -> dict[str, str]:
         """Return AC-cleaned FQN -> optimizer role from module hooks and explicit embedding/lm_head slots (F5)."""
-        owned = list(self.precision._iter_owned_modules())
+        owned = list(PrecisionPolicy.iter_owned_modules(self))
         fqns_by_param_id: dict[int, list[str]] = {}
         actual_fqns: set[str] = set()
         for path, module in owned:
@@ -292,21 +297,80 @@ class BaseModel(nn.Module, Generic[ConfigT]):
                     roles[self._clean_param_name(f"{slot}.{pname}")] = role
         return roles
 
-    def fully_shard(self, fsdp_config: FSDPConfig, *, materialize_device: torch.device | str | None = None) -> Self:
-        return self._fsdp.fully_shard_base(fsdp_config, materialize_device=materialize_device)
+    # --- 3 Declarative Subclass FSDP Hooks ---
 
-    def _before_fsdp_shard(self, fsdp_config: FSDPConfig) -> None:
-        return None
+    def before_fsdp_shard(self, fsdp_config: FSDPConfig) -> None:
+        del fsdp_config
 
-    def iter_fsdp_blocks(self) -> Sequence[nn.Module]:
-        return ()
-
-    def _fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
+    def fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
+        del module
         return set()
 
+    def fsdp_block_groups(self, fsdp_config: FSDPConfig) -> Sequence[FSDPBlockGroup]:
+        del fsdp_config
+        return ()
+
+    def _iter_direct_child_models(self) -> list[BaseModel[Any]]:
+        """Return direct owned child ``BaseModel`` instances, stopping recursion at each ``BaseModel`` boundary."""
+        found: list[BaseModel[Any]] = []
+        seen: set[int] = set()
+
+        def walk(module: nn.Module) -> None:
+            for child in module.children():
+                if isinstance(child, BaseModel):
+                    if id(child) not in seen:
+                        seen.add(id(child))
+                        found.append(child)
+                    continue
+                walk(child)
+
+        walk(self)
+        return found
+
+    def fully_shard(
+        self,
+        fsdp_config: FSDPConfig,
+        *,
+        materialize_device: torch.device | str | None = None,
+    ) -> Self:
+        self.fsdp_config = fsdp_config
+        self._lock_activation_offload(fsdp_config)
+        self.before_fsdp_shard(fsdp_config)
+
+        topo = ParallelTopology.build(simple_1d=True)
+        self._apply_topology(topo)
+
+        # 仅遍历直接拥有的顶层子 BaseModel（遇 BaseModel 即止），由各自 fully_shard 自底向上递归，避免 3+ 层嵌套重复分片。
+        for submodel in self._iter_direct_child_models():
+            submodel.fully_shard(fsdp_config, materialize_device=materialize_device)
+
+        shard_root = bool(getattr(self.config, "fully_shard", True))
+        groups = tuple(self.fsdp_block_groups(fsdp_config))
+        plan = FSDPShardPlan(
+            fsdp_config=fsdp_config,
+            topology=topo,
+            precision=self.precision,
+            block_groups=groups,
+            ignored_params_fn=self.fsdp_ignored_params,
+            activation_checkpoint_override=getattr(self.config, "activation_checkpoint_override", None),
+            activation_checkpoint_policy_fn=getattr(self, "activation_checkpoint_policy_fn", None),
+            shard_root=shard_root,
+            root_reshard_after_forward=self.fsdp_root_reshard_after_forward,
+            materialize_device=materialize_device if materialize_device is not None else self.device,
+            should_materialize_meta=shard_root,
+            on_rematerialized=self._notify_weights_rematerialized,
+        )
+        self._sharder.shard(self, plan)
+        return self
+
     @torch.no_grad()
-    def scale_and_reduce_grad(self):
-        self._fsdp.scale_and_reduce_grad()
+    def scale_and_reduce_grad(self) -> None:
+        self._sharder.reduce_gradients(
+            self,
+            topology=self._topology,
+            precision=self.precision,
+            is_moe=False,
+        )
 
     @torch.no_grad()
     def init_weights(self):
@@ -315,6 +379,7 @@ class BaseModel(nn.Module, Generic[ConfigT]):
         initialized_params = default_init_weights(self)
         if missing := {self._clean_param_name(name) for name, _ in self.named_parameters()} - initialized_params:
             raise RuntimeError(f"{missing} is not initialized")
+        self._notify_weights_rematerialized()
 
     def build_rotary_embedding(self, config: TransformerConfig) -> nn.Module:
         rope_cfg: RoPEConfig | None = config.rope_parameters_cfg
@@ -342,6 +407,10 @@ class BaseModel(nn.Module, Generic[ConfigT]):
             raise TypeError(
                 f"_to_device_dtype only accepts floating point or complex dtypes, but got desired dtype={dtype}"
             )
+
+        for submodel in self.modules():
+            if isinstance(submodel, BaseModel):
+                submodel.sync_precision()
 
         buffer_ids = {
             id(buffer)
@@ -388,37 +457,6 @@ class BaseModel(nn.Module, Generic[ConfigT]):
         torch._dynamo.maybe_mark_dynamic(seq_ctx.cu_seq_lens_k, dim)
         if seq_ctx.cu_seq_lens_q_cpu is not None and seq_ctx.cu_seq_lens_q_cpu is not seq_ctx.cu_seq_lens_q:
             torch._dynamo.maybe_mark_dynamic(seq_ctx.cu_seq_lens_q_cpu, dim)
-
-    def _collect_full_state_dict(self, module: nn.Module) -> dict[str, torch.Tensor]:
-        return self._require_checkpoint_io().collect_full_state_dict(module)
-
-    def _read_hf_tensor(self, hf_key: str, checkpoint_loader: HFCheckpointLoader) -> torch.Tensor | None:
-        return self._require_checkpoint_io().read_hf_tensor(hf_key, checkpoint_loader)
-
-    def _read_hf_tensors(
-        self, hf_keys: list[str], checkpoint_loader: HFCheckpointLoader, *, device: torch.device
-    ) -> tuple[list[torch.Tensor], list[str]]:
-        return self._require_checkpoint_io().read_hf_tensors(hf_keys, checkpoint_loader, device=device)
-
-    def _get_hf_param(
-        self,
-        params: list[tuple[torch.Tensor, LoadSpec]],
-        dtype: torch.dtype,
-        device: torch.device | str = "cpu",
-        bucket_size: int | None = None,
-        distributed_save: bool = False,
-        preserved_fused_shard_group: dist.ProcessGroup | None = None,
-        target_fused_key_partition: tuple[int, int] | None = None,
-    ) -> Iterator[tuple[list[str], list[torch.Tensor]]]:
-        return self._require_checkpoint_io().get_hf_param(
-            params,
-            dtype,
-            device=device,
-            bucket_size=bucket_size,
-            distributed_save=distributed_save,
-            preserved_fused_shard_group=preserved_fused_shard_group,
-            target_fused_key_partition=target_fused_key_partition,
-        )
 
     def build_loss_ctx_batch(
         self, data_batch: list[dict[str, Any]], sp_mesh: DeviceMesh | None = None
@@ -583,7 +621,7 @@ class BaseModel(nn.Module, Generic[ConfigT]):
         self._compiler.disable_compile_cfg(obj)
 
     def _maybe_enable_compile(self, compile_cfg: dict[str, TorchCompileOption]) -> None:
-        self._compiler.maybe_enable_compile(compile_cfg)
+        self._compiler.apply(self, compile_cfg)
 
     @overload  # type: ignore
     def __call__(self, seq_ctx: SequenceContext, loss_ctx: dict[str, BaseLossContext] | None) -> ModelOutputs: ...
@@ -592,3 +630,65 @@ class BaseModel(nn.Module, Generic[ConfigT]):
     def __call__(self, seq_ctx: list[SequenceContext], loss_ctx: list[dict[str, BaseLossContext]]) -> ModelOutputs: ...
 
     __call__ = nn.Module.__call__
+
+
+class DecoderLayerDict(nn.ModuleDict):
+    """Compact repr for homogeneous decoder stacks without mutating global ``nn.ModuleDict.__repr__``."""
+
+    def __repr__(self) -> str:
+        reprs = [repr(item) for item in self.values()]
+        if not reprs:
+            return f"{self._get_name()}()"
+        groups: list[list[Any]] = [[0, 0, reprs[0]]]
+        for i, r in enumerate(reprs[1:], 1):
+            if r == groups[-1][2]:
+                groups[-1][1] = i
+            else:
+                groups.append([i, i, r])
+        lines = [
+            (f"({s}): {b}" if s == e else f"({s}-{e}): {e - s + 1} x {b}").replace("\n", "\n  ") for s, e, b in groups
+        ]
+        return f"{self._get_name()}(\n  " + "\n  ".join(lines) + "\n)"
+
+
+class DTensorEmbedding(nn.Embedding):
+    """FSDP2/EP-safe Embedding unwrapping sharded weight DTensor without runtime MethodType patching."""
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
+        return F.embedding(
+            input, weight, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse
+        )
+
+
+def resolve_rotary_pos_emb(
+    rotary_emb: nn.Module | nn.ModuleDict | None,
+    layers_type: Sequence[str] | None,
+    layer_idx: int,
+    hidden_states: torch.Tensor,
+    position_ids: torch.Tensor | None,
+    cache: dict[str, PositionEmbeddings | None],
+    layer: nn.Module | None = None,
+) -> PositionEmbeddings | None:
+    """Resolve and cache ``(cos, sin)`` for single RoPE, per-``layer_type`` ``ModuleDict``, or ``None``/NoPE."""
+    if rotary_emb is None:
+        return None
+    if not isinstance(rotary_emb, nn.ModuleDict):
+        if "default" not in cache:
+            cache["default"] = rotary_emb(hidden_states, position_ids)
+        return cache["default"]
+    ltype = getattr(unwrap_checkpoint(layer), "layer_type", None) if layer is not None else None
+    cfg_ltype = layers_type[layer_idx] if layers_type is not None and layer_idx < len(layers_type) else None
+    explicit = ltype if ltype not in (None, "", "default") else cfg_ltype
+    if explicit not in (None, "", "default"):
+        key = cast(str, explicit)
+        # 显式层类型为 NoPE 或未知类型时不得回退 default RoPE
+        if key.lower() in ("nope", "none") or key not in rotary_emb:
+            return None
+    elif "default" in rotary_emb:
+        key = "default"
+    else:
+        return None
+    if key not in cache:
+        cache[key] = rotary_emb[key](hidden_states, position_ids)
+    return cache[key]

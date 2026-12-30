@@ -295,7 +295,7 @@ class TestBackboneCoreContracts:
         assert isinstance(model.mtp_block, DraftHead)
         assert model.get_draft_head() is model.mtp_block
         assert model.mtp_block.iter_stages() == list(model.mtp_block.layers)
-        assert model._fsdp.iter_draft_stages() == []
+        assert model.iter_draft_stages() == []
         draft_out = model.mtp_block.forward_draft(
             hidden_states=torch.randn(1, 4, cfg.hidden_size),
             seq_ctx=SequenceContext.from_input_ids((torch.ones(1, 4, dtype=torch.long),), device="cpu"),
@@ -986,9 +986,7 @@ class TestBackboneDraftHeadAndMoERuntime:
 class TestIsMoEDecouplingAndCastPolicy:
     """self.is_moe 与 aux_loss 解耦、纯 TransformerConfig 混插 MoE 层及 FSDPCastPolicyModule 契约测试。"""
 
-    def test_moe_without_aux_loss_returns_moe_outputs_and_router_logits(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_moe_without_aux_loss_returns_moe_outputs_and_router_logits(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 回归：aux_loss_cfg=None 的 MoE 模型在单批与 Domino 下均返回 MoEModelOutputs 与 router_logits（改前会静默退化并丢路由）
         # 示例:
         #   MoEConfig(aux_loss_cfg=None, n_routed_experts=4, num_hidden_layers=2)
@@ -1059,12 +1057,14 @@ class TestIsMoEDecouplingAndCastPolicy:
         assert "maxvio" not in post["logs_info"]
 
     def test_plain_transformer_config_with_moe_layer_and_fsdp_cast_policy_protocol(self) -> None:
-        # 验证纯 TransformerConfig 混插 MoE 层时 is_moe=True 且 FSDP 拓扑不访问缺失 ep_size；显式 FSDPCastPolicyModule 契约生效
+        # 验证纯 TransformerConfig 混插 MoE 层时 is_moe=True 且 fsdp_block_groups 保留末层不重计算；显式 FSDPCastPolicyModule 契约覆盖文本与三大视觉块
         from torch.distributed.fsdp import MixedPrecisionPolicy
 
         from xtuner.v1.model.deepseek_v41.decoder_layer import DeepseekV41DecoderLayer
         from xtuner.v1.model.deepseek_v41.dspark import DeepseekV41MTPStage
-        from xtuner.v1.model_core.fsdp_topology import _is_moe_model
+        from xtuner.v1.model.deepseek_v41.vision import DeepseekV41VisionBlock, DeepseekV41VisionModel
+        from xtuner.v1.model.glm53.vision import Glm53VisionBlock, Glm53VisionModel
+        from xtuner.v1.model.qwen3_vl.vision import Qwen3VLVisionLayer, Qwen3VLVisionModel
         from xtuner.v1.model_core.precision import FSDPCastPolicyModule
         from xtuner.v1.module_core.decoder_layer import (
             DecoderLayerContract,
@@ -1092,18 +1092,25 @@ class TestIsMoEDecouplingAndCastPolicy:
         assert not hasattr(cfg, "ep_size")
         mixed = _MixedMoEBackbone(cfg)
         assert mixed.is_moe is True
-        assert _is_moe_model(mixed) is True
         assert mixed.moe_runtime is not None
-        mixed.fsdp_config = FSDPConfig(recompute_ratio=1.0)
-        # MoE 末层保留不重计算语义（纯 Dense ratio=1.0 会返回 True）
-        assert mixed._fsdp._should_recompute(layer_idx=0) is True
-        assert mixed._fsdp._should_recompute(layer_idx=1) is False
+        # MoE 末层保留不重计算语义（纯 Dense ratio=1.0 会重计算全部层）
+        ac_indices = mixed.fsdp_block_groups(FSDPConfig(recompute_ratio=1.0))[0].recompute_block_indices
+        assert ac_indices == frozenset({0})
 
-        # 显式 ClassVar 契约与 FSDPCastPolicyModule 协议校验
+        # 显式 ClassVar 契约与 FSDPCastPolicyModule 协议校验（含 3 大 VLM 视觉块 FP32 RoPE 保护）
         assert DecoderLayerContract.fsdp_cast_forward_inputs is True
         assert StandardDecoderLayer.fsdp_cast_forward_inputs is True
         assert DeepseekV41DecoderLayer.fsdp_cast_forward_inputs is False
         assert DeepseekV41MTPStage.fsdp_cast_forward_inputs is False
+        for vis_cls in (
+            Qwen3VLVisionLayer,
+            Qwen3VLVisionModel,
+            Glm53VisionBlock,
+            Glm53VisionModel,
+            DeepseekV41VisionBlock,
+            DeepseekV41VisionModel,
+        ):
+            assert vis_cls.fsdp_cast_forward_inputs is False, f"{vis_cls.__name__} must protect FP32 RoPE inputs"
 
         class _NoCastLayer(DecoderLayerContract):
             fsdp_cast_forward_inputs = False

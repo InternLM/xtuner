@@ -103,6 +103,7 @@ class TestResidualConnectors:
         model.r_plain = PlainResidual()
         model.r_mhc = HyperConnection(16, norm_eps=1e-5)
         model.r_single = SinglePassHC(16, norm_eps=1e-5)
+        model.sync_precision()
 
         names = model.precision.param_names
         assert {"r_mhc.base", "r_mhc.scale"} <= names

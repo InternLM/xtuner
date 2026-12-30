@@ -1055,7 +1055,7 @@ if __name__ == "__main__":
 
 def test_hf_keys_follow_the_released_names():
     model = build(tiny_config(vocab_size=9, engram=tiny_engram_config()))
-    hf_keys = [key for name in model.state_dict() for key in model.to_hf_key_list(name)]
+    hf_keys = [key for name in model.state_dict() for key in model.checkpoint_io.to_hf_key_list(name)]
     assert len(hf_keys) == len(set(hf_keys)), "two XTuner tensors map to the same checkpoint key"
     keys = set(hf_keys)
     for expected in (
@@ -1097,23 +1097,23 @@ def test_hf_keys_follow_the_released_names():
     assert "layers.5.attn.indexer.wq_b.weight" in keys
     assert "layers.5.attn.compressor.wkv.weight" not in keys
     assert "layers.5.attn.indexer.wk.weight" not in keys
-    fused = model.to_hf_key_list("layers.2.mlp.experts.fused_w1w3.weight")
+    fused = model.checkpoint_io.to_hf_key_list("layers.2.mlp.experts.fused_w1w3.weight")
     assert fused[:4] == [
         "layers.2.ffn.experts.0.w1.weight",
         "layers.2.ffn.experts.0.w3.weight",
         "layers.2.ffn.experts.1.w1.weight",
         "layers.2.ffn.experts.1.w3.weight",
     ]
-    assert model.to_hf_key_list("layers.2.mlp.experts.fused_w2.weight") == [
+    assert model.checkpoint_io.to_hf_key_list("layers.2.mlp.experts.fused_w2.weight") == [
         f"layers.2.ffn.experts.{expert}.w2.weight" for expert in range(4)
     ]
-    assert model.to_hf_key_list("layers.2.mlp.shared_experts.gate_proj.weight") == [
+    assert model.checkpoint_io.to_hf_key_list("layers.2.mlp.shared_experts.gate_proj.weight") == [
         "layers.2.ffn.shared_experts.w1.weight"
     ]
-    assert model.to_hf_key_list("layers.2.mlp.shared_experts.up_proj.weight") == [
+    assert model.checkpoint_io.to_hf_key_list("layers.2.mlp.shared_experts.up_proj.weight") == [
         "layers.2.ffn.shared_experts.w3.weight"
     ]
-    assert model.to_hf_key_list("layers.2.mlp.shared_experts.down_proj.weight") == [
+    assert model.checkpoint_io.to_hf_key_list("layers.2.mlp.shared_experts.down_proj.weight") == [
         "layers.2.ffn.shared_experts.w2.weight"
     ]
 

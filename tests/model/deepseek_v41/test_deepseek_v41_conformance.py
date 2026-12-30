@@ -307,8 +307,8 @@ def _make_weight_iterator(model: Any, transport_type: str = "ipc", backend: str 
 
 
 def _expected_tower_hf_keys(tower: Any) -> set[str]:
-    tower._init_load_spec()
-    return {k for s in tower.load_spec_mapping.values() for k in s.global_hf_keys}
+    tower._notify_weights_rematerialized()
+    return {k for s in tower.checkpoint_io.load_spec_mapping.values() for k in s.global_hf_keys}
 
 
 def _all_pinned_param_names(model: BaseComposeModel) -> set[str]:
@@ -806,10 +806,11 @@ def _m3_probe_hf_keys(model: Any) -> dict[str, list[str]]:
     for full_name in M3_KEY_GRAD_PROBES:
         tower_name, local_name = full_name.split(".", 1)
         part = getattr(model, tower_name)
-        if not getattr(part, "load_spec_mapping", None):
-            part._init_load_spec()
-        spec = part.load_spec_mapping.get(local_name)
-        assert spec is not None, f"M3 probe {full_name} missing from {tower_name}.load_spec_mapping"
+        part_cio = part.checkpoint_io
+        if not getattr(part_cio, "load_spec_mapping", None):
+            part._notify_weights_rematerialized()
+        spec = part_cio.load_spec_mapping.get(local_name)
+        assert spec is not None, f"M3 probe {full_name} missing from {tower_name}.checkpoint_io.load_spec_mapping"
         result[full_name] = list(spec.global_hf_keys)
     return result
 

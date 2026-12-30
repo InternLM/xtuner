@@ -72,9 +72,6 @@ class _TinyBackbone(CoreBaseModel):
         self.lm_head = nn.Linear(8, 16, bias=False)
         self._hf_prefix = hf_prefix
 
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [f"{self._hf_prefix}{key}"]
-
 
 class _TinyTowerConfig(XTunerBaseModelConfig):
     model_config = ConfigDict(extra="forbid")
@@ -91,7 +88,7 @@ class _TinyTowerConfig(XTunerBaseModelConfig):
             else {"quantization_config": self.quant_cfg},
         )
         tower.blocks = nn.ModuleDict({"0": nn.Linear(8, 8, bias=False)})
-        tower._init_load_spec()
+        tower._notify_weights_rematerialized()
         return tower
 
 
@@ -210,7 +207,11 @@ class TestModelHFBoundariesAndBindings:
         cio = bind_hf_checkpoint_io(
             src, adapter=StandardHFWeightAdapter(prefix="model."), raw_hf_config={"model_type": "tiny"}
         )
-        assert src.load_spec_mapping is cio.load_spec_mapping and src.hf_weight_adapter is cio.hf_weight_adapter
+        assert (
+            src.checkpoint_io is cio
+            and not hasattr(src, "load_spec_mapping")
+            and not hasattr(src, "hf_weight_adapter")
+        )
         src.save_hf(tmp_path / "ckpt")
 
         index = json.loads((tmp_path / "ckpt" / "model.safetensors.index.json").read_text(encoding="utf-8"))
@@ -276,7 +277,7 @@ class TowerCfg(XTunerBaseModelConfig):
     def build(self):
         t = PureModel()
         bind_hf_checkpoint_io(t, adapter=StandardHFWeightAdapter(prefix=self.prefix), raw_hf_config=raw)
-        t._init_load_spec()
+        t._notify_weights_rematerialized()
         return t
 
 class ComposeCfg(BaseComposeConfig):
@@ -379,7 +380,7 @@ class TestF1WeightMappingBijectionAndIndex:
             adapter=StandardHFWeightAdapter(literal_rewrites=(("p_b", "p_a"),)),
         )
         with pytest.raises(ValueError, match="collision"):
-            cross._init_load_spec()
+            cross._notify_weights_rematerialized()
 
     def test_tied_embedding_exemption(self) -> None:
         # 验证仅 tie_word_embeddings=True 且 prev_param is cur_param 时豁免共享 HF 键，其余同键映射一律报错
@@ -633,12 +634,14 @@ print("TIED_FSDP_OK")
 
         # 读盘期返回缺失键时 strict=True 在塔加载后仍须报 RuntimeError，不能只依赖前置索引校验
         runtime_missing = _build_compose()
-        runtime_missing.language_model._read_hf_tensor = lambda hf_key, loader: None  # type: ignore[assignment]
+        cast(CheckpointIO, runtime_missing.language_model.checkpoint_io)._read_hf_tensor = lambda hf_key, loader: None  # type: ignore[assignment]
         with pytest.raises(RuntimeError, match="Missing keys in checkpoint"):
             runtime_missing.from_hf(clean_dir, strict=True, load_device="cpu")
 
         runtime_missing_prepare = _build_compose()
-        runtime_missing_prepare.language_model._read_hf_tensor = lambda hf_key, loader: None  # type: ignore[assignment]
+        cast(CheckpointIO, runtime_missing_prepare.language_model.checkpoint_io)._read_hf_tensor = (  # type: ignore[assignment]
+            lambda hf_key, loader: None
+        )
         relaxed_prepared = runtime_missing_prepare.prepare_hf(clean_dir, strict=False)
         assert relaxed_prepared["language_model"].missing_keys
         assert relaxed_prepared["language_model"].unloaded_keys

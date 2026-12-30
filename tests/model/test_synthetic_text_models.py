@@ -88,7 +88,7 @@ class TestQwen2DenseConformance(SyntheticModelConformanceSuite):
         for proj in ("q_proj", "k_proj", "v_proj"):
             key = f"layers.0.self_attn.{proj}.bias"
             assert key in model.state_dict()
-            assert model.to_hf_key_list(key) == [f"model.{key}"]
+            assert model.checkpoint_io.to_hf_key_list(key) == [f"model.{key}"]
 
 
 class TestQwen3DenseConformance(SyntheticModelConformanceSuite):
@@ -102,7 +102,7 @@ class TestQwen3DenseConformance(SyntheticModelConformanceSuite):
         for name in ("q_norm", "k_norm"):
             key = f"layers.0.self_attn.{name}.weight"
             assert key in model.state_dict()
-            assert model.to_hf_key_list(key) == [f"model.{key}"]
+            assert model.checkpoint_io.to_hf_key_list(key) == [f"model.{key}"]
 
 
 class TestQwen3MoEConformance(SyntheticModelConformanceSuite):
@@ -173,7 +173,7 @@ class TestDeepSeekV3Conformance(SyntheticModelConformanceSuite):
         buffers = dict(model.named_buffers())
         assert bias_key in buffers and buffers[bias_key].dtype == torch.float32
         assert model.precision.save_dtype(bias_key, torch.float32, is_buffer=True) == torch.float32
-        assert model.to_hf_key_list(bias_key) == ["model.layers.1.mlp.gate.e_score_correction_bias"]
+        assert model.checkpoint_io.to_hf_key_list(bias_key) == ["model.layers.1.mlp.gate.e_score_correction_bias"]
 
 
 class TestGptOssMoEConformance(SyntheticModelConformanceSuite):
@@ -240,21 +240,21 @@ def _check_stacked_and_split_mapping() -> None:
     sp_cfg = _q35_split_cfg().model_copy(update={"mtp_config": mtp})
     stacked: Any = _fill_deterministic(st_cfg.build())
     split: Any = _fill_deterministic(sp_cfg.build())
-    st_hf = stacked.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight")
-    sp_hf = split.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight")
+    st_hf = stacked.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight")
+    sp_hf = split.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight")
     assert len(st_hf) == 1 and st_hf[0].endswith("experts.gate_up_proj")
     assert len(sp_hf) == 2 * 4 and sp_hf[0].endswith("experts.0.gate_proj.weight")
     assert "layers.0.mlp.experts.fused_w1w3.weight" in stacked.state_dict()
     assert "layers.0.mlp.experts.fused_w1w3.weight" in split.state_dict()
     # stacked gate/up/down bias 与 MTP 映射
-    st_bias = stacked.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.bias")
+    st_bias = stacked.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.bias")
     assert st_bias and st_bias[0].endswith("gate_up_proj_bias")
-    sp_bias = split.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.bias")
+    sp_bias = split.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.bias")
     assert sp_bias and sp_bias[0].endswith("gate_up_proj_bias")
-    mtp_q_st = stacked.to_hf_key_list("mtp_block.layers.0.decoder_layer.self_attn.q_proj.weight")
-    mtp_q_sp = split.to_hf_key_list("mtp_block.layers.0.decoder_layer.self_attn.q_proj.weight")
+    mtp_q_st = stacked.checkpoint_io.to_hf_key_list("mtp_block.layers.0.decoder_layer.self_attn.q_proj.weight")
+    mtp_q_sp = split.checkpoint_io.to_hf_key_list("mtp_block.layers.0.decoder_layer.self_attn.q_proj.weight")
     assert mtp_q_st and mtp_q_st[0].startswith("mtp.") and mtp_q_sp[0].startswith("mtp.")
-    mtp_e_sp = split.to_hf_key_list("mtp_block.layers.0.decoder_layer.mlp.experts.fused_w1w3.weight")
+    mtp_e_sp = split.checkpoint_io.to_hf_key_list("mtp_block.layers.0.decoder_layer.mlp.experts.fused_w1w3.weight")
     assert len(mtp_e_sp) == 2 * 4 and "mtp." in mtp_e_sp[0]
 
 
@@ -472,7 +472,11 @@ class TestGlm53TextMoEConformance(SyntheticModelConformanceSuite):
         mtp_model: Any = mtp_cfg.build()
         assert len(mtp_model.mtp_block.layers) == 1 and mtp_model.mtp_block.mtp_config.num_layers == 2
         keys = [
-            k for n, _ in mtp_model.mtp_block.named_parameters() for k in mtp_model.to_hf_key_list(f"mtp_block.{n}")
+            k
+            for n, _ in mtp_model.mtp_block.named_parameters()
+            for k in mtp_model.checkpoint_io.to_hf_key_list(f"mtp_block.{n}")
         ]
         assert keys and all("layers.4." in k for k in keys)
-        assert mtp_model.to_hf_key_list("mtp_block.layers.0.eh_proj.weight")[0].endswith("layers.4.eh_proj.weight")
+        assert mtp_model.checkpoint_io.to_hf_key_list("mtp_block.layers.0.eh_proj.weight")[0].endswith(
+            "layers.4.eh_proj.weight"
+        )

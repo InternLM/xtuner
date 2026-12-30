@@ -134,9 +134,9 @@ class DeterministicDDPTestCase(DistributedTestBase):
 
         ``key_for`` selects each parameter's checkpoint key:
 
-        * ``None`` (default): ``module`` must expose ``to_hf_key_list`` (any XTuner ``BaseModel``);
-          ``module.to_hf_key_list(name)[0]`` is used. Lets a standalone XTuner tower load itself
-          without the caller re-passing ``module`` in a lambda.
+        * ``None`` (default): ``module`` must bind a ``checkpoint_io`` service (any HF-aware XTuner
+          ``BaseModel``); ``module.checkpoint_io.to_hf_key_list(name)[0]`` is used. Lets a standalone
+          XTuner tower load itself without the caller re-passing ``module`` in a lambda.
         * ``str``: treated as a prefix; ``key = key_for + name``. Convenient for an HF module
           whose checkpoint keys are ``"<prefix><param>"``.
         * ``Callable[[str], str]``: arbitrary mapping (used internally to apply ``hf_key_mapping``).
@@ -144,11 +144,14 @@ class DeterministicDDPTestCase(DistributedTestBase):
         ``loader`` (``HFCheckpointLoader``) reads only the safetensors shard holding each key, so a
         single layer can be loaded without materializing the full model."""
         if key_for is None:
-            if not hasattr(module, "to_hf_key_list"):
-                raise ValueError(f"module of type {type(module).__name__} has no `to_hf_key_list`; pass `key_for=`.")
+            cio = getattr(module, "checkpoint_io", None)
+            if cio is None:
+                raise ValueError(
+                    f"module of type {type(module).__name__} has no bound `checkpoint_io`; pass `key_for=`."
+                )
 
             def model_key(n: str) -> str:
-                return module.to_hf_key_list(n)[0]
+                return cio.to_hf_key_list(n)[0]
 
             get_key = model_key
         elif isinstance(key_for, str):
@@ -168,9 +171,9 @@ class DeterministicDDPTestCase(DistributedTestBase):
 
     @staticmethod
     def xtuner_ckpt_key(model, param_name: str) -> str:
-        """Resolve the HF checkpoint key for an XTuner parameter: ``to_hf_key_list`` plus the config's
-        ``hf_key_mapping`` (the remap normally applied inside ``_init_load_spec``)."""
-        key = model.to_hf_key_list(param_name)[0]
+        """Resolve the HF checkpoint key for an XTuner parameter: ``checkpoint_io.to_hf_key_list`` plus the config's
+        ``hf_key_mapping`` (the remap normally applied inside ``checkpoint_io.init_load_spec``)."""
+        key = model.checkpoint_io.to_hf_key_list(param_name)[0]
         for pattern, repl in (model.config.hf_key_mapping or {}).items():
             if re.search(pattern, key):
                 return re.sub(pattern, repl, key)
@@ -228,7 +231,7 @@ class DeterministicDDPTestCase(DistributedTestBase):
             mod.inv_freq.data = fresh.inv_freq.data.to(device=mod.inv_freq.device, dtype=mod.inv_freq.dtype)
 
         tied = getattr(model, "_tied_weights_keys", None) or {}
-        is_xtuner = hasattr(model, "to_hf_key_list")
+        is_xtuner = getattr(model, "checkpoint_io", None) is not None
 
         def key_for_param(param_name: str) -> str:
             full = prefix + param_name
@@ -236,11 +239,12 @@ class DeterministicDDPTestCase(DistributedTestBase):
             # is the one present in the checkpoint.
             if full in tied:
                 return tied[full]
-            # XTuner BaseModel sub-tower with its own `_hf_prefix` / `to_hf_key_list` (e.g.
+            # XTuner BaseModel sub-tower with its own bound CheckpointService (e.g.
             # `vision_tower`, `multi_modal_projector`): use that directly — the deployment prefix is
             # already baked in by the sub-tower, so no compose-level mapping is needed here.
-            if hasattr(submodule, "to_hf_key_list"):
-                return submodule.to_hf_key_list(param_name)[0]
+            sub_cio = getattr(submodule, "checkpoint_io", None)
+            if sub_cio is not None:
+                return sub_cio.to_hf_key_list(param_name)[0]
             if is_xtuner:
                 return self.xtuner_ckpt_key(model, full)
             # HF: state_dict key is exactly the named_parameters path.

@@ -13,6 +13,7 @@ from torch.distributed.fsdp import (
     FSDPModule,
     MixedPrecisionPolicy,
 )
+from torch.distributed.tensor import DTensor
 from typing_extensions import override
 
 from xtuner.v1.config import FSDPConfig
@@ -25,7 +26,8 @@ from xtuner.v1.model_core.base import (
     ModelOutputs,
     XTunerBaseModelConfig,
 )
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
+from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn
+from xtuner.v1.model_core.fsdp_topology import ParallelTopology, iter_block_group_modules
 from xtuner.v1.model_core.ports import ComposeCheckpointService
 from xtuner.v1.utils import get_device, get_logger, log_rank0
 from xtuner.v1.utils.dist_utils import get_device_mesh
@@ -68,74 +70,8 @@ class TowerSpec:
     config_scope: Literal["root", "text_config", "vision_config", "audio_config"] = "root"
 
 
-def init_world_mesh():
-    device = DEVICE
-    world_size = dist.get_world_size()
-    return get_device_mesh(device, (world_size,))
-
-
-def shard_vision_tower(
-    tower: BaseModel[Any],
-    fsdp_config: FSDPConfig,
-    *,
-    blocks: Sequence[nn.Module] | nn.ModuleList,
-    fsdp_mesh: DeviceMesh,
-) -> None:
-    """Shard a vision tower with fp32 master weights, vision AC, block FSDP and intra-block prefetch."""
-    num_recompute = int(len(blocks) * fsdp_config.vision_recompute_ratio)
-    if num_recompute > 0 and not isinstance(blocks, nn.ModuleList):
-        raise TypeError(
-            f"shard_vision_tower requires blocks to be nn.ModuleList when vision_recompute_ratio selects "
-            f"{num_recompute} blocks for AC, got {type(blocks).__name__}; pass tower's registered block ModuleList"
-        )
-
-    tower.fsdp_config = fsdp_config
-    tower._before_fsdp_shard(fsdp_config)
-    tower.fsdp_mesh = fsdp_mesh
-    tower._fsdp.world_mesh = fsdp_mesh
-
-    mp_policy = MixedPrecisionPolicy(
-        param_dtype=fsdp_config.param_dtype,
-        reduce_dtype=fsdp_config.reduce_dtype,
-        cast_forward_inputs=False,
-    )
-    tower.precision.set_default_mp_policy(mp_policy)
-
-    if fsdp_config.requires_grad:
-        tower._fsdp.cast_trainable_params_to_fp32()
-    else:
-        for param in tower.parameters():
-            param.requires_grad = False
-
-    offload_policy = CPUOffloadPolicy() if fsdp_config.cpu_offload else None
-    use_fsdp = getattr(getattr(tower, "config", None), "fully_shard", True)
-    fsdp_blocks: list[FSDPModule] = []
-    for idx, block in enumerate(blocks):
-        if idx < num_recompute:
-            block = apply_activation_checkpointing(
-                block,
-                preserve_rng_state=fsdp_config.checkpoint_preserve_rng_state,
-            )
-            if isinstance(blocks, nn.ModuleList):
-                blocks[idx] = block
-        if use_fsdp:
-            tower._fsdp.shard_module(
-                mesh=fsdp_mesh,
-                reshard_after_forward=True,
-                offload_policy=offload_policy,
-                module=block,
-            )
-            fsdp_blocks.append(cast(FSDPModule, block))
-
-    if use_fsdp:
-        for cur, nxt in zip(fsdp_blocks[:-1], fsdp_blocks[1:]):
-            cur.set_modules_to_forward_prefetch([nxt])
-        tower._fsdp.shard_module(
-            mesh=fsdp_mesh,
-            reshard_after_forward=True,
-            offload_policy=offload_policy,
-        )
-    tower._init_load_spec()
+def init_world_mesh() -> DeviceMesh:
+    return get_device_mesh(DEVICE, (dist.get_world_size(),))
 
 
 class BaseComposeModel(BaseModel):
@@ -171,25 +107,23 @@ class BaseComposeModel(BaseModel):
         )
 
     def prefetch_chain(self) -> list[tuple[nn.Module, list[nn.Module]]]:
-        """Derive cross-tower FSDP2 prefetch edges from ``named_towers()``."""
-        # 预留跨塔前向预取契约：按 named_towers() 顺序衔接各塔首末 FSDP 单元，新增塔只需声明 TowerSpec 与 iter_fsdp_blocks()
+        """Derive cross-tower FSDP2 prefetch edges from ``named_towers()`` and ``fsdp_block_groups()``."""
+        # 预留跨塔前向预取契约：按 named_towers() 顺序衔接各塔首末 FSDP 单元，新增塔只需声明 TowerSpec 与 fsdp_block_groups()
         lang = next((s.module for s in self.named_towers() if s.is_language and s.module is not None), None)
         if lang is None:
             return []
+        fsdp_cfg = self.fsdp_config or FSDPConfig()
         edges: list[tuple[nn.Module, list[nn.Module]]] = []
         prev: nn.Module = getattr(lang, "embed_tokens", lang)
         for spec in self.named_towers():
             if spec.is_language or spec.module is None:
                 continue
-            blocks = list(spec.module.iter_fsdp_blocks())
-            if not blocks:
-                raw_blocks = getattr(spec.module, "blocks", None)
-                if (
-                    isinstance(raw_blocks, (nn.ModuleList, list, tuple))
-                    and len(raw_blocks) > 0
-                    and isinstance(raw_blocks[0], FSDPModule)
-                ):
-                    blocks = list(raw_blocks)
+            blocks = [
+                block
+                for group in spec.module.fsdp_block_groups(fsdp_cfg)
+                if group.prefetch and group.shard_each_block
+                for block in iter_block_group_modules(group)
+            ]
             first_unit = blocks[0] if blocks else spec.module
             last_unit = blocks[-1] if blocks else spec.module
             edges.append((prev, [first_unit]))
@@ -252,32 +186,52 @@ class BaseComposeModel(BaseModel):
         materialize_device: torch.device | str | None = None,
     ) -> Self:
         self.fsdp_config = fsdp_config
+        self._lock_activation_offload(fsdp_config)
+        self.before_fsdp_shard(fsdp_config)
         for spec in self.named_towers():
             if spec.module is not None:
                 spec.module.fully_shard(self.fsdp_config, materialize_device=materialize_device)
 
+        topo = ParallelTopology.build(simple_1d=True)
+        self._apply_topology(topo)
+
         mp_policy = MixedPrecisionPolicy(param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype)
         self.precision.set_default_mp_policy(mp_policy)
+        self.sync_precision()
 
-        self.fsdp_mesh = init_world_mesh()
-        assert self.fsdp_mesh is not None
-
-        self._fsdp.shard_module(
-            mesh=self.fsdp_mesh,
-            reshard_after_forward=fsdp_config.reshard_after_forward,
-            offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
+        has_direct_params = any(True for _ in self.parameters(recurse=False))
+        has_fsdp_towers = any(
+            isinstance(spec.module, FSDPModule) or any(isinstance(m, FSDPModule) for m in spec.module.modules())
+            for spec in self.named_towers()
+            if spec.module is not None
         )
+        has_unsharded_child_params = any(not isinstance(p, DTensor) for p in self.parameters())
+        # PyTorch 2.9 FSDP2 单根约束：5 大 VLM 均在 compose.forward() 中先调用 language_model.embed_tokens 再进入
+        # language_model(...)；保持根级 fully_shard(self) 才能建立统一单根 _lazy_init 与跨塔预取共享 _comm_ctx
+        # （且当所有子塔已完成分片时 root._fsdp_param_group 为 None，零额外集合通信开销），并接管 fully_shard=False 子塔参数。
+        if has_direct_params or has_fsdp_towers or has_unsharded_child_params:
+            self._sharder.shard_module(
+                self,
+                self,
+                mesh=topo.shard_mesh,
+                world_mesh=topo.world_mesh,
+                precision=self.precision,
+                reshard_after_forward=fsdp_config.reshard_after_forward,
+                offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
+                ignored_params_fn=self.fsdp_ignored_params,
+            )
 
         for src, targets in self.prefetch_chain():
             fsdp_targets: list[FSDPModule] = [cast(FSDPModule, t) for t in targets if isinstance(t, FSDPModule)]
             if isinstance(src, FSDPModule) and fsdp_targets:
                 src.set_modules_to_forward_prefetch(fsdp_targets)
 
-        self._fsdp.materialize_meta(materialize_device)
-        # 子塔经父容器分片/物化后参数布局已更新，刷新全部塔的 LoadSpec 以同步 DTensor 分片信息
+        self._sharder.materialize_meta(self, materialize_device if materialize_device is not None else self.device)
+        # 子塔经父容器分片/物化后参数布局已更新，刷新全部塔的精度声明与 LoadSpec 以同步 DTensor 分片信息
         for spec in self.named_towers():
             if spec.module is not None:
-                spec.module._init_load_spec()
+                spec.module._notify_weights_rematerialized()
+        self._notify_weights_rematerialized()
         return self
 
     def prepare_hf(self, hf_path: str | Path, strict: bool = True) -> Any:  # type: ignore[override]
@@ -301,6 +255,10 @@ class BaseComposeModel(BaseModel):
         save_dtype: torch.dtype = torch.bfloat16,
         safetensors_prefix: str = "model",
     ) -> Any:
+        for spec in self.named_towers():
+            if spec.module is not None:
+                spec.module.sync_precision()
+        self.sync_precision()
         return self._require_checkpoint_io().save_hf(hf_dir, save_dtype, safetensors_prefix)
 
     def collect_optim_param_roles(self) -> dict[str, str]:
@@ -322,15 +280,18 @@ class BaseComposeModel(BaseModel):
             if tower is None:
                 continue
             tower_keys: set[str] = set()
+            cio = tower.checkpoint_io
             # 已构建 load_spec_mapping（含 hf_key_mapping 映射结果）时与真实导出键保持一致。
-            specs = getattr(getattr(tower, "_checkpoint_io", None), "load_spec_mapping", None)
-            if specs:
-                for lspec in specs.values():
+            if cio is not None and cio.load_spec_mapping:
+                for lspec in cio.load_spec_mapping.values():
                     tower_keys.update(lspec.global_hf_keys)
-            else:
+            elif cio is not None:
                 for name in tower.state_dict():
                     runtime_name = tower._clean_param_name(name)
-                    tower_keys.update(tower.to_hf_key_list(runtime_name))
+                    tower_keys.update(cio.to_hf_key_list(runtime_name))
+            else:
+                for name in tower.state_dict():
+                    tower_keys.add(tower._clean_param_name(name))
             for hf_key in sorted(tower_keys):
                 if hf_key in merged:
                     raise ValueError(

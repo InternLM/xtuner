@@ -308,14 +308,16 @@ class TestGptOssL2AdapterAndOps:
         model.init_weights()
         # 非专家 down_proj 名称经 param_to_safetensor 原样返回不 reshape
         non_exp = torch.randn(32, 16)
-        assert model.hf_weight_adapter.param_to_safetensor(non_exp, "model.layers.0.mlp.down_proj.weight") is non_exp
+        ckpt_io = model.checkpoint_io
+        assert isinstance(ckpt_io, CheckpointIO)
+        assert ckpt_io.hf_weight_adapter is not None
+        assert ckpt_io.hf_weight_adapter.param_to_safetensor(non_exp, "model.layers.0.mlp.down_proj.weight") is non_exp
 
-        ckpt_io = CheckpointIO(model=model)
         hf_tensors = {}
         specs = []
         for name, param in chain(model.named_parameters(), model.named_buffers()):
             clean = model._clean_param_name(name)
-            hf_keys = model.to_hf_key_list(clean)
+            hf_keys = ckpt_io.to_hf_key_list(clean)
             spec = LoadSpec.from_tensor(name=clean, hf_keys=hf_keys, tensor=param)
             names, tensors = ckpt_io._split_hf_tensors_for_save(param.detach(), spec.plan_hf_save())
             for hf_name, tensor in zip(names, tensors, strict=True):
@@ -329,7 +331,7 @@ class TestGptOssL2AdapterAndOps:
         for param, spec in specs:
             ref = param.detach().clone()
             load_plan = spec.plan_hf_load()
-            load_plan.load_into([loaded[k] for k in load_plan.hf_keys], param.data, model.hf_tensor_to_canonical)
+            load_plan.load_into([loaded[k] for k in load_plan.hf_keys], param.data, ckpt_io.hf_tensor_to_canonical)
             assert torch.equal(param.detach(), ref), spec.name
 
     @pytest.mark.gpu
@@ -340,12 +342,12 @@ class TestGptOssL2AdapterAndOps:
         cfg = _tiny_gpt_oss_config()
         model = cfg.build().cuda().to(torch.bfloat16)
         model.init_weights()
-        assert model.to_hf_key_list("layers.0.mlp.gate.weight") == ["model.layers.0.mlp.router.weight"]
-        assert model.to_hf_key_list("layers.0.mlp.gate.bias") == ["model.layers.0.mlp.router.bias"]
-        assert model.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight") == [
+        assert model.checkpoint_io.to_hf_key_list("layers.0.mlp.gate.weight") == ["model.layers.0.mlp.router.weight"]
+        assert model.checkpoint_io.to_hf_key_list("layers.0.mlp.gate.bias") == ["model.layers.0.mlp.router.bias"]
+        assert model.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight") == [
             "model.layers.0.mlp.experts.gate_up_proj"
         ]
-        assert model.to_hf_key_list("layers.0.mlp.experts.fused_w2.bias") == [
+        assert model.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w2.bias") == [
             "model.layers.0.mlp.experts.down_proj_bias"
         ]
         model.save_hf(tmp_path)

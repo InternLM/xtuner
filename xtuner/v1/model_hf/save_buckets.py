@@ -128,6 +128,8 @@ class _SaveBucketMixin:
         def ensure_load_spec_initialized(self) -> None: ...
         def _clean_name(self, name: str) -> str: ...
         def _load_spec_params(self) -> list[tuple[torch.Tensor, LoadSpec]]: ...
+        def _sync_model_precision(self) -> None: ...
+        def param_to_safetensor(self, safetensor: torch.Tensor, hf_param_name: str) -> torch.Tensor: ...
 
     def iter_hf_buckets(
         self,
@@ -217,14 +219,14 @@ class _SaveBucketMixin:
             if len(hf_keys) == 1:
                 hf_name = hf_keys[0]
                 name_list.append(hf_name)
-                hf_tensors.append(self.model.param_to_safetensor(full_tensor, hf_name))
+                hf_tensors.append(self.param_to_safetensor(full_tensor, hf_name))
                 float8_flags.append(runtime_is_float8)
                 continue
             fused_dim = load_spec.fused_dim
             assert fused_dim is not None, "fused_dim must be set when global_hf_keys has multiple entries"
             for hf_name, chunk in zip(hf_keys, full_tensor.chunk(len(hf_keys), dim=fused_dim), strict=True):
                 name_list.append(hf_name)
-                hf_tensors.append(self.model.param_to_safetensor(chunk, hf_name))
+                hf_tensors.append(self.param_to_safetensor(chunk, hf_name))
                 float8_flags.append(runtime_is_float8)
         if save_dtype == torch.float8_e4m3fn:
             hf_tensors, name_list = self._to_float8(hf_tensors, name_list, float8_flags, save_dtype)
@@ -295,6 +297,7 @@ class _SaveBucketMixin:
         assert not (preserved_fused_shard_group is not None and target_fused_key_partition is not None), "conflict"
         if not params:
             return
+        self._sync_model_precision()
         if bucket_size is None:
             bucket_size = self.model.config.hf_save_cfg.bucket_size
         bucket_reconstruction_bytes = 0
@@ -371,7 +374,7 @@ class _SaveBucketMixin:
             ):
                 return [], []
             hf_name = save_plan.hf_keys[0]
-            return [hf_name], [self.model.param_to_safetensor(full_tensor, hf_name)]
+            return [hf_name], [self.param_to_safetensor(full_tensor, hf_name)]
 
         dim = save_plan.fused_dim
         assert dim is not None, "fused_dim must be set when saving fused HF tensors"
@@ -411,7 +414,7 @@ class _SaveBucketMixin:
         hf_tensors = tensor_to_split.split([int(hf_tensor_size)] * len(hf_names), dim=dim)
         return (
             hf_names,
-            [self.model.param_to_safetensor(safetensor, name) for safetensor, name in zip(hf_tensors, hf_names)],
+            [self.param_to_safetensor(safetensor, name) for safetensor, name in zip(hf_tensors, hf_names)],
         )
 
     def _to_float8(

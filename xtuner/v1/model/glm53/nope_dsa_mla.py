@@ -291,7 +291,7 @@ class NoPEDSAMultiLatentAttention(MultiLatentAttention):
            `- SparseMLA(query, key, topk) -> (S,64,512) --absorb^-1(w_vc)--> (1,S,16384) -> o_proj
     """
 
-    # KPool / SparseMLA 自定义内核在 Dynamo 下需断点；CompileResolver 据此将外层 _before_mlp 自动降级 fullgraph=False
+    # KPool / SparseMLA 自定义内核在 Dynamo 下需断点；ModuleCompiler 据此将外层 _before_mlp 自动降级 fullgraph=False
     supports_fullgraph_compile: bool = False
 
     def __init__(

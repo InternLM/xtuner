@@ -276,7 +276,7 @@ def released_tensors(model):
         for name, tensor in part.state_dict().items():
             if name.startswith("engram_hash."):
                 continue
-            keys = part.to_hf_key_list(name)
+            keys = part.checkpoint_io.to_hf_key_list(name)
             for key, piece in zip(keys, tensor.chunk(len(keys), dim=0), strict=True):
                 stored = piece if "e_score_correction_bias" in name else piece.to(torch.bfloat16)
                 released[key] = stored.detach().clone().contiguous()
@@ -593,11 +593,15 @@ class TestRouterBias:
     def test_the_names_are_the_released_ones(self):
         model = build()
         backbone, aligner = model.language_model, model.multi_modal_projector
-        keys = {key for name in backbone.state_dict() for key in backbone.to_hf_key_list(name)}
+        keys = {key for name in backbone.state_dict() for key in backbone.checkpoint_io.to_hf_key_list(name)}
         assert {"layers.0.ffn.gate.bias", "layers.0.ffn.gate.bias_vl", "layers.5.ffn.gate.bias_vl"} <= keys
-        keys = {key for name in aligner.state_dict() for key in aligner.to_hf_key_list(name)}
+        keys = {key for name in aligner.state_dict() for key in aligner.checkpoint_io.to_hf_key_list(name)}
         assert {"aligner.w1.weight", "aligner.w2.weight", "image_start", "image_end", "image_newline"} <= keys
-        keys = {key for name in model.vision_tower.state_dict() for key in model.vision_tower.to_hf_key_list(name)}
+        keys = {
+            key
+            for name in model.vision_tower.state_dict()
+            for key in model.vision_tower.checkpoint_io.to_hf_key_list(name)
+        }
         assert {"vision.patch_embed.proj.weight", "vision.norm.weight"} <= keys
 
     def test_the_image_bias_starts_at_zero_like_the_text_bias(self):
@@ -649,7 +653,7 @@ class TestLoading:
             for name, tensor in part.state_dict().items():
                 if name.startswith("engram_hash."):
                     continue
-                keys = part.to_hf_key_list(name)
+                keys = part.checkpoint_io.to_hf_key_list(name)
                 for key, piece in zip(keys, tensor.chunk(len(keys), dim=0), strict=True):
                     torch.testing.assert_close(piece.float(), expected[key].float(), rtol=0, atol=0)
 
@@ -760,7 +764,7 @@ def check_vision_gradients(mine, theirs):
         module = getattr(mine, part)
         for name, parameter in module.named_parameters():
             assert parameter.grad is not None, name
-            (key,) = module.to_hf_key_list(name)
+            (key,) = module.checkpoint_io.to_hf_key_list(name)
             mine_gradients[key] = parameter.grad
     assert mine_gradients.keys() == theirs_gradients.keys(), sorted(mine_gradients.keys() ^ theirs_gradients.keys())
     worst = sorted(
@@ -788,6 +792,7 @@ class _CheckedPart:
 
     def __init__(self, prefix, parameters):
         self.prefix, self._parameters = prefix, parameters
+        self.checkpoint_io = self
 
     def named_parameters(self):
         return self._parameters.items()

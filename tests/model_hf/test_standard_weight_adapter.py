@@ -96,7 +96,7 @@ def _real_param_roundtrip(
     load_plan = spec.plan_hf_load()
     save_plan = spec.plan_hf_save()
 
-    ckpt_io = CheckpointIO(model=cast(CoreBaseModel, SimpleNamespace(param_to_safetensor=adapter.param_to_safetensor)))
+    ckpt_io = CheckpointIO(model=cast(CoreBaseModel, SimpleNamespace()), hf_weight_adapter=adapter)
     hf_names, hf_tensors = ckpt_io._split_hf_tensors_for_save(param.detach(), save_plan)
     assert len(hf_names) == len(hf_keys) and set(hf_names) == set(hf_keys)
     by_key = dict(zip(hf_names, hf_tensors, strict=True))
@@ -589,9 +589,6 @@ class TestF6ModelHFContractFixes:
                 super().__init__(_FallbackConfig(compile_cfg=False))
                 self.proj = nn.Linear(4, 4, bias=False)
 
-            def _model_hf_keys(self, key: str) -> list[str]:
-                return [f"model.{key}"]
-
         model = _FallbackModel()
         cio = bind_hf_checkpoint_io(model, adapter=StandardHFWeightAdapter(prefix="model."))
         assert cio.load_spec_mapping == {}
@@ -680,7 +677,9 @@ class TestF6ModelHFContractFixes:
             )
             is None
         )
-        assert extension_base.extra_tolerated_keys(cast(Any, object()), frozenset({"model.proj.weight"})) == frozenset()
+        assert (
+            extension_base.extra_tolerated_keys(cast(Any, object()), frozenset({"model.proj.weight"})) == frozenset()
+        )
         assert extension_base.load_custom_param(probe_tensor, cast(Any, None), cast(Any, None)) is None
         assert extension_base.decode_loaded_tensor("k", probe_tensor, cast(Any, object())) is probe_tensor
 
@@ -739,7 +738,7 @@ class TestAdditiveCheckpointExtensionE2E:
                     raw_hf_config={"model_type": "toy"},
                     extension=extension,
                 )
-                self._init_load_spec()
+                self._notify_weights_rematerialized()
 
         class _AdditiveExt(CheckpointExtension):
             def __init__(self) -> None:
@@ -773,7 +772,9 @@ class TestAdditiveCheckpointExtensionE2E:
                 extra |= {k for k in checkpoint_loader.weight_map if k.startswith("unbuilt.")}
                 return extra
 
-            def load_custom_param(self, param: torch.Tensor, load_spec: Any, checkpoint_loader: Any) -> list[str] | None:
+            def load_custom_param(
+                self, param: torch.Tensor, load_spec: Any, checkpoint_loader: Any
+            ) -> list[str] | None:
                 if load_spec.name != "custom_table.weight":
                     return None
                 (hf_key,) = load_spec.global_hf_keys
@@ -796,7 +797,11 @@ class TestAdditiveCheckpointExtensionE2E:
                 self.decoded.append(hf_key)
                 scale_key = hf_key.removesuffix(".weight") + ".scale"
                 if hf_key.endswith(".weight") and checkpoint_loader.is_key_exist(scale_key):
-                    scale = checkpoint_loader.load(scale_key) if rows is None else checkpoint_loader.load_rows(scale_key, *rows)
+                    scale = (
+                        checkpoint_loader.load(scale_key)
+                        if rows is None
+                        else checkpoint_loader.load_rows(scale_key, *rows)
+                    )
                     assert scale is not None
                     return tensor.float() * scale.float()
                 return tensor

@@ -100,10 +100,7 @@ class _MappedCriticModel(BaseModel):
         bind_hf_checkpoint_io(self)
         self.backbone = torch.nn.Linear(config.hidden_size, config.hidden_size, bias=False)
         self.lm_head = torch.nn.Linear(config.hidden_size, 1, bias=False)
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [key]
+        self._notify_weights_rematerialized()
 
 
 def _write_mapped_ckpt(tmpdir: str, tensors: dict) -> None:
@@ -131,8 +128,9 @@ class TestCriticCustomHFKeyMapping(unittest.TestCase):
         model = _MappedCriticModel(_MappedCriticConfig())
         expected = torch.tensor([[1.0, 2.0, 3.0, 4.0]], dtype=torch.float32)
 
-        # 公开 to_hf_key_list 已包含 critic 改名(hf_key_mapping 仍在 load spec 阶段单独应用)
-        self.assertEqual(model.to_hf_key_list("lm_head.weight"), ["value_head.weight"])
+        # 公开 checkpoint_io.to_hf_key_list 已包含 critic 改名(hf_key_mapping 仍在 load spec 阶段单独应用)
+        self.assertIsNotNone(model.checkpoint_io)
+        self.assertEqual(model.checkpoint_io.to_hf_key_list("lm_head.weight"), ["value_head.weight"])
 
         with tempfile.TemporaryDirectory() as tmpdir:
             _write_mapped_ckpt(
@@ -286,8 +284,9 @@ class TestCriticSFT(DeterministicDDPTestCase):
         pg = self.create_pg(str(DEVICE))
         with torch.device("meta"):
             model = _critic_model_cfg().build()
+        self.assertIsNotNone(model.language_model.checkpoint_io)
         self.assertEqual(
-            model.language_model.to_hf_key_list("lm_head.weight"),
+            model.language_model.checkpoint_io.to_hf_key_list("lm_head.weight"),
             ["value_head.weight"],
         )
         try:

@@ -265,7 +265,7 @@ class TestHFRoundtripAndForwardBackward:
             dsv3_xt = _dsv3_cfg().build()
         loaded, unloaded, missing = dsv3_xt.from_hf(dsv3_dir, strict=True, load_device="cpu")
         assert not missing and not unloaded
-        assert dsv3_xt.to_hf_key_list("layers.1.mlp.gate.router.e_score_correction_bias") == [
+        assert dsv3_xt.checkpoint_io.to_hf_key_list("layers.1.mlp.gate.router.e_score_correction_bias") == [
             "model.layers.1.mlp.gate.e_score_correction_bias"
         ]
         for k in (
@@ -273,7 +273,7 @@ class TestHFRoundtripAndForwardBackward:
             "layers.3.mlp.gate.router.e_score_correction_bias",
         ):
             runtime_buf = dict(dsv3_xt.named_buffers())[k]
-            expected_hf = dsv3_xt.to_hf_key_list(k)[0]
+            expected_hf = dsv3_xt.checkpoint_io.to_hf_key_list(k)[0]
             from safetensors.torch import load_file
 
             hf_sd = load_file(str(dsv3_dir / "model.safetensors"))
@@ -302,7 +302,9 @@ class TestHFRoundtripAndForwardBackward:
         moe_xt = _qwen3_moe_cfg().build().to(torch.bfloat16)
         loaded, unloaded, missing = moe_xt.from_hf(moe_dir, strict=True, load_device="cpu")
         assert not missing and not unloaded
-        assert set(moe_xt.load_spec_mapping) == {moe_xt._clean_param_name(k) for k in moe_xt.state_dict()}
+        assert set(moe_xt.checkpoint_io.load_spec_mapping) == {
+            moe_xt._clean_param_name(k) for k in moe_xt.state_dict()
+        }
 
     def test_qwen3_5_mtp_loads_per_expert_and_fused_3d_safetensors(self, tmp_path):
         # 验证 Qwen3.5 MoE 开启 MTP 时同时支持官方 per-expert MTP 权重和 fused-3D MTP 权重两种 safetensors schema 严格加载
@@ -317,7 +319,7 @@ class TestHFRoundtripAndForwardBackward:
         dir_per_expert = tmp_path / "per_expert"
         dir_per_expert.mkdir()
         per_tensors: dict[str, torch.Tensor] = {}
-        for names, tensors in src_model._get_hf_param(
+        for names, tensors in src_model.checkpoint_io.get_hf_param(
             getattr(src_model._require_checkpoint_io(), "_load_spec_params")(), dtype=torch.bfloat16, device="cpu"
         ):
             per_tensors.update(zip(names, tensors))
@@ -363,9 +365,9 @@ class TestHFRoundtripAndForwardBackward:
         dst_fused = cfg.build().to(torch.bfloat16)
         mtp_expected_hf_keys = {
             hk
-            for name in dst_fused.load_spec_mapping
+            for name in dst_fused.checkpoint_io.load_spec_mapping
             if name.startswith("mtp_block.")
-            for hk in dst_fused.load_spec_mapping[name].global_hf_keys
+            for hk in dst_fused.checkpoint_io.load_spec_mapping[name].global_hf_keys
         }
         assert mtp_expected_hf_keys and all(checkpoint_loader.is_key_exist(k) for k in mtp_expected_hf_keys)
 
@@ -421,7 +423,9 @@ class TestHFRoundtripAndForwardBackward:
                 model.zero_grad(set_to_none=True)
 
                 # 所有 state_dict 键均有 load_spec（供 save_hf 与 RL WeightIterator 共用）
-                assert set(model.load_spec_mapping) == {model._clean_param_name(k) for k in model.state_dict()}
+                assert set(model.checkpoint_io.load_spec_mapping) == {
+                    model._clean_param_name(k) for k in model.state_dict()
+                }
 
                 meta_src = tmp_path / f"meta_src_{idx}"
                 meta_src.mkdir()

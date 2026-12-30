@@ -733,8 +733,8 @@ class TestStrictF3EndToEndLocalCheckpoint:
             model = cfg.build()
             model.from_hf(str(d), strict=True, load_device=dev)
             model = model.to(device=dev, dtype=torch.float32).eval()
-            assert model._hf_path is not None
-            loaded_sources.append(("xt", str(Path(model._hf_path).resolve())))
+            assert model.checkpoint_io is not None and model.checkpoint_io.hf_path is not None
+            loaded_sources.append(("xt", str(Path(model.checkpoint_io.hf_path).resolve())))
             return model
 
         def build_sample_inputs(model: Any) -> tuple[SequenceContext, Any]:

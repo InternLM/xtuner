@@ -34,7 +34,13 @@ from xtuner.v1.float8.fsdp_utils import WeightWithDynamicTilewiseFloat8CastTenso
 from xtuner.v1.float8.triton_kernels.per_block_quant_gemm import per_block_quant_torch
 from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
 from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
-from xtuner.v1.model_hf import CheckpointIO, bind_compose_checkpoint_io, bind_hf_checkpoint_io
+from xtuner.v1.model_hf import (
+    CheckpointIO,
+    HFWeightAdapter,
+    StandardHFWeightAdapter,
+    bind_compose_checkpoint_io,
+    bind_hf_checkpoint_io,
+)
 from xtuner.v1.rl.weight_update.data import (
     RolloutBackend,
     RolloutWeightUpdateInfo,
@@ -54,13 +60,7 @@ class MixedDtypeModel(BaseModel):
         self.bf16_weight = nn.Parameter(torch.ones(2, device=get_device(), dtype=torch.bfloat16))
         self.fp32_weight = nn.Parameter(torch.ones(2, device=get_device(), dtype=torch.float32))
         self.fp32_param_names = ("fp32_weight",)
-        self._init_load_spec()
-
-    def to_hf_key_list(self, key: str) -> list[str]:
-        return [key]
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [key]
+        self._notify_weights_rematerialized()
 
 
 class ExpertShardModel(BaseModel):
@@ -84,9 +84,6 @@ class ExpertShardModel(BaseModel):
         }
         cast(Any, self._require_checkpoint_io())._load_spec_initialized = True
 
-    def to_hf_key_list(self, key: str) -> list[str]:
-        return [f"expert_{index}" for index in range(8)]
-
 
 class DirectFloat8WeightModel(BaseModel):
     def __init__(self, master: torch.Tensor) -> None:
@@ -95,7 +92,7 @@ class DirectFloat8WeightModel(BaseModel):
                 float8_cfg=Float8Config(scaling_granularity_gemm=ScalingGranularity.TILEWISE),
             )
         )
-        bind_hf_checkpoint_io(self)
+        bind_hf_checkpoint_io(self, adapter=StandardHFWeightAdapter(prefix="model.", unprefixed_roots=()))
         layer = nn.Module()
         layer.weight = nn.Parameter(
             WeightWithDynamicTilewiseFloat8CastTensor(
@@ -106,10 +103,7 @@ class DirectFloat8WeightModel(BaseModel):
         )
         self.layers = nn.ModuleDict({"0": layer})
         self.fsdp_config = cast(Any, SimpleNamespace(ep_size=1))
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [f"model.{key}"]
+        self._notify_weights_rematerialized()
 
 
 def _single_rank_rollout_info(
@@ -142,7 +136,7 @@ class FrozenMTPModel(MixedDtypeModel):
         self.mtp_block.weight = nn.Parameter(
             torch.ones(2, device=get_device(), dtype=torch.bfloat16), requires_grad=False
         )
-        self._init_load_spec()
+        self._notify_weights_rematerialized()
 
 
 class TestFrozenMTPWeightUpdate:
@@ -313,13 +307,7 @@ class _TinySubmoduleModel(BaseModel):
         super().__init__(config)
         bind_hf_checkpoint_io(self)
         setattr(self, config.param_name, nn.Parameter(torch.ones(2, device=get_device(), dtype=torch.bfloat16)))
-        self._init_load_spec()
-
-    def to_hf_key_list(self, key: str) -> list[str]:
-        return [key]
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [key]
+        self._notify_weights_rematerialized()
 
 
 def _tiny_compose_model() -> BaseComposeModel:
@@ -335,7 +323,7 @@ def _tiny_compose_model() -> BaseComposeModel:
     model.language_model.mtp.weight = nn.Parameter(
         torch.ones(2, device=get_device(), dtype=torch.bfloat16), requires_grad=False
     )
-    model.language_model._init_load_spec()
+    model.language_model._notify_weights_rematerialized()
     return model
 
 
@@ -402,13 +390,10 @@ class _LayerTextModel(BaseModel):
 
     def __init__(self, config: _LayerTextConfig) -> None:
         super().__init__(config)
-        bind_hf_checkpoint_io(self)
+        bind_hf_checkpoint_io(self, adapter=StandardHFWeightAdapter(prefix=config.hf_prefix, unprefixed_roots=()))
         self.layers = nn.ModuleDict({"0": nn.Linear(4, 4, bias=False)})
         self.norm = nn.LayerNorm(4)
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [f"{self.config.hf_prefix}{key}"]
+        self._notify_weights_rematerialized()
 
 
 class _PlainVisionConfig(XTunerBaseModelConfig):
@@ -423,15 +408,13 @@ class _PlainVisionConfig(XTunerBaseModelConfig):
 class _PlainVisionModel(BaseModel):
     def __init__(self, config: _PlainVisionConfig) -> None:
         super().__init__(config)
-        bind_hf_checkpoint_io(self)
+        prefix = config.hf_prefix if config.hf_prefix is not None else "model."
         if config.hf_prefix is not None:
             self._hf_prefix = config.hf_prefix
+        bind_hf_checkpoint_io(self, adapter=StandardHFWeightAdapter(prefix=prefix, unprefixed_roots=()))
         param = nn.Parameter(torch.full((4, 4), config.fill))
         setattr(self, config.param_name, param)
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [getattr(self, "_hf_prefix", "model.") + key]
+        self._notify_weights_rematerialized()
 
 
 class _GenericComposeModel(BaseComposeModel):
@@ -593,8 +576,19 @@ class TestGenericComposeFSDP2LayerWeightUpdate:
 class _InternVLLayerTextModel(_LayerTextModel):
     """用 InternVL 风格 language_model.model.* 真实 HF 键验证 LoadSpec 单真源。"""
 
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [f"language_model.model.{key}"]
+    def __init__(self, config: _LayerTextConfig) -> None:
+        super().__init__(config.model_copy(update={"hf_prefix": "language_model.model."}))
+
+
+class _EmptyKeyAdapter(HFWeightAdapter):
+    def to_hf_key_list(self, key: str) -> list[str]:
+        return []
+
+    def hf_tensor_to_canonical(self, name: str, loaded_tensor: torch.Tensor) -> torch.Tensor:
+        return loaded_tensor
+
+    def param_to_safetensor(self, safetensor: torch.Tensor, hf_param_name: str) -> torch.Tensor:
+        return safetensor
 
 
 class _EmptyKeyLayerModel(BaseModel):
@@ -602,14 +596,11 @@ class _EmptyKeyLayerModel(BaseModel):
 
     def __init__(self) -> None:
         super().__init__(XTunerBaseModelConfig(compile_cfg=False))
-        bind_hf_checkpoint_io(self)
+        bind_hf_checkpoint_io(self, adapter=_EmptyKeyAdapter())
         layer = nn.Module()
         layer.register_buffer("cached", torch.zeros(2))
         self.layers = nn.ModuleDict({"0": layer})
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return []
+        self._notify_weights_rematerialized()
 
 
 class TestCustomLoadSpecLayerExport:

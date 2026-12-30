@@ -311,12 +311,16 @@ class TestPost3BLayerAndWeightMapping:
             runtime_keys = set(model.state_dict())
             assert "layers.0.mlp.gate_proj.weight" in runtime_keys
             assert not any(k.startswith("layers.0.experts") for k in runtime_keys)
-            assert model.to_hf_key_list("layers.0.mlp.gate_proj.weight") == ["model.layers.0.mlp.gate_proj.weight"]
+            assert model.checkpoint_io.to_hf_key_list("layers.0.mlp.gate_proj.weight") == [
+                "model.layers.0.mlp.gate_proj.weight"
+            ]
 
         assert "layers.0.self_attn.q_proj.bias" in q2.state_dict()
-        assert q2.to_hf_key_list("layers.0.self_attn.q_proj.bias") == ["model.layers.0.self_attn.q_proj.bias"]
-        assert q2.to_hf_key_list("lm_head.weight") == ["lm_head.weight"]
-        assert q3.to_hf_key_list("lm_head.weight") == ["model.embed_tokens.weight"]
+        assert q2.checkpoint_io.to_hf_key_list("layers.0.self_attn.q_proj.bias") == [
+            "model.layers.0.self_attn.q_proj.bias"
+        ]
+        assert q2.checkpoint_io.to_hf_key_list("lm_head.weight") == ["lm_head.weight"]
+        assert q3.checkpoint_io.to_hf_key_list("lm_head.weight") == ["model.embed_tokens.weight"]
 
     def test_qwen3_moe_and_fope_mapping(self):
         # 验证 Qwen3 MoE 专家展开为 per-expert 键，FoPE 的 rotary_emb.sin_coef/cos_coef 映射到 model.rotary_emb.*
@@ -324,13 +328,13 @@ class TestPost3BLayerAndWeightMapping:
             moe = _qwen3_moe_cfg().build()
         assert isinstance(moe, Qwen3MoE)
         assert isinstance(moe.layers["0"].mlp, MoEFFN)
-        assert moe.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight") == [
+        assert moe.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight") == [
             f"model.layers.0.mlp.experts.{i}.{p}.weight" for i in range(4) for p in ("gate_proj", "up_proj")
         ]
-        assert moe.to_hf_key_list("layers.0.mlp.experts.fused_w2.weight") == [
+        assert moe.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w2.weight") == [
             f"model.layers.0.mlp.experts.{i}.down_proj.weight" for i in range(4)
         ]
-        assert moe.to_hf_key_list("layers.0.mlp.gate.weight") == ["model.layers.0.mlp.gate.weight"]
+        assert moe.checkpoint_io.to_hf_key_list("layers.0.mlp.gate.weight") == ["model.layers.0.mlp.gate.weight"]
 
         with torch.device("meta"):
             moe_base = _qwen3_moe_cfg()
@@ -339,8 +343,8 @@ class TestPost3BLayerAndWeightMapping:
                 model_type="qwen3_moe_fope",
             ).build()
         assert isinstance(fope, Qwen3MoE)
-        assert fope.to_hf_key_list("rotary_emb.sin_coef") == ["model.rotary_emb.sin_coef"]
-        assert fope.to_hf_key_list("rotary_emb.cos_coef") == ["model.rotary_emb.cos_coef"]
+        assert fope.checkpoint_io.to_hf_key_list("rotary_emb.sin_coef") == ["model.rotary_emb.sin_coef"]
+        assert fope.checkpoint_io.to_hf_key_list("rotary_emb.cos_coef") == ["model.rotary_emb.cos_coef"]
 
     def test_deepseek_v3_layers_bias_and_mtp_mapping(self):
         # 验证 DeepSeek-V3 前 k 层 DenseMLP、其余 MoEFFN、FP32 纠正偏置落盘键与 MTP append_after_backbone 键
@@ -354,22 +358,24 @@ class TestPost3BLayerAndWeightMapping:
         assert isinstance(model.mtp_block.layers[0].decoder_layer.mlp, MoEFFN)
 
         bias_key = "layers.1.mlp.gate.router.e_score_correction_bias"
-        assert model.to_hf_key_list(bias_key) == ["model.layers.1.mlp.gate.e_score_correction_bias"]
+        assert model.checkpoint_io.to_hf_key_list(bias_key) == ["model.layers.1.mlp.gate.e_score_correction_bias"]
         assert model.precision.keeps_buffer(bias_key)
         assert model.precision.save_dtype(bias_key, torch.float32, is_buffer=True) == torch.float32
-        assert model.to_hf_key_list("layers.1.mlp.shared_experts.gate_proj.weight") == [
+        assert model.checkpoint_io.to_hf_key_list("layers.1.mlp.shared_experts.gate_proj.weight") == [
             "model.layers.1.mlp.shared_experts.gate_proj.weight"
         ]
-        assert model.to_hf_key_list("mtp_block.layers.0.enorm.weight") == ["model.layers.4.enorm.weight"]
-        assert model.to_hf_key_list("mtp_block.layers.0.hnorm.weight") == ["model.layers.4.hnorm.weight"]
-        assert model.to_hf_key_list("mtp_block.layers.0.eh_proj.weight") == ["model.layers.4.eh_proj.weight"]
-        assert model.to_hf_key_list("mtp_block.layers.0.final_layernorm.weight") == [
+        assert model.checkpoint_io.to_hf_key_list("mtp_block.layers.0.enorm.weight") == ["model.layers.4.enorm.weight"]
+        assert model.checkpoint_io.to_hf_key_list("mtp_block.layers.0.hnorm.weight") == ["model.layers.4.hnorm.weight"]
+        assert model.checkpoint_io.to_hf_key_list("mtp_block.layers.0.eh_proj.weight") == [
+            "model.layers.4.eh_proj.weight"
+        ]
+        assert model.checkpoint_io.to_hf_key_list("mtp_block.layers.0.final_layernorm.weight") == [
             "model.layers.4.shared_head.norm.weight"
         ]
-        assert "model.layers.4.decoder_layer.mlp.experts.0.gate_proj.weight" not in model.to_hf_key_list(
+        assert "model.layers.4.decoder_layer.mlp.experts.0.gate_proj.weight" not in model.checkpoint_io.to_hf_key_list(
             "mtp_block.layers.0.decoder_layer.mlp.experts.fused_w1w3.weight"
         )
-        assert "model.layers.4.mlp.experts.0.gate_proj.weight" in model.to_hf_key_list(
+        assert "model.layers.4.mlp.experts.0.gate_proj.weight" in model.checkpoint_io.to_hf_key_list(
             "mtp_block.layers.0.decoder_layer.mlp.experts.fused_w1w3.weight"
         )
 
@@ -379,17 +385,17 @@ class TestPost3BLayerAndWeightMapping:
         with torch.device("meta"):
             dense = dense_cfg.build()
         assert isinstance(dense, Qwen3VLTextDense)
-        assert dense.to_hf_key_list("layers.0.mlp.gate_proj.weight") == [
+        assert dense.checkpoint_io.to_hf_key_list("layers.0.mlp.gate_proj.weight") == [
             "model.language_model.layers.0.mlp.gate_proj.weight"
         ]
-        assert dense.to_hf_key_list("norm.weight") == ["model.language_model.norm.weight"]
+        assert dense.checkpoint_io.to_hf_key_list("norm.weight") == ["model.language_model.norm.weight"]
 
         with torch.device("meta"):
             vl_moe = _qwen3vl_moe_cfg().build()
         assert isinstance(vl_moe, Qwen3VLTextMoE)
         assert isinstance(vl_moe.layers["0"].mlp, MoEFFN)
-        adapter = vl_moe.hf_weight_adapter
-        gate_up_hf = vl_moe.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight")
+        adapter = vl_moe.checkpoint_io.hf_weight_adapter
+        gate_up_hf = vl_moe.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight")
         assert gate_up_hf == ["model.language_model.layers.0.mlp.experts.gate_up_proj"]
 
         torch.manual_seed(0)
@@ -481,10 +487,12 @@ class TestPost3BLayerAndWeightMapping:
         assert isinstance(d35, Qwen3_5_VLTextDense)
         assert type(d35.layers["0"].self_attn).__name__ == "GatedDeltaNet"
         assert type(d35.layers["3"].self_attn).__name__ == "MultiHeadAttention"
-        assert d35.to_hf_key_list("layers.0.self_attn.in_proj_qkv.weight") == [
+        assert d35.checkpoint_io.to_hf_key_list("layers.0.self_attn.in_proj_qkv.weight") == [
             "model.layers.0.linear_attn.in_proj_qkv.weight"
         ]
-        assert d35.to_hf_key_list("layers.3.self_attn.q_proj.weight") == ["model.layers.3.self_attn.q_proj.weight"]
+        assert d35.checkpoint_io.to_hf_key_list("layers.3.self_attn.q_proj.weight") == [
+            "model.layers.3.self_attn.q_proj.weight"
+        ]
         assert set(d35.default_compile_cfg).isdisjoint(
             {
                 "xtuner.v1.module.attention.gated_deltanet.GatedDeltaNet.forward",
@@ -497,31 +505,31 @@ class TestPost3BLayerAndWeightMapping:
                 m = _qwen3_5_moe_cfg(moe_cls, mtp_config=MTPConfig(num_layers=1), moe_bias=True).build()
             assert m.layers["0"].mlp.gate.weight is not None
             assert type(m.mtp_block.layers[0].decoder_layer.self_attn).__name__ == "MultiHeadAttention"
-            mtp_q = m.to_hf_key_list("mtp_block.layers.0.decoder_layer.self_attn.q_proj.weight")
+            mtp_q = m.checkpoint_io.to_hf_key_list("mtp_block.layers.0.decoder_layer.self_attn.q_proj.weight")
             assert mtp_q == ["mtp.layers.0.self_attn.q_proj.weight"]
-            assert m.to_hf_key_list("layers.0.mlp.shared_experts.gate_proj.weight") == [
+            assert m.checkpoint_io.to_hf_key_list("layers.0.mlp.shared_experts.gate_proj.weight") == [
                 "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"
             ]
-            assert m.to_hf_key_list("layers.0.mlp.shared_expert_gate.weight") == [
+            assert m.checkpoint_io.to_hf_key_list("layers.0.mlp.shared_expert_gate.weight") == [
                 "model.language_model.layers.0.mlp.shared_expert_gate.weight"
             ]
-            bias_hf = m.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.bias")
+            bias_hf = m.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.bias")
             assert bias_hf == ["model.language_model.layers.0.mlp.experts.gate_up_proj_bias"]
             if moe_cls is Qwen3_5_VLTextMoEConfig:
-                w_hf = m.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight")
+                w_hf = m.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight")
                 assert w_hf == ["model.language_model.layers.0.mlp.experts.gate_up_proj"]
             else:
-                w_hf = m.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight")
+                w_hf = m.checkpoint_io.to_hf_key_list("layers.0.mlp.experts.fused_w1w3.weight")
                 assert len(w_hf) == 8
                 assert w_hf[0] == "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
-            mtp_w = m.to_hf_key_list("mtp_block.layers.0.decoder_layer.mlp.experts.fused_w1w3.weight")
+            mtp_w = m.checkpoint_io.to_hf_key_list("mtp_block.layers.0.decoder_layer.mlp.experts.fused_w1w3.weight")
             assert mtp_w == [
                 f"mtp.layers.0.mlp.experts.{e}.{p}.weight" for e in range(4) for p in ("gate_proj", "up_proj")
             ]
-            mtp_down = m.to_hf_key_list("mtp_block.layers.0.decoder_layer.mlp.experts.fused_w2.weight")
+            mtp_down = m.checkpoint_io.to_hf_key_list("mtp_block.layers.0.decoder_layer.mlp.experts.fused_w2.weight")
             assert mtp_down == [f"mtp.layers.0.mlp.experts.{e}.down_proj.weight" for e in range(4)]
 
-        # CPU 下用 torch.compile spy 验证 CompileResolver 对 GDN 层自动降级 fullgraph=False、全注意力层保持 True
+        # CPU 下用 torch.compile spy 验证 ModuleCompiler 对 GDN 层自动降级 fullgraph=False、全注意力层保持 True
         fullgraph_by_wrapper_id = _install_torch_compile_spy(monkeypatch)
         m_cpu = _qwen3_5_moe_cfg(compile_cfg=None).build()
         _assert_qwen3_5_hybrid_compile_downgrade(m_cpu, fullgraph_by_wrapper_id)
@@ -543,7 +551,7 @@ class TestPost3BLayerAndWeightMapping:
             compile_cfg=False,
         )
         s1_tower = dense_cfg.build()
-        s1_keys = {k for spec in s1_tower.load_spec_mapping.values() for k in spec.global_hf_keys}
+        s1_keys = {k for spec in s1_tower.checkpoint_io.load_spec_mapping.values() for k in spec.global_hf_keys}
         assert "model.language_model.layers.0.mlp.gate_proj.weight" in s1_keys
         assert "model.language_model.norm.weight" in s1_keys
         assert "lm_head.weight" in s1_keys
@@ -593,7 +601,9 @@ class TestPost3BLayerAndWeightMapping:
         }
         assert internvl_cfg.text_config.hf_key_mapping == expected_mapping
         internvl_tower = internvl_cfg.text_config.build()
-        internvl_keys = {k for spec in internvl_tower.load_spec_mapping.values() for k in spec.global_hf_keys}
+        internvl_keys = {
+            k for spec in internvl_tower.checkpoint_io.load_spec_mapping.values() for k in spec.global_hf_keys
+        }
         assert "language_model.model.layers.0.mlp.gate_proj.weight" in internvl_keys
         assert "language_model.model.norm.weight" in internvl_keys
         assert "language_model.lm_head.weight" in internvl_keys

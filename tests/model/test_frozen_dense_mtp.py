@@ -71,7 +71,7 @@ def test_dense_mtp_keeps_checkpoint_parameters_out_of_training(share_weights):
     trainable = {name for name, _ in model.trainable_parameters()}
     assert not (trainable & mtp.keys())
     assert set(mtp) <= model.state_dict().keys()
-    assert {key for name in mtp for key in model.to_hf_key_list(name)} == {
+    assert {key for name in mtp for key in model.checkpoint_io.to_hf_key_list(name)} == {
         "mtp.pre_fc_norm_embedding.weight",
         "mtp.pre_fc_norm_hidden.weight",
         "mtp.fc.weight",
@@ -135,7 +135,9 @@ def tiny_checkpoint(tmp_path):
         blueprint = cfg.build()
     generator = torch.Generator().manual_seed(42)
     origin = {
-        blueprint.to_hf_key_list(name)[0]: torch.randn(parameter.shape, generator=generator).mul_(0.02).bfloat16()
+        blueprint.checkpoint_io.to_hf_key_list(name)[0]: torch.randn(parameter.shape, generator=generator)
+        .mul_(0.02)
+        .bfloat16()
         for name, parameter in blueprint.named_parameters()
     }
     source = tmp_path / "source"
@@ -298,7 +300,7 @@ def test_actual_9b_mtp_checkpoint_shapes_match_the_dense_config():
     mapped = {}
     for name, parameter in model.named_parameters():
         if name.startswith("mtp_block."):
-            (key,) = model.to_hf_key_list(name)
+            (key,) = model.checkpoint_io.to_hf_key_list(name)
             with safe_open(str(path / index[key]), framework="pt", device="cpu") as source:
                 assert tuple(source.get_slice(key).get_shape()) == tuple(parameter.shape)
             mapped[key] = name

@@ -11,8 +11,8 @@ model_core(5) < model_hf(6) < model(7)`，Rank `i` 只可 import Rank `j <= i`�
 
 - 11 个自包含家族：`qwen2`/`qwen3`/`qwen3_vl`/`qwen3_5`/`deepseek_v3`/`deepseek_v41`/`gpt_oss`/`glm52`/`glm53`/
   `intern_s1`/`internvl`；Config、HF Adapter、多模态包装与私有 `ops/` 收在同一 `model/<family>/`。
-- **VLM 接入标准参考模板：`deepseek_v41/`**（`modeling.py`/`config.py`/`vision.py` + Compose `TowerSpec`，复用共享
-  `shard_vision_tower`）；新 VLM 只参考它；存量 5 个 VLM 不迁移其手写 VisionSP。
+- **VLM 模板：`deepseek_v41/`**（`modeling/config/vision.py` + `TowerSpec`，`fsdp_block_groups` +
+  `StandardHFWeightAdapter`）；新 VLM 只参考它；存量 VLM 不迁 VisionSP。
 - 新模型写权限：`xtuner/v1/model/<family>/**`、`tests/model/<family>/test_conformance.py`（及家族测试）、
   `xtuner/v1/model_registry.py`。只读核心区：`xtuner/v1/{ops_core,module_core,model_core,model_hf}`、
   `xtuner/_testing`、`tests/{ops_core,module_core,model_core,model_hf}`，禁改宽核心断言或加 `skip/xfail`。

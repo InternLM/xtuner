@@ -1,8 +1,8 @@
-"""``model_core`` F2 绑权参数身份、循环调度预取与 FSDPTopology Selective AC 契约测试。
+"""``model_core`` F2 绑权参数身份、循环调度预取与 FSDPSharder/FSDPBlockGroup 契约测试。
 - TestF2TiedIdentityAndLoopedPrefetch
   - test_tied_dense_and_moe_preserve_param_identity_across_build_meta_and_fully_shard, test_tied_moe_fp32_lm_head_pins_both_embed_and_head, test_materialize_meta_preserving_ties_rebinds_nested_backbone, test_looped_schedule_skips_ambiguous_static_prefetch, test_fp32_cast_preserves_tied_param_identity, test_replicate_other_params_dedups_tied_params, test_looped_schedule_monotonic_step_and_unique_router_keys, test_wire_prefetch_guards_looped_schedule_end
 - TestFSDPTopologyAndSelectiveAC
-  - test_selective_ac_policy_fn_fwd_bwd_parity_and_clean_state_dict, test_should_recompute_skips_last_only_for_moe_or_draft, test_layer_activation_checkpoint_override, test_iter_draft_stages_sharding_budget_and_prefetch, test_cycle_safe_prefetch_skips_loop_back_edges, test_multi_branch_schedule_prefetch_no_overwrite, test_custom_draft_stages_sharded_with_policy_fn, test_frozen_dense_mtp_excluded_from_active_draft_budget
+  - test_selective_ac_policy_fn_fwd_bwd_parity_and_clean_state_dict, test_should_recompute_skips_last_only_for_moe_or_draft, test_layer_activation_checkpoint_override, test_iter_draft_stages_sharding_budget_and_prefetch, test_cycle_safe_prefetch_skips_loop_back_edges, test_multi_branch_schedule_prefetch_no_overwrite, test_custom_draft_stages_sharded_with_policy_fn, test_frozen_dense_mtp_excluded_from_active_draft_budget, test_deepclass_zero_backpointers_block_group_cast_shuffle_and_ignored_fp32, test_parallel_topology_divisibility_prefetch_filter_and_nested_base_model
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ from test_base_and_purity import (
     _dense_cfg,
     _dense_config,
     _isolate_compiled_method_cache,  # noqa: F401
-    _MiniModel,
     _tiny_moe_config,
     _TinyModel,
 )
@@ -45,8 +44,11 @@ from xtuner.v1.model_core.backbone import TransformerBackbone
 from xtuner.v1.model_core.checkpointing import unwrap_checkpoint
 from xtuner.v1.model_core.dense import Dense
 from xtuner.v1.model_core.fsdp_topology import (
-    FSDPTopology,
-    _cast_trainable_params_to_fp32_preserving_ties,
+    FSDPBlockGroup,
+    FSDPSharder,
+    FSDPShardPlan,
+    ParallelTopology,
+    cast_trainable_params_to_fp32_preserving_ties,
     materialize_meta_preserving_ties,
 )
 from xtuner.v1.model_core.moe_runtime import MoERuntime
@@ -380,10 +382,10 @@ class TestF2TiedIdentityAndLoopedPrefetch:
         model.lm_head = nn.Linear(8, 16, bias=False).to(torch.bfloat16)
         model.lm_head.weight = model.embed_tokens.weight
         assert model.embed_tokens.weight is model.lm_head.weight
-        _cast_trainable_params_to_fp32_preserving_ties(model)
+        cast_trainable_params_to_fp32_preserving_ties(model)
         assert model.embed_tokens.weight is model.lm_head.weight
         assert model.embed_tokens.weight.dtype == torch.float32
-        FSDPTopology._cast_trainable_params_to_fp32_preserving_ties(model)
+        FSDPSharder.cast_trainable_params_to_fp32(model)
         assert model.embed_tokens.weight is model.lm_head.weight
 
     def test_replicate_other_params_dedups_tied_params(self, tmp_path: Path) -> None:
@@ -395,9 +397,8 @@ class TestF2TiedIdentityAndLoopedPrefetch:
         dist.init_process_group("gloo", init_method=f"file://{tmp_path}/replicate_pg", rank=0, world_size=1)
         try:
             mesh = init_device_mesh("cpu", (1,))
-            setattr(model, "ep_mesh", mesh)
-            setattr(model, "expert_tp_mesh", None)
-            model._fsdp._replicate_other_params()
+            topo = ParallelTopology(world_mesh=mesh, fsdp_mesh=mesh, ep_mesh=mesh, ep_size=1, is_moe=True)
+            FSDPSharder.replicate_other_params(model, topo)
             assert isinstance(model.embed_tokens.weight, DTensor)
             assert model.embed_tokens.weight is model.lm_head.weight
         finally:
@@ -504,7 +505,22 @@ class TestF2TiedIdentityAndLoopedPrefetch:
                     ),
                 )
             setattr(draft, "set_modules_to_forward_prefetch", lambda targets: None)
-            model._fsdp._wire_prefetch([draft], is_moe=False)
+            main_group = FSDPBlockGroup(blocks=model.layers, schedule_keys=tuple(schedule))
+            draft_group = FSDPBlockGroup(blocks=(draft,))
+            plan = FSDPShardPlan(
+                fsdp_config=FSDPConfig(),
+                topology=ParallelTopology(world_mesh=None, fsdp_mesh=None),
+                precision=model.precision,
+                chain_groups_prefetch=True,
+            )
+            FSDPSharder._wire_group_prefetches(
+                model,
+                [
+                    (main_group, list(model.layers.items())),
+                    (draft_group, [("0", draft)]),
+                ],
+                plan,
+            )
             return edges
 
         assert (1, 99) not in _record(["0", "1", "0", "1"])
@@ -512,7 +528,7 @@ class TestF2TiedIdentityAndLoopedPrefetch:
 
 
 class TestFSDPTopologyAndSelectiveAC:
-    """FSDPTopology Selective AC、按层覆写、草稿阶段分片与循环安全预取。"""
+    """FSDPSharder/FSDPBlockGroup Selective AC、按层覆写、草稿阶段分片与循环安全预取。"""
 
     def test_selective_ac_policy_fn_fwd_bwd_parity_and_clean_state_dict(self):
         # 验证 apply_activation_checkpointing(policy_fn=...) 非重入 Selective AC 前反向数值一致且 state_dict 键干净
@@ -555,20 +571,19 @@ class TestFSDPTopologyAndSelectiveAC:
         # 验证纯 Dense 无草稿 recompute_ratio=1.0 时末层仍重计算，而 MoE/带草稿阶段保持末层跳过 AC
         fsdp_cfg = FSDPConfig(recompute_ratio=1.0, torch_compile=False)
         dense = _TinyBackbone(_dense_cfg(num_hidden_layers=4))
-        dense.fsdp_config = fsdp_cfg
-        assert all(dense._fsdp._should_recompute(layer_idx=i, mtp_idx=None, stages=[], is_moe=False) for i in range(4))
+        assert dense.fsdp_block_groups(fsdp_cfg)[0].recompute_block_indices == frozenset({0, 1, 2, 3})
+
         moe = _TinyBackbone(_dense_cfg(num_hidden_layers=4))
-        moe.fsdp_config = fsdp_cfg
-        assert moe._fsdp._should_recompute(layer_idx=2, mtp_idx=None, stages=[], is_moe=True) is True
-        assert moe._fsdp._should_recompute(layer_idx=3, mtp_idx=None, stages=[], is_moe=True) is False
-        draft = nn.Linear(4, 4)
-        assert dense._fsdp._should_recompute(layer_idx=3, mtp_idx=None, stages=[draft], is_moe=False) is True
-        assert dense._fsdp._should_recompute(mtp_idx=0, stages=[draft], is_moe=False) is False
+        moe._is_moe_arch = True
+        assert moe.fsdp_block_groups(fsdp_cfg)[0].recompute_block_indices == frozenset({0, 1, 2})
+
+        with_draft = _TinyBackbone(_dense_cfg(num_hidden_layers=4), n_mtp_stages=1)
+        groups = with_draft.fsdp_block_groups(fsdp_cfg)
+        assert groups[0].recompute_block_indices == frozenset({0, 1, 2, 3})
+        assert groups[1].recompute_block_indices == frozenset()
 
     def test_layer_activation_checkpoint_override(self):
         # 验证 layer.activation_checkpoint_override 为 True/False/None 时分别强制开启、强制关闭、回退全局预算
-        model = _MiniModel()
-
         class _Layer(nn.Module):
             def __init__(self, override):
                 super().__init__()
@@ -582,10 +597,10 @@ class TestFSDPTopologyAndSelectiveAC:
         force_off = _Layer(False)
         fallback = _Layer(None)
         assert ckpt_utils.is_checkpoint_replay() is False
-        w_on = model._fsdp.apply_activation_checkpointing(force_on, should_recompute=False)
-        w_off = model._fsdp.apply_activation_checkpointing(force_off, should_recompute=True)
-        w_none_on = model._fsdp.apply_activation_checkpointing(fallback, should_recompute=True)
-        w_none_off = model._fsdp.apply_activation_checkpointing(_Layer(None), should_recompute=False)
+        w_on = FSDPSharder.apply_activation_checkpointing(force_on, should_recompute=False)
+        w_off = FSDPSharder.apply_activation_checkpointing(force_off, should_recompute=True)
+        w_none_on = FSDPSharder.apply_activation_checkpointing(fallback, should_recompute=True)
+        w_none_off = FSDPSharder.apply_activation_checkpointing(_Layer(None), should_recompute=False)
         assert isinstance(w_on, type(ckpt_utils.apply_activation_checkpointing(nn.Linear(2, 2))))
         assert w_off is force_off
         assert w_none_on is not fallback and unwrap_checkpoint(w_none_on) is fallback
@@ -595,7 +610,7 @@ class TestFSDPTopologyAndSelectiveAC:
         # 验证并行 mtp 草稿阶段在统一 AC 预算、layers[-1] reshard_after_forward=True 与完整 prefetch 链下走真实 FSDP2
         with _gloo_1rank():
             model = _TinyBackbone(_dense_cfg(num_hidden_layers=4), n_mtp_stages=2)
-            # 只测试分片拓扑，避免真实层在 meta/cpu 精度转换；覆盖 _init_load_spec 已就绪
+            # 只测试分片拓扑，避免真实层在 meta/cpu 精度转换；on_weights_rematerialized 已就绪
             pref_calls: list[tuple[Any, list[Any]]] = []
             orig_set = FSDPModule.set_modules_to_forward_prefetch
 
@@ -611,7 +626,7 @@ class TestFSDPTopologyAndSelectiveAC:
                     recompute_ratio=0.5,
                     reshard_after_forward=False,
                 )
-                assert model._fsdp.iter_draft_stages() == list(model.mtp)
+                assert model.iter_draft_stages() == list(model.mtp)
                 model.fully_shard(fsdp_cfg)
             finally:
                 FSDPModule.set_modules_to_forward_prefetch = orig_set
@@ -652,7 +667,13 @@ class TestFSDPTopologyAndSelectiveAC:
             layer.set_modules_to_forward_prefetch = lambda targets, idx=idx_of[id(layer)]: edges.extend(
                 (idx, idx_of[id(t)]) for t in targets
             )
-        model._fsdp._wire_prefetch([], is_moe=False)
+        main_group = FSDPBlockGroup(blocks=model.layers, schedule_keys=("0", "1", "2", "0", "1", "2"))
+        plan = FSDPShardPlan(
+            fsdp_config=FSDPConfig(),
+            topology=ParallelTopology(world_mesh=None, fsdp_mesh=None),
+            precision=model.precision,
+        )
+        FSDPSharder._wire_group_prefetches(model, [(main_group, list(model.layers.items()))], plan)
         assert all(nxt > cur for cur, nxt in edges), f"loop-back edges leaked into prefetch: {edges}"
         assert len(edges) == len(set(edges)), f"duplicate prefetch edges recorded: {edges}"
 
@@ -668,7 +689,13 @@ class TestFSDPTopologyAndSelectiveAC:
         recorded: dict[int, list[Any]] = {}
         for key, layer in model.layers.items():
             layer.set_modules_to_forward_prefetch = lambda targets, k=key: recorded.__setitem__(int(k), list(targets))
-        model._fsdp._wire_prefetch([], is_moe=False)
+        main_group = FSDPBlockGroup(blocks=model.layers, schedule_keys=("0", "1", "0", "2"))
+        plan = FSDPShardPlan(
+            fsdp_config=FSDPConfig(),
+            topology=ParallelTopology(world_mesh=None, fsdp_mesh=None),
+            precision=model.precision,
+        )
+        FSDPSharder._wire_group_prefetches(model, [(main_group, list(model.layers.items()))], plan)
         assert recorded == {}
 
     def test_custom_draft_stages_sharded_with_policy_fn(self, monkeypatch: pytest.MonkeyPatch):
@@ -732,7 +759,7 @@ class TestFSDPTopologyAndSelectiveAC:
             cfg = _dense_cfg(num_hidden_layers=4, mtp_config=MTPConfig(num_layers=2, frozen=True))
             model = Dense(cfg)
             assert len(model.mtp_block.layers) == 2
-            assert model._fsdp.iter_draft_stages() == []
+            assert model.iter_draft_stages() == []
             fsdp_cfg = FSDPConfig(
                 param_dtype=torch.bfloat16,
                 reduce_dtype=torch.float32,
@@ -745,3 +772,129 @@ class TestFSDPTopologyAndSelectiveAC:
             last_pg = model.layers["3"]._get_fsdp_state()._fsdp_param_group
             assert last_pg._reshard_after_forward is False
             assert isinstance(model.mtp_block, FSDPModule)
+
+    def test_deepclass_zero_backpointers_block_group_cast_shuffle_and_ignored_fp32(self):
+        # 验证四大深模块零反向指针，以及 FSDPBlockGroup cast_forward_inputs=False、shuffle_shard_order 与 ignored_params 跳过 FP32 强转
+        from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
+        from xtuner.v1.model_core.compile_resolver import ModuleCompiler
+        from xtuner.v1.model_core.precision import PrecisionPolicy
+
+        class _VisionLikeModel(BaseModel):
+            def __init__(self) -> None:
+                super().__init__(XTunerBaseModelConfig())
+                self.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False).to(torch.bfloat16) for _ in range(3)])
+                self.ignored_bf16 = nn.Parameter(torch.randn(4, 4, dtype=torch.bfloat16))
+                self.sync_precision()
+
+            def fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
+                return {self.ignored_bf16}
+
+            def fsdp_block_groups(self, fsdp_config: FSDPConfig):
+                return (
+                    FSDPBlockGroup(
+                        blocks=self.blocks,
+                        recompute_ratio=0.5,
+                        cast_forward_inputs=False,
+                        shuffle_shard_order=True,
+                        reshard_after_forward=True,
+                    ),
+                )
+
+        with _gloo_1rank():
+            model = _VisionLikeModel()
+            for helper in (model.precision, model._sharder, model._compiler):
+                assert not hasattr(helper, "_model") and not hasattr(helper, "model")
+            assert isinstance(model.precision, PrecisionPolicy)
+            assert isinstance(model._sharder, FSDPSharder)
+            assert isinstance(model._compiler, ModuleCompiler)
+
+            fsdp_cfg = FSDPConfig(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+            model.fully_shard(fsdp_cfg)
+            assert model.topology is not None and not hasattr(model.topology, "_model")
+            # ignored_params 不得被 cast_trainable_params_to_fp32 强转（保持原始 bf16，守护 Commit 3 Engram 不变量）
+            assert model.ignored_bf16.dtype == torch.bfloat16
+            # 非 ignored 训练参数转为 FP32 主权重，且每块均保持 cast_forward_inputs=False（保护 VLM FP32 RoPE）
+            for blk in model.blocks:
+                assert isinstance(blk, FSDPModule)
+                pg = blk._get_fsdp_state()._fsdp_param_group
+                assert pg.mp_policy.cast_forward_inputs is False
+                raw = unwrap_checkpoint(blk)
+                assert raw.weight.dtype == torch.float32
+            assert isinstance(model.blocks[0], CheckpointWrapper)
+            assert not isinstance(model.blocks[2], CheckpointWrapper)
+            # 单跳 reduce_gradients 零报错执行
+            model.scale_and_reduce_grad()
+
+    def test_parallel_topology_divisibility_prefetch_filter_and_nested_base_model(self):
+        # 验证 ParallelTopology.build 显式整除 ValueError、prefetch_chain 过滤 shard_each_block=False 以及 3 层嵌套 BaseModel 不重复分片
+        from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
+        from xtuner.v1.model_core.compose import BaseComposeModel, TowerSpec
+
+        # 1. ParallelTopology.build 整除与正整数校验
+        with pytest.raises(ValueError, match="world_size must be positive"):
+            ParallelTopology.build(world_size=0, device="cpu")
+        with pytest.raises(ValueError, match="hsdp_sharding_size must be positive"):
+            ParallelTopology.build(world_size=4, hsdp_sharding_size=0, device="cpu")
+        with pytest.raises(ValueError, match="divisible by hsdp_sharding_size"):
+            ParallelTopology.build(is_moe=False, world_size=6, hsdp_sharding_size=4, device="cpu")
+        with pytest.raises(ValueError, match=r"divisible by ep_size \* expert_tp_size"):
+            ParallelTopology.build(is_moe=True, ep_size=3, expert_tp_size=2, world_size=8, device="cpu")
+        with pytest.raises(ValueError, match="experts_fsdp_size .* divisible by hsdp_sharding_size"):
+            ParallelTopology.build(is_moe=True, ep_size=1, hsdp_sharding_size=3, world_size=4, device="cpu")
+
+        # 2. BaseComposeModel.prefetch_chain 仅串接 shard_each_block=True 的块组，否则回退整塔
+        class _UnshardedBlocksTower(BaseModel):
+            def __init__(self) -> None:
+                super().__init__(XTunerBaseModelConfig())
+                self.blocks = nn.ModuleList([nn.Linear(4, 4)])
+
+            def fsdp_block_groups(self, fsdp_config: FSDPConfig):
+                return (FSDPBlockGroup(blocks=self.blocks, shard_each_block=False, prefetch=True),)
+
+        class _LangStub(BaseModel):
+            def __init__(self) -> None:
+                super().__init__(XTunerBaseModelConfig())
+                self.embed_tokens = nn.Embedding(8, 4)
+                self.layers = nn.ModuleDict({"0": nn.Linear(4, 4)})
+
+        class _ComposeStub(BaseComposeModel):
+            def __init__(self) -> None:
+                nn.Module.__init__(self)
+                self.config = cast(Any, XTunerBaseModelConfig())
+                self.fsdp_config = None
+                self.language_model = _LangStub()
+                self.vision_tower = _UnshardedBlocksTower()
+                self.multi_modal_projector = None
+
+            def named_towers(self):
+                return (
+                    TowerSpec("language_model", self.language_model, "model-language", is_language=True),
+                    TowerSpec("vision_tower", self.vision_tower, "model-vision"),
+                )
+
+        compose = _ComposeStub()
+        edges = compose.prefetch_chain()
+        assert edges[0] == (compose.language_model.embed_tokens, [compose.vision_tower])
+        assert edges[1] == (compose.vision_tower, [compose.language_model])
+
+        # 3. 3 层嵌套非 Compose BaseModel 只对直接子 BaseModel 递归分片，孙子模块仅调用 1 次
+        calls: list[str] = []
+
+        class _NestedModel(BaseModel):
+            def __init__(self, tag: str, child: nn.Module | None = None) -> None:
+                super().__init__(XTunerBaseModelConfig())
+                self.tag = tag
+                self.lin = nn.Linear(4, 4, bias=False)
+                if child is not None:
+                    self.holder = nn.ModuleList([child])
+
+            def fully_shard(self, fsdp_config: FSDPConfig, *, materialize_device=None):
+                calls.append(self.tag)
+                return super().fully_shard(fsdp_config, materialize_device=materialize_device)
+
+        with _gloo_1rank():
+            leaf = _NestedModel("leaf")
+            mid = _NestedModel("mid", leaf)
+            root = _NestedModel("root", mid)
+            root.fully_shard(FSDPConfig(param_dtype=torch.bfloat16, reduce_dtype=torch.float32))
+            assert calls == ["root", "mid", "leaf"]

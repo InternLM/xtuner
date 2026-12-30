@@ -35,10 +35,7 @@ class ToyModel(BaseModel):
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
         self.lm_head = LMHead(config.intermediate_size, config.vocab_size, bias=False)
-        self._init_load_spec()
-
-    def to_hf_key_list(self, key: str) -> list[str]:
-        return [key]
+        self._notify_weights_rematerialized()
 
     def forward(self, seq_ctx: SequenceContext, loss_ctx=None) -> ModelOutputs:
         assert seq_ctx.input_ids is not None

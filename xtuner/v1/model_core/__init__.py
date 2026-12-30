@@ -10,10 +10,10 @@ from .checkpointing import (
     reuse_during_recompute,
     unwrap_checkpoint,
 )
-from .compile_resolver import LEGACY_COMPILE_TARGET_ALIASES, CompileResolver
-from .compose import BaseComposeConfig, BaseComposeModel, TowerSpec, shard_vision_tower
+from .compile_resolver import LEGACY_COMPILE_TARGET_ALIASES, ModuleCompiler
+from .compose import BaseComposeConfig, BaseComposeModel, TowerSpec
 from .dense import Dense
-from .fsdp_topology import FSDPTopology, reduce_replicated_grads
+from .fsdp_topology import FSDPBlockGroup, FSDPSharder, FSDPShardPlan, ParallelTopology, reduce_replicated_grads
 from .moe import MOE_BLOCK_FORWARD, MoE
 from .moe_runtime import DefaultEPExecutionRuntime, EPExecutionRuntime, MoERuntime, iter_moe_blocks, iter_moe_ffns
 from .outputs import (
@@ -33,7 +33,7 @@ from .ports import (
     HFConfigProtocol,
     TowerExportReport,
 )
-from .precision import PrecisionPolicy
+from .precision import FSDPCastPolicyModule, PrecisionPolicy
 from .stack_hooks import StackHooks
 from .types import (
     DEFAULT_FLOAT8_CFG,
@@ -56,7 +56,6 @@ __all__ = [
     "BatchForwardInfo",
     "CheckpointService",
     "ComposeCheckpointService",
-    "CompileResolver",
     "ConfigQuantScope",
     "DEFAULT_FLOAT8_CFG",
     "DTensorEmbedding",
@@ -69,7 +68,10 @@ __all__ = [
     "DraftHeadOutput",
     "EPExecutionRuntime",
     "ExportedWeightReport",
-    "FSDPTopology",
+    "FSDPBlockGroup",
+    "FSDPCastPolicyModule",
+    "FSDPShardPlan",
+    "FSDPSharder",
     "HFConfigProtocol",
     "HFSaveCfg",
     "HeadConfig",
@@ -85,6 +87,8 @@ __all__ = [
     "MoELossContextDict",
     "MoEModelOutputs",
     "MoERuntime",
+    "ModuleCompiler",
+    "ParallelTopology",
     "PatchSequenceSharder",
     "PositionEmbeddings",
     "PrecisionPolicy",
@@ -104,6 +108,5 @@ __all__ = [
     "merge_draft_output",
     "reduce_replicated_grads",
     "reuse_during_recompute",
-    "shard_vision_tower",
     "unwrap_checkpoint",
 ]

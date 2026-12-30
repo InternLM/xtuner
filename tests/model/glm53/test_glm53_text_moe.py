@@ -661,14 +661,15 @@ class TestGlm53StandardLayerHFRoundTrip:
             model.layers["0"].attn_residual.base.normal_(0, 0.05)
             model.layers["0"].mlp_residual.scale.normal_(1, 0.05)
 
-        ckpt_io = CheckpointIO(model=model)
+        ckpt_io = model.checkpoint_io
+        assert isinstance(ckpt_io, CheckpointIO)
         hf_tensors: dict[str, torch.Tensor] = {}
         dst_map = {}
         for name, param in chain(model.named_parameters(), model.named_buffers()):
             if param.numel() == 0 or param.dtype == torch.int64:
                 continue
             clean = model._clean_param_name(name)
-            hf_keys = model.to_hf_key_list(clean)
+            hf_keys = ckpt_io.to_hf_key_list(clean)
             spec = LoadSpec.from_tensor(name=clean, hf_keys=hf_keys, tensor=param)
             save_plan = spec.plan_hf_save()
             names, tensors = ckpt_io._split_hf_tensors_for_save(param.detach(), save_plan)
@@ -694,7 +695,7 @@ class TestGlm53StandardLayerHFRoundTrip:
             needed = [all_loaded[k] for k in load_plan.hf_keys]
             ref = param.detach().clone()
             param.data.zero_()
-            load_plan.load_into(needed, param, model.hf_tensor_to_canonical)
+            load_plan.load_into(needed, param, ckpt_io.hf_tensor_to_canonical)
             torch.testing.assert_close(param.detach(), ref, rtol=0, atol=0, msg=lambda m, n=name: f"{n}: {m}")
 
         assert model.stack_hooks.hc_mult == cfg.mhc.hc_mult

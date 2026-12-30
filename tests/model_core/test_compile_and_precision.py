@@ -43,7 +43,7 @@ from torch.distributed.fsdp import MixedPrecisionPolicy
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model_core import (
     BaseModel,
-    CompileResolver,
+    ModuleCompiler,
     TransformerConfig,
     XTunerBaseModelConfig,
 )
@@ -111,15 +111,12 @@ class _ToyLayerHolder(BaseModel):
                 hidden_act=config.hidden_act).build(),
             input_layernorm=torch.nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps),
             post_attention_layernorm=torch.nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)) for i in range(n_layers)})
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [key]
+        self._notify_weights_rematerialized()
 # fmt: on
 
 
 class TestCompileResolverF4:
-    """CompileResolver F4/D4/D5 及四项生产编译契约测试。"""
+    """ModuleCompiler F4/D4/D5 及四项生产编译契约测试。"""
 
     def test_callable_keys_json_safe_and_residual_hook(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证配置接受方法符号与 dict 选项且规范化后可 JSON 序列化，layers 构建后残差编译目标不丢失
@@ -165,21 +162,24 @@ class TestCompileResolverF4:
         # 用含 StandardDecoderLayer 的真实层容器验证规范 module_core 路径与 dict 选项绑定到实例
         dense = Dense(_dense_config(compile_cfg=False))
         canonical_before_mlp = f"{StandardDecoderLayer.__module__}.{StandardDecoderLayer.__qualname__}._before_mlp"
-        dense._compiler.compile_overwrite(canonical_before_mlp, {"fullgraph": True})
+        dense._compiler.compile_overwrite(dense, canonical_before_mlp, {"fullgraph": True})
         layer = dense.layers["0"]
         assert isinstance(layer._before_mlp, MethodType) and layer._before_mlp.__self__ is layer
         # 已删除的 Stage-1 过渡路径不再提供别名，必须 fail fast 抛 KeyError
         with pytest.raises(KeyError, match="Cannot locate"):
             dense._compiler.compile_overwrite(
+                dense,
                 "xtuner.v1.module.decoder_layer.standard_decoder_layer.StandardDecoderLayer._before_mlp",
                 {"fullgraph": True},
             )
         with pytest.raises(KeyError, match="Cannot locate"):
             dense._compiler.compile_overwrite(
-                "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer.forward", {}
+                dense,
+                "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer.forward",
+                {},
             )
         with pytest.raises(KeyError, match="Cannot locate"):
-            dense._compiler.compile_overwrite("xtuner.v1.model_core.base.NoSuchCompileTarget123.forward", {})
+            dense._compiler.compile_overwrite(dense, "xtuner.v1.model_core.base.NoSuchCompileTarget123.forward", {})
 
     def test_alias_values_resolve_and_flattened_matcher(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证每个静态别名值均可 pydoc.locate 解析，且旧 model.compose 路径命中扁平 model.<family>.vision 子模块
@@ -206,13 +206,13 @@ class TestCompileResolverF4:
         vis_mod, proj_mod = vis_cls(), proj_cls()
         owner.add_module("vision", apply_activation_checkpointing(vis_mod))
         owner.add_module("proj", proj_mod)
-        compiler = owner._compiler
+        compiler = ModuleCompiler()
         legacy_vis = "xtuner.v1.model.compose.toy_family.modeling_vision._ToyVisionBlock.forward"
         legacy_proj = "xtuner.v1.model.compose.toy_family.modeling_projector._ToyProjectorBlock.forward"
-        assert compiler._locate_string_target(legacy_vis) is _ToyVisionBase.forward
-        assert compiler._locate_string_target(legacy_proj) is _ToyVisionBase.forward
+        assert compiler._locate_string_target(owner, legacy_vis) is _ToyVisionBase.forward
+        assert compiler._locate_string_target(owner, legacy_proj) is _ToyVisionBase.forward
 
-        compiler.compile_overwrite(legacy_vis, {"fullgraph": True})
+        compiler.compile_overwrite(owner, legacy_vis, {"fullgraph": True})
         assert isinstance(vis_mod.forward, MethodType) and vis_mod.forward.__self__ is vis_mod
         assert vis_mod.forward(1.0) == 2.0
 
@@ -243,19 +243,19 @@ class TestCompileResolverF4:
 
         model = BaseModel(XTunerBaseModelConfig(compile_cfg=False))
         model.add_module("layers", nn.ModuleList([l0, l1]))
-        model._compiler.compile_overwrite(_CompileLayer._before_mlp, {"fullgraph": True})
+        model._compiler.compile_overwrite(model, _CompileLayer._before_mlp, {"fullgraph": True})
         assert isinstance(l0._before_mlp, MethodType) and l0._before_mlp.__self__ is l0
         assert isinstance(l1._before_mlp, MethodType) and l1._before_mlp.__self__ is l1
         assert l0._before_mlp.__func__ is not l1._before_mlp.__func__
         assert not is_compiled_function(_CompileLayer._before_mlp)
 
-        model._compiler.compile_overwrite(_sample_top_level_fn, {"fullgraph": True})
+        model._compiler.compile_overwrite(model, _sample_top_level_fn, {"fullgraph": True})
         assert is_compiled_function(_sample_top_level_fn.func)
         _sample_top_level_fn.disable_compile()
         assert not is_compiled_function(_sample_top_level_fn.func)
 
         wrapper = apply_activation_checkpointing(nn.Linear(4, 4))
-        CompileResolver.wrap_checkpoint_wrapper_for_compile(wrapper, True)
+        ModuleCompiler.wrap_checkpoint_wrapper_for_compile(wrapper, True)
         assert getattr(wrapper.forward, "__self__") is wrapper
         assert type(wrapper).forward is nn.Module.__call__ or callable(type(wrapper).forward)
         from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
@@ -348,7 +348,7 @@ class TestF5HybridRopeResolution:
 
 
 class TestCompileResolver:
-    """CompileResolver 四项生产契约与实例级零类污染保证。"""
+    """ModuleCompiler 四项生产契约与实例级零类污染保证。"""
 
     def test_per_instance_methodtype_binding_and_cache_reuse(self, monkeypatch: pytest.MonkeyPatch):
         # 验证类属性不被改写、每个实例绑定独立 MethodType 且同 unbound_fn+frozen_opt 跨实例复用同一编译函数
@@ -376,9 +376,9 @@ class TestCompileResolver:
         opt_b = TorchCompileOption(fullgraph=True, options={"a": 2, "b": 1})
         assert compile_module._freeze_compile_opt(opt_a) == compile_module._freeze_compile_opt(opt_b)
 
-        m1._compiler.compile_overwrite(target, opt_a)
+        m1._compiler.compile_overwrite(m1, target, opt_a)
         first_bound = m1.layers["0"]._forward_non_moe
-        m2._compiler.compile_overwrite(target, opt_b)
+        m2._compiler.compile_overwrite(m2, target, opt_b)
         second_bound = m2.layers["0"]._forward_non_moe
 
         assert not is_compiled_function(StandardDecoderLayer._forward_non_moe)
@@ -386,7 +386,7 @@ class TestCompileResolver:
         assert isinstance(second_bound, MethodType) and second_bound.__self__ is m2.layers["0"]
         assert first_bound.__func__ is second_bound.__func__, "frozen options must be key-order independent"
         # 幂等重跑同一实例不应重复 torch.compile 或改变绑定函数
-        m1._compiler.compile_overwrite(target, opt_a)
+        m1._compiler.compile_overwrite(m1, target, opt_a)
         assert getattr(m1.layers["0"]._forward_non_moe, "__func__") is first_bound.__func__
         compile_calls = [c for c in calls if c[0] is StandardDecoderLayer._forward_non_moe]
         assert len(compile_calls) == 1
@@ -439,9 +439,9 @@ class TestCompileResolver:
         assert not is_compiled_function(located.func)
 
         with pytest.raises(KeyError, match="Cannot locate"):
-            model._compiler.compile_overwrite("xtuner.v1.model_core.base.NoSuchSymbol_8a_stale", {})
+            model._compiler.compile_overwrite(model, "xtuner.v1.model_core.base.NoSuchSymbol_8a_stale", {})
         with pytest.raises(ValueError, match="maybe_compile"):
-            model._compiler.compile_overwrite("xtuner.v1.utils.get_device", {})
+            model._compiler.compile_overwrite(model, "xtuner.v1.utils.get_device", {})
 
     def test_compose_cross_tower_merge_and_idempotent_disable(self, monkeypatch: pytest.MonkeyPatch):
         # 验证父模型合并子塔 compile_cfg、重复 _maybe_enable_compile 幂等且 _disable_compile_cfg 递归生效
@@ -462,9 +462,6 @@ class TestCompileResolver:
                 self._compile_cfg = {}
                 self.tower_a = _ToyLayerHolder(child_cfg, n_layers=1)
                 self.tower_b = _ToyLayerHolder(child_cfg, n_layers=1)
-
-            def _model_hf_keys(self, key: str) -> list[str]:
-                return [key]
 
         parent = _Parent()
         merged = parent.compile_cfg
@@ -502,7 +499,7 @@ class TestCompileResolver:
         monkeypatch.setattr(torch, "compile", spy_compile)
         layer = nn.Linear(8, 8)
         wrapped = ckpt_utils.apply_activation_checkpointing(layer)
-        out = compile_module.CompileResolver.wrap_checkpoint_wrapper_for_compile(
+        out = compile_module.ModuleCompiler.wrap_checkpoint_wrapper_for_compile(
             wrapped, {"dummy": TorchCompileOption(fullgraph=True)}
         )
         assert out is wrapped
@@ -510,7 +507,7 @@ class TestCompileResolver:
         assert wrapped.forward.__self__ is wrapped  # type: ignore[attr-defined]
         # 第二次调用命中缓存且不产生重复包装
         prev = wrapped.forward.__func__  # type: ignore[attr-defined]
-        compile_module.CompileResolver.wrap_checkpoint_wrapper_for_compile(wrapped, True)
+        compile_module.ModuleCompiler.wrap_checkpoint_wrapper_for_compile(wrapped, True)
         assert wrapped.forward.__func__ is prev  # type: ignore[attr-defined]
         assert seen_opts == [{"fullgraph": False}]
         assert not is_compiled_function(CheckpointWrapper.forward)
@@ -520,12 +517,13 @@ class TestPrecisionPolicyAndCheckpointIO:
     """PrecisionPolicy cast_forward_inputs 与 CheckpointIO 解量化/严格加载契约。"""
 
     def test_cast_forward_inputs_false_and_save_dtype_compat(self):
-        # 验证 PrecisionPolicy cast_forward_inputs=False 透传至默认与 pin_unit 策略且 save_dtype 兼容三参数调用
+        # 验证零 self._model 的 PrecisionPolicy.from_module 透传 cast_forward_inputs=False 且 save_dtype 兼容三参数调用
         from xtuner.v1.model_core.precision import PrecisionPolicy
 
         model = _MiniModel()
         model.proj.fp32_param_names = ("weight",)
-        model.precision = PrecisionPolicy(model, cast_forward_inputs=False)
+        model.precision = PrecisionPolicy.from_module(model, cast_forward_inputs=False)
+        assert not hasattr(model.precision, "_model")
         default_mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
         model.precision.set_default_mp_policy(default_mp)
 
@@ -593,7 +591,7 @@ class TestPrecisionPolicyAndCheckpointIO:
     def test_strict_rejects_rogue_key_and_cpu_fp8_prepare_not_implemented(self, tmp_path: Path):
         # 验证 prepare_hf strict=True 拒绝未知键、合法键+伴生键不再误报 unknown 但 CPU 读取 FP8 抛 NotImplementedError
         model = _MiniModel()
-        model._init_load_spec()
+        model._notify_weights_rematerialized()
 
         bad_dir = tmp_path / "bad"
         bad_dir.mkdir()

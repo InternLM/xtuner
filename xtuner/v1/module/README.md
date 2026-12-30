@@ -24,7 +24,7 @@ Linear/FP8/`LMHead` 不变量见 [module_core/README.md](../module_core/README.m
 - `mla.py`：`MLAConfig(SelfAttentionConfig).op_backend` 构造期解析 `self.attn_op`，`forward` 经 `self.attn_op` 分派并透传
   `window_size`（oracle 切 `oracle_op()`）；DSAMLA/NoPEDSAMLA 变体在 `model/glm52`/`model/glm53`。
 - `kda.py`/`gated_deltanet.py`：`KDAConfig`/`GatedDeltaNetConfig` 继承 `AttentionConfig`，`.build` 透传 `layer_idx`；
-  `supports_fullgraph_compile=False` 时 `CompileResolver` 降级 `fullgraph=False`；FLA/HF 差异经 `use_hf_oracle()` 实时切换
+  `supports_fullgraph_compile=False` 时 `ModuleCompiler` 降级 `fullgraph=False`；FLA/HF 差异经 `use_hf_oracle()` 实时切换
   （KDA `fp32_param_names` 仅 `A_log`/`dt_bias`，卷积权重保持 BF16 落盘）。
 - 模型私有 CSA²（`CSA2Attention`/`CSA2Config`）在 `model/deepseek_v41/csa2/`；跨层只读元数据走 `CSA2StaticMeta`，
   纯张量动态状态经 `StackHooks` 组装。

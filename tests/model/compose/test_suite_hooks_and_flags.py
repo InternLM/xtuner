@@ -23,9 +23,9 @@ import torch.distributed as dist
 import torch.distributed.nn.functional as distF
 import torch.nn as nn
 import torch.nn.functional as F
+from model._mounted_conformance import make_internal_text_samples
 from torch.distributed.tensor import DTensor
 
-from model._mounted_conformance import make_internal_text_samples
 from xtuner._testing.model_conformance import _assert_rel_l2_close, _sample_inputs_with_seed
 from xtuner._testing.synthetic_conformance import (
     SyntheticModelConformanceSpec,
@@ -38,7 +38,7 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
 from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
 from xtuner.v1.model_core.precision import PrecisionPolicy
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 
 
 class _TinyMoELayer(nn.Module):
@@ -126,7 +126,10 @@ class _FP32Scale(nn.Module):
 class _TinyMoEModel(BaseModel):
     def __init__(self, config: _TinyMoEConfig) -> None:
         super().__init__(config)
-        bind_hf_checkpoint_io(self)
+        bind_hf_checkpoint_io(
+            self,
+            adapter=StandardHFWeightAdapter(prefix=config.hf_prefix, unprefixed_roots=()),
+        )
         self.config: _TinyMoEConfig = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleDict(
@@ -135,10 +138,7 @@ class _TinyMoEModel(BaseModel):
         self.norm = nn.LayerNorm(config.hidden_size)
         self.fp32_scale = _FP32Scale(config.hidden_size)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [self.config.hf_prefix + key]
+        self._notify_weights_rematerialized()
 
     def _forward_from_hidden(self, h: torch.Tensor, sp_mesh: Any = None) -> tuple[torch.Tensor, torch.Tensor]:
         layer_probs: list[torch.Tensor] = []
@@ -406,9 +406,6 @@ class TestSuiteHooksAndFlags:
                 super().__init__(XTunerBaseModelConfig())
                 self.w = nn.Linear(8, 8, bias=False)
 
-            def _model_hf_keys(self, key: str) -> list[str]:
-                return [key]
-
             def forward(self, seq_ctx: Any, loss_ctx: Any = None) -> dict[str, Any]:
                 return {"loss": self.w(torch.ones(1, 8)).sum()}
 
@@ -456,12 +453,14 @@ class TestSuiteHooksAndFlags:
 
         # 前置确认映射确实改变导出键（使旧 to_hf_key_list 算法在本用例必然失败）
         probe_model = BaseComposeModel(make_cfg())
-        probe_model.language_model._init_load_spec()
-        ls_keys = {k for s in probe_model.language_model.load_spec_mapping.values() for k in s.global_hf_keys}
+        probe_model.language_model._notify_weights_rematerialized()
+        lang_cio = probe_model.language_model.checkpoint_io
+        assert lang_cio is not None
+        ls_keys = {k for s in lang_cio.load_spec_mapping.values() for k in s.global_hf_keys}
         raw_keys = {
             k
             for n in probe_model.language_model.state_dict()
-            for k in probe_model.language_model.to_hf_key_list(probe_model.language_model._clean_param_name(n))
+            for k in lang_cio.to_hf_key_list(probe_model.language_model._clean_param_name(n))
         }
         assert ls_keys != raw_keys
         assert all(k.startswith("model.language_model.") for k in ls_keys)
@@ -547,7 +546,7 @@ class TestSuiteHooksAndFlags:
 
         def build_broken_model() -> _TinyMoEModel:
             model = _TinyMoEConfig(compile_cfg=False).build()
-            model.precision = _AlwaysBf16SavePolicy(model)
+            model.precision = _AlwaysBf16SavePolicy.from_module(model)
             return model
 
         bad_spec = SyntheticModelConformanceSpec(

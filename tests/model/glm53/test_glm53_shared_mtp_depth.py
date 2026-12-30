@@ -21,10 +21,14 @@ def test_glm53_builder_and_hf_mapping_keep_one_physical_layer(depth):
         model = cfg.build()
     assert len(model.mtp_block.layers) == 1
     assert model.mtp_block.mtp_config.num_layers == depth
-    keys = [key for name, _ in model.mtp_block.named_parameters() for key in model.to_hf_key_list(f"mtp_block.{name}")]
+    keys = [
+        key
+        for name, _ in model.mtp_block.named_parameters()
+        for key in model.checkpoint_io.to_hf_key_list(f"mtp_block.{name}")
+    ]
     assert all("model.language_model.layers.45." in key for key in keys)
     assert not any("hc_" in name for name, _ in model.mtp_block.named_parameters())
-    assert model.to_hf_key_list("mtp_block.layers.0.eh_proj.weight") == [
+    assert model.checkpoint_io.to_hf_key_list("mtp_block.layers.0.eh_proj.weight") == [
         "model.language_model.layers.45.eh_proj.weight"
     ]
 

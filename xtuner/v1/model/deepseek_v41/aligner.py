@@ -10,19 +10,15 @@ It also carries the learned embeddings of the three delimiters of an image span 
 and the end of a row), which are the width of the text backbone like the tokens the MLP produces.
 """
 
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor
-from typing_extensions import override
 
-from xtuner.v1.config import FSDPConfig
 from xtuner.v1.model_core import BaseModel
-from xtuner.v1.model_core.compose import init_world_mesh
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model_hf import HFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.utils.init_weight import default_init_weights
 
 from .config import DeepseekV41AlignerConfig
@@ -31,6 +27,19 @@ from .vision_utils import check_image_grid
 
 # The delimiters are the checkpoint's top-level `image_*`; the MLP is its `aligner.*`.
 _DELIMITERS = ("image_start", "image_end", "image_newline")
+
+
+class AlignerHFWeightAdapter(HFWeightAdapter):
+    """Prefix aligner MLP weights with ``aligner.`` while keeping the 3 image delimiters unprefixed."""
+
+    def to_hf_key_list(self, key: str) -> list[str]:
+        return [key] if key in _DELIMITERS else [f"aligner.{key}"]
+
+    def hf_tensor_to_canonical(self, name: str, loaded_tensor: torch.Tensor) -> torch.Tensor:
+        return loaded_tensor
+
+    def param_to_safetensor(self, safetensor: torch.Tensor, hf_param_name: str) -> torch.Tensor:
+        return safetensor
 
 
 class AlignedImages(NamedTuple):
@@ -48,22 +57,18 @@ class AlignedImages(NamedTuple):
 
 class DeepseekV41Aligner(BaseModel):
     config: DeepseekV41AlignerConfig
+    fsdp_root_reshard_after_forward: ClassVar[bool | None] = True
 
     def __init__(self, config: DeepseekV41AlignerConfig) -> None:
         super().__init__(config)
-        bind_hf_checkpoint_io(self)
+        bind_hf_checkpoint_io(self, adapter=AlignerHFWeightAdapter())
         self.downsample_ratio = config.downsample_ratio
         self.w1 = nn.Linear(config.vision_hidden_size * config.downsample_ratio**2, config.out_hidden_size)
         self.w2 = nn.Linear(config.out_hidden_size, config.out_hidden_size)
         self.image_start = nn.Parameter(torch.empty(config.out_hidden_size))
         self.image_end = nn.Parameter(torch.empty(config.out_hidden_size))
         self.image_newline = nn.Parameter(torch.empty(config.out_hidden_size))
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        if key in _DELIMITERS:
-            return [key]
-        return ["aligner." + key]
+        self._notify_weights_rematerialized()
 
     @torch.no_grad()
     def init_weights(self) -> None:
@@ -75,39 +80,7 @@ class DeepseekV41Aligner(BaseModel):
         initialized.update(_DELIMITERS)
         if missing := {self._clean_param_name(name) for name, _ in self.named_parameters()} - initialized:
             raise RuntimeError(f"{missing} is not initialized")
-
-    @override
-    def fully_shard(
-        self,
-        fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
-    ):
-        self.fsdp_config = fsdp_config
-        self.fsdp_mesh = init_world_mesh()
-        self._fsdp.world_mesh = self.fsdp_mesh
-
-        if fsdp_config.requires_grad:
-            for module in self.modules():
-                for p_name, param in module.named_parameters(recurse=False):
-                    if param.requires_grad:
-                        setattr(module, p_name, torch.nn.Parameter(param.to(dtype=torch.float32)))
-        else:
-            for param in self.parameters():
-                param.requires_grad = False
-
-        if self.config.fully_shard:
-            mp_policy = MixedPrecisionPolicy(
-                param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype
-            )
-            self.precision.set_default_mp_policy(mp_policy)
-            self._fsdp.shard_module(
-                mesh=self.fsdp_mesh,
-                reshard_after_forward=True,
-                offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
-            )
-        self._init_load_spec()
-        return self
+        self._notify_weights_rematerialized()
 
     def __call__(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor) -> AlignedImages:  # type: ignore[override]
         # Narrow BaseModel's SequenceContext __call__ overloads to this aligner's signature.

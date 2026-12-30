@@ -129,7 +129,7 @@ class GatedDeltaNetConfig(AttentionConfig):
 
 
 class GatedDeltaNet(nn.Module):
-    # FLA/Triton 核含动态分支与不可编译算子，告知 CompileResolver 对本层实例自动降级 fullgraph=False
+    # FLA/Triton 核含动态分支与不可编译算子，告知 ModuleCompiler 对本层实例自动降级 fullgraph=False
     supports_fullgraph_compile: bool = False
 
     def __init__(

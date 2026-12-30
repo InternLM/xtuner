@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 vision tower and aligner: the 2D rotary embedding, the images
 of a pack, the merge of the aligner, the checkpoint names and the loading, FSDP
-sharding through ``shard_vision_tower`` and sequence-parallel image encoding
+sharding through ``FSDPBlockGroup`` / ``FSDPSharder`` and sequence-parallel image encoding
 through ``ImageFrameSharder``.
 
 The comparison with the official inference code and the loading of the released weights need
@@ -138,7 +138,7 @@ from xtuner.v1.model.deepseek_v41.vision_utils import (
     merged_tokens,
 )
 from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
-from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel, init_world_mesh
+from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
 from xtuner.v1.model_core.types import XTunerBaseModelConfig
 
 
@@ -241,15 +241,24 @@ class _TowerUnderAShardingParent(BaseModel):
         return self.vision_tower(pixel_values, grid_thw)
 
     def fully_shard(self, fsdp_config: FSDPConfig):  # type: ignore[override]
+        from xtuner.v1.model_core.fsdp_topology import ParallelTopology
+
         self.fsdp_config = fsdp_config
         self.vision_tower.fully_shard(fsdp_config)
-        self.fsdp_mesh = init_world_mesh()
-        self._fsdp.world_mesh = self.fsdp_mesh
+        topo = ParallelTopology.build(simple_1d=True)
+        self._apply_topology(topo)
         self.precision.set_default_mp_policy(
             MixedPrecisionPolicy(param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype)
         )
-        self._fsdp.shard_module(
-            mesh=self.fsdp_mesh, reshard_after_forward=fsdp_config.reshard_after_forward, offload_policy=None
+        self.sync_precision()
+        self._sharder.shard_module(
+            self,
+            self,
+            mesh=topo.shard_mesh,
+            world_mesh=topo.world_mesh,
+            precision=self.precision,
+            reshard_after_forward=fsdp_config.reshard_after_forward,
+            offload_policy=None,
         )
         return self
 
@@ -268,9 +277,6 @@ class _TinyTextModel(BaseModel):
         super().__init__(config)  # type: ignore[arg-type]
         self.embed_tokens = nn.Embedding(32, config.width)
         self.layers = nn.ModuleDict({"0": nn.Linear(config.width, config.width)})
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [f"model.{key}"]
 
 
 class _VisionAlignerComposeConfig(BaseComposeConfig):
@@ -582,10 +588,12 @@ class TestVisionTower:
         assert len(tower.blocks) == 3
 
     def test_iter_fsdp_blocks_returns_the_registered_block_module_list(self):
-        # iter_fsdp_blocks 直接返回已注册的 self.blocks ModuleList（供 FSDP 切分与预取链共用）。
+        # fsdp_block_groups 直接声明已注册的 self.blocks ModuleList（供 FSDP 切分与预取链共用）。
         tower = vision_config().build()
-        blocks = tower.iter_fsdp_blocks()
-        assert isinstance(blocks, nn.ModuleList) and blocks is tower.blocks
+        groups = tower.fsdp_block_groups(FSDPConfig())
+        assert len(groups) == 1
+        assert isinstance(groups[0].blocks, nn.ModuleList) and groups[0].blocks is tower.blocks
+        assert groups[0].cast_forward_inputs is False
 
     def test_each_block_prefetches_the_next_one(self, tmp_path):
         # 32 个块各自分片、各自聚合参数：没有块间预取链，每个块的聚合都暴露在前后两个块的计算之间。
@@ -601,8 +609,9 @@ class TestVisionTower:
                 tower.fully_shard(
                     FSDPConfig(param_dtype=torch.float32, reduce_dtype=torch.float32, torch_compile=False)
                 )
-            assert tower.iter_fsdp_blocks() is tower.blocks
-            assert all(isinstance(block, FSDPModule) for block in tower.iter_fsdp_blocks())
+            groups = tower.fsdp_block_groups(FSDPConfig())
+            assert groups[0].blocks is tower.blocks
+            assert all(isinstance(block, FSDPModule) for block in tower.blocks)
             # The chain is set once every block is sharded: `tower.blocks` holds the sharded modules.
             asked = [(module, targets[0]) for module, targets in asked]
             assert asked == [(tower.blocks[i], tower.blocks[i + 1]) for i in range(len(tower.blocks) - 1)]
@@ -610,8 +619,12 @@ class TestVisionTower:
             dist.destroy_process_group()
 
     def test_compose_prefetch_chain_wires_embedding_blocks_and_aligner(self):
-        # BaseComposeModel.prefetch_chain 自动接 embed_tokens -> vision blocks[0]、blocks[-1] -> aligner。
-        compose = BaseComposeModel(_VisionAlignerComposeConfig())
+        # BaseComposeModel.prefetch_chain：视觉塔 fully_shard=True 接块级首尾边，fully_shard=False 回退整塔。
+        base_cfg = _VisionAlignerComposeConfig()
+        sharded_cfg = base_cfg.model_copy(
+            update={"vision_config": base_cfg.vision_config.model_copy(update={"fully_shard": True})}
+        )
+        compose = BaseComposeModel(sharded_cfg)
         tower = compose.vision_tower
         aligner = compose.multi_modal_projector
         lm = compose.language_model
@@ -622,6 +635,14 @@ class TestVisionTower:
         assert edges[1][0] is tower.blocks[-1] and edges[1][1] == [aligner]
         assert edges[2][0] is aligner and edges[2][1] == [lm]
         assert edges[3][0] is lm and edges[3][1] == [lm.layers["0"]]
+
+        # shard_each_block=False（fully_shard=False）时未分片子块不接入预取链，回退为整塔节点
+        unsharded = BaseComposeModel(base_cfg)
+        assert isinstance(unsharded.vision_tower, DeepseekV41VisionModel)
+        unsharded_edges = unsharded.prefetch_chain()
+        assert len(unsharded_edges) == 4
+        assert unsharded_edges[0] == (unsharded.language_model.embed_tokens, [unsharded.vision_tower])
+        assert unsharded_edges[1] == (unsharded.vision_tower, [unsharded.multi_modal_projector])
 
     def test_the_weights_initialize_under_the_wrapper_of_the_recomputation(self):
         # fully_shard 重算包装后参数名带 _checkpoint_wrapped_module.，init_weights 仍能透过包装初始化。
@@ -712,10 +733,10 @@ class TestVisionTower:
 
     def test_the_names_are_the_released_ones(self, tower):
         # 参数映射到发布版 HF 权重名（vision.* 前缀）且参数总数正确。
-        assert tower.to_hf_key_list("patch_embed.proj.weight") == ["vision.patch_embed.proj.weight"]
-        assert tower.to_hf_key_list("blocks.0.attn.wqkv.bias") == ["vision.blocks.0.attn.wqkv.bias"]
-        assert tower.to_hf_key_list("blocks.2.mlp.w2.weight") == ["vision.blocks.2.mlp.w2.weight"]
-        assert tower.to_hf_key_list("norm.weight") == ["vision.norm.weight"]
+        assert tower.checkpoint_io.to_hf_key_list("patch_embed.proj.weight") == ["vision.patch_embed.proj.weight"]
+        assert tower.checkpoint_io.to_hf_key_list("blocks.0.attn.wqkv.bias") == ["vision.blocks.0.attn.wqkv.bias"]
+        assert tower.checkpoint_io.to_hf_key_list("blocks.2.mlp.w2.weight") == ["vision.blocks.2.mlp.w2.weight"]
+        assert tower.checkpoint_io.to_hf_key_list("norm.weight") == ["vision.norm.weight"]
         assert len(list(tower.named_parameters())) == 3 * 8 + 3
 
     def test_the_fused_projections_are_declared_for_muon(self, tower):
@@ -928,18 +949,18 @@ class TestAlignerOnGpus(DeterministicDDPTestCase):
         aligner = initialized(aligner_config(fully_shard=True).build()).to("cuda")
         aligner.fully_shard(FSDPConfig(param_dtype=torch.bfloat16, reduce_dtype=torch.float32, torch_compile=False))
 
-        assert aligner._fsdp.world_mesh is aligner.fsdp_mesh
-        assert set(aligner.load_spec_mapping) == set(ref_state)
-        for name, spec in aligner.load_spec_mapping.items():
+        assert aligner.world_mesh is aligner.fsdp_mesh
+        cio = aligner.checkpoint_io
+        assert cio is not None
+        assert set(cio.load_spec_mapping) == set(ref_state)
+        for name, spec in cio.load_spec_mapping.items():
             assert spec.is_sharded, name
 
         reconstructed = {}
-        for names, tensors in aligner._get_hf_param(
-            aligner._require_checkpoint_io()._load_spec_params(), dtype=torch.bfloat16, device="cpu"
-        ):
+        for names, tensors in cio.get_hf_param(cio._load_spec_params(), dtype=torch.bfloat16, device="cpu"):
             reconstructed.update(zip(names, tensors, strict=True))
 
-        expected_hf = {hf_key: ref_state[name] for name in ref_state for hf_key in aligner._model_hf_keys(name)}
+        expected_hf = {hf_key: ref_state[name] for name in ref_state for hf_key in cio.to_hf_key_list(name)}
         assert set(reconstructed) == set(expected_hf) and "image_start" in reconstructed
         for hf_key, expected in expected_hf.items():
             actual = reconstructed[hf_key]
@@ -953,14 +974,14 @@ class TestAlignerOnGpus(DeterministicDDPTestCase):
     "needs the GPUs of XTUNER_TEST_WORLD_SIZE",
 )
 class TestShardVisionTowerOnGpus(DeterministicDDPTestCase):
-    """``DeepseekV41VisionModel.fully_shard`` delegating to Layer 1 ``shard_vision_tower``."""
+    """``DeepseekV41VisionModel.fully_shard`` via declarative ``FSDPBlockGroup`` and ``FSDPSharder``."""
 
     @property
     def world_size(self) -> int:
         return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "2"))
 
     def test_iter_fsdp_blocks_are_sharded_and_match_unsharded_forward_backward(self):
-        # 不同 vision_recompute_ratio 下 shard_vision_tower 产出 FSDP 块、fp32 主权重，前后向数值对齐未分片参考。
+        # 不同 vision_recompute_ratio 下 FSDPBlockGroup/FSDPSharder 产出 FSDP 块、fp32 主权重，前后向数值对齐未分片参考。
         torch.cuda.set_device(self.rank)
         self.create_pg("cuda")
         ref_cpu = initialized(vision_config(attn_impl="eager_attention").build())
@@ -986,8 +1007,9 @@ class TestShardVisionTowerOnGpus(DeterministicDDPTestCase):
                     torch_compile=False,
                 )
             )
-            assert tower.iter_fsdp_blocks() is tower.blocks
-            assert all(isinstance(block, FSDPModule) for block in tower.iter_fsdp_blocks())
+            groups = tower.fsdp_block_groups(FSDPConfig())
+            assert groups[0].blocks is tower.blocks
+            assert all(isinstance(block, FSDPModule) for block in tower.blocks)
             norm_weight = tower.blocks[0].norm1.weight
             assert isinstance(norm_weight, DTensor) and norm_weight.dtype == torch.float32
 
@@ -1177,9 +1199,9 @@ class TestAligner:
         for name in DELIMITERS:
             delimiter = getattr(aligner, name)
             assert delimiter.shape == (TEXT_HIDDEN,) and delimiter.isfinite().all()
-            assert aligner.to_hf_key_list(name) == [name]
-        assert aligner.to_hf_key_list("w1.weight") == ["aligner.w1.weight"]
-        assert aligner.to_hf_key_list("w2.bias") == ["aligner.w2.bias"]
+            assert aligner.checkpoint_io.to_hf_key_list(name) == [name]
+        assert aligner.checkpoint_io.to_hf_key_list("w1.weight") == ["aligner.w1.weight"]
+        assert aligner.checkpoint_io.to_hf_key_list("w2.bias") == ["aligner.w2.bias"]
         assert len(list(aligner.named_parameters())) == 7
 
     def test_the_forward_hands_out_the_delimiters(self):
@@ -1219,7 +1241,7 @@ class TestLoading:
         loaded, _, missing = load_on_cpu(model, directory)
         assert not missing and loaded == {name for name, _ in model.named_parameters()}
         for name, parameter in model.named_parameters():
-            torch.testing.assert_close(parameter, tensors[model.to_hf_key_list(name)[0]], rtol=0, atol=0)
+            torch.testing.assert_close(parameter, tensors[model.checkpoint_io.to_hf_key_list(name)[0]], rtol=0, atol=0)
 
     @pytest.mark.parametrize("kind", ["vision", "aligner"])
     def test_a_checkpoint_with_exactly_the_module_loads_strictly(self, tmp_path, kind):
@@ -1354,7 +1376,9 @@ class TestReleasedWeights:
             model = config.build()
             _, _, missing = load_on_cpu(model, CHECKPOINT)
             assert not missing, kind
-            parameters = {model.to_hf_key_list(name)[0]: parameter for name, parameter in model.named_parameters()}
+            parameters = {
+                model.checkpoint_io.to_hf_key_list(name)[0]: parameter for name, parameter in model.named_parameters()
+            }
             assert len(parameters) == expected_counts[kind]
             assert claimed.isdisjoint(parameters)
             claimed.update(parameters)

@@ -201,9 +201,9 @@ class SyntheticModelConformanceSuite:
         _fill_asymmetric_weights(model, spec.seed + 3)
         if isinstance(model, BaseComposeModel):
             for _, tower_mod in model.iter_weight_sync_towers(language_only=False):
-                tower_mod._init_load_spec()
+                tower_mod._notify_weights_rematerialized()
         else:
-            model._init_load_spec()
+            model._notify_weights_rematerialized()
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1,4 +1,4 @@
-"""Instance-scoped ``torch.compile`` resolver supporting method symbols and legacy path aliases (F4/D4/D5)."""
+"""Zero-backpointer instance-scoped ``torch.compile`` resolver supporting method symbols and path aliases (F4/D4/D5)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from xtuner.v1.utils.misc import FunctionEnum, get_function_type
 
 
 if TYPE_CHECKING:
-    from xtuner.v1.model_core.base import BaseModel
     from xtuner.v1.model_core.types import TorchCompileOption
 
 
@@ -41,14 +40,11 @@ _LAYER_ATTN_SENSITIVE_METHODS = frozenset(
 )
 
 
-class CompileResolver:
-    """Resolve ``compile_cfg`` and bind compiled methods per module instance (never mutating classes)."""
+class ModuleCompiler:
+    """Stateless, zero-backpointer compiler binding compiled methods per module instance (never mutating classes)."""
 
     LEGACY_COMPILE_TARGET_ALIASES = LEGACY_COMPILE_TARGET_ALIASES
     _COMPILED_METHOD_CACHE = _COMPILED_METHOD_CACHE
-
-    def __init__(self, model: nn.Module) -> None:
-        self.model = model
 
     @staticmethod
     def normalize_compile_cfg(
@@ -64,48 +60,59 @@ class CompileResolver:
             )
         return normalized
 
-    def resolve_compile_cfg(self, config: Any) -> dict[str, TorchCompileOption]:
+    @classmethod
+    def resolve(
+        cls,
+        config: Any,
+        default_compile_cfg: Mapping[Any, Any] | None = None,
+    ) -> dict[str, TorchCompileOption]:
+        """Resolve effective normalized compile targets from ``config.compile_cfg`` and ``default_compile_cfg``."""
         if not hasattr(config, "compile_cfg"):
             return {}
         custom_cfg = config.compile_cfg
         if custom_cfg is False:
-            self.disable_compile_cfg(config)
+            cls.disable_compile_cfg(config)
             return {}
         if DEVICE == "npu":
             log_rank0.warning("torch.compile is not supported on NPU, disabling torch.compile.")
-            self.disable_compile_cfg(config)
+            cls.disable_compile_cfg(config)
             return {}
         if custom_cfg is True or custom_cfg is None:
-            return self.normalize_compile_cfg(cast("BaseModel[Any]", self.model).default_compile_cfg)
-        return self.normalize_compile_cfg(custom_cfg)
+            return cls.normalize_compile_cfg(default_compile_cfg)
+        return cls.normalize_compile_cfg(custom_cfg)
 
-    def disable_compile_cfg(self, obj: Any) -> None:
+    @classmethod
+    def disable_compile_cfg(cls, obj: Any) -> None:
+        """Recursively set ``compile_cfg = False`` across nested Pydantic configs, mappings, and sequences."""
         if isinstance(obj, PydanticBaseModel) and hasattr(obj, "compile_cfg"):
             setattr(obj, "compile_cfg", False)
-            for x in obj.__class__.model_fields:
-                self.disable_compile_cfg(getattr(obj, x))
+            for field_name in obj.__class__.model_fields:
+                cls.disable_compile_cfg(getattr(obj, field_name))
         elif isinstance(obj, Mapping):
             for value in obj.values():
-                self.disable_compile_cfg(value)
+                cls.disable_compile_cfg(value)
         elif isinstance(obj, Iterable) and not isinstance(obj, (str, bytes)):
             for item in obj:
-                self.disable_compile_cfg(item)
+                cls.disable_compile_cfg(item)
 
-    def maybe_enable_compile(self, compile_cfg: Mapping[Any, Any] | None) -> None:
+    def apply(self, root: nn.Module, compile_cfg: Mapping[Any, Any] | None) -> None:
+        """Apply every target in ``compile_cfg`` onto matching module instances under ``root``."""
         if compile_cfg and DEVICE == "npu":
             log_rank0.warning("torch.compile is not supported on NPU, disabling torch.compile.")
             return
         if compile_cfg:
             torch._dynamo.config.cache_size_limit = 256
         for target, option in (compile_cfg or {}).items():
-            self.compile_overwrite(target, option)
+            self.compile_overwrite(root, target, option)
 
     def compile_overwrite(
         self,
+        root: nn.Module,
         func_name: str | Callable[..., Any],
         compile_options: Mapping[str, Any] | None = None,
     ) -> None:
-        located = self._locate_string_target(func_name) if isinstance(func_name, str) else func_name
+        """Bind a compiled version of ``func_name`` onto matching module instances under ``root``."""
+        located = self._locate_string_target(root, func_name) if isinstance(func_name, str) else func_name
         if located is None:
             raise KeyError(f"Compiling Error! Cannot locate the function: {func_name}")
 
@@ -128,7 +135,7 @@ class CompileResolver:
 
             method_name = located.__name__
             seen: set[int] = set()
-            for mod in self.model.modules():
+            for mod in root.modules():
                 raw_mod = unwrap_checkpoint(mod)
                 if id(raw_mod) in seen:
                     continue
@@ -172,7 +179,7 @@ class CompileResolver:
             variants.add(base.replace(".modeling_projector", ".projector"))
         return variants
 
-    def _locate_string_target(self, target: str) -> Any:
+    def _locate_string_target(self, root: nn.Module, target: str) -> Any:
         canonical = _canonical_key(target)
         located = pydoc.locate(canonical)
         if located is not None:
@@ -181,7 +188,7 @@ class CompileResolver:
         if not sep or not cls_path or not method_name:
             return None
         wanted_cls_paths = self._normalize_cls_paths(cls_path)
-        for mod in self.model.modules():
+        for mod in root.modules():
             cls_obj = type(unwrap_checkpoint(mod))
             paths = {
                 f"{cls_obj.__module__}.{cls_obj.__qualname__}",
@@ -239,3 +246,10 @@ def _get_compiled_method(unbound_fn: Callable[..., Any], opt: Mapping[str, Any])
         compiled = torch.compile(unbound_fn, **dict(opt))
         _COMPILED_METHOD_CACHE[key] = compiled
     return compiled
+
+
+__all__ = [
+    "LEGACY_COMPILE_TARGET_ALIASES",
+    "ModuleCompiler",
+    "clear_compiled_method_cache",
+]

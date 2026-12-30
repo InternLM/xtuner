@@ -53,9 +53,10 @@ from xtuner.v1.model_core import (
 )
 from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
 from xtuner.v1.model_core.compile_resolver import clear_compiled_method_cache
+from xtuner.v1.model_core.fsdp_topology import FSDPSharder
 from xtuner.v1.model_core.moe_runtime import MoERuntime
 from xtuner.v1.model_core.ports import CheckpointService, ExportedWeightReport, TowerExportReport
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 from xtuner.v1.module_core.grouped_linear import MoEBlock
@@ -109,9 +110,6 @@ class _TinyModel(BaseModel):
         self.lm_head = nn.Linear(8, 16, bias=False)
         self._hf_prefix = hf_prefix
 
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [f"{self._hf_prefix}.{key}"]
-
     def forward(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.lm_head(self.body(self.embed_tokens(token_ids)))
 
@@ -136,7 +134,13 @@ class _TinyTowerConfig(XTunerBaseModelConfig):
     hf_prefix: str = "model"
 
     def build(self) -> _TinyModel:
-        return _TinyModel(self, hf_prefix=self.hf_prefix)
+        model = _TinyModel(self, hf_prefix=self.hf_prefix)
+        bind_hf_checkpoint_io(
+            model,
+            adapter=StandardHFWeightAdapter(prefix=f"{self.hf_prefix}.", unprefixed_roots=()),
+        )
+        model._notify_weights_rematerialized()
+        return model
 
 
 class _ComposeModel(BaseComposeModel):
@@ -199,10 +203,7 @@ class _MiniModel(BaseModel):
         super().__init__(config or XTunerBaseModelConfig(compile_cfg=False))
         bind_hf_checkpoint_io(self, adapter=hf_weight_adapter, dequantizer=weight_dequantizer)
         self.proj = nn.Linear(8, 8, bias=False)
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [key]
+        self._notify_weights_rematerialized()
 
 
 class _CustomAdapter:
@@ -357,10 +358,11 @@ class TestBaseModelPureExecutionAndPorts:
     """BaseModel 在 checkpoint_io=None 下的纯前反向、FSDP/精度运行与端口门面委托测试。"""
 
     def test_unbound_pure_forward_backward_precision_fsdp(self, tmp_path: Path) -> None:
-        # 验证未绑定 CheckpointIO 时纯模型前反向与 CPU 单卡 FSDPTopology 分片反向真实可跑
+        # 验证未绑定 CheckpointIO 时纯模型前反向与 CPU 单卡 FSDPSharder 分片反向真实可跑
         torch.manual_seed(0)
         model = _TinyModel()
         model.block = apply_activation_checkpointing(_RoleBlock())
+        model.sync_precision()
         model.precision.set_default_mp_policy(
             MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
         )
@@ -370,8 +372,15 @@ class TestBaseModelPureExecutionAndPorts:
         dist.init_process_group("gloo", init_method=f"file://{tmp_path}/fsdp_init", rank=0, world_size=1)
         try:
             mesh = init_device_mesh("cpu", (1,))
-            model._fsdp.world_mesh = mesh
-            model._fsdp.shard_module(mesh=mesh, reshard_after_forward=True, offload_policy=None, module=model.body)
+            FSDPSharder.shard_module(
+                model,
+                model.body,
+                mesh=mesh,
+                world_mesh=mesh,
+                precision=model.precision,
+                reshard_after_forward=True,
+                offload_policy=None,
+            )
             out = model.forward(torch.tensor([[1, 2, 3]]))
             out.square().mean().backward()
             assert out.shape == (1, 3, 16) and model.embed_tokens.weight.grad is not None
@@ -380,39 +389,48 @@ class TestBaseModelPureExecutionAndPorts:
             dist.destroy_process_group()
 
     def test_checkpoint_port_facade_and_unbound_error(self, tmp_path: Path) -> None:
-        # 验证 from_hf/save_hf 等未绑定端口时清晰报错，绑定后所有薄门面与属性代理委托端口
+        # 验证 BaseModel 已清除低层 HF 代理、未绑定端口时高层入口报错，绑定后仅高层入口与 on_weights_rematerialized 委托端口
         model = _TinyModel()
+        assert model.checkpoint_io is None
+        for removed in (
+            "to_hf_key_list",
+            "_model_hf_keys",
+            "hf_tensor_to_canonical",
+            "param_to_safetensor",
+            "_get_hf_param",
+            "_read_hf_tensor",
+            "_collect_full_state_dict",
+            "load_spec_mapping",
+            "hf_weight_adapter",
+            "_hf_path",
+            "_init_load_spec",
+            "weight_dequantizer",
+        ):
+            assert not hasattr(model, removed), f"BaseModel must not expose deleted HF proxy {removed!r}"
         with pytest.raises(RuntimeError, match="CheckpointService"):
             model.from_hf(str(tmp_path))
         with pytest.raises(RuntimeError, match="CheckpointService"):
             model.save_hf(str(tmp_path))
-        with pytest.raises(RuntimeError, match="CheckpointService"):
-            _ = model.load_spec_mapping
-        model._init_load_spec()
+        model._notify_weights_rematerialized()
 
         port = _FakeCheckpointIO()
         model.bind_checkpoint_io(port)  # type: ignore[arg-type]
-        assert model._checkpoint_io is port
-        assert model.load_spec_mapping is port.load_spec_mapping
-        assert model.hf_weight_adapter is port.hf_weight_adapter
-        assert _TinyModel().weight_dequantizer is None
+        assert model.checkpoint_io is port
         port.weight_dequantizer = FP8Block128Dequantizer()
-        assert model.weight_dequantizer is port.weight_dequantizer
+        assert model.checkpoint_io.weight_dequantizer is port.weight_dequantizer
 
+        model._notify_weights_rematerialized()
         model.set_hf(tmp_path / "ckpt")
-        assert model._hf_path == tmp_path / "ckpt"
+        assert model.checkpoint_io.hf_path == tmp_path / "ckpt"
         assert model.from_hf(str(tmp_path / "ckpt")) == "loaded"
         assert model.save_hf(tmp_path / "out") == "saved"
         assert model.prepare_hf(str(tmp_path)) == {"missing": set()}
         model.materialize_prepared_hf({"a": 1})
         model.async_save_hf(tmp_path / "async")
         model.destroy_async_hf_resources()
-        assert model.to_hf_key_list("body.weight") == ["port.body.weight"]
-        t = torch.ones(2)
-        assert model.hf_tensor_to_canonical("x", t) is t and model.param_to_safetensor(t, "x") is t
-        assert model._get_hf_param([], torch.float32) == [] and model._collect_full_state_dict(model)
         called = {name for name, _ in port.calls}
         assert {
+            "on_weights_rematerialized",
             "set_hf",
             "from_hf",
             "save_hf",
@@ -611,9 +629,10 @@ class TestBaseModelFacadeAndLinearGuard:
 
         dq = _ToyDQ()
         model = _MiniModel(hf_weight_adapter=adapter, weight_dequantizer=dq)
-        assert model.hf_weight_adapter is adapter
-        assert model.weight_dequantizer is dq
-        assert model.load_spec_mapping["proj.weight"].global_hf_keys == ["hf.custom.weight"]
+        assert model.checkpoint_io is not None
+        assert model.checkpoint_io.hf_weight_adapter is adapter
+        assert model.checkpoint_io.weight_dequantizer is dq
+        assert model.checkpoint_io.load_spec_mapping["proj.weight"].global_hf_keys == ["hf.custom.weight"]
         assert "proj.weight" in adapter.seen_keys
 
     def test_build_linear_tilewise_128_alignment_fail_fast(self):

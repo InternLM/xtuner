@@ -418,7 +418,7 @@ def load_released(model, released):
     for name, tensor in model.state_dict().items():
         if name.startswith("engram_hash."):
             continue
-        pieces = [released[key] for key in model.to_hf_key_list(name)]
+        pieces = [released[key] for key in model.checkpoint_io.to_hf_key_list(name)]
         value = pieces[0] if len(pieces) == 1 else torch.cat([piece.reshape(piece.shape[0], -1) for piece in pieces])
         assert value.shape == tensor.shape, (name, value.shape, tensor.shape)
         tensor.copy_(value)
@@ -431,7 +431,7 @@ def released_gradients(model):
     for name, parameter in model.named_parameters():
         if parameter.grad is None:
             continue
-        keys = model.to_hf_key_list(name)
+        keys = model.checkpoint_io.to_hf_key_list(name)
         if len(keys) == 1:
             released[keys[0]] = parameter.grad
         elif "fused_w1w3" in name:
@@ -797,7 +797,7 @@ def test_quantized_released_checkpoint_loads_bitwise(reference, backend, tmp_pat
     for name, parameter in mine.state_dict().items():
         if name.startswith("engram_hash."):
             continue
-        keys = mine.to_hf_key_list(name)
+        keys = mine.checkpoint_io.to_hf_key_list(name)
         expected = torch.cat([released_value(checkpoint, key, reference) for key in keys])
         assert torch.equal(parameter.to(torch.bfloat16), expected), name
         compared += 1
@@ -849,7 +849,9 @@ def test_unquantized_released_layout_loads_bitwise(reference, backend, tmp_path)
     for name, parameter in mine.state_dict().items():
         if name.startswith("engram_hash."):
             continue
-        expected = torch.cat([released_value(checkpoint, key, reference) for key in mine.to_hf_key_list(name)])
+        expected = torch.cat(
+            [released_value(checkpoint, key, reference) for key in mine.checkpoint_io.to_hf_key_list(name)]
+        )
         assert torch.equal(parameter.to(torch.bfloat16), expected), name
 
 

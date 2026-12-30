@@ -46,6 +46,7 @@ class _AsyncSaveMixin:
 
         def init_load_spec(self) -> None: ...
         def assert_load_spec_initialized(self) -> None: ...
+        def _sync_model_precision(self) -> None: ...
         def _require_hf_save_source(self) -> None: ...
         def _partition_save_params(
             self, hf_dir: Path, safetensors_prefix: str, save_dtype: torch.dtype
@@ -316,6 +317,7 @@ class _AsyncSaveMixin:
         # matching the public synchronous save path.
         self.init_load_spec()
         self.assert_load_spec_initialized()
+        self._sync_model_precision()
         assert save_dtype in [torch.float8_e4m3fn, torch.bfloat16], f"save_dtype {save_dtype} is not supported"
         if device is None:
             device = self._async_runtime_io()[0]

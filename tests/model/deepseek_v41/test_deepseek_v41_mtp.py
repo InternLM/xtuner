@@ -292,7 +292,7 @@ class TestDSparkConfig:
         model = build_model()
         assert model.mtp is not None and len(model.mtp) == 3
 
-        hf_keys = [key for name in model.state_dict() for key in model.to_hf_key_list(name)]
+        hf_keys = [key for name in model.state_dict() for key in model.checkpoint_io.to_hf_key_list(name)]
         assert len(hf_keys) == len(set(hf_keys))
         key_set = set(hf_keys)
 
@@ -523,7 +523,7 @@ class TestDSparkLoading:
             for name, parameter in loaded.state_dict().items():
                 if name.startswith("engram_hash."):
                     continue
-                keys = loaded.to_hf_key_list(name)
+                keys = loaded.checkpoint_io.to_hf_key_list(name)
                 pieces = [decoded_elementwise(checkpoint, k) for k in keys]
                 expected = pieces[0] if len(pieces) == 1 else torch.cat([p.reshape(p.shape[0], -1) for p in pieces])
                 assert torch.equal(
@@ -1007,13 +1007,15 @@ class TestDSparkTraining:
         eager_model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(anchor_seed=13)))
         ckpt_model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(anchor_seed=13)))
         ckpt_model.load_state_dict(eager_model.state_dict())
-        ckpt_model.fsdp_config = FSDPConfig(recompute_ratio=1.0, torch_compile=False)
-        for idx in list(ckpt_model.layers.keys()):
-            if ckpt_model._fsdp._should_recompute(int(idx), None):
-                ckpt_model.layers[idx] = apply_activation_checkpointing(ckpt_model.layers[idx])
-        for mtp_idx in range(len(ckpt_model.mtp)):
-            if ckpt_model._fsdp._should_recompute(None, mtp_idx):
-                ckpt_model.mtp[mtp_idx] = apply_activation_checkpointing(ckpt_model.mtp[mtp_idx])
+        fsdp_cfg = FSDPConfig(recompute_ratio=1.0, torch_compile=False)
+        ckpt_model.fsdp_config = fsdp_cfg
+        for group in ckpt_model.fsdp_block_groups(fsdp_cfg):
+            if isinstance(group.blocks, torch.nn.ModuleDict):
+                for idx in list(group.blocks.keys()):
+                    group.blocks[idx] = apply_activation_checkpointing(group.blocks[idx])
+            elif isinstance(group.blocks, torch.nn.ModuleList):
+                for mtp_idx in range(len(group.blocks)):
+                    group.blocks[mtp_idx] = apply_activation_checkpointing(group.blocks[mtp_idx])
 
         with cpu_runtime_devices(), torch_moe_path():
             out_eager = eager_model(seq_ctx, eager_model.build_loss_ctx_batch(batch)[0])
@@ -1359,7 +1361,7 @@ class TestAutoModelDSparkParity:
         xt_model = build_model(xt_cfg)
         with torch.no_grad():
             for name, param in xt_model.state_dict().items():
-                keys = xt_model.to_hf_key_list(name)
+                keys = xt_model.checkpoint_io.to_hf_key_list(name)
                 pieces = [hf_tensors[k].to(param.dtype) for k in keys]
                 merged = pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
                 param.copy_(merged)
@@ -1445,7 +1447,7 @@ class TestAutoModelDSparkParity:
         for name, param in xt_model.named_parameters():
             if not name.startswith("mtp.") or param.grad is None:
                 continue
-            keys = xt_model.to_hf_key_list(name)
+            keys = xt_model.checkpoint_io.to_hf_key_list(name)
             pieces = [ref_grad_hf[k] for k in keys]
             expected_grad = pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
             denom = max(float(expected_grad.norm()), GRADIENT_NORM_FLOOR)
@@ -1592,7 +1594,7 @@ class TestAutoModelDSparkParity:
         for name, param in xt_model.named_parameters():
             if not name.startswith("mtp.") or param.grad is None:
                 continue
-            keys = xt_model.to_hf_key_list(name)
+            keys = xt_model.checkpoint_io.to_hf_key_list(name)
             pieces = [ref_packed_grad_hf[k] for k in keys]
             expected_grad = pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
             denom = max(float(expected_grad.norm()), GRADIENT_NORM_FLOOR)

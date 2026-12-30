@@ -64,6 +64,9 @@ class ComposeCheckpointIO(CheckpointIO, ComposeCheckpointService):
             for spec in self._tower_specs():
                 self._tower_module(spec).set_hf(path)
 
+    def on_weights_rematerialized(self) -> None:
+        self.init_load_spec()
+
     def init_load_spec(self) -> None:
         # Compose 根模型不建立扁平 load_spec（各塔由各自 CheckpointIO 管理）。
         self.load_spec_mapping = {}
@@ -80,7 +83,7 @@ class ComposeCheckpointIO(CheckpointIO, ComposeCheckpointService):
             self._tower_cio(spec.module).ensure_load_spec_initialized()
 
     def to_hf_key_list(self, runtime_name: str) -> list[str]:
-        return self._model_hf_keys_fallback(runtime_name)
+        return [self._clean_name(runtime_name)]
 
     def from_hf(
         self,
@@ -341,20 +344,16 @@ class ComposeCheckpointIO(CheckpointIO, ComposeCheckpointService):
 
     def _tower_cio(self, tower: BaseModel[Any] | None) -> CheckpointIO:
         assert tower is not None
-        cio = getattr(tower, "_checkpoint_io", None)
+        cio = tower.checkpoint_io
         if isinstance(cio, CheckpointIO):
             return cio
-        cio = CheckpointIO(tower, hf_weight_adapter=getattr(tower, "hf_weight_adapter", None))
+        cio = CheckpointIO(tower)
         tower.bind_checkpoint_io(cio)
         return cio
 
     def _tower_specs(self) -> list[TowerSpec]:
         model = cast(BaseComposeModel, self.model)
         return [spec for spec in model.named_towers() if spec.module is not None]
-
-    def _model_hf_keys_fallback(self, runtime_name: str) -> list[str]:
-        fn = getattr(self.model, "_model_hf_keys", None)
-        return fn(runtime_name) if callable(fn) else [runtime_name]
 
     def _check_cross_tower_hf_key_collisions(self) -> None:
         owner_by_key: dict[str, str] = {}

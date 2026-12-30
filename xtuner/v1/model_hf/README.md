@@ -12,7 +12,7 @@ Rank 6 共享 HF ACL：唯一持有 HF 键映射、Day-0 `config.json`、safeten
   薄委托 `self._checkpoint_io`。
 - 绑定入口（`__init__.py` 静态导出、零 `__getattr__`，`R12`）：`bind_hf_checkpoint_io(model, *, adapter=None,
   dequantizer=None, raw_hf_config=None, hf_key_mapping=None)` 与 `bind_compose_checkpoint_io(model, ...)`；模型/塔
-  `__init__` 绑定后 `super().__init__(config, checkpoint_io=...)` 使 `_init_load_spec()` 生效。
+  `__init__` 绑定后调用 `_notify_weights_rematerialized()` 触发 `on_weights_rematerialized()` 刷新 `load_spec`。
 
 ## 2. F1 逐切片双射与 checkpoint 索引核对
 

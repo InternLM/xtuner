@@ -42,7 +42,7 @@ from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
 from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
 from xtuner.v1.model_core.moe import MoEConfig
 from xtuner.v1.model_core.stack_hooks import StackHooks
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.module import RMSNorm
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router import GreedyRouterConfig, RouterResults
@@ -238,13 +238,13 @@ class _ComposeMoETower(BaseModel):
 
     def __init__(self, config: _ComposeMoETowerConfig) -> None:
         super().__init__(config)
-        bind_hf_checkpoint_io(self)
+        bind_hf_checkpoint_io(
+            self,
+            adapter=StandardHFWeightAdapter(prefix=config.hf_prefix, unprefixed_roots=()),
+        )
         self.fc1 = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
         self.fc2 = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [self.config.hf_prefix + key]
+        self._notify_weights_rematerialized()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         inner = torch.tanh(self.fc1(x))

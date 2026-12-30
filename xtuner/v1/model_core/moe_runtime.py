@@ -106,7 +106,9 @@ class DefaultEPExecutionRuntime(EPExecutionRuntime):
         return None
 
     def scale_and_reduce_grad(self, model: TransformerBackbone[Any, Any, Any]) -> None:
-        model._fsdp.scale_and_reduce_grad()
+        # 梯度缩放与复制参数归约由 FSDPSharder.reduce_gradients 单跳线性执行；此处留作自定义 EP 运行时扩展钩子。
+        del model
+        return None
 
     def destroy(self) -> None:
         self.blocks.clear()
@@ -490,9 +492,7 @@ class MoERuntime:
         logs_info.update(self._ep_load_info())
 
         tpe_list = [
-            tpe
-            for output in batch_outputs
-            if (tpe := getattr(output, "tokens_per_expert_global", None)) is not None
+            tpe for output in batch_outputs if (tpe := getattr(output, "tokens_per_expert_global", None)) is not None
         ]
         if not tpe_list:
             return cast(MoEBatchForwardInfo, base_info)

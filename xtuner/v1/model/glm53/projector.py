@@ -3,25 +3,22 @@
 design doc F2 §5.2.
 
 Local naming mirrors HF exactly (`merger.proj/post_projection_norm/gate_proj/up_proj/down_proj`,
-`downsample`) per §6.1, so `from_hf()` needs no per-model copy loop -- only `to_hf_key_list`
+`downsample`) per §6.1, so `from_hf()` needs no per-model copy loop -- only `StandardHFWeightAdapter`
 remaps the `model.visual.` prefix.
 """
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
-from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
 from typing_extensions import override
 
-from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model_core import BaseModel, CompileResolver, TorchCompileOption
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model_core import BaseModel, ModuleCompiler, TorchCompileOption
+from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.ops.act_fn import get_act_fn
 from xtuner.v1.utils.init_weight import default_init_weights
 
 from .config import Glm53ProjectorConfig
-from .vision import init_world_mesh
 
 
 # The projector is one Conv2d downsample plus the merger's clamped-SwiGLU chain, with no
@@ -49,9 +46,14 @@ class Glm53VisionPatchMerger(nn.Module):
 
 class Glm53Projector(BaseModel):
     config: Glm53ProjectorConfig
+    fsdp_root_reshard_after_forward: ClassVar[bool | None] = True
+    _hf_prefix: ClassVar[str] = "model.visual."
 
     def __init__(self, config: Glm53ProjectorConfig) -> None:
-        checkpoint_io = bind_hf_checkpoint_io(self)
+        checkpoint_io = bind_hf_checkpoint_io(
+            self,
+            adapter=StandardHFWeightAdapter(prefix=self._hf_prefix, unprefixed_roots=()),
+        )
         super().__init__(config, checkpoint_io=checkpoint_io)
         self.spatial_merge_size = config.spatial_merge_size
         self.downsample = nn.Conv2d(
@@ -61,54 +63,19 @@ class Glm53Projector(BaseModel):
             stride=config.spatial_merge_size,
         )
         self.merger = Glm53VisionPatchMerger(config)
-
-        self._hf_prefix = "model.visual."
-        self._init_load_spec()
+        self._notify_weights_rematerialized()
 
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
-        return CompileResolver.normalize_compile_cfg(GLM53_PROJECTOR_COMPILE_CFG)
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [self._hf_prefix + key]
+        return ModuleCompiler.normalize_compile_cfg(GLM53_PROJECTOR_COMPILE_CFG)
 
     @torch.no_grad()
     def init_weights(self) -> None:
         initialized = default_init_weights(self)
         if missing := {name for name, _ in self.named_parameters()} - initialized:
             raise RuntimeError(f"{missing} is not initialized")
-
-    @override
-    def fully_shard(
-        self,
-        fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
-    ):
-        self.fsdp_config = fsdp_config
-        self.fsdp_mesh = init_world_mesh()
-
-        if fsdp_config.requires_grad:
-            for module in self.modules():
-                for p_name, param in module.named_parameters(recurse=False):
-                    if param.requires_grad:
-                        setattr(module, p_name, torch.nn.Parameter(param.to(dtype=torch.float32)))
-        else:
-            for param in self.parameters():
-                param.requires_grad = False
-
-        if self.config.fully_shard:
-            mp_policy = MixedPrecisionPolicy(
-                param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype
-            )
-            self.precision.set_default_mp_policy(mp_policy)
-            self._fsdp.shard_module(
-                mesh=self.fsdp_mesh,
-                reshard_after_forward=True,
-                offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
-            )
-        return self
+        self._notify_weights_rematerialized()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         m = self.spatial_merge_size

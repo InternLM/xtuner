@@ -7,20 +7,20 @@ mapping in §6.1 confirms this is a deliberate XTuner-side split, not an HF modu
 """
 
 import os
-from typing import Any, Callable, cast
+from collections.abc import Sequence
+from typing import Any, Callable, ClassVar, cast
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
 from typing_extensions import override
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.utils import pad_to_max_length, split_for_sequence_parallel
-from xtuner.v1.model_core import BaseModel, CompileResolver, TorchCompileOption, apply_activation_checkpointing
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model_core import BaseModel, FSDPBlockGroup, ModuleCompiler, TorchCompileOption
+from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
 from xtuner.v1.ops import AttnBackendName, AttnOp, AttnOpOutputs, resolve_attn_op, use_hf_oracle
 from xtuner.v1.ops.act_fn import get_act_fn
@@ -332,6 +332,9 @@ class Glm53VisionAttention(nn.Module):
 
 
 class Glm53VisionBlock(nn.Module):
+    # 保护 FP32 视觉 RoPE (cos, sin) 不被 FSDP2 pre_forward 截断为 BF16
+    fsdp_cast_forward_inputs: ClassVar[bool] = False
+
     def __init__(self, config: Glm53VisionConfig) -> None:
         super().__init__()
         self.norm1 = Glm53VisionRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -393,9 +396,15 @@ GLM53_VISION_COMPILE_CFG: dict[Any, TorchCompileOption] = {
 
 class Glm53VisionModel(BaseModel):
     config: Glm53VisionConfig
+    fsdp_cast_forward_inputs: ClassVar[bool] = False
+    fsdp_root_reshard_after_forward: ClassVar[bool | None] = True
+    _hf_prefix: ClassVar[str] = "model.visual."
 
     def __init__(self, config: Glm53VisionConfig) -> None:
-        checkpoint_io = bind_hf_checkpoint_io(self)
+        checkpoint_io = bind_hf_checkpoint_io(
+            self,
+            adapter=StandardHFWeightAdapter(prefix=self._hf_prefix, unprefixed_roots=()),
+        )
         super().__init__(config, checkpoint_io=checkpoint_io)
         self.spatial_merge_size = config.spatial_merge_size
         head_dim = config.hidden_size // config.num_heads
@@ -404,73 +413,33 @@ class Glm53VisionModel(BaseModel):
         self.rotary_pos_emb = Glm53VisionRotaryEmbedding(head_dim, theta=config.rope_parameters["rope_theta"])
         self.blocks = nn.ModuleList([Glm53VisionBlock(config) for _ in range(config.depth)])
         self.post_layernorm = Glm53VisionRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-        self._hf_prefix = "model.visual."
-        self._init_load_spec()
+        self._notify_weights_rematerialized()
 
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
-        return CompileResolver.normalize_compile_cfg(GLM53_VISION_COMPILE_CFG)
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [self._hf_prefix + key]
+        return ModuleCompiler.normalize_compile_cfg(GLM53_VISION_COMPILE_CFG)
 
     @torch.no_grad()
     def init_weights(self) -> None:
         initialized = default_init_weights(self)
         if missing := {name for name, _ in self.named_parameters()} - initialized:
             raise RuntimeError(f"{missing} is not initialized")
+        self._notify_weights_rematerialized()
 
     @override
-    def fully_shard(
-        self,
-        fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
-    ):
-        self.fsdp_config = fsdp_config
-        self.fsdp_mesh = init_world_mesh()
-
-        if fsdp_config.requires_grad:
-            for module in self.modules():
-                for p_name, param in module.named_parameters(recurse=False):
-                    if param.requires_grad:
-                        setattr(module, p_name, torch.nn.Parameter(param.to(dtype=torch.float32)))
-        else:
-            for param in self.parameters():
-                param.requires_grad = False
-
-        mp_policy = MixedPrecisionPolicy(
-            param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype, cast_forward_inputs=False
-        )
-        self.precision.set_default_mp_policy(mp_policy)
+    def fsdp_block_groups(self, fsdp_config: FSDPConfig) -> Sequence[FSDPBlockGroup]:
         # Recompute the ViT blocks, following `vision_recompute_ratio` exactly as qwen3_vl does.
-        # The tower runs over *raw* patches, and a packed VL sample carries far more of them than
-        # the LLM sequence has tokens (a 8192-token pack was measured at ~14.7k patches), so 24
-        # blocks' worth of retained activations -- attention plus a 4096-wide MLP per block --
-        # dominates the step's peak memory and OOMs long before the language tower does.
-        num_recompute_layers = int(len(self.blocks) * fsdp_config.vision_recompute_ratio)
-        for layer_idx in range(num_recompute_layers):
-            self.blocks[layer_idx] = apply_activation_checkpointing(
-                self.blocks[layer_idx],
-                preserve_rng_state=fsdp_config.checkpoint_preserve_rng_state,
-            )
-
-        if self.config.fully_shard:
-            for block in self.blocks:
-                self._fsdp.shard_module(
-                    mesh=self.fsdp_mesh,
-                    reshard_after_forward=True,
-                    offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
-                    module=block,
-                )
-            self._fsdp.shard_module(
-                mesh=self.fsdp_mesh,
+        return (
+            FSDPBlockGroup(
+                blocks=self.blocks,
+                recompute_ratio=fsdp_config.vision_recompute_ratio,
+                shard_each_block=bool(self.config.fully_shard),
+                cast_forward_inputs=False,
                 reshard_after_forward=True,
-                offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
-            )
-        return self
+                prefetch=True,
+            ),
+        )
 
     def forward(
         self,

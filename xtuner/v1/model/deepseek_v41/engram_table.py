@@ -378,16 +378,12 @@ class EngramTable(nn.Module):
 
         raise ValueError(f"Unsupported Engram routing_policy: {policy!r}")
 
-    def _resolve_flat_mesh(
-        self, device: str, mesh_prefix: str, world_mesh: DeviceMesh | None
-    ) -> DeviceMesh:
+    def _resolve_flat_mesh(self, device: str, mesh_prefix: str, world_mesh: DeviceMesh | None) -> DeviceMesh:
         if world_mesh is not None:
             if world_mesh.ndim != 1:
                 raise ValueError(f"1D Engram sharding takes a one-dimensional mesh, got {world_mesh.ndim} dimensions")
             return world_mesh
-        return get_device_mesh(
-            device, (dist.get_world_size(),), mesh_dim_names=(f"{mesh_prefix}.engram",)
-        )
+        return get_device_mesh(device, (dist.get_world_size(),), mesh_dim_names=(f"{mesh_prefix}.engram",))
 
     def _target_shard_dtype_and_grad(
         self,
@@ -402,8 +398,10 @@ class EngramTable(nn.Module):
             if force_trainable_fp32 and local_src.dtype != torch.float32:
                 return torch.float32, True
             return local_src.dtype, True
-        resolved_frozen = frozen_dtype if frozen_dtype is not None else (
-            fsdp_config.param_dtype if fsdp_config is not None else None
+        resolved_frozen = (
+            frozen_dtype
+            if frozen_dtype is not None
+            else (fsdp_config.param_dtype if fsdp_config is not None else None)
         )
         return (resolved_frozen if resolved_frozen is not None else local_src.dtype), False
 
@@ -492,7 +490,7 @@ class EngramTable(nn.Module):
         owner_end = owner_start + rows_per_owner
 
         local_src = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
-        # FSDPTopology.shard_backbone:387 会在 _before_fsdp_shard 后把可训练参数转 fp32 并覆盖属性；
+        # FSDPSharder.shard 会在 before_fsdp_shard 后把可训练参数转 fp32（跳过 FP32 与 ignored_params）；
         # 必须在 fully_shard(table) 之前把可训练权重先置为 float32，防止后续 setattr 摧毁 FSDP2 句柄。
         target_dtype, req_grad = self._target_shard_dtype_and_grad(
             local_src,
@@ -503,10 +501,14 @@ class EngramTable(nn.Module):
         if local_src.is_meta:
             owner_local = torch.empty((rows_per_owner, self.embedding_dim), device="meta", dtype=target_dtype)
         else:
-            owner_local = torch.zeros((rows_per_owner, self.embedding_dim), device=local_src.device, dtype=target_dtype)
+            owner_local = torch.zeros(
+                (rows_per_owner, self.embedding_dim), device=local_src.device, dtype=target_dtype
+            )
             valid_end = min(owner_end, self.num_embeddings)
             if valid_end > owner_start:
-                owner_local[: valid_end - owner_start].copy_(local_src[owner_start:valid_end].detach().to(target_dtype))
+                owner_local[: valid_end - owner_start].copy_(
+                    local_src[owner_start:valid_end].detach().to(target_dtype)
+                )
 
         self.register_parameter(
             "weight",

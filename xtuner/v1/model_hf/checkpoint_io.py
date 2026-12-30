@@ -104,9 +104,7 @@ def assert_dcp_dir_not_pre_3b_legacy(weights_dir: str | os.PathLike[str]) -> Non
     assert_dcp_not_pre_3b_legacy(metadata.state_dict_metadata.keys())
 
 
-def _save_file(
-    tensors: dict[str, torch.Tensor], filename: Path | str, metadata: dict[str, str] | None = None
-) -> None:
+def _save_file(tensors: dict[str, torch.Tensor], filename: Path | str, metadata: dict[str, str] | None = None) -> None:
     if not tensors:
         return
     save_file(tensors, filename, metadata=metadata)
@@ -182,11 +180,17 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
         fn = getattr(self.model, "_clean_param_name", None)
         return fn(name) if callable(fn) else name.replace("_orig_mod.", "")
 
+    def _sync_model_precision(self) -> None:
+        sync_fn = getattr(self.model, "sync_precision", None)
+        if callable(sync_fn):
+            sync_fn()
+
     def _partition_save_params(
         self, hf_dir: Path, safetensors_prefix: str, save_dtype: torch.dtype
     ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str], dict[str, torch.dtype]]:
         """Partition save params via ``CheckpointExtension.save_custom_param``, tracking custom keys and dtypes."""
         del save_dtype
+        self._sync_model_precision()
         params = self._load_spec_params()
         if self.extension is None:
             return params, {}, {}
@@ -298,21 +302,15 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
         if not self._load_spec_initialized:
             self.init_load_spec()
 
+    def on_weights_rematerialized(self) -> None:
+        self.init_load_spec()
+
     def init_load_spec(self) -> None:
         model = self.model
-        if (
-            self.hf_weight_adapter is None
-            and getattr(type(model), "_model_hf_keys", None) is BaseModel._model_hf_keys
-            and type(model).to_hf_key_list is BaseModel.to_hf_key_list
-            and "to_hf_key_list" not in getattr(model, "__dict__", {})
-        ):
-            self.load_spec_mapping = {}
-            self._load_spec_initialized = True
-            return
         load_spec_mapping: dict[str, LoadSpec] = {}
         for raw_name, param in model.state_dict().items():
             name = self._clean_name(raw_name)
-            hf_keys = self._apply_hf_key_mapping(model.to_hf_key_list(name))
+            hf_keys = self._apply_hf_key_mapping(self.to_hf_key_list(name))
             runtime_tensor = param._local_tensor if isinstance(param, DTensor) else param
             runtime_is_float8 = is_float8_weight(runtime_tensor)
             origin_shape = tuple(cast(Any, runtime_tensor)._ori_shape) if runtime_is_float8 else None
@@ -352,7 +350,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
             else:
                 hf_keys = adapter.to_hf_key_list(clean_name)
         else:
-            hf_keys = self.model._model_hf_keys(clean_name)
+            hf_keys = [clean_name]
         return self.head_policy.map_hf_keys(clean_name, hf_keys)
 
     def hf_tensor_to_canonical(self, name: str, loaded_tensor: torch.Tensor) -> torch.Tensor:
@@ -433,7 +431,9 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
 
     def from_hf(
         self, hf_path: str | os.PathLike[str], strict: bool = True, *, load_device: torch.device | str | None = None
-    ) -> tuple[Annotated[set[str], "loaded keys"], Annotated[set[str], "unloaded keys"], Annotated[set[str], "missing keys"]]:
+    ) -> tuple[
+        Annotated[set[str], "loaded keys"], Annotated[set[str], "unloaded keys"], Annotated[set[str], "missing keys"]
+    ]:
         """Load checkpoint parameters with F1 bijection and strict index checks."""
         self.init_load_spec()
         self.assert_load_spec_initialized()
@@ -459,9 +459,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
             self.head_policy.validate_checkpoint(checkpoint_keys)
             adapter = cast(HFWeightAdapter | None, self.hf_weight_adapter)
             actor_hf_keys = self._apply_hf_key_mapping(
-                adapter.to_hf_key_list("lm_head.weight")
-                if adapter is not None
-                else self.model._model_hf_keys("lm_head.weight")
+                adapter.to_hf_key_list("lm_head.weight") if adapter is not None else ["lm_head.weight"]
             )
             head_load = self.head_policy.load_exceptions(
                 self.load_spec_mapping.get("lm_head.weight"), checkpoint_keys, actor_hf_keys
@@ -518,7 +516,10 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
             )
 
     def save_hf(
-        self, hf_dir: str | os.PathLike[str], save_dtype: torch.dtype = torch.bfloat16, safetensors_prefix: str = "model"
+        self,
+        hf_dir: str | os.PathLike[str],
+        save_dtype: torch.dtype = torch.bfloat16,
+        safetensors_prefix: str = "model",
     ) -> TowerExportReport | ExportedWeightReport:
         """Save HF safetensors + config in a single tensor pass and return ``TowerExportReport`` (F2)."""
         self.init_load_spec()
@@ -555,8 +556,11 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
         self.init_load_spec()
         self.assert_load_spec_initialized()
         return self._write_shards_and_report(
-            Path(hf_dir), save_dtype=save_dtype, safetensors_prefix=safetensors_prefix,
-            config_scope=config_scope, tower_name=tower_name,
+            Path(hf_dir),
+            save_dtype=save_dtype,
+            safetensors_prefix=safetensors_prefix,
+            config_scope=config_scope,
+            tower_name=tower_name,
         )
 
     def _wait_save_task(self, tasks: list[Future[None]]) -> None:
@@ -613,8 +617,11 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
         merged_map: dict[str, str] = reduce(lambda x, y: x | y, gathered_maps, {})
         merged_dtypes: dict[str, torch.dtype] = reduce(lambda x, y: x | y, gathered_dtypes, {})
         return merged_map, self.build_tower_export_report(
-            merged_map.keys(), weight_map=merged_map, key_dtypes=merged_dtypes,
-            config_scope=config_scope, tower_name=tower_name,
+            merged_map.keys(),
+            weight_map=merged_map,
+            key_dtypes=merged_dtypes,
+            config_scope=config_scope,
+            tower_name=tower_name,
         )
 
     def build_tower_export_report(
@@ -629,8 +636,18 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
         """Build F2 provenance from actual exported dtypes and paired ``(base, scale)`` keys (no tensor pass)."""
         keys_set = frozenset(exported_keys)
         dtypes_map: dict[str, torch.dtype] = dict(key_dtypes or {})
-        if key_dtypes is None and self.load_spec_mapping and hasattr(self.model, "state_dict") and hasattr(self.model, "precision"):
-            buffer_names = {self._clean_name(n) for n, _ in self.model.named_buffers()} if hasattr(self.model, "named_buffers") else set()
+        if (
+            key_dtypes is None
+            and self.load_spec_mapping
+            and hasattr(self.model, "state_dict")
+            and hasattr(self.model, "precision")
+        ):
+            self._sync_model_precision()
+            buffer_names = (
+                {self._clean_name(n) for n, _ in self.model.named_buffers()}
+                if hasattr(self.model, "named_buffers")
+                else set()
+            )
             for raw_name, tensor in self.model.state_dict().items():
                 clean = self._clean_name(raw_name)
                 if (spec := self.load_spec_mapping.get(clean)) is not None:
@@ -639,7 +656,9 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
                         dtypes_map.setdefault(hk, dt)
         quant_keys = frozenset(k for k in keys_set if dtypes_map.get(k) in _QUANTIZED_DTYPES)
         declared_float = {
-            hk for spec in self.load_spec_mapping.values() for hk in spec.global_hf_keys
+            hk
+            for spec in self.load_spec_mapping.values()
+            for hk in spec.global_hf_keys
             if dtypes_map.get(hk) not in _QUANTIZED_DTYPES
         }
         paired_scales: set[str] = set()
@@ -649,7 +668,9 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
             if base_k.endswith(".weight"):
                 stem = base_k[: -len(".weight")]
                 candidates.update(stem + suf for suf in _COMPANION_WEIGHT_SCALE_SUFFIXES if stem + suf in present)
-            paired_scales.update(sk for sk in candidates if sk != base_k and sk in present and sk not in declared_float)
+            paired_scales.update(
+                sk for sk in candidates if sk != base_k and sk in present and sk not in declared_float
+            )
         return TowerExportReport(
             tower_name=tower_name or self.tower_name,
             config_scope=config_scope or self.config_scope,
@@ -765,7 +786,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
                     # important for CPU Teacher prefetch: retaining the full
                     # checkpoint tensor here defeats FSDP sharding and can
                     # multiply host-memory usage by the world size.
-                    load_plans[name] = load_plan.localize_checkpoint(loaded_tensors, self.model.hf_tensor_to_canonical)
+                    load_plans[name] = load_plan.localize_checkpoint(loaded_tensors, self.hf_tensor_to_canonical)
                     loaded_keys.add(name)
         unloaded_keys = expected_keys - loaded_keys
         if strict:
@@ -784,7 +805,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
                     continue
                 load_plan, loaded_tensors = prepared_params.load_plans[name]
                 local_tensor = param._local_tensor if isinstance(param, DTensor) else param
-                load_plan.load_into(loaded_tensors, local_tensor, canonicalize=self.model.hf_tensor_to_canonical)
+                load_plan.load_into(loaded_tensors, local_tensor, canonicalize=self.hf_tensor_to_canonical)
         return self._finish_head_load(
             prepared_params.head_load,
             prepared_params.loaded_keys,
@@ -844,7 +865,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
         )
         if missing_keys:
             return missing_keys
-        load_plan.load_into(loaded_tensors, local_tensor, canonicalize=self.model.hf_tensor_to_canonical)
+        load_plan.load_into(loaded_tensors, local_tensor, canonicalize=self.hf_tensor_to_canonical)
         return []
 
     def _load_spec_params(self) -> list[tuple[torch.Tensor, LoadSpec]]:
@@ -898,8 +919,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
                     or checkpoint_loader.is_key_exist(f"{hf_key}_scale_inv")
                 ):
                     raise NotImplementedError("Loading FP8 checkpoint tensors directly to CPU is not supported")
-                # 单键读取保留 BaseModel._read_hf_tensor 临时覆盖点（默认回到本服务 _read_hf_tensor + extension.decode_loaded_tensor）
-                tensor = self.model._read_hf_tensor(hf_key, checkpoint_loader)
+                tensor = self._read_hf_tensor(hf_key, checkpoint_loader)
                 if tensor is None:
                     missing_keys.append(hf_key)
                 else:
@@ -943,8 +963,12 @@ def bind_hf_checkpoint_io(
 ) -> CheckpointIO:
     """Create and bind a ``CheckpointIO`` onto ``model`` and return the bound service."""
     io = CheckpointIO(
-        model, hf_weight_adapter=adapter, weight_dequantizer=dequantizer,
-        raw_hf_config=raw_hf_config, hf_key_mapping=hf_key_mapping, extension=extension,
+        model,
+        hf_weight_adapter=adapter,
+        weight_dequantizer=dequantizer,
+        raw_hf_config=raw_hf_config,
+        hf_key_mapping=hf_key_mapping,
+        extension=extension,
     )
     model.bind_checkpoint_io(io)
     return io

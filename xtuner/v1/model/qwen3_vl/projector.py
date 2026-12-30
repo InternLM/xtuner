@@ -1,17 +1,16 @@
+from typing import ClassVar
+
 import torch
 import torch.nn as nn
 from packaging.version import Version
-from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
 from typing_extensions import override
 
-from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model_core import BaseModel, CompileResolver, TorchCompileOption
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model_core import BaseModel, ModuleCompiler, TorchCompileOption
+from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.ops import get_act_fn
 from xtuner.v1.utils import default_init_weights, get_device, get_torch_device_module
 
 from .config import Qwen3VLProjectorConfig
-from .vision import init_world_mesh
 
 
 DEVICE = get_device()
@@ -47,6 +46,8 @@ class Qwen3VLVisionPatchMerger(nn.Module):
 
 class Qwen3VLProjector(BaseModel):
     config: Qwen3VLProjectorConfig
+    fsdp_root_reshard_after_forward: ClassVar[bool | None] = True
+    _hf_prefix: ClassVar[str] = "model.visual."
 
     def __init__(self, config: Qwen3VLProjectorConfig) -> None:
         super().__init__(config)
@@ -66,16 +67,18 @@ class Qwen3VLProjector(BaseModel):
                     for _ in range(len(config.deepstack_visual_indexes))
                 ]
             )
-        self._hf_prefix = "model.visual."
-        bind_hf_checkpoint_io(self)
-        self._init_load_spec()
+        bind_hf_checkpoint_io(
+            self,
+            adapter=StandardHFWeightAdapter(prefix=self._hf_prefix, unprefixed_roots=()),
+        )
+        self._notify_weights_rematerialized()
 
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
         if Version(torch.__version__) < Version("2.9.1"):
             return {}
-        return CompileResolver.normalize_compile_cfg({Qwen3VLProjector.forward: TorchCompileOption(fullgraph=True)})
+        return ModuleCompiler.normalize_compile_cfg({Qwen3VLProjector.forward: TorchCompileOption(fullgraph=True)})
 
     def forward(
         self, hidden_states: torch.Tensor, deepstack_feature_lists: list[torch.Tensor]
@@ -86,45 +89,9 @@ class Qwen3VLProjector(BaseModel):
             deepstack_projected_features.append(self.deepstack_merger_list[i](deepstack_feature))
         return hidden_states, deepstack_projected_features
 
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [self._hf_prefix + key]
-
-    # TODO: 暂时不开 checkpoint
-    @override
-    def fully_shard(
-        self,
-        fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
-    ):
-        self.fsdp_config = fsdp_config
-        self.fsdp_mesh = init_world_mesh()
-        assert self.fsdp_mesh is not None
-
-        if fsdp_config.requires_grad:
-            for module in self.modules():
-                for p_name, param in module.named_parameters(recurse=False):
-                    if param.requires_grad:
-                        param_fp32 = torch.nn.Parameter(param.to(dtype=torch.float32))
-                        setattr(module, p_name, param_fp32)
-        else:
-            for param in self.parameters():
-                param.requires_grad = False
-
-        if self.config.fully_shard:
-            mp_policy = MixedPrecisionPolicy(
-                param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype
-            )
-            self.precision.set_default_mp_policy(mp_policy)
-            self._fsdp.shard_module(
-                mesh=self.fsdp_mesh,
-                reshard_after_forward=True,
-                offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
-            )
-        return self
-
     @torch.no_grad()
     def init_weights(self):
         self.merger.init_weights()
         for merger in self.deepstack_merger_list:
             merger.init_weights()
+        self._notify_weights_rematerialized()

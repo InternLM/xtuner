@@ -17,7 +17,7 @@ import torch.nn as nn
 
 from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
 from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel, TowerSpec
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.rl.weight_update.data import (
     RolloutBackend,
     RolloutWeightUpdateInfo,
@@ -40,13 +40,10 @@ class _ParamConfig(XTunerBaseModelConfig):
 class _ParamModel(BaseModel):
     def __init__(self, config: _ParamConfig) -> None:
         super().__init__(config)
-        bind_hf_checkpoint_io(self)
+        bind_hf_checkpoint_io(self, adapter=StandardHFWeightAdapter(prefix=config.hf_prefix, unprefixed_roots=()))
         self.config: _ParamConfig = config
         setattr(self, config.param_name, nn.Parameter(torch.full((3, 2), config.fill, device=get_device())))
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [self.config.hf_prefix + key]
+        self._notify_weights_rematerialized()
 
 
 class _TowerComposeConfig(BaseComposeConfig):
@@ -77,7 +74,7 @@ def _build_model() -> _CustomOrderCompose:
     )
     model = _CustomOrderCompose(cfg)
     model.language_model.frozen_mtp = nn.Parameter(torch.ones(2, 2, device=get_device()), requires_grad=False)
-    model.language_model._init_load_spec()
+    model.language_model._notify_weights_rematerialized()
     return model
 
 

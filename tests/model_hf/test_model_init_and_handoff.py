@@ -538,7 +538,8 @@ assert not any(name == "transformers" or name.startswith("transformers.") for na
         (actor_dir / "config.json").write_text(json.dumps(raw), encoding="utf-8")
         actor = actor_cfg.build()
         assert "to_hf_key_list" not in vars(actor.language_model)
-        assert actor.language_model.to_hf_key_list.__func__.__name__ == "to_hf_key_list"
+        assert actor.language_model.checkpoint_io is not None
+        assert actor.language_model.checkpoint_io.to_hf_key_list.__func__.__name__ == "to_hf_key_list"
         actor.set_hf(actor_dir)
         actor.save_hf(actor_dir)
 

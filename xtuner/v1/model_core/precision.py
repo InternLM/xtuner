@@ -1,20 +1,20 @@
-"""FP32 precision policy service extracted from ``xtuner.v1.model.base``."""
+"""Zero-backpointer FP32 precision policy service (DEC-3)."""
+
+from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
+from typing import ClassVar, Protocol, runtime_checkable
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor, Replicate, distribute_tensor
+from typing_extensions import Self
 
 from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn, unwrap_checkpoint
-
-
-if TYPE_CHECKING:
-    from xtuner.v1.model_core.base import BaseModel
 
 
 @runtime_checkable
@@ -24,14 +24,17 @@ class FSDPCastPolicyModule(Protocol):
     fsdp_cast_forward_inputs: ClassVar[bool]
 
 
+def _clean_runtime_name(name: str) -> str:
+    return clean_checkpoint_fqn(name.replace("_orig_mod.", ""))
+
+
 class PrecisionPolicy:
-    """Single owner of one model instance's FP32 declarations.
+    """Zero-backpointer owner of one model instance's FP32 declarations.
 
     A module declares its own precision intent with the instance attributes ``fp32_param_names`` and
     ``fp32_buffer_names``, holding names relative to that module and independent of the HF checkpoint
-    namespace. Declarations are resolved into runtime names on first query and cached, because
-    ``fully_shard`` rebuilds every ``Parameter`` (fp32 master, DTensor, float8 padding) while the
-    runtime names stay stable.
+    namespace. Call ``scan(root)`` or ``PrecisionPolicy.from_module(root)`` to validate and snapshot
+    declarations into runtime names without storing a reverse reference to the owning model.
 
     Three kinds of declaration, each with its own FSDP and save semantics:
 
@@ -41,38 +44,96 @@ class PrecisionPolicy:
       written back as fp32.
     - **fp32 units** (``pin_unit``): an existing FSDP unit that simply computes in fp32. Its weights
       are still sharded and are still saved as bf16.
-
-    Args:
-        model (BaseModel): The model instance that owns this policy.
     """
 
-    def __init__(self, model: "BaseModel[Any]", *, cast_forward_inputs: bool = True) -> None:
-        self._model = model
+    def __init__(
+        self,
+        *,
+        cast_forward_inputs: bool = True,
+        default_mp_policy: MixedPrecisionPolicy | None = None,
+    ) -> None:
         # 预留接缝：FP32 残差流扩展点（cast_forward_inputs=False 时关闭 FSDP2 自动前向输入强转，允许 FP32 残差流/pre_mix 跨层无损传递，由子层 RMSNorm 内部降回 BF16）
         self.cast_forward_inputs = cast_forward_inputs
-        self._resolved = False
         self._param_names: frozenset[str] = frozenset()
         self._buffer_names: frozenset[str] = frozenset()
         self._fp32_units: set[nn.Module] = set()
-        self._default_mp_policy: MixedPrecisionPolicy | None = None
+        self._default_mp_policy: MixedPrecisionPolicy | None = default_mp_policy
+
+    @classmethod
+    def from_module(
+        cls,
+        root: nn.Module,
+        *,
+        cast_forward_inputs: bool = True,
+        default_mp_policy: MixedPrecisionPolicy | None = None,
+    ) -> Self:
+        """Build a ``PrecisionPolicy`` and scan ``root``'s owned module declarations."""
+        return cls(
+            cast_forward_inputs=cast_forward_inputs,
+            default_mp_policy=default_mp_policy,
+        ).scan(root)
+
+    @staticmethod
+    def iter_owned_modules(root: nn.Module) -> Iterable[tuple[str, nn.Module]]:
+        """Yield ``(clean_path, unwrapped_module)`` owned by ``root``, stopping at nested ``BaseModel`` towers."""
+        from xtuner.v1.model_core.base import BaseModel
+
+        def walk(module: nn.Module, path: str) -> Iterable[tuple[str, nn.Module]]:
+            raw = unwrap_checkpoint(module)
+            clean_path = clean_checkpoint_fqn(path)
+            yield clean_path, raw
+            for name, child in raw.named_children():
+                if isinstance(child, BaseModel):
+                    continue
+                yield from walk(child, f"{clean_path}.{name}" if clean_path else name)
+
+        yield from walk(root, "")
+
+    def scan(self, root: nn.Module) -> Self:
+        """Scan and validate ``fp32_param_names`` / ``fp32_buffer_names`` declared under ``root``."""
+        actual_params: set[str] = set()
+        actual_buffers: set[str] = set()
+        declared_params: set[str] = set()
+        declared_buffers: set[str] = set()
+        for path, module in self.iter_owned_modules(root):
+            prefix = f"{path}." if path else ""
+            actual_params.update(
+                _clean_runtime_name(prefix + name) for name, _ in module.named_parameters(recurse=False)
+            )
+            actual_buffers.update(
+                _clean_runtime_name(prefix + name) for name, _ in module.named_buffers(recurse=False)
+            )
+            declared_params.update(
+                _clean_runtime_name(prefix + name) for name in getattr(module, "fp32_param_names", ())
+            )
+            declared_buffers.update(
+                _clean_runtime_name(prefix + name) for name in getattr(module, "fp32_buffer_names", ())
+            )
+
+        # Names are declared by hand, so a typo or a rename must fail fast instead of silently
+        # leaving the tensor unpinned.
+        if missing := declared_params - actual_params:
+            raise ValueError(f"FP32 parameter declarations not found in the runtime model: {sorted(missing)}")
+        if missing := declared_buffers - actual_buffers:
+            raise ValueError(f"FP32 buffer declarations not found in the runtime model: {sorted(missing)}")
+
+        self._param_names = frozenset(declared_params)
+        self._buffer_names = frozenset(declared_buffers)
+        return self
 
     @property
     def param_names(self) -> frozenset[str]:
         """Runtime names of the parameters that must stay in fp32 compute."""
-        self._resolve()
         return self._param_names
 
+    @property
+    def buffer_names(self) -> frozenset[str]:
+        """Runtime names of the buffers protected from dtype casts."""
+        return self._buffer_names
+
     def keeps_buffer(self, name: str) -> bool:
-        """Whether ``_to_device_dtype`` must preserve this buffer's dtype.
-
-        Args:
-            name (str): Runtime buffer name.
-
-        Returns:
-            bool: ``True`` when the buffer is declared as an fp32 buffer.
-        """
-        self._resolve()
-        return clean_checkpoint_fqn(name) in self._buffer_names
+        """Whether ``_to_device_dtype`` must preserve this buffer's dtype."""
+        return _clean_runtime_name(name) in self._buffer_names
 
     def save_dtype(
         self,
@@ -82,50 +143,35 @@ class PrecisionPolicy:
         is_buffer: bool,
         default_dtype: torch.dtype = torch.bfloat16,
     ) -> torch.dtype:
-        """Checkpoint dtype for one runtime tensor.
-
-        Args:
-            name (str): Runtime parameter or buffer name.
-            runtime_dtype (torch.dtype): The dtype the tensor currently holds.
-            is_buffer (bool): Whether ``name`` refers to a buffer.
-
-        Returns:
-            torch.dtype: The dtype to write into the HF checkpoint.
-        """
-        self._resolve()
+        """Checkpoint dtype for one runtime tensor."""
+        clean = _clean_runtime_name(name)
         if is_buffer:
-            return torch.float32 if clean_checkpoint_fqn(name) in self._buffer_names else runtime_dtype
-        return torch.float32 if clean_checkpoint_fqn(name) in self.param_names else default_dtype
+            return torch.float32 if clean in self._buffer_names else runtime_dtype
+        return torch.float32 if clean in self._param_names else default_dtype
 
     def pin_unit(self, module: nn.Module) -> None:
-        """Mark an existing FSDP unit to compute in fp32.
-
-        Args:
-            module (nn.Module): An ``nn.Module`` that ``fully_shard`` is later called on.
-        """
+        """Mark an existing FSDP unit to compute in fp32."""
         self._fp32_units.add(module)
 
     def set_default_mp_policy(self, mp_policy: MixedPrecisionPolicy) -> None:
-        """Record the mixed precision shared by every unit that is not pinned.
-
-        Args:
-            mp_policy (MixedPrecisionPolicy): The model-wide policy built by ``fully_shard``.
-        """
+        """Record the mixed precision shared by every unit that is not pinned."""
         self._default_mp_policy = mp_policy
 
-    def mp_policy(self, module: nn.Module) -> MixedPrecisionPolicy:
+    def mp_policy(
+        self,
+        module: nn.Module,
+        *,
+        cast_forward_inputs: bool | None = None,
+    ) -> MixedPrecisionPolicy:
         """Mixed precision for one FSDP unit.
 
-        Args:
-            module (nn.Module): The FSDP unit about to be sharded.
-
-        Returns:
-            MixedPrecisionPolicy: fp32 in/out for a pinned unit, the model-wide policy otherwise.
-                Units with ``fsdp_cast_forward_inputs=False`` keep mixed-dtype forward inputs.
+        Units declaring ``fsdp_cast_forward_inputs = False`` (or groups overriding
+        ``cast_forward_inputs=False``) keep mixed-dtype forward inputs (e.g. FP32 RoPE / mHC pre_mix).
         """
         raw = unwrap_checkpoint(module)
         unit_cast_inputs = raw.fsdp_cast_forward_inputs if isinstance(raw, FSDPCastPolicyModule) else True
-        effective_cast_inputs = self.cast_forward_inputs and unit_cast_inputs
+        group_cast_inputs = True if cast_forward_inputs is None else cast_forward_inputs
+        effective_cast_inputs = self.cast_forward_inputs and unit_cast_inputs and group_cast_inputs
         if module in self._fp32_units or raw in self._fp32_units:
             return MixedPrecisionPolicy(
                 param_dtype=torch.float32,
@@ -133,40 +179,23 @@ class PrecisionPolicy:
                 cast_forward_inputs=effective_cast_inputs,
             )
         assert self._default_mp_policy is not None, (
-            f"{type(self._model).__name__}.fully_shard must call `precision.set_default_mp_policy` "
-            "before sharding any unit."
+            "fully_shard must call `precision.set_default_mp_policy` before sharding any unit."
         )
-        if not effective_cast_inputs:
+        if not effective_cast_inputs and self._default_mp_policy.cast_forward_inputs:
             return replace(self._default_mp_policy, cast_forward_inputs=False)
         return self._default_mp_policy
 
     def to_world_replicate(self, name: str, param: nn.Parameter, world_mesh: DeviceMesh) -> nn.Parameter:
-        """Rebuild ``param`` as a world-wide ``Replicate`` DTensor.
-
-        Idempotent: a parameter that already matches is returned unchanged, which keeps its identity
-        across MoE's layer-then-root ``fully_shard`` calls.
-
-        Args:
-            name (str): Runtime parameter name, used in error messages.
-            param (nn.Parameter): The parameter as currently registered.
-            world_mesh (DeviceMesh): The mesh covering every training replica.
-
-        Returns:
-            nn.Parameter: ``param`` itself when it is already world-wide ``Replicate``, otherwise a rebuilt
-            parameter.
-        """
+        """Rebuild ``param`` as a world-wide ``Replicate`` DTensor (idempotent across layer/root shard passes)."""
         if isinstance(param, DTensor):
             if any(not isinstance(placement, Replicate) for placement in param.placements):
-                # Gathering shards is outside this path's responsibility.
                 raise ValueError(
                     f"FP32 parameter {name} has non-replicate placements {tuple(param.placements)} on "
                     f"mesh {param.device_mesh}; cannot rematerialize it as a world-wide replica "
                     f"without gathering shards."
                 )
             if param.device_mesh == world_mesh:
-                # MoE shards every layer and then the root; keep the parameter identity on the second pass.
                 return param
-            # A fully replicated sub-mesh already holds the full value on every rank: never gather.
             local = param.to_local().detach()
         else:
             local = param
@@ -175,42 +204,66 @@ class PrecisionPolicy:
             requires_grad=param.requires_grad,
         )
 
-    def _resolve(self) -> None:
-        if self._resolved:
-            return
-        clean = self._model._clean_param_name
-        actual_params: set[str] = set()
-        actual_buffers: set[str] = set()
-        declared_params: set[str] = set()
-        declared_buffers: set[str] = set()
-        for path, module in self._iter_owned_modules():
-            prefix = f"{path}." if path else ""
-            actual_params.update(clean(prefix + name) for name, _ in module.named_parameters(recurse=False))
-            actual_buffers.update(clean(prefix + name) for name, _ in module.named_buffers(recurse=False))
-            declared_params.update(clean(prefix + name) for name in getattr(module, "fp32_param_names", ()))
-            declared_buffers.update(clean(prefix + name) for name in getattr(module, "fp32_buffer_names", ()))
 
-        # Names are declared by hand, so a typo or a rename must fail on first use instead of silently
-        # leaving the tensor unpinned.
-        if missing := declared_params - actual_params:
-            raise ValueError(f"FP32 parameter declarations not found in the runtime model: {sorted(missing)}")
-        if missing := declared_buffers - actual_buffers:
-            raise ValueError(f"FP32 buffer declarations not found in the runtime model: {sorted(missing)}")
+def reduce_replicated_grads(
+    params: Iterable[tuple[str, torch.Tensor]], *, accumulation_dtype: torch.dtype | None = None
+) -> None:
+    """Mean-reduce gradients that FSDP leaves unreduced across Replicate mesh dimensions."""
+    restore: list[tuple[torch.Tensor, torch.Tensor]] = []
+    grads_by_group: dict[dist.ProcessGroup, list[torch.Tensor]] = {}
+    for _, param in params:
+        if param.grad is None or not isinstance(param, DTensor):
+            continue
+        replicate_dims = [i for i, placement in enumerate(param.placements) if isinstance(placement, Replicate)]
+        if not replicate_dims:
+            continue
 
-        self._param_names = frozenset(declared_params)
-        self._buffer_names = frozenset(declared_buffers)
-        self._resolved = True
+        mesh = param.device_mesh
+        if mesh.ndim == 1:
+            group, replica_size = mesh.get_group(), mesh.size()
+        else:
+            assert mesh.mesh_dim_names is not None
+            dim_names = tuple(mesh.mesh_dim_names[i] for i in replicate_dims)
+            flat_mesh = mesh[dim_names]._flatten() if len(dim_names) > 1 else mesh[dim_names[0]]
+            group, replica_size = flat_mesh.get_group(), flat_mesh.size()
 
-    def _iter_owned_modules(self) -> Iterable[tuple[str, nn.Module]]:
-        from xtuner.v1.model_core.base import BaseModel
+        grad = param.grad.to_local() if isinstance(param.grad, DTensor) else param.grad
+        if accumulation_dtype is not None and grad.dtype != accumulation_dtype:
+            work = grad.to(accumulation_dtype)
+            restore.append((grad, work))
+            grad = work
+        grad.div_(replica_size)
+        grads_by_group.setdefault(group, []).append(grad)
 
-        def walk(module: nn.Module, path: str) -> Iterable[tuple[str, nn.Module]]:
-            raw = unwrap_checkpoint(module)
-            path = clean_checkpoint_fqn(path)
-            yield path, raw
-            for name, child in raw.named_children():
-                if isinstance(child, BaseModel):
-                    continue
-                yield from walk(child, f"{path}.{name}" if path else name)
+    for group, grads in grads_by_group.items():
+        with dist._coalescing_manager(group=group):
+            for grad in grads:
+                dist.all_reduce(grad, dist.ReduceOp.SUM, group=group)
+    for original, work in restore:
+        original.copy_(work)
 
-        yield from walk(self._model, "")
+
+def cast_trainable_params_to_fp32_preserving_ties(
+    root: nn.Module,
+    *,
+    ignored_params: Iterable[nn.Parameter] = (),
+) -> None:
+    """Cast trainable parameters to FP32 in place, preserving tied identity and skipping FP32 / ignored params."""
+    ignored_ids = {id(p) for p in ignored_params}
+    memo: dict[int, nn.Parameter] = {}
+    for module in root.modules():
+        for p_name, param in list(module.named_parameters(recurse=False)):
+            if id(param) in ignored_ids:
+                continue
+            if param.requires_grad and param.dtype != torch.float32:
+                if id(param) not in memo:
+                    memo[id(param)] = nn.Parameter(param.to(dtype=torch.float32), requires_grad=True)
+                setattr(module, p_name, memo[id(param)])
+
+
+__all__ = [
+    "FSDPCastPolicyModule",
+    "PrecisionPolicy",
+    "cast_trainable_params_to_fp32_preserving_ties",
+    "reduce_replicated_grads",
+]

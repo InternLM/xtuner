@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 import numpy as np
 from torch import nn
 
@@ -38,11 +40,10 @@ class InternVLVisionEncoder(InternS1VisionEncoder):
 
 class InternVLVisionModel(InternS1VisionModel):
     config: InternVLVisionConfig  # type: ignore[assignment]
+    _hf_prefix: ClassVar[str] = "vision_tower."
 
     def __init__(self, config: InternVLVisionConfig) -> None:
         super().__init__(config)  # type: ignore[arg-type]
 
         self.encoder = InternVLVisionEncoder(config)
-
-        self._hf_prefix = "vision_tower."
-        self._init_load_spec()
+        self._notify_weights_rematerialized()

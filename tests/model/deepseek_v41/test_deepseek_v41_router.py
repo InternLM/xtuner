@@ -125,6 +125,7 @@ class TestDeepseekV41Router:
         model.gate = DeepseekV41Gate(
             hidden_size=16, n_routed_experts=4, num_experts_per_tok=2, router_config=_router_cfg(True)
         ).cpu()
+        model.sync_precision()
         assert model.precision.keeps_buffer("gate.router.e_score_correction_bias")
         assert model.precision.keeps_buffer("gate.router.e_score_correction_bias_vl")
         assert model.precision.save_dtype(

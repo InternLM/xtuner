@@ -5,6 +5,11 @@ import subprocess
 from pathlib import Path
 
 from _model_boundary_constants import (
+    _CORE_DEEP1_BASEMODEL_PATHS,
+    _CORE_DEEP1_FORBIDDEN_BASEMODEL_HF_PROXIES,
+    _CORE_DEEP1_FORBIDDEN_OWNER_ATTRS,
+    _CORE_DEEP1_FORBIDDEN_PRIVATE_HOOKS,
+    _CORE_DEEP1_INTERNAL_DEEPCLASS_PATHS,
     _CORE_DEEP2_FORBIDDEN_MOE_FFN_SYMBOLS,
     _CORE_DEEP2_MOE_FFN_PATHS,
     _D15_TESTING_SHIMS,
@@ -436,6 +441,79 @@ def _iter_fn_args(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.arg]:
     if fn.args.kwarg is not None:
         args.append(fn.args.kwarg)
     return args
+
+
+def _iter_assigned_targets(stmt: ast.stmt) -> list[ast.expr]:
+    if isinstance(stmt, ast.Assign):
+        return list(stmt.targets)
+    if isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+        return [stmt.target]
+    return []
+
+
+def check_core_deep1_zero_backpointer_and_base_proxies(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    """Enforce CORE-DEEP-1: zero self._model/self.model back-pointers & private hook callbacks in deep modules,
+    and zero deleted HF passthrough proxies on BaseModel."""
+    index = repo or _RepoIndex(root)
+    out: list[str] = []
+
+    for rel in _CORE_DEEP1_INTERNAL_DEEPCLASS_PATHS:
+        path = root / rel
+        if not path.is_file():
+            continue
+        tree = index.tree(path)
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for member in cls.body:
+                if isinstance(member, (ast.AnnAssign, ast.Assign)):
+                    for target in _iter_assigned_targets(member):
+                        if isinstance(target, ast.Name) and target.id in _CORE_DEEP1_FORBIDDEN_OWNER_ATTRS:
+                            out.append(
+                                f"CORE-DEEP-1: {rel}:{member.lineno}: forbidden back-pointer field "
+                                f"{target.id!r} on {cls.name}"
+                            )
+                elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for sub in ast.walk(member):
+                        if not isinstance(sub, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                            continue
+                        for target in _iter_assigned_targets(sub):
+                            if (
+                                isinstance(target, ast.Attribute)
+                                and isinstance(target.value, ast.Name)
+                                and target.value.id == "self"
+                                and target.attr in _CORE_DEEP1_FORBIDDEN_OWNER_ATTRS
+                            ):
+                                out.append(
+                                    f"CORE-DEEP-1: {rel}:{sub.lineno}: forbidden back-pointer assignment "
+                                    f"self.{target.attr} in {cls.name}.{member.name}"
+                                )
+        for node in index.iter_nodes(path):
+            if isinstance(node, ast.Attribute) and node.attr in _CORE_DEEP1_FORBIDDEN_PRIVATE_HOOKS:
+                out.append(f"CORE-DEEP-1: {rel}:{node.lineno}: forbidden private model hook callback '.{node.attr}'")
+
+    for rel in _CORE_DEEP1_BASEMODEL_PATHS:
+        path = root / rel
+        if not path.is_file():
+            continue
+        for cls in index.tree(path).body:
+            if not isinstance(cls, ast.ClassDef) or cls.name != "BaseModel":
+                continue
+            for stmt in cls.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if stmt.name in _CORE_DEEP1_FORBIDDEN_BASEMODEL_HF_PROXIES:
+                        out.append(
+                            f"CORE-DEEP-1: {rel}:{stmt.lineno}: forbidden HF proxy method/property "
+                            f"{stmt.name!r} on BaseModel"
+                        )
+                elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    for target in _iter_assigned_targets(stmt):
+                        if isinstance(target, ast.Name) and target.id in _CORE_DEEP1_FORBIDDEN_BASEMODEL_HF_PROXIES:
+                            out.append(
+                                f"CORE-DEEP-1: {rel}:{stmt.lineno}: forbidden HF proxy attribute "
+                                f"{target.id!r} on BaseModel"
+                            )
+    return sorted(set(out))
 
 
 def check_core_deep2_moe_ffn_purity(root: Path, repo: _RepoIndex | None = None) -> list[str]:

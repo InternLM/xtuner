@@ -1,7 +1,7 @@
 """Model output containers and batch-forward TypedDicts for ``model_core``."""
 
 import importlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import torch
@@ -12,6 +12,7 @@ from typing_extensions import TypedDict
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss import BalancingLossContext, BaseLossContext, ZLossContext
+from xtuner.v1.module_core.decoder_layer.draft_head import DraftHeadOutput
 from xtuner.v1.utils.log_info import ModelForwardExtraLogInfo
 
 
@@ -23,6 +24,8 @@ __all__ = [
     "MoEModelOutputs",
     "ModelItem",
     "ModelOutputs",
+    "assemble_backbone_outputs",
+    "merge_draft_output",
 ]
 
 
@@ -194,3 +197,68 @@ class MoELossContextDict(TypedDict):
 class ModelItem(TypedDict):
     seq_ctx: SequenceContext
     loss_ctx: dict[str, BaseLossContext] | None
+
+
+def merge_draft_output(output: dict[str, Any], draft_out: DraftHeadOutput, *, is_moe: bool) -> None:
+    """Merge a draft head's loss/router/log fields into the backbone output dict."""
+    if draft_out.loss is not None:
+        if is_moe:
+            output["mtp_loss"] = draft_out.loss
+        else:
+            output["loss"] = draft_out.loss if output.get("loss") is None else output["loss"] + draft_out.loss
+    if draft_out.extra_losses:
+        extra_sum = sum(draft_out.extra_losses.values())
+        output["loss"] = extra_sum if output.get("loss") is None else output["loss"] + extra_sum
+
+    has_router_keys = is_moe or "router_logits" in output or "router_weights" in output
+    info_updates: dict[str, Any] = {**(draft_out.extra_losses or {}), **(draft_out.extra_log_info or {})}
+    for key, val in (("router_logits", draft_out.router_logits), ("router_weights", draft_out.router_weights)):
+        if not val:
+            continue
+        if is_moe or key in output:
+            output[key] = {**(output.get(key) or {}), **val}
+        elif not has_router_keys:
+            info_updates[key] = val
+    if info_updates:
+        prev = output.get("extra_info")
+        merged = ModelForwardExtraLogInfo(dict(prev) if isinstance(prev, Mapping) else {})
+        merged.update(info_updates)
+        output["extra_info"] = merged
+
+
+def assemble_backbone_outputs(
+    output: dict[str, Any],
+    *,
+    draft_out: DraftHeadOutput | None,
+    aux_loss: Any | None,
+    aux_args: tuple[Any, Any, int],
+    router_logits_list: list[dict[str, torch.Tensor]] | None,
+    is_moe: bool,
+    is_domino: bool,
+    keep_router: bool,
+) -> ModelOutputs:
+    """Assemble ``ModelOutputs`` / ``MoEModelOutputs`` after lm_head and draft head execution."""
+    if is_moe and is_domino and keep_router:
+        rls = router_logits_list or []
+        names = list(rls[0].keys()) if rls and rls[0] else []
+        output["router_logits"] = {
+            name: torch.stack([rl[name].detach() for rl in rls], dim=0).unsqueeze(0) for name in names
+        }
+    if draft_out is not None:
+        merge_draft_output(output, draft_out, is_moe=is_moe)
+
+    if not is_moe:
+        return ModelOutputs(**output)
+    if aux_loss is not None:
+        balancing_ctx, z_ctx, non_pad_token = aux_args
+        bal, zl, tpe = aux_loss.finalize(balancing_ctx=balancing_ctx, z_ctx=z_ctx, non_pad_token=non_pad_token)
+        if bal is not None:
+            output["balancing_loss"] = bal
+        if zl is not None:
+            output["z_loss"] = zl
+        output["tokens_per_expert_global"] = tpe
+    if keep_router and output.get("router_logits"):
+        for layer_name, r_logits in list(output["router_logits"].items()):
+            if torch.is_tensor(r_logits) and r_logits.ndim == 2:
+                output["router_logits"][layer_name] = r_logits.detach().unsqueeze(0)
+    return MoEModelOutputs(**output)

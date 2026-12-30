@@ -41,7 +41,7 @@ from xtuner.v1.module_core.rope import DefaultRoPEConfig, RoPEConfig
 from xtuner.v1.ops_core.base import OpBackendConfig
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module, log_rank0
 
-from .compile_resolver import CompileResolver
+from .compile_resolver import ModuleCompiler
 from .outputs import (
     BatchForwardInfo,
     DataBatchInfo,
@@ -130,7 +130,7 @@ class XTunerBaseModelConfig(PydanticBaseModel):
     @classmethod
     def _normalize_compile_cfg_keys(cls, value: Any) -> Any:
         # 方法符号键统一转为可 JSON 序列化的点分字符串键，供 trainer/actor_worker json.dumps
-        return CompileResolver.normalize_compile_cfg(value) if isinstance(value, dict) else value
+        return ModuleCompiler.normalize_compile_cfg(value) if isinstance(value, dict) else value
 
     @property
     def hf_config(self) -> Any:
