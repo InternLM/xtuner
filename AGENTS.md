@@ -61,6 +61,10 @@ RL 训练与 OPD 硬不变量：
 
 默认按 token 归约。`loss_reduction="sample"` 以 rollout IS 前每条 Trial 的监督 token 总数归一化。同一 Trial 的分段允许跨 pack 和 rank，必须落在同一 optimizer step。修改时运行 [CPU 权重和梯度对照](tests/loss/test_grpo_sample_mean.py)。
 
+## Qwen 视觉塔
+
+[融合 RoPE](docs/design/model/qwen3_5_dense_4b.md#52-optional-fused-vision-rope) 默认关闭，`XTUNER_HF_IMPL=true` 优先。序列并行时在 Ulysses 交换前按本地位置旋转 Q、K，不改 V。回归见 [TestQwen3VLVisionRoPE](tests/model/test_qwen3_vl_vision.py)。
+
 ## 构建、文档与测试约定
 
 - **配置与构建分离（`XXX = XXXConfig.build(...)`）**：模块实例统一由对应 `XXXConfig.build(...)` 创建——静态配置项声明在 `XXXConfig` 字段中，运行期动态参数或来自上层模块的共享配置通过 `build(...)` 入参传入，便于用户在实验 `config.py` 中声明式配置。
