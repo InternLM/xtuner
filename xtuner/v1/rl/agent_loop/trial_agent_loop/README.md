@@ -5,6 +5,7 @@
 | 职责                      | 模块                                                                     |
 | ------------------------- | ------------------------------------------------------------------------ |
 | 训练Loop、准入及轨迹交接  | `xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop`              |
+| 协议分段汇总与格式门控    | `.protocol_segments`                                                     |
 | 共同任务、资源与Trial契约 | `.trial.base`                                                            |
 | 独立CPU任务与父端所有权   | `.trial.execution`                                                       |
 | 默认线性Trial             | `.trial.sandbox_trial`                                                   |
@@ -61,6 +62,14 @@ OPD 审计不改变损失和梯度。`distillation/reduced_tool_*` 跨 mini-batc
 同一次调用内，按原始 token 比较同一键的值。若值全部相同，保留首对，仅标记后续参数对（`duplicate_identical_value`）。若当轮声明能确定该键为顶层必填键且值有冲突（如首空次非空、先填后清空或 `A → B → A`），则将该键全部参数对（含首对）标为 `duplicate_conflicting_value`。开启屏蔽后，每对从 `<arg_key>` 到 `</arg_value>` 的 token 均不参与监督，避免重复键按序序列化为 JSON 后仅末值生效，导致 GRPO 将执行结果归给已被覆盖的值。若还缺其他必填键，优先将整块标为 `missing_required`。不同调用独立判断。
 
 可选键、带默认值的键以及重名工具或条件 schema 下无法确定为必填的键，异值重复不扩大屏蔽范围。保留原有兜底规则，`Write.content` 或 `Edit.old_string` 恰好出现两对、首值非空白且次值为空 token 序列时，仅将第二对标为 `duplicate_empty_value`。
+
+## Qwen3.5 工具协议审计、在线剥离与轨迹门控
+
+与上文 `GLMToolDetector`（`glm_tool_protocol_mode`）完全正交，Qwen3.5 XML 工具协议由在线审计/剥离、离线导出与轨迹奖励门控三层协同完成，所有开关默认关闭以保证非目标任务零开销。
+
+- **在线审计与剥离**：`RolloutConfig` / `SessionServer` 通过 `tool_protocol_enforcement: Literal["off", "audit", "enforce"] = "off"` 与 `tool_protocol_family: Literal["none", "glm", "qwen3_5"] = "none"` 驱动 `ToolProtocolEnforcer` 与 `Qwen35XmlToolDetector`（位于 `xtuner/v1/rl/qwen35_tool_protocol.py`，由 `tool_protocol.py` 重导出）。检测器以专用控制 token ID 锚定 `<think>` / `<tool_call>` 外框并维护 UTF-8 字符↔token 映射，生成 `TurnProtocolAudit` 与 4 类 `ProtocolTokenClass`（`CONTENT=0`、`VALID_PROTO=1`、`MALFORMED_PROTO=2`、`VALID_PROTO_BOUNDARY=3`）。`"off"` 零构造开销；`"audit"` 支持流式与非流式，仅落盘 `TurnNode.protocol_audit` 不改响应；`"enforce"` 仅对受管轨迹请求（`trace_enabled=True`）要求非流式（`stream=True` 直接返回 HTTP 400，无 `session_id` 旁路请求保持透传），畸形轮仍正常 `commit_turn` 并完成 `trace_committed` 结算，在非流式出口以 HTTP 200 剥离畸形工具调用（改写为 `stop`/`end_turn`）并附加 `X-XTuner-Protocol-Violation` 响应头，对 `plugins/mini_agent` 保持零耦合。
+- **导出与截断协同**：`ExportPipeline` 仅在存在协议审计时输出 `protocol_*` 字段、扫描全量观测节点（含被回滚丢弃叶、去重共享祖先）的会话级 `SessionProtocolSummary`（`session_audited_turns` / `session_malformed_turns` / `session_protocol_violations` 及 3 项早警轮数），以及未移位 `proto_token_class`。开启 `mask_truncated_turns_skip_malformed=True` 时，正常 `length` 轮仍掩码为 `-100`（计入 `truncated_masked_tokens`），而畸形 `length` 轮保留标签与 `proto_token_class` 监督（计入 `supervised_tokens`），I7 四项账本守恒不变。
+- **轨迹奖励门控与训练交接**：`TrialAgentLoopConfig` 提供 `tool_protocol_family`、`mask_truncated_turns_skip_malformed`、`tool_protocol_reward_gate: Literal["off", "hard_zero"] = "off"`、`tool_protocol_malformed_reward`（默认 `0.0`）与 `tool_protocol_gate_include_rolled_back`（默认 `True`）。训练模式在 `materialize_training_segments` 中委托无状态子模块 `.protocol_segments` 优先复用在线审计（未开在线审计时可按 `tool_turns` 离线复核），按 `k_mal`（开启 `include_rolled_back` 时取链级与会话级畸形轮数较大值）执行 `"hard_zero"` 奖励门控，并落盘 `RolloutState.proto_token_class`、`proto_is_clean_traj` 与 14 键 `extra_fields["tool_protocol"]`；评测模式保持原始成绩不施加门控。训练侧 4 类优势调制与免 Ref Huber 下界见 [Trainer README](../../trainer/README.md)；公开回归见 `tests/rl/test_tool_protocol_qwen35.py` 与 `tests/rl/test_tool_protocol_export_and_gate.py`。
 
 ## 推理复读检测与局部屏蔽
 
@@ -225,7 +234,7 @@ flowchart LR
 - **从日志判断超时预算是否不合理**（`observability/`、`attempts.jsonl`、训练日志）：停顿窗口前后集中出现 `MODEL_REQUEST_FAILED`（ReadTimeout/超时）说明 `model_request` 小于 `wait_timeout` 或流式空闲超时偏小；训练恢复前后大量 `AGENT_TIMEOUT` 且远未到 `max_turns` 说明 `agent`/`attempt` 未覆盖跨步停顿；长轨迹尾部或验分前出现 `SANDBOX_TERMINATED`/沙盒 `404` 提前消失说明 `sandbox_ttl` 短于实际 attempt 生命周期；频繁 `VERIFIER_TIMEOUT`/`JOB_TIMEOUT` 时检查 `attempt` 减去 `agent` 后留给 verify 的窗口是否不足，或 `command` 是否偏小杀掉了合法长编译/训练命令。结合超时/失败轨迹占比与 `queue_wait`，再判断是单纯放大预算还是需同步优化并发/推理速度。
 - 平台 RPC 的外层总预算是唯一取消期限，HTTP 库默认读超时不能提前截断文件上传等调用；原生状态轮询保留短预算，一次性终态日志读取使用调用方请求预算。真实 HTTP 回归见 `test_platform_rpc_and_native_logs_use_requested_deadline`。
 - `run_agent` 成功返回前停止工具、调用 `TrialContext.finish_session()` 并快照产物，之后才投放验证器。模型结算接口由会话组件提供；缺失或未结算会阻止判分，不能用空实现绕过。
-- 门控服务校验真实 token、logprob、权重版本和 MoE 路由后，通过 `SessionForest` 2-RPC 写入。请求终止节点仅补充 messages/tools/finish_reason；没有请求图主存储或缓存祖先列表。`RolloutTraceStore.export_session(sid, observed_request_ids)` 临时枚举已观测终止节点，复用基线严格导出，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支默认不追加格式掩码，可设 `glm_tool_protocol_mode="mask"` 屏蔽学生侧工具调用错误。`mask_truncated_turns` 默认开启，将 `finish_reason == "length"` 的单轮标签掩码为 `-100`（不改写终态 `finish_reason`，早期正常轮仍保留监督；0 监督叶在 Teacher 打分与训练准入前丢弃；依赖截断叶施加惩罚的场景如 `OverlongRLOO` 可显式传 `False`），并记入四项账本 `observed_generated_tokens = supervised_tokens + rollback_dropped_tokens + unpromoted_ancestor_tokens + truncated_masked_tokens`。
+- 门控服务校验真实 token、logprob、权重版本和 MoE 路由后，通过 `SessionForest` 2-RPC（`prepare_turn` + `commit_turn`）追加不可变 `TurnNode` 事实节点（按单调 `seq` 与 `parent_seq` 建链，记录本轮增量 token/logprob、结构化 messages/tools/finish_reason 与可选协议审计摘要）。`RolloutTraceStore.export_session(sid, observed_request_ids)` 经 `ExportPipeline` 四阶段（Assemble → Pick → Postprocess → Account）枚举已观测叶路径并物化，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支默认不追加格式掩码，可设 `glm_tool_protocol_mode="mask"` 屏蔽学生侧工具调用错误。`mask_truncated_turns` 默认开启，将 `finish_reason == "length"` 的单轮标签掩码为 `-100`（不改写终态 `finish_reason`，早期正常轮仍保留监督；0 监督叶在 Teacher 打分与训练准入前丢弃；依赖截断叶施加惩罚的场景如 `OverlongRLOO` 可显式传 `False`；也可配合 `mask_truncated_turns_skip_malformed=True` 保留畸形截断轮监督），并记入四项账本 `observed_generated_tokens = supervised_tokens + rollback_dropped_tokens + unpromoted_ancestor_tokens + truncated_masked_tokens`。
 - Agent未显式请求`return_token_ids=True`时，响应清理同时剥离内部采集的`prompt_token_ids`与输出token IDs，避免原生Agent保存多轮响应时放大轨迹文件。清理在真实字段写入Store之后进行；显式请求仍保留。PR #2353及真实OpenAI/Anthropic HTTP回归见`test_session_response_payload.py`。
 - 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。`export_session` 与按结构化 messages 匹配的 `export_training_trace` 共用同一物化内核。相同 SID、相同完整文本的独立采样作为独立兄弟节点共存，原采样不覆盖，不自动重放；重复 `request_id` 显式拒写。
 - `TrialAgentLoopConfig` 接入既有 AgentLoopManager。配置声明 Trial、模型地址、序列上限和阶段时长；正式实验显式选择 `dispatch_mode="ray_task"`。失败结果不赋 0 分，pack 超长在导出边界拒绝；上下文触顶和末轮 `length` 传给既有 OverlongRLOO。
@@ -294,7 +303,7 @@ flowchart LR
 
 原生图片轨迹保留后端实际 token；训练回放同时校验 image token 总数及每张图连续 span 的长度与 HF grid 推导的占位数一致，总数相同但逐图错位也必须拒绝。公开回归见 `tests/rl/test_session_server_multimodal.py`。
 
-SessionServer沿用基线的线性转发流程；`on_response`在真实模板、token/logprob和R3校验完成后写入SessionForest。`export_session`先校验观测与真实父路径、确定原始叶子，再应用回滚结果并复用`export_training_trace`的严格来源校验；共享监督按实际节点去重，借用同一请求的prompt不会误屏蔽其另一个分支上的独有response。客户端断流仍排空上游，有trace时提交前不发送DONE；不把HTTP完成当作后端已停止。
+SessionServer 按 Step-Down 六阶段线性编排转发与结算；`on_response` 在真实模板、token/logprob、R3 及可选工具协议审计完成后单次 `commit_turn` 写入 `SessionForest`（已退役或废弃会话静默丢弃迟到写入时保持 HTTP 200 并将观测 `trace_committed` 置 `False`）。`export_session` 在 Assemble 阶段校验观测完备性与租约溯源并确定原始叶子，在 Pick 阶段应用回滚剪枝，再与 `export_training_trace` 共用 `ExportPipeline` 单链物化内核；共享监督按实际节点去重，借用同一请求的 prompt 不会误屏蔽其另一个分支上的独有 response。客户端断流仍排空上游，有 trace 时提交前不发送 DONE；不把 HTTP 完成当作后端已停止。
 
 `TrialAgentLoop.generate_sample`总是返回非空`list[RolloutState]`：训练成功返回全部TITO分段，业务失败返回`[failed_state]`并保留原始Failure与无分数状态。分段共享SID和Attempt评分，不再通过`extra_fields`携带隐藏的分段列表。评测模式返回单个轻量结果，每个SID只记录一次真实执行成绩。
 
