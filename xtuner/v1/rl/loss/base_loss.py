@@ -19,6 +19,14 @@ if TYPE_CHECKING:
 
 DEVICE = get_device()
 
+_PROTOCOL_LOSS_DEFAULTS: dict[str, Any] = {
+    "kl_pre_is_mask": False,
+    "balance_proto_boundary_adv": False,
+    "proto_floor_coef": 0.0,
+    "proto_floor_logprob": -0.01,
+    "proto_floor_delta": 0.05,
+}
+
 
 def compute_kl_loss_weight(
     shifted_labels: torch.Tensor, global_grad_tokens: torch.Tensor, kl_loss_coef: float, ignore_idx: int = -100
@@ -117,6 +125,39 @@ class BaseRLLossConfig(CELossConfig):
         return True
 
     @property
+    def _protocol_regularization_enabled(self) -> bool:
+        return False
+
+    @property
+    def _use_pre_is_kl_mask(self) -> bool:
+        """仅当协议正则化实际启用且 kl_pre_is_mask=True 时才将 KL/floor 锚定切至 pre-IS，确保纯 audit
+        模式与 off 逐 bit 一致。"""
+        return bool(self.kl_pre_is_mask and self._protocol_regularization_enabled)
+
+    if TYPE_CHECKING:
+
+        @property
+        def kl_pre_is_mask(self) -> bool: ...
+
+        @property
+        def balance_proto_boundary_adv(self) -> bool: ...
+
+        @property
+        def proto_floor_coef(self) -> float: ...
+
+        @property
+        def proto_floor_logprob(self) -> float: ...
+
+        @property
+        def proto_floor_delta(self) -> float: ...
+    else:
+
+        def __getattr__(self, name: str) -> Any:
+            if name in _PROTOCOL_LOSS_DEFAULTS:
+                return _PROTOCOL_LOSS_DEFAULTS[name]
+            return super().__getattr__(name)
+
+    @property
     def loss_ctx_cls(self) -> type["BaseRLLossContext"]:
         raise NotImplementedError
 
@@ -169,6 +210,13 @@ class BaseRLLossConfig(CELossConfig):
         old_logprobs = data.get("old_logprobs", None)
         rollout_is_weights = data.get("rollout_is_weights", None)
         ref_logprobs = data.get("ref_logprobs", None)
+        proto_token_class = data.get("proto_token_class", None)
+        proto_clean_mask = data.get("proto_clean_mask", None)
+        proto_boundary_adv_scale = data.get("proto_boundary_adv_scale", None)
+        # 仅在协议标注或协议正则启用时按需物化 pre-IS 视图，保证普通 GRPO/GRPO+KL 零行为变化与零内存开销。
+        need_pre_is = proto_token_class is not None or self._use_pre_is_kl_mask
+        pre_is_valid_mask = shifted_labels.ne(self.ignore_idx) if need_pre_is else None
+        pre_is_shifted_labels = shifted_labels.clone() if need_pre_is else None
 
         loss_weight = None
         if self.loss_reduction == "sample":
@@ -193,6 +241,12 @@ class BaseRLLossConfig(CELossConfig):
             rollout_logprobs=rollout_logprobs,
             is_weights=rollout_is_weights,
             ref_logprobs=ref_logprobs,
+            ignore_idx=self.ignore_idx,
+            proto_token_class=proto_token_class,
+            proto_clean_mask=proto_clean_mask,
+            proto_boundary_adv_scale=proto_boundary_adv_scale,
+            pre_is_valid_mask=pre_is_valid_mask,
+            pre_is_shifted_labels=pre_is_shifted_labels,
         )
         # Shard on CPU first: only 1/sp_size of the full-length targets crosses to device.
         if sp_mesh is not None and sp_mesh.size() > 1:
@@ -225,6 +279,12 @@ class BaseRLLossKwargs(CELossKwargs):
     kl_loss_weight: torch.Tensor | None = None
     global_grad_tokens: torch.Tensor | None = None
     is_weights: torch.Tensor | None = None
+    ignore_idx: int = -100
+    proto_token_class: torch.Tensor | None = None
+    proto_clean_mask: torch.Tensor | None = None
+    proto_boundary_adv_scale: torch.Tensor | None = None
+    pre_is_valid_mask: torch.Tensor | None = None
+    pre_is_shifted_labels: torch.Tensor | None = None
 
     def sp_split(self, sp_mesh: DeviceMesh) -> Self:
         # Call parent class to handle shifted_labels
@@ -235,6 +295,22 @@ class BaseRLLossKwargs(CELossKwargs):
             self.rollout_logprobs = sp_split(self.rollout_logprobs, sp_mesh=sp_mesh, split_dim=1, padding_value=0.0)
         if self.is_weights is not None:
             self.is_weights = sp_split(self.is_weights, sp_mesh=sp_mesh, split_dim=1, padding_value=1.0)
+        if self.proto_token_class is not None:
+            self.proto_token_class = sp_split(self.proto_token_class, sp_mesh=sp_mesh, split_dim=1, padding_value=0)
+        if self.proto_clean_mask is not None:
+            self.proto_clean_mask = sp_split(self.proto_clean_mask, sp_mesh=sp_mesh, split_dim=1, padding_value=False)
+        if self.proto_boundary_adv_scale is not None:
+            self.proto_boundary_adv_scale = sp_split(
+                self.proto_boundary_adv_scale, sp_mesh=sp_mesh, split_dim=1, padding_value=1.0
+            )
+        if self.pre_is_valid_mask is not None:
+            self.pre_is_valid_mask = sp_split(
+                self.pre_is_valid_mask, sp_mesh=sp_mesh, split_dim=1, padding_value=False
+            )
+        if self.pre_is_shifted_labels is not None:
+            self.pre_is_shifted_labels = sp_split(
+                self.pre_is_shifted_labels, sp_mesh=sp_mesh, split_dim=1, padding_value=self.ignore_idx
+            )
         # 1. 这里不用对old_logprobs和ref_logprobs进行sp_split，因为他是模型 fwd 生成的，
         # 因为模型 fwd 前一定会对 seq_ctx 进行 sp_split。
         # 2. global_grad_tokens 是scalar Tensor, 不用进行sp_split。
@@ -261,6 +337,16 @@ class BaseRLLossKwargs(CELossKwargs):
             self.policy_loss_weight = self.policy_loss_weight.to(device)
         if self.kl_loss_weight is not None:
             self.kl_loss_weight = self.kl_loss_weight.to(device)
+        if self.proto_token_class is not None:
+            self.proto_token_class = self.proto_token_class.to(device)
+        if self.proto_clean_mask is not None:
+            self.proto_clean_mask = self.proto_clean_mask.to(device)
+        if self.proto_boundary_adv_scale is not None:
+            self.proto_boundary_adv_scale = self.proto_boundary_adv_scale.to(device)
+        if self.pre_is_valid_mask is not None:
+            self.pre_is_valid_mask = self.pre_is_valid_mask.to(device)
+        if self.pre_is_shifted_labels is not None:
+            self.pre_is_shifted_labels = self.pre_is_shifted_labels.to(device)
         return self
 
 

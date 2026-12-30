@@ -7,6 +7,7 @@
 - TestTrialTrajectoryFormatGateAndCoexistence
   - test_hard_zero_reward_gate_and_rejects_pruned_smooth_mult
   - test_offline_qwen_fallback_matches_online_audit_and_coexists_with_glm_detector
+  - test_rollback_and_multi_segment_session_protocol_metrics_consistency
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop import (
     TrialAgentLoopConfig,
     apply_trajectory_format_gate,
 )
+from xtuner.v1.rl.agent_loop.trial_agent_loop.protocol_segments import plan_session_protocol_segments
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Trial, TrialConfig, TrialContext, TrialResult
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import (
     TraceData,
@@ -44,6 +46,7 @@ from xtuner.v1.rl.tool_protocol import (
     Qwen35XmlToolDetector,
     TurnProtocolAudit,
 )
+from xtuner.v1.rl.trainer.controller import TrainingController
 
 
 TOK_THINK = 1
@@ -957,3 +960,245 @@ class TestTrialTrajectoryFormatGateAndCoexistence:
         assert isinstance(eval_parts, list) and len(eval_parts) == 1
         assert eval_parts[0].reward == {"score": 1.0}
         assert "tool_protocol" not in eval_parts[0].extra_fields
+
+    def test_rollback_and_multi_segment_session_protocol_metrics_consistency(self):
+        # F1 回归：单段回滚下 malformed_turn_rate > 0 不再归零，多段会话违规码与轨迹率按会话唯一去重且不重计共享祖先。
+        # 示例:
+        #   1) 单段回滚 (r1 畸形被 r2 干净替换, 共 2 审计轮): malformed_traj_rate=1.0, malformed_turn_rate=0.5 (改前为 0.0)
+        #   2) 多段会话 s1=[r0->r1 清洁, r0->r2 畸形] + 清洁单段 s2: violations==1.0, malformed_traj_rate=0.5 (改前 2.0 / 2/3)
+        tok = _DualProtocolTokenizer()
+        detector = Qwen35XmlToolDetector(tok)
+        clean_ids = tuple(
+            tok.encode("<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>")
+        )
+        bad_ids = tuple(tok.encode("<tool_call><function=unknown_tool></function></tool_call>"))
+        audit_clean = detector.inspect_turn(clean_ids, tools=BASH_TOOLS, finish_reason="stop")
+        audit_bad = detector.inspect_turn(bad_ids, tools=BASH_TOOLS, finish_reason="stop")
+        assert not audit_clean.is_malformed
+        assert audit_bad.is_malformed
+        assert audit_bad.violations == ("unknown_tool_or_missing_required",)
+
+        # 1) 单段回滚场景：r1 畸形叶被 r2 干净叶替换，include_rolled_back=True 时率值自洽。
+        rb_store = _local_store()
+        rb_s0 = rb_store.commit_turn(
+            "sid-rb-rate",
+            _make_turn(
+                request_id="r0",
+                prompt_delta_ids=(200,),
+                completion_ids=tuple(tok.encode("plan")),
+                delta_messages=({"role": "user", "content": "q"}, {"role": "assistant", "content": "plan"}),
+                tools=BASH_TOOLS,
+                finish_reason="stop",
+                protocol_audit=None,
+            ),
+        )
+        rb_store.commit_turn(
+            "sid-rb-rate",
+            _make_turn(
+                parent_seq=rb_s0,
+                request_id="r1",
+                prompt_delta_ids=(201,),
+                completion_ids=bad_ids,
+                delta_messages=({"role": "user", "content": "go"}, {"role": "assistant", "content": "bad"}),
+                tools=BASH_TOOLS,
+                finish_reason="stop",
+                protocol_audit=audit_bad,
+            ),
+        )
+        rb_store.commit_turn(
+            "sid-rb-rate",
+            _make_turn(
+                parent_seq=rb_s0,
+                request_id="r2",
+                prompt_delta_ids=(201, 202),
+                completion_ids=clean_ids,
+                delta_messages=(
+                    {"role": "user", "content": "go"},
+                    {"role": "assistant", "content": "repaired"},
+                    {"role": "user", "content": "confirm"},
+                    {"role": "assistant", "content": "done"},
+                ),
+                tools=BASH_TOOLS,
+                finish_reason="stop",
+                protocol_audit=audit_clean,
+            ),
+        )
+        rb_exported, rb_stats = rb_store.export_session(
+            "sid-rb-rate", ["r0", "r1", "r2"], enable_last_assistant_rollback=True, return_stats=True
+        )
+        assert len(rb_exported) == 1
+        assert rb_stats["session_audited_turns"] == 2
+        assert rb_stats["session_malformed_turns"] == 1
+        assert rb_stats["session_protocol_violations"] == {"unknown_tool_or_missing_required": 1}
+        rb_parts = cast(
+            list[RolloutState],
+            materialize_training_segments(
+                RolloutState(message=[], group_id=1, session_id=301, rollout_id=1),
+                rb_exported,
+                score=1.0,
+                terminal="Complete",
+                pack=1024,
+                tool_protocol_family="qwen3_5",
+                tool_protocol_reward_gate="hard_zero",
+                tool_protocol_gate_include_rolled_back=True,
+                session_audited_turns=rb_stats["session_audited_turns"],
+            ),
+        )
+        rb_scalars = TrainingController._rollout_tool_protocol_scalars(rb_parts)
+        assert rb_scalars["tool_protocol/malformed_traj_rate"] == pytest.approx(1.0)
+        assert rb_scalars["tool_protocol/malformed_turn_rate"] == pytest.approx(0.5)
+        assert rb_scalars["tool_protocol/violations/unknown_tool_or_missing_required"] == pytest.approx(1.0)
+
+        # 2) 多段会话 s1（共享干净祖先 r0，分支 r1 干净、r2 畸形）+ 清洁单段 s2：按会话去重且不重计共享祖先。
+        multi_store = _local_store()
+        m_s0 = multi_store.commit_turn(
+            "sid-multi-1",
+            _make_turn(
+                request_id="r0",
+                prompt_delta_ids=(200,),
+                completion_ids=clean_ids,
+                delta_messages=({"role": "user", "content": "q"}, {"role": "assistant", "content": "a0"}),
+                tools=BASH_TOOLS,
+                finish_reason="stop",
+                protocol_audit=audit_clean,
+            ),
+        )
+        multi_store.commit_turn(
+            "sid-multi-1",
+            _make_turn(
+                parent_seq=m_s0,
+                request_id="r1",
+                prompt_delta_ids=(201,),
+                completion_ids=clean_ids,
+                delta_messages=({"role": "tool", "content": "ok1"}, {"role": "assistant", "content": "a1"}),
+                tools=BASH_TOOLS,
+                finish_reason="stop",
+                protocol_audit=audit_clean,
+            ),
+        )
+        multi_store.commit_turn(
+            "sid-multi-1",
+            _make_turn(
+                parent_seq=m_s0,
+                request_id="r2",
+                prompt_delta_ids=(202,),
+                completion_ids=bad_ids,
+                delta_messages=({"role": "tool", "content": "ok2"}, {"role": "assistant", "content": "a2"}),
+                tools=BASH_TOOLS,
+                finish_reason="stop",
+                protocol_audit=audit_bad,
+            ),
+        )
+        s1_exported, s1_stats = multi_store.export_session(
+            "sid-multi-1", ["r0", "r1", "r2"], enable_last_assistant_rollback=False, return_stats=True
+        )
+        assert len(s1_exported) == 2
+        # 首段认领 r0+r1 (2 轮)，次段仅新增认领 r2 (1 轮)，共享祖先 r0 绝不重复计数。
+        assert s1_exported[0]["protocol_audited_turns"] == 2
+        assert s1_exported[1]["protocol_audited_turns"] == 1
+        assert s1_stats["session_audited_turns"] == 3
+        assert s1_stats["session_malformed_turns"] == 1
+
+        multi_store.commit_turn(
+            "sid-multi-2",
+            _make_turn(
+                request_id="s2_r0",
+                prompt_delta_ids=(200,),
+                completion_ids=clean_ids,
+                delta_messages=({"role": "user", "content": "q2"}, {"role": "assistant", "content": "ok"}),
+                tools=BASH_TOOLS,
+                finish_reason="stop",
+                protocol_audit=audit_clean,
+            ),
+        )
+        s2_exported = multi_store.export_session("sid-multi-2", ["s2_r0"])
+
+        s1_parts = cast(
+            list[RolloutState],
+            materialize_training_segments(
+                RolloutState(message=[], group_id=7, session_id=401, rollout_id=1),
+                s1_exported,
+                score=1.0,
+                terminal="Complete",
+                pack=1024,
+                tool_protocol_family="qwen3_5",
+                tool_protocol_reward_gate="hard_zero",
+            ),
+        )
+        s2_parts = cast(
+            list[RolloutState],
+            materialize_training_segments(
+                RolloutState(message=[], group_id=7, session_id=402, rollout_id=2),
+                s2_exported,
+                score=1.0,
+                terminal="Complete",
+                pack=1024,
+                tool_protocol_family="qwen3_5",
+                tool_protocol_reward_gate="hard_zero",
+            ),
+        )
+        assert len(s1_parts) == 2 and len(s2_parts) == 1
+        multi_scalars = TrainingController._rollout_tool_protocol_scalars([*s1_parts, *s2_parts])
+        assert multi_scalars["tool_protocol/violations/unknown_tool_or_missing_required"] == pytest.approx(1.0)
+        assert multi_scalars["tool_protocol/malformed_traj_rate"] == pytest.approx(0.5)
+        assert multi_scalars["tool_protocol/malformed_turn_rate"] == pytest.approx(1.0 / 4.0)
+
+        # 3) 共享畸形祖先 r0 + 两个干净叶 r1/r2 在 include_rolled_back=False 下：
+        #    两段轨迹均经过畸形祖先 -> proto_is_clean_traj 均为 False；但会话级轮次/违规仅计 1 次 r0。
+        shared_bad_store = _local_store()
+        sb_s0 = shared_bad_store.commit_turn(
+            "sid-shared-bad",
+            _make_turn(
+                request_id="b0",
+                prompt_delta_ids=(200,),
+                completion_ids=bad_ids,
+                delta_messages=({"role": "user", "content": "q"}, {"role": "assistant", "content": "bad0"}),
+                tools=BASH_TOOLS,
+                finish_reason="stop",
+                protocol_audit=audit_bad,
+            ),
+        )
+        shared_bad_store.commit_turn(
+            "sid-shared-bad",
+            _make_turn(
+                parent_seq=sb_s0,
+                request_id="b1",
+                prompt_delta_ids=(201,),
+                completion_ids=clean_ids,
+                delta_messages=({"role": "tool", "content": "t1"}, {"role": "assistant", "content": "ok1"}),
+                tools=BASH_TOOLS,
+                finish_reason="stop",
+                protocol_audit=audit_clean,
+            ),
+        )
+        shared_bad_store.commit_turn(
+            "sid-shared-bad",
+            _make_turn(
+                parent_seq=sb_s0,
+                request_id="b2",
+                prompt_delta_ids=(202,),
+                completion_ids=clean_ids,
+                delta_messages=({"role": "tool", "content": "t2"}, {"role": "assistant", "content": "ok2"}),
+                tools=BASH_TOOLS,
+                finish_reason="stop",
+                protocol_audit=audit_clean,
+            ),
+        )
+        sb_exported = shared_bad_store.export_session(
+            "sid-shared-bad", ["b0", "b1", "b2"], enable_last_assistant_rollback=False
+        )
+        # 脱离 TrialAgentLoop 独立调用 plan_session_protocol_segments 验证 D1 单向模块独立可测性。
+        sb_plans = plan_session_protocol_segments(
+            sb_exported,
+            score=1.0,
+            tool_protocol_family="qwen3_5",
+            tool_protocol_reward_gate="hard_zero",
+            tool_protocol_gate_include_rolled_back=False,
+        )
+        assert len(sb_plans) == 2
+        assert all(plan.proto_is_clean_traj is False for plan in sb_plans)
+        assert all(plan.gated_reward == 0.0 for plan in sb_plans)
+        assert sb_plans[0].tool_protocol_payload is not None
+        assert sb_plans[0].tool_protocol_payload["audited_turns"] == 3
+        assert sb_plans[0].tool_protocol_payload["malformed_turns"] == 1
+        assert sb_plans[0].tool_protocol_payload["violations"] == {"unknown_tool_or_missing_required": 1}

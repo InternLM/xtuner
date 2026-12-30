@@ -570,42 +570,46 @@ def compute_mismatch_metrics(
 
 
 def merge_rollout_is_metrics(rollout_is_metrics: list[dict[str, float]], device="cuda") -> dict[str, float]:
-    metrics = {}
-    keys = [k for k in rollout_is_metrics[0].keys() if k != "mismatch/valid"]
-
-    is_valids = [m.get("mismatch/valid", True) for m in rollout_is_metrics]
-    valid_tensor = torch.tensor(is_valids, dtype=torch.float32, device=device)
-    count_value = valid_tensor.sum()
-    dist.all_reduce(count_value, op=dist.ReduceOp.SUM)
-    count = count_value.item()
-
+    """Reduce pack metrics, excluding empty packs separately before and after
+    rejection."""
+    if not rollout_is_metrics:
+        return {}
+    pre = "mismatch/valid"
+    post = "mismatch/post_mask_valid"
+    keys = sorted(set(rollout_is_metrics[0]) - {pre, post})
+    metrics: dict[str, float] = {}
+    # 同类统计量一次规约。掩后空包对均值不贡献分母，对极值只贡献幺元。
+    groups: dict[str, list[str]] = {"sum": [], "max": [], "min": []}
     for key in keys:
-        values = []
-        for m, is_valid in zip(rollout_is_metrics, is_valids):
-            if is_valid:
-                values.append(m[key])
-            elif "max" in key:
-                values.append(float("-inf"))
-            elif "min" in key:
-                values.append(float("inf"))
-            else:
-                values.append(0.0)
-        value_tensor = torch.tensor(values, dtype=torch.float32, device=device)
-
-        # Aggregate across all processes
-        if count == 0:
-            metrics[key] = 0.0
-        elif "max" in key:
-            max_value = value_tensor.max()
-            dist.all_reduce(max_value, op=dist.ReduceOp.MAX)
-            metrics[key] = max_value.item()
-        elif "min" in key:
-            min_value = value_tensor.min()
-            dist.all_reduce(min_value, op=dist.ReduceOp.MIN)
-            metrics[key] = min_value.item()
+        groups["max" if "max" in key else "min" if "min" in key else "sum"].append(key)
+    for group, op, identity in (
+        (groups["sum"], dist.ReduceOp.SUM, 0.0),
+        (groups["max"], dist.ReduceOp.MAX, -torch.inf),
+        (groups["min"], dist.ReduceOp.MIN, torch.inf),
+    ):
+        if not group:
+            continue
+        values = torch.tensor(
+            [[m[key] for key in group] for m in rollout_is_metrics], device=device, dtype=torch.float64
+        )
+        valid = torch.tensor(
+            [
+                [m.get(pre, True) and ("post_mask" not in key or m.get(post, True)) for key in group]
+                for m in rollout_is_metrics
+            ],
+            device=device,
+            dtype=torch.bool,
+        )
+        values.masked_fill_(~valid, identity)
+        if op == dist.ReduceOp.SUM:
+            reduced = torch.stack((values.sum(0), valid.sum(0, dtype=torch.float64)))
         else:
-            sum_value = value_tensor.sum()
-            dist.all_reduce(sum_value, op=dist.ReduceOp.SUM)
-            metrics[key] = sum_value.item() / count
-
+            reduced = values.amax(0) if op == dist.ReduceOp.MAX else values.amin(0)
+        if dist.is_initialized():
+            dist.all_reduce(reduced, op=op)
+        if op == dist.ReduceOp.SUM:
+            reduced = reduced[0] / reduced[1].clamp_min(1)
+        else:
+            reduced.masked_fill_(reduced == identity, 0)
+        metrics.update(zip(group, reduced.tolist()))
     return metrics

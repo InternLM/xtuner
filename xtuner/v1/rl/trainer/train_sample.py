@@ -25,6 +25,10 @@ class TrainSample:
     values: torch.Tensor | None = None
     returns: torch.Tensor | None = None
     advantages: torch.Tensor | None = None
+    # 与 shifted_labels 逐位对齐的 (1, T) 协议类别(int8)、干净轨迹掩码(bool)与边界优势收缩因子(float32)。
+    proto_token_class: torch.Tensor | None = None
+    proto_clean_mask: torch.Tensor | None = None
+    proto_boundary_adv_scale: torch.Tensor | None = None
 
 
 def get_train_seq_ctx(
