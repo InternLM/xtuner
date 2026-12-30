@@ -630,14 +630,17 @@ class DeepseekV41(MoE):
         hash_ids = None
         if self.engram_hash is not None:
             assert raw_input_ids is not None
-            ids = torch.where(kept, raw_input_ids[0, source], 0)
-            # 与 _row_state 一致屏蔽图像 token 及其回溯；image_mask 是本 rank 的 stretch，先 all-gather 回整行。
-            token_mask_full = (
-                token_valid_full
-                if image_mask is None
-                else token_valid_full & ~all_gather_stretch(image_mask.to(torch.uint8), shard).bool()
-            )
-            hash_ids = self.engram_hash(ids, token_mask=token_mask_full, sequence_ids=seq_ids_full)[:, stretch]
+            # Each hash only needs the preceding n-1 aligned positions. Include those
+            # positions before slicing so documents and images still stop the lookback.
+            left = max(0, shard.start - self.engram_hash.max_ngram_size + 1)
+            window = slice(left, shard.start + shard.length)
+            ids = raw_input_ids[0, source[:, window]]
+            token_mask = token_valid_full[:, window]
+            if image_mask is not None:
+                images = all_gather_stretch(image_mask.to(torch.uint8), shard)
+                token_mask = token_mask & ~images[:, window].bool()
+            hashes = self.engram_hash(ids, token_mask=token_mask, sequence_ids=seq_ids_full[:, window])
+            hash_ids = hashes[:, shard.start - left :]
 
         return CSA2State(
             token_valid=token_valid_full[:, stretch],
@@ -1087,16 +1090,31 @@ class DeepseekV41(MoE):
         if self.engram_tables_split:
             return
         config = self.config.engram
-        tables = self._engram_tables() if config is not None and config.shard_rows else []
+        if config is None:
+            return
+        inner_size = config.lookup_inner_group_size
         world_size = dist.get_world_size() if dist.is_initialized() else 1
+        if inner_size is not None and (
+            not config.shard_rows or not 1 < inner_size < world_size or world_size % inner_size
+        ):
+            raise ValueError(
+                "engram.lookup_inner_group_size requires shard_rows=True and must divide the world size "
+                f"into at least two groups of at least two ranks (got {inner_size} for {world_size} ranks)."
+            )
+        tables = self._engram_tables() if config.shard_rows else []
         if not tables or world_size == 1:
             return
         self.engram_mesh = init_device_mesh(
             device, (world_size,), mesh_dim_names=(f"{self.config.mesh_prefix}.engram",)
         )
+        # Only lookups use the two-dimensional mesh. All tables share the same process groups.
+        lookup_mesh = (
+            init_device_mesh(device, (world_size // inner_size, inner_size)) if inner_size is not None else None
+        )
         frozen_dtype = self.fsdp_config.param_dtype if self.fsdp_config is not None else None
         for table in tables:
             table.shard_rows(self.engram_mesh, dtype=frozen_dtype)
+            table.lookup_mesh = lookup_mesh
         # Keep the mesh actually attached to the weights: repeated names reuse the existing mesh.
         self.engram_mesh = cast(DTensor, tables[0].weight).device_mesh
         self.engram_tables_split = True
