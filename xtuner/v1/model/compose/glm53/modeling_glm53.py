@@ -87,6 +87,7 @@ class Glm53ForConditionalGeneration(BaseComposeModel):
         features: torch.Tensor,
         num_features: dict[int, int],
         sequence_parallel_mesh: DeviceMesh | None = None,
+        visual_feature_indices: torch.LongTensor | None = None,
     ) -> torch.Tensor:
         """Write the pack's visual features over their placeholder positions.
 
@@ -117,6 +118,13 @@ class Glm53ForConditionalGeneration(BaseComposeModel):
         else:
             global_mm_token_type_ids = mm_token_type_ids
 
+        if visual_feature_indices is not None:
+            if any(modality != 1 for modality in num_features):
+                raise ValueError("visual_feature_indices is only supported for image-only packs")
+            idx = visual_feature_indices.to(device=features.device, dtype=torch.long)
+            features = features.index_select(0, idx)
+            num_features = {1: int(idx.numel())}
+
         offset = 0
         for modality, count in num_features.items():
             n_tokens = int((global_mm_token_type_ids == modality).sum().item())
@@ -143,10 +151,11 @@ class Glm53ForConditionalGeneration(BaseComposeModel):
         sp_mesh = seq_ctx.sequence_parallel_mesh
         input_ids = seq_ctx.input_ids
         assert input_ids is not None
-        inputs_embeds = self.language_model.embed_tokens(input_ids)  # type: ignore[attr-defined]
-
         has_image = seq_ctx.pixel_values is not None
         has_video = seq_ctx.pixel_values_videos is not None
+        if has_video and seq_ctx.visual_feature_indices is not None:
+            raise ValueError("visual_feature_indices is only supported for image-only packs")
+        inputs_embeds = self.language_model.embed_tokens(input_ids)  # type: ignore[attr-defined]
 
         if not has_image and not has_video:
             if not self.only_llm_forward:
@@ -209,7 +218,14 @@ class Glm53ForConditionalGeneration(BaseComposeModel):
         flat_pixel_values = pixel_values[0] if len(pixel_values) == 1 else torch.cat(pixel_values)
         flat_grid_thw = grid_thw[0] if len(grid_thw) == 1 else torch.cat(grid_thw)
         features = self.get_visual_features(flat_pixel_values, flat_grid_thw, sp_mesh)
-        return self._splice(inputs_embeds, mm_token_type_ids, features, num_features, sp_mesh)
+        return self._splice(
+            inputs_embeds,
+            mm_token_type_ids,
+            features,
+            num_features,
+            sp_mesh,
+            visual_feature_indices=seq_ctx.visual_feature_indices,
+        )
 
     def forward(
         self,

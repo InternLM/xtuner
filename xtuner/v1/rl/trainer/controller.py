@@ -600,9 +600,7 @@ class TrainingController:
                                         int(p3[1, pos_idx]),
                                         int(p3[2, pos_idx]),
                                     )
-                                    match_list[pos_idx] = key_to_neg.setdefault(
-                                        pos_key, -(len(key_to_neg) + 2)
-                                    )
+                                    match_list[pos_idx] = key_to_neg.setdefault(pos_key, -(len(key_to_neg) + 2))
                     match_ids = tuple(match_list) if match_list is not None else None
                     img_spans_meta = tuple(span_records)
                 tree_samples.append(

@@ -83,6 +83,7 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
         deepstack_visual_embeds: list[torch.Tensor],
         origin_pixel_len: int,
         sequence_parallel_mesh: DeviceMesh | None = None,
+        visual_feature_indices: torch.LongTensor | None = None,
     ):
         """Obtains multimodal placeholder mask from `input_ids` or
         `inputs_embeds`, and checks that the placeholder token count is equal
@@ -108,6 +109,11 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
                 deepstack_image_embed = deepstack_image_embed[:origin_pixel_len // 4]
                 deepstack_image_embeds_list.append(deepstack_image_embed)
             deepstack_visual_embeds = deepstack_image_embeds_list
+
+        if visual_feature_indices is not None:
+            idx = visual_feature_indices.to(device=visual_features.device, dtype=torch.long)
+            visual_features = visual_features.index_select(0, idx)
+            deepstack_visual_embeds = [embed.index_select(0, idx) for embed in deepstack_visual_embeds]
 
         special_image_mask = input_ids == self.config.image_token_id
         special_video_mask = input_ids == self.config.video_token_id
@@ -151,6 +157,8 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
         pixel_values = seq_ctx.pixel_values
         image_grid_thw = seq_ctx.image_grid_thw
         sequence_parallel_mesh = seq_ctx.sequence_parallel_mesh
+        if seq_ctx.pixel_values_videos is not None and seq_ctx.visual_feature_indices is not None:
+            raise ValueError("visual_feature_indices is only supported for image-only packs")
 
         inputs_embeds = self.language_model.embed_tokens(input_ids)  # type: ignore
         
@@ -170,7 +178,8 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
                     visual_features=visual_embeds,
                     deepstack_visual_embeds=deepstack_visual_embeds,
                     sequence_parallel_mesh=sequence_parallel_mesh,
-                    origin_pixel_len=pixel_values.size(0)
+                    origin_pixel_len=pixel_values.size(0),
+                    visual_feature_indices=seq_ctx.visual_feature_indices,
                 )
                 inputs_embeds[visual_pos_masks] = inputs_embeds[visual_pos_masks] * 0.0 + visual_features
             except Exception as e:
