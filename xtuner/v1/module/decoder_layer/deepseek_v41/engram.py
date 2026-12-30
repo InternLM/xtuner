@@ -341,13 +341,16 @@ def _route_rows(
     requests: torch.Tensor, destination: torch.Tensor, group: dist.ProcessGroup, *, gather_counts: bool
 ) -> tuple[torch.Tensor, torch.Tensor, _RowRoute]:
     size = dist.get_world_size(group)
-    order = torch.argsort(destination, stable=True)
-    asked = torch.bincount(destination, minlength=size)
+    # Reuse the routing sort to count each rank's requests without bincount's CUDA size checks.
+    sorted_dest, order = torch.sort(destination, stable=True)
+    boundaries = torch.arange(size + 1, device=destination.device)
+    asked = torch.searchsorted(sorted_dest, boundaries).diff()
+    del sorted_dest
     if gather_counts:
         # Flat concatenation is supported by NCCL and Gloo. Each row is one sender.
         counts = asked.new_empty(size * size)
         dist.all_gather_into_tensor(counts, asked, group=group)
-        incoming = counts.view(size, size)[:, dist.get_rank(group)].contiguous()
+        incoming = counts.view(size, size)[:, dist.get_rank(group)]
     else:
         incoming = torch.empty_like(asked)
         dist.all_to_all_single(incoming, asked, group=group)
