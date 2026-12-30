@@ -5,7 +5,7 @@ from xtuner.v1.loss import CELossContext
 import torch.distributed as dist
 import torch.distributed.nn.functional as distF
 from xtuner.v1.model.moe.moe import SequenceContext
-from xtuner.v1.utils import get_logger, log_rank0
+from xtuner.v1.utils import log_rank0
 from typing_extensions import override
 from xtuner.v1.model.moe.moe import MoEModelOutputs
 from xtuner.v1.model.moe.qwen3 import Qwen3MoE
@@ -15,8 +15,6 @@ from xtuner.v1.model import TorchCompileOption, DEFAULT_FLOAT8_CFG
 import torch
 from packaging.version import Version
 from ..base import BaseComposeModel, to_hf_key_list_wrapper
-
-logger = get_logger()
 
 if Version(torch.__version__) >= Version("2.9.1"):
     QWEN3VL_COMPILE_CFG: dict[str, TorchCompileOption] = {
@@ -119,6 +117,14 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
             raise ValueError(
                 f"Visual features and image|video tokens do not match: tokens: {n_visual_tokens}, features {visual_features.shape[0]}"
             )
+        # 这里的计数来自 SP 全收集后的同一份数据，各 rank 结论一致，报错不会让部分 rank 卡在后续集合通信。
+        for i, deepstack_visual_embed in enumerate(deepstack_visual_embeds):
+            if deepstack_visual_embed.shape != visual_features.shape:
+                raise ValueError(
+                    f"Deepstack visual features {i} and image|video tokens do not match: "
+                    f"tokens: {n_visual_tokens}, visual features shape: {tuple(visual_features.shape)}, "
+                    f"deepstack shape: {tuple(deepstack_visual_embed.shape)}"
+                )
 
         if sequence_parallel_mesh is not None and sequence_parallel_mesh.size() > 1:
             assert special_visual_mask.size(0) == 1
@@ -161,25 +167,22 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
             visual_embeds, deepstack_visual_embeds = self.get_visual_features(pixel_values,
                                                                               image_grid_thw,
                                                                               sequence_parallel_mesh)
-            try:
-                # To simplify and facilitate the processing of deepstack_visual_embeds inside language_model,
-                # we all-gather visual_embeds, and then split them based on the input_ids,
-                # then non-uniformly split them based on the input_ids
-                visual_pos_masks, visual_features, deepstack_visual_embeds = self.get_placeholder_mask(
-                    input_ids,
-                    visual_features=visual_embeds,
-                    deepstack_visual_embeds=deepstack_visual_embeds,
-                    sequence_parallel_mesh=sequence_parallel_mesh,
-                    origin_pixel_len=pixel_values.size(0)
+            visual_pos_masks, visual_features, deepstack_visual_embeds = self.get_placeholder_mask(
+                input_ids,
+                visual_features=visual_embeds,
+                deepstack_visual_embeds=deepstack_visual_embeds,
+                sequence_parallel_mesh=sequence_parallel_mesh,
+                origin_pixel_len=pixel_values.size(0)
+            )
+            visual_inputs_embeds = inputs_embeds[visual_pos_masks]
+            # 形状必须逐维相等：可广播的特征（如单行）会把同一特征写进所有占位符。
+            if visual_features.shape != visual_inputs_embeds.shape:
+                raise ValueError(
+                    f"Visual features shape {tuple(visual_features.shape)} does not match "
+                    f"image|video placeholder embeddings shape {tuple(visual_inputs_embeds.shape)}"
                 )
-                inputs_embeds[visual_pos_masks] = inputs_embeds[visual_pos_masks] * 0.0 + visual_features
-            except Exception as e:
-                logger.error(f"!!!Warning: {e}, but continue anyway!!!!")
-                inputs_embeds = inputs_embeds + visual_embeds.sum() * 0.0
-                for deepstack_visual_embed in deepstack_visual_embeds:
-                    inputs_embeds = inputs_embeds + deepstack_visual_embed.sum() * 0.0
-                deepstack_visual_embeds = None
-                visual_pos_masks = None
+            # 本 rank 没有图像占位符时也走这次空赋值，保留到全收集特征的反传，让各 rank 的集合通信配对。
+            inputs_embeds[visual_pos_masks] = visual_inputs_embeds * 0.0 + visual_features
         else:
             if not self.only_llm_forward:
                 pixel_values_dump = torch.randn(4, 1536, device=inputs_embeds.device, dtype=inputs_embeds.dtype)
