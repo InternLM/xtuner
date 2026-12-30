@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Streaming row-wise Engram checkpoint IO of DeepSeek-V4.1 (1D and 2D/padded safe)."""
+"""Streaming row-wise Engram checkpoint IO of DeepSeek-V4.1 (1D and 2D/padded
+safe)."""
 
 from __future__ import annotations
 
@@ -42,9 +43,10 @@ _QUANTIZED_WEIGHT = re.compile(
 
 
 class DeepseekV41CheckpointExtension(CheckpointExtension):
-    """DeepSeek-V4.1 checkpoint extension: Engram row streaming and released FP8 scales."""
+    """DeepSeek-V4.1 checkpoint extension: Engram row streaming and released
+    FP8 scales."""
 
-    def __init__(self, model: "DeepseekV41") -> None:
+    def __init__(self, model: DeepseekV41) -> None:
         self.model = model
 
     def _find_engram_table(self, param_name: str) -> EngramTable | None:
@@ -66,7 +68,8 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
         safetensors_prefix: str,
         save_dtype: torch.dtype,
     ) -> str | None:
-        """Stream row-split Engram tables into one single-key file each; return ``None`` otherwise."""
+        """Stream row-split Engram tables into one single-key file each; return
+        ``None`` otherwise."""
         if not spec.name.endswith(".engram.embed.weight"):
             return None
         table = self._find_engram_table(spec.name)
@@ -112,7 +115,8 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
         checkpoint_loader: HFCheckpointLoader,
         expected_keys: AbstractSet[str],
     ) -> AbstractSet[str]:
-        """Quantized ``.scale`` companions and unbuilt checkpoint keys to tolerate on strict load."""
+        """Quantized ``.scale`` companions and unbuilt checkpoint keys to
+        tolerate on strict load."""
         scales = {
             key.removesuffix(".weight") + ".scale"
             for key in expected_keys
@@ -128,7 +132,8 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
     def load_custom_param(
         self, param: torch.Tensor, load_spec: LoadSpec, checkpoint_loader: HFCheckpointLoader
     ) -> list[str] | None:
-        """Load only this rank's owned logical runs of a split Engram table; return ``None`` otherwise."""
+        """Load only this rank's owned logical runs of a split Engram table;
+        return ``None`` otherwise."""
         table = self._find_engram_table(load_spec.name)
         if table is None or not table.is_sharded or not isinstance(param, DTensor):
             return None
@@ -177,9 +182,35 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
         # The tables alone have a scale per row; every other quantized weight has one per block.
         return dequantize_released_weight(tensor, scale, rowwise=hf_key.endswith(".engram.embed.weight"))
 
+    def include_in_weight_sync(
+        self,
+        param: torch.Tensor,
+        spec: LoadSpec,
+        *,
+        trainable_names: AbstractSet[str],
+    ) -> bool:
+        """Drop frozen Engram tables from online RL weight sync; reject
+        trainable sharded tables."""
+        del param
+        if not spec.name.endswith(".engram.embed.weight"):
+            return True
+        if spec.name not in trainable_names:
+            return False
+        table = self._find_engram_table(spec.name)
+        if (table is not None and table.is_sharded) or self.model.engram_tables_split:
+            raise NotImplementedError("Online weight sync of a trainable row-sharded Engram table is not supported")
+        return True
+
+    def validate_layer_weight_sync(self) -> None:
+        raise NotImplementedError(
+            "DeepSeek-V4.1 does not support layer-wise weight sync (`iter_layer_batches`): the "
+            "row-sharded Engram tables and the shared CSA² layout are only exported by the HF path"
+        )
+
 
 def build_hf_weight_adapter(config: Any) -> StandardHFWeightAdapter:
-    """Compose ``StandardHFWeightAdapter`` key rules with DeepSeek-V4.1's HF naming."""
+    """Compose ``StandardHFWeightAdapter`` key rules with DeepSeek-V4.1's HF
+    naming."""
     dspark = config.dspark
     return StandardHFWeightAdapter(
         prefix="",

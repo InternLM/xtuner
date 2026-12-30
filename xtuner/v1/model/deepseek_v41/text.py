@@ -15,6 +15,7 @@ while ``seq_ctx.input_ids`` stays available for Engram hashing. ``config.dspark`
 parallel DSpark drafter (``mtp.*``), trained alongside the target or alone with ``freeze_backbone``.
 """
 
+import contextlib
 import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -26,7 +27,7 @@ import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
-from typing_extensions import override
+from typing_extensions import Self, override
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import ModalityId, SequenceContext
@@ -35,6 +36,7 @@ from xtuner.v1.model.core import (
     BatchForwardInfo,
     DataBatchInfo,
     DecoderLayerDict,
+    FSDPBlockGroup,
     ModelItem,
     ModelOutputs,
     ModuleCompiler,
@@ -43,6 +45,7 @@ from xtuner.v1.model.core import (
     unwrap_checkpoint,
 )
 from xtuner.v1.model.core.backbone import MoE, MoELossContextDict, MoEModelOutputs
+from xtuner.v1.model.core.fsdp import build_backbone_block_groups
 from xtuner.v1.model.hf import CheckpointIO, bind_hf_checkpoint_io
 from xtuner.v1.module.decoder_layer.contract import LayerForwardOutput
 from xtuner.v1.module.decoder_layer.draft_head import DraftHead
@@ -97,7 +100,8 @@ _DeepseekV41Carry = V41LayerCarry
 
 
 class _V41StackAcc:
-    """Per-micro-batch mutable stack accumulator kept strictly outside ``DecoderLayer`` / ``CheckpointWrapper``."""
+    """Per-micro-batch mutable stack accumulator kept strictly outside
+    ``DecoderLayer`` / ``CheckpointWrapper``."""
 
     __slots__ = ("dspark_targets", "pending_prefetch")
 
@@ -107,7 +111,8 @@ class _V41StackAcc:
 
 
 class DeepseekV41StackHooks(StackHooks[DeepseekV41StaticMeta, V41LayerCarry, _V41StackAcc]):
-    """Drive CSA² row layout, Engram hashing/prefetch/AC-bypass, ``pre_mix`` handoff and ``CSA2Carry``.
+    """Drive CSA² row layout, Engram hashing/prefetch/AC-bypass, ``pre_mix``
+    handoff and ``CSA2Carry``.
 
     ``V41LayerCarry`` is a tensor-only ``NamedTuple`` so reentrant activation checkpointing keeps autograd
     edges for ``pre_mix`` and the shared CSA² KV/index tensors across layers. When
@@ -503,13 +508,15 @@ class DeepseekV41(MoE):
         return math.lcm(*ratios)
 
     def _image_mask(self, mm_token_type_ids: torch.Tensor | None) -> torch.Tensor | None:
-        """Bool mask of non-text (image-span) tokens when the router carries an image bias."""
+        """Bool mask of non-text (image-span) tokens when the router carries an
+        image bias."""
         if mm_token_type_ids is None or not self._router_vision_bias:
             return None
         return mm_token_type_ids > ModalityId.TEXT
 
     def _row_state(self, seq_ctx: SequenceContext, row: AlignedRow | None) -> CSA2StaticMeta:
-        """Build the per-forward CSA² static metadata of the row, including Engram hash rows."""
+        """Build the per-forward CSA² static metadata of the row, including
+        Engram hash rows."""
         if row is None:
             state, input_ids = initial_state(seq_ctx), seq_ctx.input_ids
         else:
@@ -526,7 +533,8 @@ class DeepseekV41(MoE):
         return state.replace(engram_hash_ids=hash_ids, image_mask=image_mask, position_ids=position_ids)
 
     def _shard_row_state(self, seq_ctx: SequenceContext, shard: ShardAlignedRow) -> CSA2StaticMeta:
-        """Build the CSA² static metadata of a rank's stretch of the aligned row from its split context."""
+        """Build the CSA² static metadata of a rank's stretch of the aligned
+        row from its split context."""
         maps = shard.maps
         raw_input_ids = seq_ctx._raw_input_ids
         caller_length = seq_ctx.shard_size * shard.sp_mesh.size()
@@ -648,7 +656,10 @@ class DeepseekV41(MoE):
         confidence_head_stop_gradient: bool | None = None,
         keep_router: bool = False,
     ) -> DeepseekV41DSparkBackboneOutput:
-        """Run the cache-free DSpark stages ``mtp.0`` .. ``mtp.{N-1}``."""
+        """Run the cache-free DSpark stages ``mtp.0`` ..
+
+        ``mtp.{N-1}``.
+        """
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         return self.mtp.forward_dspark_backbone(
@@ -676,7 +687,8 @@ class DeepseekV41(MoE):
         block_keep_mask: torch.Tensor | None = None,
         global_row_index: int | None = None,
     ) -> DeepseekV41DSparkForwardOutput:
-        """Standalone DSpark forward aligned with AutoModel's ``DeepseekV41DSparkModel.forward``."""
+        """Standalone DSpark forward aligned with AutoModel's
+        ``DeepseekV41DSparkModel.forward``."""
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         return self.mtp.forward_dspark(
@@ -695,7 +707,8 @@ class DeepseekV41(MoE):
         )
 
     def _engram_table_entries(self) -> list[tuple[int, EngramTable]]:
-        """Built Engram ``(layer_hash_index, EngramTable)`` entries in layer order."""
+        """Built Engram ``(layer_hash_index, EngramTable)`` entries in layer
+        order."""
         entries: list[tuple[int, EngramTable]] = []
         for module in self.layers.values():
             layer = unwrap_checkpoint(module)
@@ -717,7 +730,8 @@ class DeepseekV41(MoE):
         ]
 
     def _shard_engram_tables(self, device: str = DEVICE) -> None:
-        """Apply Engram v2 routing policies across every built Engram table, once, outside outer FSDP."""
+        """Apply Engram v2 routing policies across every built Engram table,
+        once, outside outer FSDP."""
         if self.engram_tables_split:
             return
         config = self.config.engram
@@ -745,7 +759,8 @@ class DeepseekV41(MoE):
             self.engram_tables_split = True
 
     def _prepare_engram_microbatch(self) -> None:
-        """Update FSDP2 reshard/grad-sync flags on ``intra_group_fsdp`` tables for the current micro-batch."""
+        """Update FSDP2 reshard/grad-sync flags on ``intra_group_fsdp`` tables
+        for the current micro-batch."""
         fsdp_tables = self._fsdp_engram_tables()
         if not fsdp_tables:
             return
@@ -764,7 +779,8 @@ class DeepseekV41(MoE):
                 fsdp_table.set_reshard_after_forward(is_last or not caching_active)
 
     def _reset_engram_fsdp_cache(self) -> None:
-        """Safely reshard any cached ``intra_group_fsdp`` tables and restore default single-batch flags."""
+        """Safely reshard any cached ``intra_group_fsdp`` tables and restore
+        default single-batch flags."""
         self._engram_mb_total = None
         self._engram_mb_seen = 0
         for table in self._fsdp_engram_tables():
@@ -842,8 +858,98 @@ class DeepseekV41(MoE):
         self._shard_engram_tables()
 
     @override
+    def fsdp_block_groups(self, fsdp_config: FSDPConfig) -> Sequence[FSDPBlockGroup]:
+        if self.mtp is None or self._dspark_training_enabled:
+            return super().fsdp_block_groups(fsdp_config)
+        # DSpark 冻结或关闭损失时：主干末层即最后活跃层（不参与 AC 重算、不向 mtp[0] 挂预取），同时仍对 mtp 分片。
+        backbone_groups = build_backbone_block_groups(
+            layers=self.layers,
+            stages=(),
+            mtp_block=None,
+            mtp=None,
+            fsdp_config=fsdp_config,
+            is_moe=self.is_moe,
+            compile_ac=bool(self.compile_cfg),
+            share_weights=False,
+            preserve_rng=fsdp_config.checkpoint_preserve_rng_state,
+            schedule_keys=tuple(self.stack_hooks.layer_schedule(list(self.layers.keys()))),
+        )
+        frozen_mtp_group = FSDPBlockGroup(
+            blocks=self.mtp,
+            recompute_block_indices=frozenset(),
+            reshard_after_forward=fsdp_config.reshard_after_forward,
+            last_block_reshard_after_forward=False,
+            prefetch=False,
+            compile_ac_fullgraph_false=bool(self.compile_cfg),
+            preserve_rng_state=fsdp_config.checkpoint_preserve_rng_state,
+            layer_idx_offset=len(self.layers),
+            replace_in_parent=False,
+        )
+        return (*backbone_groups, frozen_mtp_group)
+
+    @override
+    def fully_shard(
+        self,
+        fsdp_config: FSDPConfig,
+        *,
+        materialize_device: torch.device | str | None = None,
+    ) -> Self:
+        super().fully_shard(fsdp_config, materialize_device=materialize_device)
+        if dist.is_initialized():
+            self._warm_up_replicated_grad_groups()
+        return self
+
+    def _warm_up_replicated_grad_groups(self) -> None:
+        """Create the NCCL communicators used by the replicated-grad reduction
+        at low water."""
+        groups: list[tuple[dist.ProcessGroup, str]] = []
+        world_mesh = self.world_mesh
+        if world_mesh is not None:
+            flat_world = world_mesh._flatten() if world_mesh.ndim > 1 else world_mesh
+            groups.append((flat_world.get_group(), flat_world.device_type))
+        if self.ep_mesh is not None:
+            groups.append((self.ep_mesh.get_group(), self.ep_mesh.device_type))
+        seen: set[int] = set()
+        for group, device_type in groups:
+            if id(group) in seen or dist.get_world_size(group) <= 1:
+                continue
+            seen.add(id(group))
+            reduce_device = "cpu" if dist.get_backend(group) == "gloo" else device_type
+            warmup = torch.zeros(1, dtype=torch.float32, device=reduce_device)
+            dist.all_reduce(warmup, dist.ReduceOp.SUM, group=group)
+
+    @contextlib.contextmanager
+    def _stash_frozen_engram_tables(self):
+        """Temporarily detach frozen row-sharded Engram tables from the module
+        tree across offload."""
+        stashed: list[tuple[EngramTable, nn.Parameter]] = []
+        if self.engram_tables_split:
+            tables = self._engram_tables()
+            if tables and all(not table.weight.requires_grad for table in tables):
+                for table in tables:
+                    if isinstance(table, FSDPModule):
+                        continue
+                    weight = table._parameters.get("weight")
+                    if weight is not None:
+                        stashed.append((table, weight))
+                        del table._parameters["weight"]
+        try:
+            yield
+        finally:
+            for table, weight in stashed:
+                table._parameters["weight"] = weight
+
+    @override
+    def to_device(self, device: torch.device | str):
+        """Keep the frozen row-sharded Engram tables on their CUDA mesh across
+        offload."""
+        with self._stash_frozen_engram_tables():
+            super().to_device(device)
+
+    @override
     def fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
-        """Leave the row-split Engram tables out of FSDP sharding and dtype casts."""
+        """Leave the row-split Engram tables out of FSDP sharding and dtype
+        casts."""
         split = {id(table.weight) for table in self._engram_tables() if table.is_sharded}
         return {parameter for parameter in module.parameters() if id(parameter) in split}
 
@@ -855,7 +961,8 @@ class DeepseekV41(MoE):
         *,
         load_device: torch.device | str | None = None,
     ) -> tuple[set[str], set[str], set[str]]:
-        """Read a released checkpoint, then rebuild the buffers of the Engram hash."""
+        """Read a released checkpoint, then rebuild the buffers of the Engram
+        hash."""
         loaded = super().from_hf(hf_path, strict=strict, load_device=load_device)
         if self.engram_hash is not None:
             self.engram_hash.init_weights()

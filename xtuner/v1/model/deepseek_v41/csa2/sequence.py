@@ -151,6 +151,20 @@ def initial_state(seq_ctx: SequenceContext) -> CSA2StaticMeta:
     )
 
 
+def uniform_padding_experts(
+    length: int, top_k: int, n_routed_experts: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """Deterministic slot spread over all routed experts for padding positions.
+
+    Padding and alignment-inserted slots take ``((pos * top_k + k) % n_routed_experts)`` so every
+    token gets ``top_k`` distinct experts and every expert (hence every EP rank) receives the same
+    number of padding rows instead of piling them onto rank 0.
+    """
+    positions = torch.arange(length, device=device, dtype=torch.long)
+    slots = torch.arange(top_k, device=device, dtype=torch.long)
+    return ((positions[:, None] * top_k + slots[None, :]) % n_routed_experts).to(dtype)
+
+
 class AlignedRowMaps(NamedTuple):
     """Index maps between the caller's row and its compression-aligned row."""
 
@@ -289,6 +303,23 @@ class AlignedRow(NamedTuple):
         """
         return self.target[0][positions]
 
+    def map_routed_experts(self, layer_routed: torch.Tensor, n_routed_experts: int) -> torch.Tensor:
+        """Bring one layer's ``[length, top_k]`` routed-expert ids to the
+        aligned row.
+
+        Real tokens keep their ids; alignment-inserted slots and the caller's padding tokens take a uniform spread over
+        all experts.
+        """
+        top_k = layer_routed.shape[-1]
+        source = self.source[0]
+        assert self.state.token_valid is not None
+        keep = (source >= 0) & self.state.token_valid[0]
+        gathered = layer_routed[source.clamp_min(0)]
+        spread = uniform_padding_experts(
+            source.shape[0], top_k, n_routed_experts, layer_routed.device, layer_routed.dtype
+        )
+        return torch.where(keep.unsqueeze(-1), gathered, spread)
+
 
 def compression_aligned_row(seq_ctx: SequenceContext, alignment: int) -> AlignedRow | None:
     """Re-lay out a packed row so that every document starts on a compression-
@@ -322,13 +353,6 @@ def compression_aligned_row(seq_ctx: SequenceContext, alignment: int) -> Aligned
     documents = maps.documents
     if not documents or (maps.length == length and all(new == start for start, new, _ in documents)):
         return None
-    if seq_ctx.rollout_routed_experts is not None:
-        # The stack runs on the aligned row and its context carries no routed experts: the decoder
-        # would silently route an aligned row of a rollout as a fresh one.
-        raise NotImplementedError(
-            "A row of a rollout whose documents sit off compression boundaries would lose its routed "
-            "experts to the alignment"
-        )
 
     aligned_length = maps.length
     source = maps.source
@@ -436,6 +460,21 @@ class ShardAlignedRow(NamedTuple):
         """
         return self.restore_index[positions]
 
+    def map_routed_experts(self, layer_routed: torch.Tensor, n_routed_experts: int) -> torch.Tensor:
+        """Bring one layer's ``[shard_length, top_k]`` routed-expert ids to
+        this rank's stretch.
+
+        Real tokens keep their ids; inserted alignment slots and the caller's padding tokens take a uniform spread over
+        all experts.
+        """
+        top_k = layer_routed.shape[-1]
+        gathered = layer_routed[self.gather_index]
+        invalid = self.inserted | self.caller_padding[self.gather_index]
+        positions = torch.arange(self.length, device=layer_routed.device, dtype=torch.long) + self.start
+        slots = torch.arange(top_k, device=layer_routed.device, dtype=torch.long)
+        spread = ((positions[:, None] * top_k + slots[None, :]) % n_routed_experts).to(layer_routed.dtype)
+        return torch.where(invalid.unsqueeze(-1), spread, gathered)
+
     def context(self, seq_ctx: SequenceContext) -> SequenceContext:
         """The rank's stretch of the aligned row as a sequence context.
 
@@ -484,10 +523,6 @@ def shard_aligned_row(seq_ctx: SequenceContext, alignment: int, sp_mesh: DeviceM
         of the gathered shards behind every token of the aligned row.
     """
     assert seq_ctx.position_ids is not None
-    if seq_ctx.rollout_routed_experts is not None:
-        # The stretch's context carries no routed experts whatever the row's alignment (see
-        # compression_aligned_row), and the ranks would slice them besides.
-        raise NotImplementedError("Sequence parallelism does not carry the routed experts of a rollout")
     cu_seq_lens = seq_ctx.cu_seq_lens_q_cpu
     if cu_seq_lens is None:
         cu_seq_lens = seq_ctx.cu_seq_lens_q

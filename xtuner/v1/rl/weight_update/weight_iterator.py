@@ -88,7 +88,8 @@ class WeightIterator:
 
     @torch.no_grad()
     def iter_hf_batches(self, submodule=None, final_update=False):
-        """Update the model weights through the deep CheckpointService streaming API."""
+        """Update the model weights through the deep CheckpointService
+        streaming API."""
 
         model = self._engine.model
         if submodule:
@@ -127,10 +128,19 @@ class WeightIterator:
         if isinstance(model.config, BaseComposeConfig):
             # TODO: support float8 for vision compose model.
             dtype = torch.bfloat16
+            language_model = getattr(model, "language_model", model)
         elif model.config.float8_cfg is not None and model.config.float8_cfg.enable_float8:
             dtype = torch.float8_e4m3fn
+            language_model = model
         else:
             dtype = torch.bfloat16
+            language_model = model
+
+        if getattr(getattr(language_model, "config", None), "model_type", None) == "deepseek_v41":
+            raise NotImplementedError(
+                "DeepSeek-V4.1 does not support layer-wise weight sync (`iter_layer_batches`): the "
+                "row-sharded Engram tables and the shared CSA² layout are only exported by the HF path"
+            )
 
         cio = _bound_checkpoint_io(model)
         for state_dict in cio.iter_layer_hf_batches(save_dtype=dtype):
