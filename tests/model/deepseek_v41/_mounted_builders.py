@@ -32,11 +32,11 @@ from model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_path
 
 from xtuner.v1.data_proto import ModalityId, SequenceContext
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT, V41ImageMarkersExtra, image_span
+from xtuner.v1.model.core.base import BaseModel
 from xtuner.v1.model.deepseek_v41 import DeepseekV41BaseConfig, DeepseekV41Config
 from xtuner.v1.model.deepseek_v41.csa2.sequence import CSA2Carry, CSA2StaticMeta
 from xtuner.v1.model.deepseek_v41.text import _DeepseekV41Carry, _DeepseekV41StaticMeta
 from xtuner.v1.model.deepseek_v41.weight_dequant import dequantize_released_weight
-from xtuner.v1.model_core.base import BaseModel
 from xtuner.v1.utils import IGNORE_INDEX
 
 
@@ -139,11 +139,11 @@ class DeepSeekV41MediaSampleBuilder:
                 p_idx = torch.arange(n_patches, dtype=torch.float32).unsqueeze(1)
                 d_idx = torch.arange(patch_dim, dtype=torch.float32).unsqueeze(0)
                 phase = torch.randn(1, patch_dim, generator=g) * 0.05
-                wave = torch.sin(p_idx * 0.7 + d_idx * 0.013 + phase) + 0.5 * torch.cos(
-                    p_idx * 0.3 - d_idx * 0.007
-                )
-                pixel_values = (wave * self.pixel_std).reshape(n_patches, 3, patch_size, patch_size).to(
-                    device=device, dtype=dtype
+                wave = torch.sin(p_idx * 0.7 + d_idx * 0.013 + phase) + 0.5 * torch.cos(p_idx * 0.3 - d_idx * 0.007)
+                pixel_values = (
+                    (wave * self.pixel_std)
+                    .reshape(n_patches, 3, patch_size, patch_size)
+                    .to(device=device, dtype=dtype)
                 )
             else:
                 pixel_values = (torch.randn(rows * cols, 3, patch_size, patch_size, generator=g) * self.pixel_std).to(
@@ -203,9 +203,7 @@ class DeepSeekV41MediaSampleBuilder:
         text_before = 4
         text_after = max(4, seq_len - text_before - len(span_ids))
         ids_list = (
-            torch.randint(lo, hi, (text_before,)).tolist()
-            + span_ids
-            + torch.randint(lo, hi, (text_after,)).tolist()
+            torch.randint(lo, hi, (text_before,)).tolist() + span_ids + torch.randint(lo, hi, (text_after,)).tolist()
         )
         markers_list = [TEXT] * text_before + span_markers + [TEXT] * text_after
         text_len = len(ids_list)

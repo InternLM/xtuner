@@ -33,7 +33,7 @@ from xtuner.v1.ops.causal_conv1d import (
     TORCH_CAUSAL_CONV1D,
     resolve_causal_conv1d_op,
 )
-from xtuner.v1.ops_core.comm import build_sp_causal_halos
+from xtuner.v1.ops.comm import build_sp_causal_halos
 
 
 def _conv_unfold_gold(x, weight, bias, cu, activation):
@@ -239,7 +239,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
 from xtuner.v1.ops.causal_conv1d import TORCH_CAUSAL_CONV1D
-from xtuner.v1.ops_core.comm import causal_halo_exchange
+from xtuner.v1.ops.comm import causal_halo_exchange
 
 
 def worker(rank, world_size, port):

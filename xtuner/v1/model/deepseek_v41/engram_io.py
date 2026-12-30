@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch.distributed.tensor import DTensor
 
-from xtuner.v1.model_core import unwrap_checkpoint
-from xtuner.v1.model_hf import CheckpointExtension, MTPKeyRule, StandardHFWeightAdapter
+from xtuner.v1.model.core import unwrap_checkpoint
+from xtuner.v1.model.hf import CheckpointExtension, MTPKeyRule, StandardHFWeightAdapter
 from xtuner.v1.utils.interleaved_shard import RuntimeLayout
 from xtuner.v1.utils.load_spec import LoadSpec
 from xtuner.v1.utils.loader import HFCheckpointLoader

@@ -16,12 +16,12 @@ from xtuner.v1.float8.float8_tensor import Float8Tensor, ScalingGranularity
 from xtuner.v1.float8.float8_utils import EPS, to_fp8_saturated
 from xtuner.v1.float8.fsdp_utils import WeightWithDynamicTilewiseFloat8CastTensor
 from xtuner.v1.float8.triton_kernels import warmup_triton_kernels
+from xtuner.v1.ops.base import GroupGemmBackendName, use_hf_oracle
 from xtuner.v1.ops.moe import (
     Float8GroupGemmOp,
     resolve_fp8_group_gemm_op,
 )
 from xtuner.v1.ops.moe.fp8_group_gemm import _AdaptiveGemmFP8GroupGemmFn
-from xtuner.v1.ops_core.base import GroupGemmBackendName, use_hf_oracle
 from xtuner.v1.utils.interleaved_shard import InterleavedShard
 
 

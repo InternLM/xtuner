@@ -18,8 +18,8 @@ from torch.distributed.tensor import DTensor
 from typing_extensions import override
 
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model_core import BaseModel, FSDPBlockGroup, TorchCompileOption
-from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
+from xtuner.v1.model.core import BaseModel, FSDPBlockGroup, TorchCompileOption
+from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.ops import AttnBackendName, AttnOp, AttnOpOutputs, resolve_attn_op, use_hf_oracle
 from xtuner.v1.utils import XTUNER_DETERMINISTIC
 

@@ -45,18 +45,18 @@ class TestModelBoundaryCheckerPillarRules:
         self._tmp.cleanup()
 
     def test_r11_core_no_transformers_safetensors_imports(self) -> None:
-        # 验证 R11 拦截 ops_core/module_core/model_core 内顶层/函数体/try 内 transformers 与 safetensors，放行 model_hf
+        # 验证 R11 拦截 Rank-1/2 ops、Rank-3 module 与 Rank-5 model/core 的 transformers/safetensors 导入，放行 model/hf 与 Rank-4 module
         mod = _load_checker()
         root = Path(self._tmp.name)
-        _write(root, "xtuner/v1/ops_core/bad1.py", "import transformers\n")
-        _write(root, "xtuner/v1/module_core/bad2.py", "def f():\n    import safetensors.torch\n")
-        _write(root, "xtuner/v1/model_core/bad3.py", "from transformers import AutoConfig\n")
-        _write(root, "xtuner/v1/model_core/bad4.py", "from safetensors.torch import save_file as save_file\n")
-        _write(root, "xtuner/v1/model_core/bad5.py", "from huggingface_hub import constants\n")
+        _write(root, "xtuner/v1/ops/base.py", "import transformers\n")
+        _write(root, "xtuner/v1/module/decoder_layer/bad2.py", "def f():\n    import safetensors.torch\n")
+        _write(root, "xtuner/v1/model/core/bad3.py", "from transformers import AutoConfig\n")
+        _write(root, "xtuner/v1/model/core/bad4.py", "from safetensors.torch import save_file as save_file\n")
+        _write(root, "xtuner/v1/model/core/bad5.py", "from huggingface_hub import constants\n")
         _write(
-            root, "xtuner/v1/model_hf/ok.py", "import transformers\nimport safetensors.torch\nimport huggingface_hub\n"
+            root, "xtuner/v1/model/hf/ok.py", "import transformers\nimport safetensors.torch\nimport huggingface_hub\n"
         )
-        _write(root, "xtuner/v1/module/ok.py", "import transformers\n")
+        _write(root, "xtuner/v1/module/rope/ok.py", "import transformers\n")
 
         r11 = mod.check_r11_core_external_isolation(root)
         assert len(r11) == 5 and all(v.startswith("R11:") for v in r11), r11
@@ -64,39 +64,35 @@ class TestModelBoundaryCheckerPillarRules:
         assert len([v for v in all_v if v.startswith("R11:")]) == 5
 
     def test_r11_core_forbids_model_hf_incl_type_checking(self) -> None:
-        # 验证 R11 在 ops_core/module_core/model_core 任何位置（含 TYPE_CHECKING、绝对与相对导入）封禁 xtuner.v1.model_hf
-        # 示例:
-        #   model_core/base.py: `if TYPE_CHECKING: from xtuner.v1.model_hf.checkpoint_io import CheckpointIO` -> R11 拦截
-        #   module_core/a.py: `if TYPE_CHECKING: from ..model_hf import CheckpointIO` -> R11 拦截
-        #   model/qwen3/ok.py: `from xtuner.v1.model_hf import CheckpointIO` -> R11 放行
+        # 验证 R11 在 Rank-1/2/3/5 任何位置（含 TYPE_CHECKING、绝对与相对导入）封禁 xtuner.v1.model.hf
         mod = _load_checker()
         root = Path(self._tmp.name)
         _write(
             root,
-            "xtuner/v1/model_core/base.py",
+            "xtuner/v1/model/core/base.py",
             "from typing import TYPE_CHECKING\n"
             "if TYPE_CHECKING:\n"
-            "    from xtuner.v1.model_hf.checkpoint_io import CheckpointIO\n",
+            "    from xtuner.v1.model.hf.checkpoint_io import CheckpointIO\n",
         )
         _write(
             root,
-            "xtuner/v1/module_core/a.py",
-            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from ..model_hf import CheckpointIO\n",
+            "xtuner/v1/module/decoder_layer/a.py",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from ...model.hf import CheckpointIO\n",
         )
         _write(
             root,
-            "xtuner/v1/ops_core/b.py",
+            "xtuner/v1/ops/base.py",
             "from typing import TYPE_CHECKING\n"
             "if TYPE_CHECKING:\n"
-            "    import xtuner.v1.model_hf\n"
-            "    from xtuner.v1 import model_hf\n",
+            "    import xtuner.v1.model.hf\n"
+            "    from xtuner.v1.model import hf\n",
         )
-        _write(root, "xtuner/v1/model/qwen3/ok.py", "from xtuner.v1.model_hf import CheckpointIO\n")
-        _write(root, "xtuner/v1/model_hf/ok.py", "from xtuner.v1.model_core.base import BaseModel\n")
+        _write(root, "xtuner/v1/model/qwen3/ok.py", "from xtuner.v1.model.hf import CheckpointIO\n")
+        _write(root, "xtuner/v1/model/hf/ok.py", "from xtuner.v1.model.core.base import BaseModel\n")
 
         r11 = mod.check_r11_core_external_isolation(root)
-        assert len(r11) == 4 and all(v.startswith("R11:") and "model_hf" in v for v in r11), r11
-        assert not any("model/qwen3/ok.py" in v or "model_hf/ok.py" in v for v in r11)
+        assert len(r11) == 4 and all(v.startswith("R11:") and "model/hf" in v for v in r11), r11
+        assert not any("model/qwen3/ok.py" in v or "model/hf/ok.py" in v for v in r11)
 
     def test_r11_base_and_compose_init_zero_hf_fields(self) -> None:
         # 验证 R11 拦截 BaseModel.__init__ 与 BaseComposeModel.__init__ 的全部禁配 HF 字段（含 _async_hf_* 与 setattr）
@@ -104,7 +100,7 @@ class TestModelBoundaryCheckerPillarRules:
         root = Path(self._tmp.name)
         _write(
             root,
-            "xtuner/v1/model_core/base.py",
+            "xtuner/v1/model/core/base.py",
             "class BaseModel:\n"
             "    def __init__(self, cfg, checkpoint_io=None):\n"
             "        self._checkpoint_io = checkpoint_io\n"
@@ -113,7 +109,7 @@ class TestModelBoundaryCheckerPillarRules:
         )
         _write(
             root,
-            "xtuner/v1/model_core/compose.py",
+            "xtuner/v1/model/core/compose.py",
             "class BaseComposeModel:\n"
             "    def __init__(self, cfg):\n"
             "        self._weight_dequantizer = None\n"
@@ -122,20 +118,20 @@ class TestModelBoundaryCheckerPillarRules:
             "        self._async_hf_cache = {}\n"
             "        setattr(self, '_hf_path', '/tmp')\n",
         )
-        _write(root, "xtuner/v1/model_core/other.py", "def f(self):\n    self._hf_path = 1\n")
+        _write(root, "xtuner/v1/model/core/other.py", "def f(self):\n    self._hf_path = 1\n")
         r11 = mod.check_r11_core_external_isolation(root)
         assert len(r11) == 7, r11
-        assert sum("model_core/base.py" in v for v in r11) == 2
-        assert sum("model_core/compose.py" in v for v in r11) == 5
+        assert sum("model/core/base.py" in v for v in r11) == 2
+        assert sum("model/core/compose.py" in v for v in r11) == 5
 
         _write(
             root,
-            "xtuner/v1/model_core/base.py",
+            "xtuner/v1/model/core/base.py",
             "class BaseModel:\n    def __init__(self, cfg, checkpoint_io=None):\n        self._checkpoint_io = checkpoint_io\n",
         )
         _write(
             root,
-            "xtuner/v1/model_core/compose.py",
+            "xtuner/v1/model/core/compose.py",
             "class BaseComposeModel:\n    def __init__(self, cfg):\n        self.config = cfg\n",
         )
         assert mod.check_r11_core_external_isolation(root) == []
@@ -148,31 +144,31 @@ class TestModelBoundaryCheckerPillarRules:
         for pkg in mod._INIT_PACKAGES:
             _write(root, f"xtuner/v1/{pkg}/__init__.py", "VALUE = 1\n")
         _write(root, "xtuner/v1/ops/__init__.py", "def __getattr__(name):\n    return 1\n")
-        _write(root, "xtuner/v1/model_core/__init__.py", "async def __getattr__(name):\n    return 1\n")
+        _write(root, "xtuner/v1/model/core/__init__.py", "async def __getattr__(name):\n    return 1\n")
         _write(root, "xtuner/v1/model/__init__.py", frozen_all + "def __getattr__(name):\n    return 1\n")
 
         r12 = mod.check_r12_static_entrypoints(root)
         assert len(r12) == 3 and all(v.startswith("R12:") for v in r12), r12
         _write(root, "xtuner/v1/ops/__init__.py", "VALUE = 1\n")
-        _write(root, "xtuner/v1/model_core/__init__.py", "VALUE = 1\n")
+        _write(root, "xtuner/v1/model/core/__init__.py", "VALUE = 1\n")
         _write(root, "xtuner/v1/model/__init__.py", frozen_all)
         assert mod.check_r12_static_entrypoints(root) == []
 
         # 模块级 __getattr__ = ... 赋值绑定同样被拦截
         _write(root, "xtuner/v1/ops/__init__.py", "__getattr__ = lambda name: 1\n")
-        _write(root, "xtuner/v1/module_core/__init__.py", "__getattr__: object = lambda name: 1\n")
+        _write(root, "xtuner/v1/module/decoder_layer/__init__.py", "__getattr__: object = lambda name: 1\n")
         r12_assign = mod.check_r12_static_entrypoints(root)
         assert len(r12_assign) == 2 and all("assign __getattr__" in v for v in r12_assign), r12_assign
         _write(root, "xtuner/v1/ops/__init__.py", "VALUE = 1\n")
-        _write(root, "xtuner/v1/module_core/__init__.py", "VALUE = 1\n")
+        _write(root, "xtuner/v1/module/decoder_layer/__init__.py", "VALUE = 1\n")
         assert mod.check_r12_static_entrypoints(root) == []
 
     def test_r12_ops_file_dunder_getattr_forbidden(self) -> None:
-        # 验证 R12 扫描 ops* 模块与七包 __init__.py（含 if/try 块内）拦截模块级 __getattr__，放行类方法及 rl 包
+        # 验证 R12 扫描 ops/ 模块与三包 __init__.py（含 if/try 块内）拦截模块级 __getattr__，放行类方法及 rl 包
         mod = _load_checker()
         root = Path(self._tmp.name)
         _write(root, "xtuner/v1/ops/moe/cuda/lazy.py", "def __getattr__(name: str):\n    return None\n")
-        _write(root, "xtuner/v1/ops_core/comm/lazy.py", "async def __getattr__(name: str):\n    return None\n")
+        _write(root, "xtuner/v1/ops/comm/lazy.py", "async def __getattr__(name: str):\n    return None\n")
         _write(
             root,
             "xtuner/v1/ops/moe/cuda/conditional_lazy.py",
@@ -180,7 +176,7 @@ class TestModelBoundaryCheckerPillarRules:
         )
         _write(
             root,
-            "xtuner/v1/ops_core/comm/klass.py",
+            "xtuner/v1/ops/comm/klass.py",
             "class _Lazy:\n    def __getattr__(self, name: str):\n        return None\n",
         )
         _write(
@@ -192,11 +188,11 @@ class TestModelBoundaryCheckerPillarRules:
         assert len(r12) == 3 and all("must not define __getattr__" in v for v in r12), r12
         assert any("xtuner/v1/ops/moe/cuda/lazy.py" in v for v in r12)
         assert any("xtuner/v1/ops/moe/cuda/conditional_lazy.py" in v for v in r12)
-        assert any("xtuner/v1/ops_core/comm/lazy.py" in v for v in r12)
+        assert any("xtuner/v1/ops/comm/lazy.py" in v for v in r12)
         assert not any("xtuner/v1/rl/" in v for v in r12)
 
     def test_r12_registry_forbids_string_reflection(self) -> None:
-        # 验证 R12 拦截 registry.py 反射/__import__/模块级提前模型导入与缺失静态 match 的查表分发，放行分支内懒导入
+        # 验证 R12 拦截 model/registry.py 反射/__import__/模块级提前模型与 model.hf 导入与缺失静态 match 的查表分发，放行 model.core 与分支内懒导入
         mod = _load_checker()
         root = Path(self._tmp.name)
         good_reg = (
@@ -206,7 +202,7 @@ class TestModelBoundaryCheckerPillarRules:
             "            from xtuner.v1.model.qwen3 import Qwen3DenseConfig\n"
             "            return Qwen3DenseConfig\n"
         )
-        reg_rel = "xtuner/v1/model_registry.py"
+        reg_rel = "xtuner/v1/model/registry.py"
         _write(root, reg_rel, good_reg)
         assert mod.check_r12_static_entrypoints(root) == []
 
@@ -224,7 +220,7 @@ class TestModelBoundaryCheckerPillarRules:
         r12 = mod.check_r12_static_entrypoints(root)
         assert len(r12) == 1 and "string-reflection" in r12[0]
 
-        # F1 反例 1：无 match 的顶层提前导入 + 字典查表分发（模块级 model.<family> 导入与缺静态 match 各 1 条）
+        # F1 反例 1：无 match 的顶层提前导入 + 字典查表分发
         _write(
             root,
             reg_rel,
@@ -235,10 +231,10 @@ class TestModelBoundaryCheckerPillarRules:
         )
         r12_dict = mod.check_r12_static_entrypoints(root)
         assert len(r12_dict) == 2, r12_dict
-        assert sum("module-scope eager model family import" in v for v in r12_dict) == 1
+        assert sum("module-scope eager model family/hf" in v for v in r12_dict) == 1
         assert sum("requires static match" in v for v in r12_dict) == 1
 
-        # F1 反例 2：__import__ 字符串动态导入（单独无 match 2 条；叠加合法 match 后仅 __import__ 1 条）
+        # F1 反例 2：__import__ 字符串动态导入
         _write(root, reg_rel, 'def resolve_model_config_cls(t):\n    return __import__(f"xtuner.v1.model.{t}")\n')
         r12_import = mod.check_r12_static_entrypoints(root)
         assert len(r12_import) == 2 and any("__import__" in v for v in r12_import), r12_import
@@ -248,22 +244,23 @@ class TestModelBoundaryCheckerPillarRules:
         _write(root, reg_rel, "__import__('xtuner.v1.model.qwen3')\n" + good_reg)
         assert len(mod.check_r12_static_entrypoints(root)) == 1
 
-        # F1 反例 3：已有 match 但模块顶层仍 eager 导入模型族（绝对/相对/ast.Import 均拦截），model_core/model_hf/stdlib 放行
+        # F1 反例 3：模块顶层 eager 导入模型族或 model.hf（绝对/相对/ast.Import 均拦截），仅 model.core 与 stdlib 放行
         for eager_line in (
             "from xtuner.v1.model.qwen3 import Qwen3DenseConfig\n",
+            "from xtuner.v1.model.hf.checkpoint_io import CheckpointIO\n",
             "from .qwen3 import Qwen3DenseConfig\n",
             "import xtuner.v1.model.glm53\n",
             "from xtuner.v1 import model\n",
         ):
             _write(root, reg_rel, eager_line + good_reg)
             r12_eager = mod.check_r12_static_entrypoints(root)
-            assert len(r12_eager) == 1 and "module-scope eager model family" in r12_eager[0], (eager_line, r12_eager)
+            assert len(r12_eager) == 1 and "module-scope eager" in r12_eager[0], (eager_line, r12_eager)
 
         _write(
             root,
             reg_rel,
-            "import os\nfrom pathlib import Path\nfrom xtuner.v1.model_core.types import XTunerBaseModelConfig\n"
-            "from xtuner.v1.model_hf.checkpoint_io import CheckpointIO\n" + good_reg,
+            "import os\nfrom pathlib import Path\nfrom xtuner.v1.model.core.types import XTunerBaseModelConfig\n"
+            + good_reg,
         )
         assert mod.check_r12_static_entrypoints(root) == []
 
@@ -299,13 +296,18 @@ class TestModelBoundaryCheckerPillarRules:
         frozen_list = repr(sorted(mod._FROZEN_MODEL_EXPORTS))
         good_init = (
             "from typing import TYPE_CHECKING\n"
+            "from xtuner.v1.model.core.base import BaseModel\n"
             "if TYPE_CHECKING:\n"
             "    from xtuner.v1.model.qwen3 import Qwen3DenseConfig\n"
+            "    from xtuner.v1.model.registry import get_model_config_from_hf\n"
             "def __getattr__(name):\n"
             "    match name:\n"
             "        case 'Qwen3DenseConfig':\n"
             "            from xtuner.v1.model.qwen3 import Qwen3DenseConfig\n"
             "            value = Qwen3DenseConfig\n"
+            "        case 'get_model_config_from_hf':\n"
+            "            from xtuner.v1.model.registry import get_model_config_from_hf\n"
+            "            value = get_model_config_from_hf\n"
             "        case _:\n"
             "            raise AttributeError(f'module {__name__!r} has no attribute {name!r}')\n"
             "    globals()[name] = value\n"
@@ -314,6 +316,14 @@ class TestModelBoundaryCheckerPillarRules:
         )
         _write(root, "xtuner/v1/model/__init__.py", good_init)
         assert mod.check_r12_static_entrypoints(root) == []
+
+        _write(
+            root,
+            "xtuner/v1/model/__init__.py",
+            "from xtuner.v1.model.registry import get_model_config_from_hf\n" + good_init,
+        )
+        r12_eager_reg = mod.check_r12_static_entrypoints(root)
+        assert any("only model.core allowed at module scope" in v for v in r12_eager_reg), r12_eager_reg
 
         _write(root, "xtuner/v1/model/__init__.py", "import importlib\n" + good_init)
         r12_importlib = mod.check_r12_static_entrypoints(root)
@@ -558,7 +568,7 @@ class TestModelBoundaryCheckerPillarRules:
         root = Path(self._tmp.name)
         _write(
             root,
-            "xtuner/v1/model_registry.py",
+            "xtuner/v1/model/registry.py",
             "def resolve_model_config_cls(model_type):\n"
             "    match model_type:\n"
             "        case 'orphan':\n"

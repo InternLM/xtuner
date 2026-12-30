@@ -14,7 +14,7 @@ from torch.nn.attention.flex_attention import (
     flex_attention as torch_flex_attention,
 )
 
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops.base import use_hf_oracle
 
 from .attn.protocol import AttnOpOutputs, _doc_ids_from_cu_seqlens
 from .attn.torch_eager import TORCH_EAGER_ATTN, repeat_kv

@@ -14,8 +14,8 @@ from xtuner.v1.loss import (
     MTPLossContext,
     ZLossContext,
 )
-from xtuner.v1.module_core.decoder_layer.contract import PositionEmbeddings
-from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead, DraftHeadOutput
+from xtuner.v1.module.decoder_layer.contract import PositionEmbeddings
+from xtuner.v1.module.decoder_layer.draft_head import DraftHead, DraftHeadOutput
 
 from .config import MTPConfig
 from .mtp_layer import MTPLayer, MTPMicroBatchOutput, MTPOutput

@@ -15,9 +15,9 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.loss.ce_loss import CELossConfig
+from xtuner.v1.model.core.backbone import MOE_BLOCK_FORWARD, BalancingLossConfig, SequenceContext
+from xtuner.v1.model.core.base import ModelItem
 from xtuner.v1.model.qwen3 import Qwen3MoE30BA3Config
-from xtuner.v1.model_core.base import ModelItem
-from xtuner.v1.model_core.moe import MOE_BLOCK_FORWARD, BalancingLossConfig, SequenceContext
 from xtuner.v1.utils import pad_to_max_length
 from xtuner.v1.utils.device import get_device
 
@@ -28,7 +28,6 @@ DEVICE = get_device()
 
 
 class TestMoEEngineFloat8(DeterministicDDPTestCase):
-
     @parametrize.parametrize(
         "device,ep_size,hsdp_sharding_size,sim_tol,rtol",
         [
@@ -73,14 +72,13 @@ class TestMoEEngineFloat8(DeterministicDDPTestCase):
 
         total_steps = 1000
         warmup_steps = total_steps * lr_cfg.warmup_ratio
+
         def warmup_fn(x):
             return x / warmup_steps if x < warmup_steps else 1
-        
+
         lr_scheduler = LambdaLR(engine.optimizer, warmup_fn)
 
-        tok = AutoTokenizer.from_pretrained(
-            QWEN3_MOE_PATH
-        )
+        tok = AutoTokenizer.from_pretrained(QWEN3_MOE_PATH)
         txt = "根据国际地球自转和参考系服务机构的数据，今年夏天是自2020年以来第六次地球自转加速。7月9日将成为有史以来最短的一天，比平时短1.3到1.6毫秒。 "
         input_ids = tok.encode(txt, return_tensors="pt").view(1, -1)
         labels = input_ids.clone()
@@ -132,7 +130,7 @@ class TestMoEEngineFloat8(DeterministicDDPTestCase):
             float8_cfg=Float8Config(
                 scaling_granularity_gemm=ScalingGranularity.TENSORWISE,
                 scaling_granularity_grouped_gemm=ScalingGranularity.TILEWISE,
-            )
+            ),
         )
 
         optim_cfg: AdamWConfig = AdamWConfig()
@@ -142,23 +140,20 @@ class TestMoEEngineFloat8(DeterministicDDPTestCase):
             ep_size=ep_size,
             # hsdp_sharding_size=hsdp_sharding_size,
         )
-        engine = TrainEngine(
-            model_cfg=moe_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg
-        )
+        engine = TrainEngine(model_cfg=moe_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg)
         engine.from_hf(hf_path=QWEN3_MOE_PATH)
 
         loss_cfg = CELossConfig()
 
         total_steps = 1000
         warmup_steps = total_steps * lr_cfg.warmup_ratio
+
         def warmup_fn(x):
             return x / warmup_steps if x < warmup_steps else 1
-        
+
         lr_scheduler = LambdaLR(engine.optimizer, warmup_fn)
 
-        tok = AutoTokenizer.from_pretrained(
-            QWEN3_MOE_PATH
-        )
+        tok = AutoTokenizer.from_pretrained(QWEN3_MOE_PATH)
         txt = "根据国际地球自转和参考系服务机构的数据，今年夏天是自2020年以来第六次地球自转加速。7月9日将成为有史以来最短的一天，比平时短1.3到1.6毫秒。 "
         input_ids = tok.encode(txt, return_tensors="pt").view(1, -1)
         labels = input_ids.clone()
@@ -338,16 +333,15 @@ class TestMoEEngineFloat8(DeterministicDDPTestCase):
 
         total_steps = 1000
         warmup_steps = total_steps * lr_cfg.warmup_ratio
+
         def warmup_fn(x):
             return x / warmup_steps if x < warmup_steps else 1
-        
+
         lr_scheduler = LambdaLR(engine.optimizer, warmup_fn)
 
         torch.cuda.empty_cache()
 
-        tok = AutoTokenizer.from_pretrained(
-            QWEN3_MOE_PATH
-        )
+        tok = AutoTokenizer.from_pretrained(QWEN3_MOE_PATH)
         txt = "根据国际地球自转和参考系服务机构的数据，今年夏天是自2020年以来第六次地球自转加速。7月9日将成为有史以来最短的一天，比平时短1.3到1.6毫秒。 "
         input_ids = tok.encode(txt, return_tensors="pt").view(1, -1)
         labels = input_ids.clone()
@@ -361,7 +355,7 @@ class TestMoEEngineFloat8(DeterministicDDPTestCase):
             seq_ctx = SequenceContext.from_input_ids((input_ids,), device=DEVICE)
             labels = labels.to(DEVICE)
             seq_ctx.num_padding = pad_len
-            seq_ctx.to('cuda')
+            seq_ctx.to("cuda")
             seq_ctx_list = [seq_ctx]
             LossContext = loss_cfg.loss_ctx_cls
             loss_ctx = loss_cfg.build(data={"shifted_labels": labels}, sp_mesh=None)
@@ -493,7 +487,6 @@ class TestMoEEngineFloat8(DeterministicDDPTestCase):
 
 
 class TestMoEEngineFloat8Case2(DeterministicDDPTestCase):
-
     @parametrize.parametrize(
         "device,ep_size,hsdp_sharding_size",
         [
@@ -555,8 +548,11 @@ class TestMoEEngineFloat8Case2(DeterministicDDPTestCase):
             val_fp8 = state_dict_fp8[key]
             val = val.full_tensor().bfloat16()
             val_fp8 = val_fp8.full_tensor().bfloat16()
-            self.assertTrue(torch.equal(val, val_fp8[:val.shape[0]]), f"Mismatch in {key} between bf16 and fp8, {val} and {val_fp8[:val.shape[0]]}")
-            self.assertTrue((val_fp8[val.shape[0]:] == 0).all())
+            self.assertTrue(
+                torch.equal(val, val_fp8[: val.shape[0]]),
+                f"Mismatch in {key} between bf16 and fp8, {val} and {val_fp8[: val.shape[0]]}",
+            )
+            self.assertTrue((val_fp8[val.shape[0] :] == 0).all())
 
         temp_dir2 = tempfile.mkdtemp()
         if dist.get_rank() == 0:
@@ -581,8 +577,11 @@ class TestMoEEngineFloat8Case2(DeterministicDDPTestCase):
             val_fp8 = state_dict_fp8[key]
             val = val.full_tensor().bfloat16()
             val_fp8 = val_fp8.full_tensor().bfloat16()
-            self.assertTrue(torch.equal(val, val_fp8[:val.shape[0]]), f"Mismatch in {key} between bf16 and fp8, {val} and {val_fp8[:val.shape[0]]}")
-            self.assertTrue((val_fp8[val.shape[0]:] == 0).all())
+            self.assertTrue(
+                torch.equal(val, val_fp8[: val.shape[0]]),
+                f"Mismatch in {key} between bf16 and fp8, {val} and {val_fp8[: val.shape[0]]}",
+            )
+            self.assertTrue((val_fp8[val.shape[0] :] == 0).all())
 
         if dist.get_rank() == 0:
             shutil.rmtree(temp_dir)

@@ -35,8 +35,8 @@ from xtuner.v1.model.glm53.ops.kpool import (
     kpool_topk_indices,
     torch_kpool_topk_indices,
 )
-from xtuner.v1.module_core.decoder_layer.dense_mlp import DenseMLPConfig
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEMLP
+from xtuner.v1.module.decoder_layer.dense_mlp import DenseMLPConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEMLP
 from xtuner.v1.utils.test_utils import init_data_mesh
 
 
@@ -91,7 +91,7 @@ class TestClampedSwiglu:
         """The 288 routed experts run the fused gate_up path (``MoEBlock.moe_act``), not
         ``MoEMLP``. HF clamps there too (``Glm5NextTextExperts._apply_gate``); verify the
         fused activation here, before the F6 model config wires it into the text model."""
-        from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
+        from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
 
         act = MoEActFnConfig(act_type="clamped_swiglu", clip_limit=10.0).build()
         fused = torch.tensor([[100.0, -100.0]])  # gate=100 -> clamp 10; up=-100 -> clamp -10
@@ -105,7 +105,7 @@ class TestClampedSwiglu:
         # 缺 clip_limit 要在构造配置时报错，而不是到 forward 里 clamp(max=None)。
         from pydantic import ValidationError
 
-        from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
+        from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
 
         with pytest.raises(ValidationError, match="clip_limit"):
             MoEActFnConfig(act_type="clamped_swiglu")

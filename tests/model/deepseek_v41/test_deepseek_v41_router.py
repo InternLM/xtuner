@@ -18,16 +18,16 @@ import pytest
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.model.core.base import BaseModel, TransformerConfig
 from xtuner.v1.model.deepseek_v41.router import (
     DeepseekV41Gate,
     DeepseekV41NoAuxRouter,
     DeepseekV41NoAuxRouterConfig,
 )
-from xtuner.v1.model_core.base import BaseModel, TransformerConfig
 from xtuner.v1.module.attention import MHAConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
+from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig
 from xtuner.v1.module.router.noaux_router import NoAuxGroupedRouter, NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
-from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig
 from xtuner.v1.ops.fp32_linear import fp32_linear
 
 

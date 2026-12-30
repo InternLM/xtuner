@@ -60,7 +60,7 @@ def run_model(depth, objective, legacy):
     model = cfg.build().cuda().to(torch.bfloat16)
     model.init_weights()
     assert len(model.mtp_block.layers) == 1
-    from xtuner.v1.module_core.decoder_layer.residual_connector import PlainResidual
+    from xtuner.v1.module.decoder_layer.residual_connector import PlainResidual
 
     assert isinstance(model.mtp_block.layers[0].decoder_layer.attn_residual, PlainResidual)
     ids = torch.randint(2, 200, (1, 64), device="cuda")

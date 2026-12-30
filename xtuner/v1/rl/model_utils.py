@@ -10,10 +10,10 @@ import torch
 from torch.distributed._tensor import DTensor
 
 from xtuner.v1.config.fsdp import FSDPConfig
-from xtuner.v1.model_core.base import BaseModel as XtunerBaseModel
-from xtuner.v1.model_core.base import TransformerConfig
-from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
-from xtuner.v1.model_hf import PreparedHFParams
+from xtuner.v1.model.core.base import BaseModel as XtunerBaseModel
+from xtuner.v1.model.core.base import TransformerConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model.hf import PreparedHFParams
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module
 
 

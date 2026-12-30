@@ -12,10 +12,10 @@ from typing_extensions import override
 from transformers.modeling_outputs import BaseModelOutput
 from transformers.models.internvl.modeling_internvl import InternVLVisionEmbeddings
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model_core import BaseModel, FSDPBlockGroup
-from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
-from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
-from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.model.core import BaseModel, FSDPBlockGroup
+from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
+from xtuner.v1.module.decoder_layer.contract import AttentionOutput
+from xtuner.v1.module.rms_norm import RMSNorm
 from xtuner.v1.ops import AttnBackendName, AttnOp, AttnOpOutputs, resolve_attn_op, use_hf_oracle
 from xtuner.v1.ops.act_fn import get_act_fn
 from xtuner.v1.ops.others import dropout as functional_dropout

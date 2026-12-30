@@ -6,7 +6,7 @@ import torch
 from torch.distributed.device_mesh import DeviceMesh
 
 from xtuner.v1.ops import CausalConv1dOp, use_hf_oracle
-from xtuner.v1.ops_core.comm import causal_halo_exchange
+from xtuner.v1.ops.comm import causal_halo_exchange
 
 
 def local_shard_cu_seqlens(

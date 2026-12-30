@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from xtuner.v1.ops_core.quant import WeightDequantizer
+from xtuner.v1.ops.base import WeightDequantizer
 
 from .fp8_block128 import FP8_BLOCK128_DEQUANTIZER, FP8Block128Dequantizer
 

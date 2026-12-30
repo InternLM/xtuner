@@ -15,7 +15,7 @@ import torch
 from torch.autograd.function import FunctionCtx
 from torch.nn import functional as F
 
-from xtuner.v1.ops_core.base import OpBackend
+from xtuner.v1.ops.base import OpBackend
 
 
 CacheQuantFormat = Literal["fp8", "mxfp4", "nvfp4"]

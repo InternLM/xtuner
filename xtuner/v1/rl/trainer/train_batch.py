@@ -16,8 +16,8 @@ import torch.distributed as dist
 
 from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
-from xtuner.v1.model_core.base import TransformerConfig
-from xtuner.v1.model_core.compose import BaseComposeConfig
+from xtuner.v1.model.core.base import TransformerConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 from .compact_teacher_targets import CompactTeacherTargets

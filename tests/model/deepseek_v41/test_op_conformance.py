@@ -15,7 +15,7 @@ import torch
 
 from xtuner._testing.op_conformance import OpConformanceSpec, OpConformanceSuite
 from xtuner.v1.model.deepseek_v41.ops import KV_CACHE_QUANT, CacheQuantOp
-from xtuner.v1.ops_core.base import OpBackend
+from xtuner.v1.ops.base import OpBackend
 
 
 def _make_kv_quant_inputs(dtype: torch.dtype, device: str) -> tuple[torch.Tensor, ...]:

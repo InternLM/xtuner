@@ -10,7 +10,7 @@ from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.loss.ce_loss import CELossConfig
 from xtuner.v1.model.qwen3_5 import Qwen3_5_VLTextMoE35BA3BSplitConfig
-from xtuner.v1.model_core.moe import MTPConfig
+from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.train import TrainerConfig
 
 

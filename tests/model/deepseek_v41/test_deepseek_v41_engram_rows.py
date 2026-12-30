@@ -50,6 +50,7 @@ from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
+from xtuner.v1.model.core.types import DEVICE_MODULE
 from xtuner.v1.model.deepseek_v41 import (
     DeepseekV41AlignerConfig,
     DeepseekV41BaseConfig,
@@ -65,7 +66,6 @@ from xtuner.v1.model.deepseek_v41.engram import (
     shard_row_range,
 )
 from xtuner.v1.model.deepseek_v41.weight_dequant import dequantize_released_weight
-from xtuner.v1.model_core.types import DEVICE_MODULE
 from xtuner.v1.utils.loader import HFCheckpointLoader
 
 
@@ -439,7 +439,7 @@ def _check_released_table_is_loaded_by_rows(mesh: DeviceMesh, checkpoint: Path):
 
     with (
         patch.object(HFCheckpointLoader, "load", guarded),
-        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model.hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
         patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
     ):
         loaded, _, _ = model.from_hf(checkpoint, strict=False)
@@ -531,7 +531,7 @@ def _check_hf_save_by_rows(mesh: DeviceMesh, source: Path) -> None:
     target = source.parent / "saved"
     cio = model._require_checkpoint_io()
     with (
-        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model.hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
         patch.object(DEVICE_MODULE, "empty_cache", create=True),
         patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
         patch.object(engram_save, "_MAX_CHUNK_BYTES", 24),  # three BF16 rows per write
@@ -620,7 +620,7 @@ def _check_composed_hf_save(source: Path) -> None:
         assert not table.requires_grad and table.dtype == torch.bfloat16
         cast(DTensor, table).to_local().fill_(10 * i + dist.get_rank() + 1)
     with (
-        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model.hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
         patch.object(DEVICE_MODULE, "empty_cache", create=True),
         patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
     ):
@@ -663,7 +663,7 @@ def _check_fsdp_resume(source: Path) -> None:
         patch("torch.cuda.Stream"),
         patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
         patch.object(DEVICE_MODULE, "empty_cache", create=True),
-        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model.hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
         patch("xtuner.v1.engine.train_engine.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
     ):
         engine = TrainEngine(config, AdamWConfig(lr=0.01, foreach=False), FSDPConfig(torch_compile=False))

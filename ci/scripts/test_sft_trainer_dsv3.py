@@ -5,28 +5,27 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import torch._dynamo
 import torch.distributed as dist
 
 
-import torch._dynamo
 torch._dynamo.config.verbose = "1"
 
+
+import argparse
 
 from xtuner.v1.config import (
     AdamWConfig,
     FSDPConfig,
     LRConfig,
 )
-from xtuner.v1.model_core.moe import BalancingLossConfig, ZLossConfig
-from xtuner.v1.datasets.config import DatasetConfig, DataloaderConfig
-
+from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
+from xtuner.v1.datasets.sft_tokenize_fn import OpenaiTokenizeFunctionConfig
+from xtuner.v1.loss import CELossConfig
+from xtuner.v1.model.core.backbone import BalancingLossConfig, ZLossConfig
 from xtuner.v1.model.deepseek_v3 import DeepSeekV3Config
 from xtuner.v1.train.trainer import Trainer
-
 from xtuner.v1.utils.device import get_device
-from xtuner.v1.loss import CELossConfig
-from xtuner.v1.datasets.sft_tokenize_fn import OpenaiTokenizeFunctionConfig
-import argparse
 
 
 DEEPSEEK_V3_PATH = os.environ["DEEPSEEK_V3_PATH"]
@@ -236,11 +235,17 @@ def main():
         raise NotImplementedError
 
     moe_cfgs = [
-        (DeepSeekV3Config(
-            ep_size=8, balancing_loss_cfg=BalancingLossConfig(), z_loss_cfg=ZLossConfig(), 
-            num_hidden_layers=2, first_k_dense_replace=1,
-            n_routed_experts=64, 
-            ), "ep8"),
+        (
+            DeepSeekV3Config(
+                ep_size=8,
+                balancing_loss_cfg=BalancingLossConfig(),
+                z_loss_cfg=ZLossConfig(),
+                num_hidden_layers=2,
+                first_k_dense_replace=1,
+                n_routed_experts=64,
+            ),
+            "ep8",
+        ),
     ]
     for moe_cfg, name in moe_cfgs:
         optim_cfg = AdamWConfig(lr=6e-05)
@@ -300,18 +305,10 @@ def main():
             plot_dir = work_dir / "plots"
             plot_dir.mkdir(parents=True, exist_ok=True)
             plot_comparison_curves(lr, cur_lr, "lr", output_root=plot_dir)
-            plot_comparison_curves(
-                reduced_llm_loss, cur_reduced_llm, "reduced-loss", output_root=plot_dir
-            )
-            plot_comparison_curves(
-                grad_norm, cur_grad_norm, "grad_norm", output_root=plot_dir
-            )
-            plot_comparison_curves(
-                max_memory, cur_max_memory, "max_memory", output_root=plot_dir
-            )
-            plot_comparison_curves(
-                text_tokens, cur_text_tokens, "text_tokens", output_root=plot_dir
-            )
+            plot_comparison_curves(reduced_llm_loss, cur_reduced_llm, "reduced-loss", output_root=plot_dir)
+            plot_comparison_curves(grad_norm, cur_grad_norm, "grad_norm", output_root=plot_dir)
+            plot_comparison_curves(max_memory, cur_max_memory, "max_memory", output_root=plot_dir)
+            plot_comparison_curves(text_tokens, cur_text_tokens, "text_tokens", output_root=plot_dir)
             plot_comparison_curves(tgs, cur_tgs, "tgs", output_root=plot_dir)
         # del trainer
 

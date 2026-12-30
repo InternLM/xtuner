@@ -45,8 +45,7 @@ from torch.distributed.tensor import DTensor
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.model import InternS1MiniConfig, Qwen3VLDense2BConfig
-from xtuner.v1.model.glm53 import Glm53BaseConfig
-from xtuner.v1.model_core import (
+from xtuner.v1.model.core import (
     BaseComposeConfig,
     BaseComposeModel,
     BaseModel,
@@ -57,7 +56,8 @@ from xtuner.v1.model_core import (
     TowerSpec,
     XTunerBaseModelConfig,
 )
-from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_compose_checkpoint_io, bind_hf_checkpoint_io
+from xtuner.v1.model.glm53 import Glm53BaseConfig
+from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_compose_checkpoint_io, bind_hf_checkpoint_io
 
 
 class _TowerConfig(XTunerBaseModelConfig):

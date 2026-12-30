@@ -3,8 +3,8 @@ from typing import ClassVar
 import torch
 from torch import nn
 
-from xtuner.v1.model_core import BaseModel
-from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
+from xtuner.v1.model.core import BaseModel
+from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.ops.act_fn import get_act_fn
 from xtuner.v1.utils import get_device, get_torch_device_module
 

@@ -8,8 +8,8 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
-from xtuner.v1.ops_core.base import OptionalDep, use_hf_oracle
-from xtuner.v1.ops_core.moe_permute import (  # noqa: F401  # 兼容旧导入路径，Slice 2A 起调用方改从 ops_core.moe_permute 导入
+from xtuner.v1.ops.base import OptionalDep, use_hf_oracle
+from xtuner.v1.ops.moe.protocol import (  # noqa: F401  # 兼容旧导入路径，调用方改从 ops.moe.protocol 导入
     permuted_rows_of,
     routing_weights_by_row,
 )

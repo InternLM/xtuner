@@ -20,8 +20,8 @@ from xtuner.v1.engine.train_engine import TrainEngine, TrainStepInfo
 from xtuner.v1.loss import CELossConfig, LogProbConfig
 from xtuner.v1.loss.ce_loss import CELossContext
 from xtuner.v1.loss.mtp_loss import MTPLossConfig, MTPLossContext
-from xtuner.v1.model_core.base import ModelItem
-from xtuner.v1.model_core.compose import BaseComposeConfig
+from xtuner.v1.model.core.base import ModelItem
+from xtuner.v1.model.core.compose import BaseComposeConfig
 from xtuner.v1.profiler import profiling_memory, profiling_time
 from xtuner.v1.rl.distillation import TrainTeacherManager, TrainTeacherTimings
 from xtuner.v1.rl.loss import BaseRLLossConfig, BaseRLLossContext, kl_penalty

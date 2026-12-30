@@ -7,7 +7,7 @@ from collections.abc import Callable
 
 import torch
 
-from xtuner.v1.ops_core.base import OptionalDep, use_hf_oracle
+from xtuner.v1.ops.base import OptionalDep, use_hf_oracle
 
 from .protocol import ActFnOp
 from .torch import ClampedSwiGLUFP32Op

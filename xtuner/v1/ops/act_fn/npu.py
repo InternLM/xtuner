@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 from .protocol import ActFnOp
 from .torch import GELU_ACT, GELU_TANH_ACT, SWIGLU_ACT, GELUOp, GELUTanhOp, SwiGLUOp, _maybe_scale_in_act

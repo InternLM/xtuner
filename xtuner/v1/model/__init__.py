@@ -1,8 +1,8 @@
 """Released model static re-exports (frozen set, D1) and lazy ``model_mapping``.
 
-存量已发布模型保持可导入以兼容外部脚本；模型家族属性在首次访问时按需导入，避免仅解析单个
-``model_type`` 时连带加载其余 10 个家族。新增模型只注册到 ``xtuner.v1.model_registry`` 的静态
-``match``，不再写入本文件。
+存量已发布模型保持可导入以兼容外部脚本；模型家族属性与 ``get_model_config_from_hf`` 在首次访问时按需导入，
+避免仅导入 ``xtuner.v1.model`` 或 ``xtuner.v1.model.core`` 时拉入 HF 依赖或其余家族。新增模型只注册到
+``xtuner.v1.model.registry`` 的静态 ``match``，不再写入本文件。
 """
 
 import sys
@@ -10,22 +10,21 @@ from collections.abc import Iterator as _Iterator
 from collections.abc import Mapping as _Mapping
 from typing import TYPE_CHECKING, Any
 
-from xtuner.v1.model_core.base import (
+from xtuner.v1.model.core.backbone import (
+    BalancingLossConfig,
+    Dense,
+    MoE,
+    MoEConfig,
+    MoEModelOutputs,
+    ZLossConfig,
+)
+from xtuner.v1.model.core.base import (
     DEFAULT_FLOAT8_CFG,
     BaseModel,
     TorchCompileOption,
     TransformerConfig,
     XTunerBaseModelConfig,
 )
-from xtuner.v1.model_core.dense import Dense
-from xtuner.v1.model_core.moe import (
-    BalancingLossConfig,
-    MoE,
-    MoEConfig,
-    MoEModelOutputs,
-    ZLossConfig,
-)
-from xtuner.v1.model_registry import get_model_config_from_hf
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 
 
@@ -65,6 +64,7 @@ if TYPE_CHECKING:
         Qwen3VLMoE30BA3Config,
         Qwen3VLMoE235BA22Config,
     )
+    from xtuner.v1.model.registry import get_model_config_from_hf
 
 
 class _LazyModelMapping(_Mapping[str, XTunerBaseModelConfig]):
@@ -247,6 +247,10 @@ def __getattr__(name: str) -> Any:
             from xtuner.v1.model.qwen3_vl import Qwen3VLMoE235BA22Config
 
             value = Qwen3VLMoE235BA22Config
+        case "get_model_config_from_hf":
+            from xtuner.v1.model.registry import get_model_config_from_hf
+
+            value = get_model_config_from_hf
         case _:
             raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     globals()[name] = value

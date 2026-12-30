@@ -37,22 +37,22 @@ from xtuner._testing.model_conformance import (
 )
 from xtuner._testing.synthetic_conformance import SyntheticModelConformanceSpec, SyntheticModelConformanceSuite
 from xtuner.v1.data_proto import DeepStackExtra, SequenceContext
+from xtuner.v1.model.core.backbone import MoEConfig
+from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model.core.stack_hooks import StackHooks
+from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.model.qwen3 import Qwen3MoE, Qwen3MoEConfig
-from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
-from xtuner.v1.model_core.moe import MoEConfig
-from xtuner.v1.model_core.stack_hooks import StackHooks
-from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.module import RMSNorm
 from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.router import GreedyRouterConfig, RouterResults
-from xtuner.v1.module_core.decoder_layer import (
+from xtuner.v1.module.decoder_layer import (
     BaseMoEDecoderLayer,
     LayerForwardOutput,
     MoEFFN,
     MoEFFNConfig,
     MoEInput,
 )
+from xtuner.v1.module.router import GreedyRouterConfig, RouterResults
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 

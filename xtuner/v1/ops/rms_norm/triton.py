@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 from .protocol import RMSNormOp
 from .torch import TORCH_RMS_NORM, TorchRMSNormOp

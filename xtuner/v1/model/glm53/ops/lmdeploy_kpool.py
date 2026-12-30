@@ -15,7 +15,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.ops_core import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 from .kpool import (
     TORCH_KPOOL,

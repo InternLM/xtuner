@@ -4,9 +4,9 @@ import torch
 import torch.distributed as dist
 
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner.v1.module_core.dispatcher import build_dispatcher
-from xtuner.v1.module_core.dispatcher.base import DispacherInterface
-from xtuner.v1.module_core.dispatcher.torch_all2all import TorchAll2AllDispatcher
+from xtuner.v1.module.dispatcher import build_dispatcher
+from xtuner.v1.module.dispatcher.base import DispacherInterface
+from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllDispatcher
 
 
 def _build_ep_tp_groups(

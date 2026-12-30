@@ -29,7 +29,7 @@ import torch.nn.functional as F
 
 from transformers.activations import ACT2CLS
 from xtuner._testing.op_conformance import OpConformanceSpec, OpConformanceSuite, verify_oracle_fwd_bwd_parity
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
 from xtuner.v1.ops.act_fn import (
     CLAMPED_SWIGLU_ACT,
     CLAMPED_SWIGLU_FP32_ACT,

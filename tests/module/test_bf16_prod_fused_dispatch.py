@@ -28,25 +28,25 @@ import xtuner.v1.module.attention.gated_deltanet as gdn_mod
 import xtuner.v1.module.residual.hyper_connection as hc_mod
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module.attention import GatedDeltaNetConfig, KDAConfig, MHAConfig, MLAConfig
-from xtuner.v1.module.mtp import MTPBlock, MTPConfig
-from xtuner.v1.module.residual import HyperConnection, MHCConfig, SinglePassHC, SinglePassHCConfig
-from xtuner.v1.module.rope import (
-    InterleavedMRoPEEmbedding,
-    RopeParametersConfig,
-    RopeScalingConfig,
-    RotaryEmbedding,
-)
-from xtuner.v1.module.router import GreedyRouter, GreedyRouterConfig, NoAuxRouter, NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer.contract import (
+from xtuner.v1.module.decoder_layer.contract import (
     AttentionConfig,
     ResidualConfig,
     Router,
     RouterConfig,
     SelfAttentionConfig,
 )
-from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead, DraftHeadConfig
-from xtuner.v1.module_core.rms_norm import RMSNorm
-from xtuner.v1.module_core.rope import BaseRotaryEmbedding, DefaultRoPEConfig
+from xtuner.v1.module.decoder_layer.draft_head import DraftHead, DraftHeadConfig
+from xtuner.v1.module.mtp import MTPBlock, MTPConfig
+from xtuner.v1.module.residual import HyperConnection, MHCConfig, SinglePassHC, SinglePassHCConfig
+from xtuner.v1.module.rms_norm import RMSNorm
+from xtuner.v1.module.rope import (
+    InterleavedMRoPEEmbedding,
+    RopeParametersConfig,
+    RopeScalingConfig,
+    RotaryEmbedding,
+)
+from xtuner.v1.module.rope.protocol import BaseRotaryEmbedding, DefaultRoPEConfig
+from xtuner.v1.module.router import GreedyRouter, GreedyRouterConfig, NoAuxRouter, NoAuxRouterConfig
 from xtuner.v1.ops.rms_norm import TorchRMSNormOp
 
 
@@ -232,7 +232,7 @@ class TestModuleD5ABCInheritance:
     def test_mla_forward_dispatches_resolved_attn_op_with_window_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证 MLA forward 经 self.attn_op 分派并透传 window_size，oracle 开关实时切换 oracle_op
         from xtuner.v1.module.attention.mla import MLAConfig as LocalMLAConfig
-        from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
+        from xtuner.v1.module.decoder_layer.contract import AttentionOutput
         from xtuner.v1.ops.attn import TORCH_EAGER_ATTN
 
         calls: list[dict[str, Any]] = []

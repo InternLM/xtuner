@@ -8,8 +8,8 @@ any backend that gathers by index can run the attention.
 
 import torch
 
+from xtuner.v1.ops.base import use_hf_oracle
 from xtuner.v1.ops.sparse_mla import SparseMLAOp, resolve_sparse_mla_op
-from xtuner.v1.ops_core.base import use_hf_oracle
 
 from .config import CSA2SparseAttnBackend
 

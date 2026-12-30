@@ -16,6 +16,7 @@ from _model_boundary_index import (
     _iter_module_scope_stmts,
     _op_conformance_test_files,
     _RepoIndex,
+    resolve_subpath_rank,
 )
 from _model_boundary_rules_ops import _is_private_jit_leaf, _l1_ops_dir, _l2_ops_packages
 
@@ -23,75 +24,73 @@ from _model_boundary_rules_ops import _is_private_jit_leaf, _l1_ops_dir, _l2_ops
 def check_ops_r3_internal_try_import(root: Path, repo: _RepoIndex | None = None) -> list[str]:
     index = repo or _RepoIndex(root)
     out: list[str] = []
-    for sub in ("xtuner/v1/ops_core", "xtuner/v1/ops"):
-        for path in index.py_files_under(root / sub):
-            tc = index.tc_names(path)
-            rel = index.rel(path)
-            for stmt in index.module_stmts(path):
-                if not isinstance(stmt, (ast.Try, ast.TryStar)):
+    for path in index.py_files_under(root / "xtuner" / "v1" / "ops"):
+        tc = index.tc_names(path)
+        rel = index.rel(path)
+        for stmt in index.module_stmts(path):
+            if not isinstance(stmt, (ast.Try, ast.TryStar)):
+                continue
+            for handler in stmt.handlers:
+                t = handler.type
+                names: set[str] = set()
+                if isinstance(t, ast.Name):
+                    names.add(t.id)
+                elif isinstance(t, ast.Attribute):
+                    names.add(t.attr)
+                elif isinstance(t, ast.Tuple):
+                    for elt in t.elts:
+                        if isinstance(elt, ast.Name):
+                            names.add(elt.id)
+                        elif isinstance(elt, ast.Attribute):
+                            names.add(elt.attr)
+                # 裸 except: 与 except ImportError 一样不得包裹内部 xtuner/相对导入（吞错伪装缺依赖）
+                if t is not None and not (names & {"ImportError", "ModuleNotFoundError"}):
                     continue
-                for handler in stmt.handlers:
-                    t = handler.type
-                    names: set[str] = set()
-                    if isinstance(t, ast.Name):
-                        names.add(t.id)
-                    elif isinstance(t, ast.Attribute):
-                        names.add(t.attr)
-                    elif isinstance(t, ast.Tuple):
-                        for elt in t.elts:
-                            if isinstance(elt, ast.Name):
-                                names.add(elt.id)
-                            elif isinstance(elt, ast.Attribute):
-                                names.add(elt.attr)
-                    # 裸 except: 与 except ImportError 一样不得包裹内部 xtuner/相对导入（吞错伪装缺依赖）
-                    if t is not None and not (names & {"ImportError", "ModuleNotFoundError"}):
-                        continue
-                    for inner in _iter_module_scope_stmts(stmt.body, tc):
-                        if (
-                            isinstance(inner, ast.ImportFrom)
-                            and inner.level == 0
-                            and (inner.module or "").startswith("xtuner")
-                        ):
-                            out.append(
-                                f"OPS-R3: {rel}:{inner.lineno}: try/except ImportError wraps xtuner import {inner.module}"
-                            )
-                        elif isinstance(inner, ast.ImportFrom) and inner.level > 0:
-                            out.append(f"OPS-R3: {rel}:{inner.lineno}: try/except ImportError wraps relative import")
-                        elif isinstance(inner, ast.Import):
-                            for alias in inner.names:
-                                if alias.name.startswith("xtuner"):
-                                    out.append(
-                                        f"OPS-R3: {rel}:{inner.lineno}: try/except ImportError wraps import {alias.name}"
-                                    )
-                                    break
+                for inner in _iter_module_scope_stmts(stmt.body, tc):
+                    if (
+                        isinstance(inner, ast.ImportFrom)
+                        and inner.level == 0
+                        and (inner.module or "").startswith("xtuner")
+                    ):
+                        out.append(
+                            f"OPS-R3: {rel}:{inner.lineno}: try/except ImportError wraps xtuner import {inner.module}"
+                        )
+                    elif isinstance(inner, ast.ImportFrom) and inner.level > 0:
+                        out.append(f"OPS-R3: {rel}:{inner.lineno}: try/except ImportError wraps relative import")
+                    elif isinstance(inner, ast.Import):
+                        for alias in inner.names:
+                            if alias.name.startswith("xtuner"):
+                                out.append(
+                                    f"OPS-R3: {rel}:{inner.lineno}: try/except ImportError wraps import {alias.name}"
+                                )
+                                break
     return sorted(out)
 
 
 def check_ops_r5_no_global_registry(root: Path, repo: _RepoIndex | None = None) -> list[str]:
     index = repo or _RepoIndex(root)
     out: list[str] = []
-    for sub in ("xtuner/v1/ops_core", "xtuner/v1/ops"):
-        for path in index.py_files_under(root / sub):
-            rel = index.rel(path)
-            for node in index.iter_nodes(path):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    for dec in node.decorator_list:
-                        target = dec.func if isinstance(dec, ast.Call) else dec
-                        name = (
-                            target.id
-                            if isinstance(target, ast.Name)
-                            else target.attr
-                            if isinstance(target, ast.Attribute)
-                            else ""
+    for path in index.py_files_under(root / "xtuner" / "v1" / "ops"):
+        rel = index.rel(path)
+        for node in index.iter_nodes(path):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for dec in node.decorator_list:
+                    target = dec.func if isinstance(dec, ast.Call) else dec
+                    name = (
+                        target.id
+                        if isinstance(target, ast.Name)
+                        else target.attr
+                        if isinstance(target, ast.Attribute)
+                        else ""
+                    )
+                    if name == "register_op":
+                        out.append(
+                            f"OPS-R5: {rel}:{node.lineno}: @register_op decorator is forbidden (use static match)"
                         )
-                        if name == "register_op":
-                            out.append(
-                                f"OPS-R5: {rel}:{node.lineno}: @register_op decorator is forbidden (use static match)"
-                            )
-                if isinstance(node, ast.Name) and node.id == "OP_REGISTRY":
-                    out.append(f"OPS-R5: {rel}:{node.lineno}: global OP_REGISTRY identifier is forbidden")
-                elif isinstance(node, ast.Attribute) and node.attr == "OP_REGISTRY":
-                    out.append(f"OPS-R5: {rel}:{node.lineno}: attribute OP_REGISTRY is forbidden")
+            if isinstance(node, ast.Name) and node.id == "OP_REGISTRY":
+                out.append(f"OPS-R5: {rel}:{node.lineno}: global OP_REGISTRY identifier is forbidden")
+            elif isinstance(node, ast.Attribute) and node.attr == "OP_REGISTRY":
+                out.append(f"OPS-R5: {rel}:{node.lineno}: attribute OP_REGISTRY is forbidden")
     return sorted(out)
 
 
@@ -120,7 +119,7 @@ def _discover_concrete_op_backends(
     root: Path, l2_pkgs: list[str], index: _RepoIndex
 ) -> tuple[dict[str, tuple[str, int]], dict[tuple[str, str], str], dict[str, str]]:
     """Return (concrete OpBackend cls -> (rel, lineno), (module, symbol) -> cls, unambiguous bare symbol -> cls)."""
-    scan_dirs = [root / "xtuner" / "v1" / "ops_core", root / "xtuner" / "v1" / "ops"]
+    scan_dirs = [root / "xtuner" / "v1" / "ops"]
     for pkg in l2_pkgs:
         scan_dirs.append(root / Path(*pkg.split(".")))
 
@@ -179,12 +178,17 @@ def _discover_concrete_op_backends(
         if cname == "OpBackend" or cname.startswith("_"):
             continue
         for mod, rel, lineno, _bases, is_abstract, is_leaf in by_name[cname]:
-            if is_abstract or is_leaf or rel.startswith("xtuner/v1/ops_core/"):
+            if is_abstract or is_leaf or resolve_subpath_rank(rel) == 1:
                 continue
             concrete_public[cname] = (rel, lineno)
             qualified_to_cls[(mod, cname)] = cname
 
-    op_files = [path for base_dir in scan_dirs[1:] for path in index.py_files_under(base_dir)]
+    op_files = [
+        path
+        for base_dir in scan_dirs
+        for path in index.py_files_under(base_dir)
+        if resolve_subpath_rank(index.rel(path)) != 1
+    ]
     reexports: list[tuple[str, str, str, str]] = []
     for path in op_files:
         mod, pkg, _ = index.module_info(path)
@@ -367,26 +371,10 @@ def check_ops_r6_conformance_coverage_and_subprocess(
             "(add conformance suite or register in OPS_R6_EXEMPT_BACKENDS)"
         )
     if run_subprocess:
-        oc_root = root / "xtuner" / "v1" / "ops_core"
-        ops_core_modules = (
-            [
-                mod_name
-                for mod_name, rel_file in (
-                    ("xtuner.v1.ops_core", "xtuner/v1/ops_core/__init__.py"),
-                    ("xtuner.v1.ops_core.base", "xtuner/v1/ops_core/base.py"),
-                    ("xtuner.v1.ops_core.comm", "xtuner/v1/ops_core/comm/__init__.py"),
-                    ("xtuner.v1.ops_core.tensor_parallel", "xtuner/v1/ops_core/tensor_parallel/__init__.py"),
-                    ("xtuner.v1.ops_core.quant", "xtuner/v1/ops_core/quant.py"),
-                )
-                if (root / rel_file).is_file()
-            ]
-            if oc_root.is_dir()
-            else []
-        )
         l1_modules = [
             f"xtuner.v1.ops.{fam}" for fam in _L1_OP_FAMILIES if (root / "xtuner" / "v1" / "ops" / fam).is_dir()
         ]
-        # 收集 ops/ 下全部公开顶层模块与子包（排除 _ 私有前缀），连同 ops_core、float8 与全部 L2 包一起做阻塞依赖导入
+        # 收集 ops/ 下全部公开顶层模块与子包（含 Rank 1 base/comm/tensor_parallel 及 Rank 2 算子族，排除 _ 私有前缀）
         public_ops_modules: list[str] = []
         ops_dir = _l1_ops_dir(root)
         if ops_dir.is_dir():
@@ -398,7 +386,7 @@ def check_ops_r6_conformance_coverage_and_subprocess(
                 elif entry.is_dir() and (entry / "__init__.py").is_file():
                     public_ops_modules.append(f"xtuner.v1.ops.{entry.name}")
         float8_modules = _float8_public_modules(root)
-        l1_all = list(dict.fromkeys([*ops_core_modules, *l1_modules, *public_ops_modules, *float8_modules]))
+        l1_all = list(dict.fromkeys([*l1_modules, *public_ops_modules, *float8_modules]))
         check_fp8_group_gemm = (root / "xtuner" / "v1" / "ops" / "moe" / "fp8_group_gemm.py").is_file()
         script = _build_import_safety_subprocess_script(l1_all, l2_pkgs, check_fp8_group_gemm=check_fp8_group_gemm)
         env = dict(os.environ)

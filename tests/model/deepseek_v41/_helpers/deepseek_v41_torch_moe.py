@@ -26,9 +26,9 @@ from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model_core.checkpointing import unwrap_checkpoint
-from xtuner.v1.module_core.decoder_layer.contract import RouterResults
-from xtuner.v1.module_core.decoder_layer.moe_ffn import DispatchTicket
+from xtuner.v1.model.core.runtime_compile import unwrap_checkpoint
+from xtuner.v1.module.decoder_layer.contract import RouterResults
+from xtuner.v1.module.decoder_layer.moe_ffn import DispatchTicket
 
 
 def _local(value: torch.Tensor) -> torch.Tensor:
@@ -66,7 +66,9 @@ def torch_routed_experts(layer: Any, hidden_states: torch.Tensor, router_results
             continue
         gate_up, down = _fused_expert_weights(experts, expert)
         projected = F.linear(tokens[token_index], gate_up)
-        activated = experts.moe_act.oracle_op()(projected, split_dim=-1, router_weights=topk_weights[token_index, slot])
+        activated = experts.moe_act.oracle_op()(
+            projected, split_dim=-1, router_weights=topk_weights[token_index, slot]
+        )
         combined.index_add_(0, token_index, F.linear(activated, down).float())
     return combined.to(tokens.dtype).reshape(*hidden_states.shape)
 
@@ -117,7 +119,7 @@ def torch_moe_path() -> Iterator[None]:
     Both single-batch ``MoEFFN.forward`` and Domino ``BaseMoEDecoderLayer.forward`` (as well as MTP
     stages calling ``MoEFFN``) go through ``pre_dispatch`` + ``_run_tickets`` and are covered unchanged.
     """
-    from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFN
+    from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN
 
     mlp_cls: Any = MoEFFN
     original_pre_dispatch = mlp_cls.pre_dispatch

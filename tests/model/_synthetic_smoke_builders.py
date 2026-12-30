@@ -40,11 +40,11 @@ from xtuner.v1.model.qwen3_5.text_moe_split import Qwen3_5_VLTextMoESplitConfig
 from xtuner.v1.model.qwen3_vl.text_dense import Qwen3VLTextDense2BConfig
 from xtuner.v1.model.qwen3_vl.text_moe import Qwen3VLTextMoE30BA3Config
 from xtuner.v1.module.attention import GatedDeltaNetConfig, KDAConfig, MHAConfig, MLAConfig
+from xtuner.v1.module.decoder_layer import MoEFFN
 from xtuner.v1.module.residual.mhc import MHCConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer import MoEFFN
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]

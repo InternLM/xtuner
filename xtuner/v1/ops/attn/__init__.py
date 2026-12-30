@@ -5,7 +5,7 @@ from typing import assert_never
 
 import torch
 
-from xtuner.v1.ops_core.base import AttnBackendName, resolve_device_type, use_hf_oracle
+from xtuner.v1.ops.base import AttnBackendName, resolve_device_type, use_hf_oracle
 
 from ..rotary_emb import QueryScaleOp, SSMaxQueryScaleOp
 from .fa2 import FlashAttnV2Op

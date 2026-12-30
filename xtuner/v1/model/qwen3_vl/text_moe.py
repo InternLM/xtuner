@@ -1,8 +1,8 @@
 from typing import Any
 
+from xtuner.v1.model.core import MoE, MoEConfig, StackHooks
+from xtuner.v1.model.hf import StandardHFWeightAdapter, WeightDequantizer, bind_hf_checkpoint_io
 from xtuner.v1.model.qwen3 import Qwen3MoE30BA3Config, Qwen3MoE235BA22Config, Qwen3MoEConfig
-from xtuner.v1.model_core import MoE, MoEConfig, StackHooks
-from xtuner.v1.model_hf import StandardHFWeightAdapter, WeightDequantizer, bind_hf_checkpoint_io
 
 from .text_dense import make_qwen3vl_deepstack_hooks
 

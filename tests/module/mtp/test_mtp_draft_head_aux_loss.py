@@ -19,11 +19,11 @@ from torch import nn
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss import AuxLossConfig, BalancingLossConfig, ZLossConfig
+from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig
+from xtuner.v1.module.decoder_layer.standard_decoder_layer import StandardDecoderLayer
 from xtuner.v1.module.mtp import MTPBlock, MTPConfig, MTPLayer
+from xtuner.v1.module.rms_norm import RMSNormConfig
 from xtuner.v1.module.router import GreedyRouterConfig
-from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig
-from xtuner.v1.module_core.decoder_layer.standard_decoder_layer import StandardDecoderLayer
-from xtuner.v1.module_core.rms_norm import RMSNormConfig
 
 
 def _install_cpu_histc(monkeypatch: pytest.MonkeyPatch) -> None:

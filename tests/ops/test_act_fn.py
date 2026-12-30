@@ -31,7 +31,7 @@ import torch.nn.functional as F
 from pydantic import ValidationError
 
 import xtuner
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
 from xtuner.v1.ops.act_fn import (
     TRITON_CLAMPED_SWIGLU_FP32_ACT,
     TritonClampedSwiGLUFP32Op,
@@ -266,9 +266,7 @@ print("OK")
 """
         env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
         env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
-        result = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300
-        )
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "OK" in result.stdout
 
@@ -348,7 +346,9 @@ print("OK")
         )
         out_c.sum().backward()
 
-        compiled_unfused = torch.compile(get_gated_act_fn("silu", LIMIT, act_in_fp32=True), fullgraph=True, dynamic=True)
+        compiled_unfused = torch.compile(
+            get_gated_act_fn("silu", LIMIT, act_in_fp32=True), fullgraph=True, dynamic=True
+        )
         cg = torch.randn(4, 16, dtype=torch.float32, requires_grad=True)
         cu = torch.randn(4, 16, dtype=torch.float32, requires_grad=True)
         out_cu = compiled_unfused(cg, cu)
@@ -491,9 +491,7 @@ print("OK")
         torch.testing.assert_close(tu.grad, tu_eag.grad, rtol=0, atol=0)
 
         # 5) NaN 传播契约：有效 gate/up 为 NaN 时不得被 tl.minimum/maximum 静默吞为有限值
-        nan_x_cpu = torch.tensor(
-            [[float("nan"), 10.0, 1.0, float("nan")], [1.0, 2.0, 3.0, 4.0]], dtype=torch.float32
-        )
+        nan_x_cpu = torch.tensor([[float("nan"), 10.0, 1.0, float("nan")], [1.0, 2.0, 3.0, 4.0]], dtype=torch.float32)
         nan_w_cpu = torch.tensor([0.5, 0.5], dtype=torch.float32)
         ref_nx = nan_x_cpu.clone().requires_grad_(True)
         ref_nw = nan_w_cpu.clone().requires_grad_(True)

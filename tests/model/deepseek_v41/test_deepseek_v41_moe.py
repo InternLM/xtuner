@@ -37,16 +37,16 @@ from xtuner.v1.config.optim import MuonConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8 import Float8Config, ScalingGranularity
 from xtuner.v1.model import DeepseekV41Config, get_model_config, get_model_config_from_hf
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing, clean_checkpoint_fqn
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.model.deepseek_v41.decoder_layer import V41LayerCarry
 from xtuner.v1.model.deepseek_v41.engram import EngramConfig, compressed_token_map
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
+from xtuner.v1.module.dispatcher import NaiveDispatcher, TorchAll2AllDispatcher
 from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.module.residual.hyper_connection import SinglePassHCConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
-from xtuner.v1.module_core.dispatcher import NaiveDispatcher, TorchAll2AllDispatcher
 
 
 TINY_ATTENTION = {
@@ -288,9 +288,9 @@ def test_build_rejects_broken_configurations(_stream):
     # The layered compile whitelist is the default compile config; eager still builds.
     compiled_model = tiny_config(compile_cfg=False).build()
     assert set(compiled_model.default_compile_cfg) == {
-        "xtuner.v1.module_core.grouped_linear.moe_block.MoEBlock.forward",
-        "xtuner.v1.module_core.decoder_layer.moe_components.MoEMLP.forward",
-        "xtuner.v1.module_core.decoder_layer.moe_ffn.MoEFFN._combine_epilogue",
+        "xtuner.v1.module.grouped_linear.moe_block.MoEBlock.forward",
+        "xtuner.v1.module.decoder_layer.moe_components.MoEMLP.forward",
+        "xtuner.v1.module.decoder_layer.moe_ffn.MoEFFN._combine_epilogue",
         "xtuner.v1.module.residual.hyper_connection.hc_collapse",
         "xtuner.v1.model.deepseek_v41.engram._engram_gate",
         "xtuner.v1.model.deepseek_v41.csa2.compressor.CSA2Compressor.pool",
@@ -982,7 +982,7 @@ def _run_dispatcher_selection(rank, world_size, store, output):
             assert all2all._router_weight_in_activation is True
 
             if is_installed("deep_ep"):
-                from xtuner.v1.module_core.dispatcher.deepep import DeepEPDispatcher
+                from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
 
                 assert not isinstance(default, DeepEPDispatcher)
                 deepep = (
@@ -1255,9 +1255,9 @@ def test_deepseek_v41_default_compile_cfg_and_dynamic_marks(monkeypatch):
     with patch("torch.cuda.Stream"):
         model = tiny_config(compile_cfg=True).build()
     expected = {
-        "xtuner.v1.module_core.grouped_linear.moe_block.MoEBlock.forward",
-        "xtuner.v1.module_core.decoder_layer.moe_components.MoEMLP.forward",
-        "xtuner.v1.module_core.decoder_layer.moe_ffn.MoEFFN._combine_epilogue",
+        "xtuner.v1.module.grouped_linear.moe_block.MoEBlock.forward",
+        "xtuner.v1.module.decoder_layer.moe_components.MoEMLP.forward",
+        "xtuner.v1.module.decoder_layer.moe_ffn.MoEFFN._combine_epilogue",
         "xtuner.v1.module.residual.hyper_connection.hc_collapse",
         "xtuner.v1.model.deepseek_v41.engram._engram_gate",
         "xtuner.v1.model.deepseek_v41.csa2.compressor.CSA2Compressor.pool",
@@ -1367,9 +1367,9 @@ def test_deepseek_v41_default_compile_cfg_and_dynamic_marks(monkeypatch):
 
 def test_glm53_default_compile_cfg_builds_cleanly():
     # GLM-5.3 注册共享 mhc.hc_pre 为 fullgraph=True；SinglePassHC 改动不得影响共享 mhc.hc_pre 的 @maybe_compile 包装。
+    from xtuner.v1.model.core.runtime_compile import clear_compiled_method_cache
     from xtuner.v1.model.glm53.nope_dsa_mla import NoPEDSAMLAConfig
     from xtuner.v1.model.glm53.text import Glm53TextMoEConfig
-    from xtuner.v1.model_core.compile_resolver import clear_compiled_method_cache
     from xtuner.v1.module.residual.mhc import MHCConfig, _hc_post_eager, hc_pre
 
     config = Glm53TextMoEConfig(

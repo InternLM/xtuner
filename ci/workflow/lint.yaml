@@ -10,8 +10,7 @@ lint:
     - export PRE_COMMIT_HOME=$HOME/.xtuner_cache
     - >-
       pre-commit run --files
-      $(find xtuner/v1 xtuner/_testing tests/ops_core tests/ops tests/module_core tests/module
-      tests/model_core tests/model_hf tests/model -type f)
+      $(find xtuner/v1 xtuner/_testing tests/ops tests/module tests/model -type f)
       .dev_scripts/check_agent_boundaries.py
       .dev_scripts/check_model_boundaries.py
       .dev_scripts/_model_boundary_*.py

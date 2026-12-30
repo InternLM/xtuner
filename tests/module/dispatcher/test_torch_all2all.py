@@ -5,8 +5,8 @@ import parametrize
 import torch
 from torch.testing._internal.common_distributed import DistributedTestBase
 
-from xtuner.v1.module_core.dispatcher.base import DispacherInterface, NaiveDispatcher
-from xtuner.v1.module_core.dispatcher.torch_all2all import TorchAll2AllDispatcher
+from xtuner.v1.module.dispatcher.base import DispacherInterface, NaiveDispatcher
+from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllDispatcher
 
 
 EP_SIZE = 8
@@ -28,9 +28,7 @@ class TestNoETorchAll2AllDispatcher(DistributedTestBase):
         )
 
         all2all_dispatcher = TorchAll2AllDispatcher(
-            n_routed_experts=num_experts,
-            training_dtype="bf16",
-            process_group=torch.distributed.group.WORLD
+            n_routed_experts=num_experts, training_dtype="bf16", process_group=torch.distributed.group.WORLD
         )
 
         seq_len = 32
@@ -41,26 +39,22 @@ class TestNoETorchAll2AllDispatcher(DistributedTestBase):
         topk_weights = torch.ones(seq_len, topk_experts).to(device).to(torch.float32)
 
         noep_results = self._dispatcher_call(
-            dispatcher=noep_dispatcher,
-            hidden_states=hidden_states,
-            topk_ids=topk_idx,
-            topk_weights=topk_weights
+            dispatcher=noep_dispatcher, hidden_states=hidden_states, topk_ids=topk_idx, topk_weights=topk_weights
         )
         all2all_results = self._dispatcher_call(
-            dispatcher=all2all_dispatcher,
-            hidden_states=hidden_states,
-            topk_ids=topk_idx,
-            topk_weights=topk_weights
+            dispatcher=all2all_dispatcher, hidden_states=hidden_states, topk_ids=topk_idx, topk_weights=topk_weights
         )
 
-        self.assertTrue(torch.allclose(noep_results["hidden_states"], all2all_results["hidden_states"], atol=1e-6, rtol=1e-4))
+        self.assertTrue(
+            torch.allclose(noep_results["hidden_states"], all2all_results["hidden_states"], atol=1e-6, rtol=1e-4)
+        )
 
     def _dispatcher_call(
-            self,
-            dispatcher: DispacherInterface,
-            hidden_states: torch.Tensor,
-            topk_ids: torch.Tensor,
-            topk_weights: torch.Tensor
+        self,
+        dispatcher: DispacherInterface,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
     ):
         pre_dispatched = dispatcher.dispatch_preprocess(
             hidden_states=hidden_states,

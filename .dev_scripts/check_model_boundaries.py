@@ -49,6 +49,9 @@ _LEGACY_OPS_FILE_ALLOWLIST = _constants._LEGACY_OPS_FILE_ALLOWLIST
 _MIXED_DENSE_MOE_FAMILIES = _constants._MIXED_DENSE_MOE_FAMILIES
 _MOE_MODEL_FAMILIES = _constants._MOE_MODEL_FAMILIES
 
+resolve_subpath_rank = _index.resolve_subpath_rank
+rank_of_module = _index.rank_of_module
+
 # Rule functions re-exported with their historical names.
 check_r1_reverse_imports = _ops.check_r1_reverse_imports
 check_r2_single_model_ops_files = _ops.check_r2_single_model_ops_files
@@ -118,24 +121,24 @@ RULES: tuple[tuple[str, Any, bool], ...] = (
 )
 
 PASS_LABELS = (
-    "R1/OPS-R1  strict 7-rank unidirectional DAG + _testing ACL (incl. function bodies, zero rope.py allowlist) + D11",
-    "R2/OPS-R4  zero single-model files/dirs in ops_core/ops/module/_testing (excl. verified D15 shims)",
+    "R1/OPS-R1  strict 7-rank subpath unidirectional DAG + _testing ACL (incl. function bodies, zero rope.py allowlist) + D11",
+    "R2/OPS-R4  zero single-model files/dirs in ops/module/_testing (excl. verified D15 shims)",
     "R3         zero cross-model private ops/ imports (flattened model/<family>/ops)",
-    "R4/OPS-R2  zero bare top-level optional-dep imports in public ops_core/ops/module_core/float8/L2/reference.py "
+    "R4/OPS-R2  zero bare top-level optional-dep imports in public ops/rank-3 module/float8/L2/reference.py "
     "(JIT leaves isolated)",
-    "OPS-R3     zero internal try/except ImportError in xtuner/v1/ops_core and xtuner/v1/ops",
-    "OPS-R5     zero global mutable op registries in xtuner/v1/ops_core and xtuner/v1/ops",
-    "R5         model_core/base.py structural purity (zero HF fields/model_hf imports) & model/base.py pure shim",
+    "OPS-R3     zero internal try/except ImportError in xtuner/v1/ops",
+    "OPS-R5     zero global mutable op registries in xtuner/v1/ops",
+    "R5         model/core/base.py structural purity (zero HF fields/model.hf imports) & model/base.py pure shim",
     "R6         zero deleted legacy decoder / MoEFFN.execute / run_domino / PreMoEOutput symbols",
     "R7         SequenceContext hygiene + zero bare SequenceContext.__new__ in sp_batch_broadcast",
-    "R8         zero class-level setattr(cls, ...) mutation in model_core/compile_resolver.py",
-    "R9         zero concrete model-family imports / model-name string comparisons in *_core, module, model_hf and _testing",
-    "R10        README line & char budgets (all required READMEs <= 60 lines and <= 3600 chars)",
-    "R11        *_core zero transformers/safetensors/model_hf imports (incl. TYPE_CHECKING) + BaseModel/Compose zero HF fields",
-    "R12        7-package __init__.py + ops*/**/*.py zero module-level __getattr__ (incl. control flow); static registry/init contracts",
-    "R13        flattened model/{dense,moe,compose} pure shims + no model-private dirs in module_core",
+    "R8         zero class-level setattr(cls, ...) mutation in model/core/runtime_compile.py",
+    "R9         zero concrete model-family imports / model-name string comparisons in rank-1..6 infra and _testing",
+    "R10        README line & char budgets (all 6 required READMEs <= 60 lines and <= 3600 chars)",
+    "R11        rank-1/2/3/5 pure domain zero transformers/safetensors/model.hf imports (incl. TYPE_CHECKING) + zero HF fields",
+    "R12        3-package __init__.py + ops/**/*.py zero module-level __getattr__ (incl. control flow); static registry/init 0-HF contracts",
+    "R13        flattened model/{dense,moe,compose} pure shims + no model-private dirs in module/",
     "R14        zero skip/xfail/SkipTest (model + L1/L2 ops) + M1/M2/op-tolerance allowlists + zero spec escape kwargs",
-    "R15        zero shim imports in xtuner/v1, _testing, core/model tests + frozen model/ shim allowlist",
+    "R15        zero legacy shim / deleted 7-pkg imports in xtuner/v1, _testing, tests + frozen model/ shim allowlist",
     "CORE-DEEP-1 zero self._model/self.model back-pointers & private hook callbacks in deep modules + zero BaseModel HF proxies",
     "CORE-DEEP-2 moe_ffn.py L3 purity (zero PreMLPStep/forward_domino_moe_layer/before_mlp/after_mlp/prepare_single_input/Callable callbacks)",
 )
@@ -191,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
         PASS_LABELS[3],
         PASS_LABELS[4],
         PASS_LABELS[5],
-        f"OPS-R6     OpConformanceSpec coverage (8 L1 + all L2 + concrete OpBackends) + ops_core/ops/float8/L2 blocked-deps import safety{ops_r6_suffix}",
+        f"OPS-R6     OpConformanceSpec coverage (8 L1 + all L2 + concrete OpBackends) + ops/float8/L2 blocked-deps import safety{ops_r6_suffix}",
         *PASS_LABELS[6:],
     ):
         print(f"  PASS {label}")

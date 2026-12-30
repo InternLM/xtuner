@@ -25,7 +25,7 @@ jobs:
         run: >-
           pre-commit run --files
           $(find xtuner/v1 xtuner/_testing plugins/mini_agent tests/plugins/mini_agent tests/rl
-          tests/ops_core tests/ops tests/module_core tests/module tests/model_core tests/model_hf tests/model -type f)
+          tests/ops tests/module tests/model -type f)
           .dev_scripts/check_agent_boundaries.py
           .dev_scripts/check_model_boundaries.py
           .dev_scripts/_model_boundary_*.py

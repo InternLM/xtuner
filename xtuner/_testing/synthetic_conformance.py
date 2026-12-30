@@ -50,10 +50,10 @@ from xtuner._testing.model_conformance import (
 )
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model_core.base import BaseModel
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
-from xtuner.v1.model_core.compose import BaseComposeModel
-from xtuner.v1.model_hf.checkpoint_io import bind_compose_checkpoint_io, bind_hf_checkpoint_io
+from xtuner.v1.model.core.base import BaseModel
+from xtuner.v1.model.core.compose import BaseComposeModel
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing, clean_checkpoint_fqn
+from xtuner.v1.model.hf.checkpoint_io import bind_compose_checkpoint_io, bind_hf_checkpoint_io
 
 
 __all__ = [

@@ -20,7 +20,7 @@ import torch
 
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.float8.float8_gmm_tile_wise import TileWiseFloat8GroupedLinear
-from xtuner.v1.module_core.grouped_linear.moe_group_linear import GroupedLinear, build_grouped_linear
+from xtuner.v1.module.grouped_linear.moe_group_linear import GroupedLinear, build_grouped_linear
 from xtuner.v1.ops.moe import ADAPTIVE_GEMM_DEP, TORCH_FP8_GROUP_GEMM, Float8GroupGemmOp
 
 

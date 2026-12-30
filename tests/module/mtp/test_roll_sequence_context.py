@@ -24,8 +24,8 @@ from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.module.decoder_layer import LayerForwardOutput
 from xtuner.v1.module.mtp import MTPBlock, MTPConfig, MTPLayer, roll_packed_tensor, roll_sequence_context
-from xtuner.v1.module_core.decoder_layer import LayerForwardOutput
 
 
 class _PerTokenMTPDecoder(nn.Module):

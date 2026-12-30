@@ -4,7 +4,7 @@
 import torch
 from torch import Tensor
 
-from xtuner.v1.ops_core import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 
 _TILELANG_DEP = OptionalDep("tilelang", install_hint="pip install tilelang")

@@ -15,8 +15,8 @@ from xtuner.v1.datasets.sft_tokenize_fn import OpenaiTokenizeFunctionConfig
 from xtuner.v1.float8.config import Float8Config
 from xtuner.v1.loss.ce_loss import CELossConfig
 from xtuner.v1.model import get_model_config
-from xtuner.v1.model_core.types import TransformerConfig
-from xtuner.v1.model_registry import get_model_config_from_hf
+from xtuner.v1.model.core.types import TransformerConfig
+from xtuner.v1.model.registry import get_model_config_from_hf
 from xtuner.v1.train import TrainerConfig
 from xtuner.v1.utils import Config, get_logger, is_hf_model_path
 

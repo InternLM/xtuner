@@ -7,7 +7,7 @@ from typing import ClassVar, Literal, NamedTuple, Protocol
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.ops_core.base import OpBackend
+from xtuner.v1.ops.base import OpBackend
 
 
 SparseMLABackend = Literal["torch", "tilelang", "cudnn_dsa", "flash_mla", "flash_mla_cudnn"]

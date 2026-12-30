@@ -5,8 +5,8 @@ import torch
 import torch.distributed as dist
 
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner.v1.module_core.dispatcher import build_dispatcher
-from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher
+from xtuner.v1.module.dispatcher import build_dispatcher
+from xtuner.v1.module.dispatcher.base import NaiveDispatcher
 
 
 def _payload_for_rank(rank: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

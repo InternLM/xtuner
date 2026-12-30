@@ -24,14 +24,14 @@ from torch.distributed.tensor import DTensor
 from typing_extensions import Self
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model_core.backbone import DTensorEmbedding
-from xtuner.v1.model_hf import CheckpointIO
+from xtuner.v1.model.core.backbone import DTensorEmbedding
+from xtuner.v1.model.hf import CheckpointIO
+from xtuner.v1.module.decoder_layer.contract import PositionEmbeddings
+from xtuner.v1.module.decoder_layer.draft_head import DraftHead, DraftHeadOutput
+from xtuner.v1.module.linear import build_linear
 from xtuner.v1.module.residual import hc_collapse
-from xtuner.v1.module_core.decoder_layer.contract import PositionEmbeddings
-from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead, DraftHeadOutput
-from xtuner.v1.module_core.linear import build_linear
-from xtuner.v1.module_core.rms_norm import RMSNorm
-from xtuner.v1.ops_core.base import OpBackendConfig, use_hf_oracle
+from xtuner.v1.module.rms_norm import RMSNorm
+from xtuner.v1.ops.base import OpBackendConfig, use_hf_oracle
 from xtuner.v1.utils import get_device
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params

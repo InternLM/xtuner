@@ -12,8 +12,8 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from xtuner.v1.config.optim import LRConfig, OptimConfig
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.engine.train_engine import TrainEngine
-from xtuner.v1.model_core.base import ModelItem, TransformerConfig
-from xtuner.v1.model_core.compose import BaseComposeConfig
+from xtuner.v1.model.core.base import ModelItem, TransformerConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig
 from xtuner.v1.rl.advantage.gae import normalize_with_moments
 from xtuner.v1.rl.advantage.stats import TokenStats
 from xtuner.v1.rl.loss import CriticLossConfig

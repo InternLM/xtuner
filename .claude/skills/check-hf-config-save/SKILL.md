@@ -10,15 +10,15 @@ description: Implement a missing XTuner Hugging Face config export from the offi
 Ensure a model with an official built-in Transformers config has an inverse `from_hf <-> hf_config` mapping. If
 missing, implement it in `xtuner/v1/model/<family>/` from the official HF model, then validate via
 `xtuner._testing.check_hf_config_save` on public `from_hf -> config.save_hf`. Full checkpoint saving
-(`model.save_hf`) belongs to `xtuner/v1/model_hf/checkpoint_io.py` (`CheckpointIO`/`ComposeCheckpointIO`), which
+(`model.save_hf`) belongs to `xtuner/v1/model/hf/checkpoint_io.py` (`CheckpointIO`/`ComposeCheckpointIO`), which
 owns config writing, single-pass `TowerExportReport`/ `ExportedWeightReport` provenance, and scoped
-`quantization_config` cleanup. Use canonical imports (`xtuner.v1.model_hf`, `xtuner.v1.model_core.types`);
-`model_hf/` is read-only when onboarding.
+`quantization_config` cleanup. Use canonical imports (`xtuner.v1.model.hf`, `xtuner.v1.model.core.types`);
+`model/hf/` is read-only when onboarding.
 
 Two save methods must not be confused:
 
 - `config.save_hf(dir)` (`XTunerBaseModelConfig.save_hf` in
-  `xtuner/v1/model_core/types.py`) only calls
+  `xtuner/v1/model/core/types.py`) only calls
   `config.hf_config.save_pretrained(dir)`; `check_hf_config_save` uses this path
   and raises `NotImplementedError` when `hf_config` is `None`.
 - `model.save_hf(dir, save_dtype=...)` (`model = config.build()`, delegated to
@@ -49,7 +49,7 @@ Two save methods must not be confused:
 Exercise the public conversion path first:
 
 ```python
-from xtuner.v1.model_registry import get_model_config_from_hf
+from xtuner.v1.model.registry import get_model_config_from_hf
 
 config = get_model_config_from_hf(SOURCE_HF_DIR)
 exported_config = config.hf_config
@@ -71,12 +71,12 @@ re-emitting every field consumed by `from_hf` plus raw vLLM/SGLang compatibility
 
 ### 3. Raw config reading (`load_raw_hf_config`) and F2 export contracts
 
-`CheckpointIO.load_raw_hf_config(source)` (also `from xtuner.v1.model_hf import load_raw_hf_config`) reads raw JSON
+`CheckpointIO.load_raw_hf_config(source)` (also `from xtuner.v1.model.hf import load_raw_hf_config`) reads raw JSON
 without `AutoConfig` loss: `Mapping` → deep copy; `os.PathLike` → file directly or `source/config.json`, never
 `.strip()` on `Path`; `bytes` → UTF-8 JSON; `str` → outer whitespace stripped, `{` prefix parses JSON else path.
 Non-`dict` JSON raises `ValueError`; bad types raise `TypeError`; unknown compatibility keys are preserved.
-`xtuner/v1/model_registry.py` (`get_model_config_from_hf`) builds on it and supports root or
-`text_config.model_type`; register Day-0 dispatch only via static `match` in `model_registry.py` (`R12`).
+`xtuner/v1/model/registry.py` (`get_model_config_from_hf`) builds on it and supports root or
+`text_config.model_type`; register Day-0 dispatch only via static `match` in `model/registry.py` (`R12`).
 
 F2 export contracts:
 
@@ -130,11 +130,11 @@ when exact runtime/hardware is available (acquire GPU lock first), or report `ex
 ### 6. Add the model regression test
 
 Add a public-path test in the family write scope (`tests/model/<family>/`; shared HF ACL fixes go to
-`tests/model_hf/`, ask the human before editing `model_hf`):
+`tests/model/hf/`, ask the human before editing `model/hf`):
 
 ```python
 from xtuner._testing import HFConfigFieldDependency, check_hf_config_save
-from xtuner.v1.model_registry import get_model_config_from_hf
+from xtuner.v1.model.registry import get_model_config_from_hf
 
 config = get_model_config_from_hf(SOURCE_HF_DIR)
 assert isinstance(config.hf_config, OFFICIAL_HF_CONFIG_CLASS)
@@ -151,8 +151,8 @@ Use `allowed_export_differences={"/json/pointer": "specific reason"}` only for i
 engine dependencies. For `hf_config=None` or full `model.save_hf` `config.json`, also test:
 
 ```python
-from xtuner.v1.model_hf import load_raw_hf_config
-from xtuner.v1.model_hf.checkpoint_io import export_hf_config_dict
+from xtuner.v1.model.hf import load_raw_hf_config
+from xtuner.v1.model.hf.checkpoint_io import export_hf_config_dict
 
 report = config.build().save_hf(out_dir, save_dtype=torch.bfloat16)
 saved_cfg = load_raw_hf_config(out_dir)
@@ -186,8 +186,8 @@ engine dependencies with exact version/effect; executable vs source-only checks.
   `ExportedWeightReport`/`TowerExportReport` (`TowerSpec.config_scope`); never
   re-add `quantization_config` to match an FP8 source config.
 - Use `load_raw_hf_config` for raw JSON reads; register Day-0 dispatch only via
-  static `match` in `xtuner/v1/model_registry.py`.
-- Import only canonical seven-package paths, never legacy compat shims (`R15`);
+  static `match` in `xtuner/v1/model/registry.py`.
+- Import only canonical three-package paths, never legacy compat shims (`R15`);
   keep model-specific configs in `model/<family>/` (`R9`).
 
 ## Completion criteria

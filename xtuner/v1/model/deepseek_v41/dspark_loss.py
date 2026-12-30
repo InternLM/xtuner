@@ -16,7 +16,7 @@ from torch.utils.checkpoint import checkpoint
 from xtuner.v1.data_proto import ModalityId, SequenceContext
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import V41ImageMarkersExtra
 from xtuner.v1.loss.base_loss_ctx import BaseLossConfig, BaseLossContext, BaseLossKwargs
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops.base import use_hf_oracle
 from xtuner.v1.utils import get_device
 
 from .dspark_schedule import (

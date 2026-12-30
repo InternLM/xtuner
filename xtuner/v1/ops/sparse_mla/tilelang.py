@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 from .protocol import SparseMLAOutputs
 

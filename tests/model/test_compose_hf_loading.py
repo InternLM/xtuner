@@ -13,10 +13,10 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from xtuner.v1.model_core.base import BaseModel
-from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
-from xtuner.v1.model_core.types import XTunerBaseModelConfig
-from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_compose_checkpoint_io, bind_hf_checkpoint_io
+from xtuner.v1.model.core.base import BaseModel
+from xtuner.v1.model.core.compose import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model.core.types import XTunerBaseModelConfig
+from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_compose_checkpoint_io, bind_hf_checkpoint_io
 
 
 class _TinyTower(BaseModel):

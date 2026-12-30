@@ -27,9 +27,13 @@ from tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe import torch_moe_p
 from transformers import PreTrainedTokenizerFast
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config, DeepseekV41MTPConfig
+from xtuner.v1.model.core.runtime_compile import (
+    apply_activation_checkpointing,
+    clean_checkpoint_fqn,
+    unwrap_checkpoint,
+)
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.model.deepseek_v41.engram import EngramConfig, compressed_token_map
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn, unwrap_checkpoint
 from xtuner.v1.utils.interleaved_shard import RuntimeLayout
 
 
@@ -195,7 +199,9 @@ def _worker_distributed_ac(rank: int, world_size: int, store: Path) -> None:
                 dist.all_reduce(rebuilt, op=dist.ReduceOp.SUM)
                 table_grads[str(layer_idx)] = rebuilt
 
-                layer = getattr(model.layers[str(layer_idx)], "_checkpoint_wrapped_module", model.layers[str(layer_idx)])
+                layer = getattr(
+                    model.layers[str(layer_idx)], "_checkpoint_wrapped_module", model.layers[str(layer_idx)]
+                )
                 wg = layer.engram.wkv.weight.grad.detach().clone() / world_size
                 dist.all_reduce(wg, op=dist.ReduceOp.SUM)
                 wkv_grads[str(layer_idx)] = wg

@@ -21,10 +21,9 @@ from typing_extensions import override
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss import CELossContext
-from xtuner.v1.model_core import MoEModelOutputs, TorchCompileOption, TowerSpec
-from xtuner.v1.model_core.compose import BaseComposeModel
-from xtuner.v1.model_core.vision_sp import splice_sharded_visual_features, splice_visual_features
-from xtuner.v1.model_hf import bind_compose_checkpoint_io
+from xtuner.v1.model.core import MoEModelOutputs, TorchCompileOption, TowerSpec
+from xtuner.v1.model.core.compose import BaseComposeModel, splice_sharded_visual_features, splice_visual_features
+from xtuner.v1.model.hf import bind_compose_checkpoint_io
 from xtuner.v1.utils import log_rank0
 
 from .config import Glm53BaseConfig

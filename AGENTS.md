@@ -63,10 +63,10 @@ RL 训练与 OPD 硬不变量：
 
 ## 模型架构与分布式训练防踩坑
 - 架构术语与设计决策：[CONTEXT.md](CONTEXT.md)、[docs/adr/](docs/adr/)
-- [ops_core](xtuner/v1/ops_core/README.md)/[ops](xtuner/v1/ops/README.md)
-- [module_core](xtuner/v1/module_core/README.md)/[module](xtuner/v1/module/README.md)
-- [model_core](xtuner/v1/model_core/README.md)/[model_hf](xtuner/v1/model_hf/README.md)
-- [model](xtuner/v1/model/README.md)（写区）：`model_registry.py`；跑 `check_model_boundaries.py` 与 M1/M2/M3 挂载门禁。
+- [ops](xtuner/v1/ops/README.md)（Rank 1–2：`base.py`/`comm/`/`tensor_parallel/` + L1 算子族）
+- [module](xtuner/v1/module/README.md)（Rank 3–4：核心原语 + 横向组件）
+- [model/core](xtuner/v1/model/core/README.md)（Rank 5 零 HF 执行域）/[model/hf](xtuner/v1/model/hf/README.md)（Rank 6 共享 HF ACL）
+- [model](xtuner/v1/model/README.md)（Rank 7 写区）：`model/registry.py`；跑 `check_model_boundaries.py` 与 M1/M2/M3 挂载门禁。
 ## 构建、文档与测试约定
 
 - **配置与构建分离（`XXX = XXXConfig.build(...)`）**：模块实例统一由对应 `XXXConfig.build(...)` 创建——静态配置项声明在 `XXXConfig` 字段中，运行期动态参数或来自上层模块的共享配置通过 `build(...)` 入参传入，便于用户在实验 `config.py` 中声明式配置。

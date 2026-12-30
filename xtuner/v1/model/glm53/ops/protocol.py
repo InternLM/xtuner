@@ -7,7 +7,7 @@ from typing import Literal, Protocol
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.ops_core import OpBackend
+from xtuner.v1.ops.base import OpBackend
 
 
 KPoolIndexerBackend = Literal[

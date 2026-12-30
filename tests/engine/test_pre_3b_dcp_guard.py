@@ -22,8 +22,8 @@ from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.config.optim import AdamWConfig
 from xtuner.v1.engine.train_engine import TrainEngine
+from xtuner.v1.model.hf.checkpoint_io import assert_dcp_dir_not_pre_3b_legacy
 from xtuner.v1.model.qwen3 import Qwen3MoEConfig
-from xtuner.v1.model_hf.checkpoint_io import assert_dcp_dir_not_pre_3b_legacy
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 

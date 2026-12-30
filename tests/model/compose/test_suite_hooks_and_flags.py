@@ -35,10 +35,10 @@ from xtuner._testing.synthetic_conformance import (
 )
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
-from xtuner.v1.model_core.precision import PrecisionPolicy
-from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
+from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model.core.precision import PrecisionPolicy
+from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 
 
 class _TinyMoELayer(nn.Module):

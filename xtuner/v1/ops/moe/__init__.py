@@ -5,7 +5,7 @@ from typing import assert_never
 
 import torch
 
-from xtuner.v1.ops_core.base import (
+from xtuner.v1.ops.base import (
     GroupGemmBackendName,
     MoEPermuteBackendName,
     resolve_device_type,
@@ -49,6 +49,8 @@ from .protocol import (
     MoEPermuteOp,
     MoePermuteProtocol,
     MoeUnpermuteProtocol,
+    permuted_rows_of,
+    routing_weights_by_row,
 )
 
 
@@ -257,6 +259,8 @@ __all__ = [
     "resolve_group_gemm_op",
     "resolve_fp8_group_gemm_op",
     "permute",
+    "permuted_rows_of",
+    "routing_weights_by_row",
     "unpermute",
     "group_gemm",
     "get_token_permute",

@@ -10,8 +10,8 @@ from pydantic import Field
 from typing_extensions import Self
 
 from xtuner.v1.loss import BalancingLossConfig, ZLossConfig
-from xtuner.v1.model_core import MoE, MoEConfig
-from xtuner.v1.model_hf import (
+from xtuner.v1.model.core import MoE, MoEConfig
+from xtuner.v1.model.hf import (
     CheckpointIO,
     HFWeightAdapter,
     StandardHFWeightAdapter,
@@ -19,10 +19,10 @@ from xtuner.v1.model_hf import (
     bind_hf_checkpoint_io,
 )
 from xtuner.v1.module.attention import MHAConfig
+from xtuner.v1.module.decoder_layer import DenseMLPConfig, MoEFFNConfig
+from xtuner.v1.module.rms_norm import RMSNormConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
-from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, MoEFFNConfig
-from xtuner.v1.module_core.rms_norm import RMSNormConfig
 
 
 if TYPE_CHECKING:

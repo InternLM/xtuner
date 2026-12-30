@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 from pathlib import Path
@@ -5,28 +6,29 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import torch.distributed as dist
-import logging
-
 import torch._dynamo
+import torch.distributed as dist
+
+
 torch._dynamo.config.verbose = "1"
 
+
+import argparse
 
 from xtuner.v1.config import (
     AdamWConfig,
     FSDPConfig,
     LRConfig,
 )
-from xtuner.v1.model_core.moe import BalancingLossConfig, ZLossConfig
-from xtuner.v1.datasets.config import DatasetConfig, DataloaderConfig
-from xtuner.v1.datasets import FtdpTokenizeFunction, FTDPTokenizeFnConfig
-from xtuner.v1.loss import CELossContext
+from xtuner.v1.datasets import FTDPTokenizeFnConfig, FtdpTokenizeFunction
+from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
+from xtuner.v1.loss import CELossConfig, CELossContext
+from xtuner.v1.model.core.backbone import BalancingLossConfig, ZLossConfig
 from xtuner.v1.model.qwen3 import Qwen3MoE235BA22Config
 from xtuner.v1.train.trainer import Trainer
 from xtuner.v1.utils.compile import maybe_compile
 from xtuner.v1.utils.device import get_device
-from xtuner.v1.loss import CELossConfig
-import argparse
+
 
 QWEN3_MOE_PATH = os.environ["QWEN3_MOE_PATH"]
 ALPACA_PATH = os.environ["ALPACA_PATH"]
@@ -292,18 +294,10 @@ def main():
             plot_dir = work_dir / "plots"
             plot_dir.mkdir(parents=True, exist_ok=True)
             plot_comparison_curves(lr, cur_lr, "lr", output_root=plot_dir)
-            plot_comparison_curves(
-                reduced_llm_loss, cur_reduced_llm, "reduced-loss", output_root=plot_dir
-            )
-            plot_comparison_curves(
-                grad_norm, cur_grad_norm, "grad_norm", output_root=plot_dir
-            )
-            plot_comparison_curves(
-                max_memory, cur_max_memory, "max_memory", output_root=plot_dir
-            )
-            plot_comparison_curves(
-                text_tokens, cur_text_tokens, "text_tokens", output_root=plot_dir
-            )
+            plot_comparison_curves(reduced_llm_loss, cur_reduced_llm, "reduced-loss", output_root=plot_dir)
+            plot_comparison_curves(grad_norm, cur_grad_norm, "grad_norm", output_root=plot_dir)
+            plot_comparison_curves(max_memory, cur_max_memory, "max_memory", output_root=plot_dir)
+            plot_comparison_curves(text_tokens, cur_text_tokens, "text_tokens", output_root=plot_dir)
             plot_comparison_curves(tgs, cur_tgs, "tgs", output_root=plot_dir)
         # del trainer
 

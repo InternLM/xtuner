@@ -27,8 +27,8 @@ from xtuner._testing.model_conformance import (
     ModelConformanceSuite,
     resolve_hf_checkpoint_dir,
 )
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing, unwrap_checkpoint
 from xtuner.v1.model.deepseek_v41.csa2 import indexer as csa2_indexer_mod
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, unwrap_checkpoint
 
 
 _V41_MEDIA_BUILDER = DeepSeekV41MediaSampleBuilder()
@@ -110,7 +110,9 @@ class TestDeepSeekV41MountedConformance(ModelConformanceSuite):
                 call_counts[id(indexer)] = call_counts.get(id(indexer), 0) + 1
                 return orig_select(indexer, *args, **kwargs)
 
-            with torch.random.fork_rng(devices=list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []):
+            with torch.random.fork_rng(
+                devices=list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+            ):
                 torch.manual_seed(spec.seed + 31)
                 seq_ctx, loss_ctx = spec.build_sample_inputs(model_ac)
 

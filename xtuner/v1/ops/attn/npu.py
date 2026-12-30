@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 from .protocol import AttnOp, AttnOpOutputs
 from .torch_eager import TORCH_EAGER_ATTN, TorchEagerAttnOp

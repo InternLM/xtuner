@@ -45,9 +45,9 @@ from xtuner._testing.testcase import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.config.optim import AdamWConfig, MuonConfig
 from xtuner.v1.engine.train_engine import TrainEngine
-from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
-from xtuner.v1.module_core.decoder_layer.dense_mlp import DenseMLPConfig
+from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.hf import bind_hf_checkpoint_io
+from xtuner.v1.module.decoder_layer.dense_mlp import DenseMLPConfig
 from xtuner.v1.optim import AdamW, SwapAdamW
 from xtuner.v1.optim.muon import Muon, _muonsplit_newton_schulz, adamw_update_foreach, zeropower_via_newtonschulz5
 

@@ -39,6 +39,16 @@ from torch.utils._pytree import tree_flatten
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import DeepStackExtra, SequenceContext
+from xtuner.v1.model.core import runtime_compile as checkpointing_mod
+from xtuner.v1.model.core.backbone import MoE, MoEConfig
+from xtuner.v1.model.core.backbone import iter_moe_blocks as module_iter_moe_blocks
+from xtuner.v1.model.core.backbone import iter_moe_ffns as module_iter_moe_ffns
+from xtuner.v1.model.core.runtime_compile import (
+    apply_activation_checkpointing,
+    clean_checkpoint_fqn,
+    unwrap_checkpoint,
+)
+from xtuner.v1.model.core.stack_hooks import StackHooks
 from xtuner.v1.model.glm52.dsa_mla import DSAMLAConfig
 from xtuner.v1.model.glm52.glm52 import Glm52DSACarry, Glm52MoE, Glm52MoEConfig, Glm52StackHooks
 from xtuner.v1.model.glm53.nope_dsa_mla import NoPEDSAMLAConfig
@@ -46,17 +56,9 @@ from xtuner.v1.model.glm53.text import Glm53StackHooks, Glm53TextMoE, Glm53TextM
 from xtuner.v1.model.qwen3 import Qwen3MoEConfig
 from xtuner.v1.model.qwen3_vl.text_dense import Qwen3VLDeepStackHooks
 from xtuner.v1.model.qwen3_vl.text_moe import Qwen3VLTextMoE
-from xtuner.v1.model_core import checkpointing as checkpointing_mod
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn, unwrap_checkpoint
-from xtuner.v1.model_core.moe import MoE, MoEConfig
-from xtuner.v1.model_core.moe import iter_moe_blocks as module_iter_moe_blocks
-from xtuner.v1.model_core.moe import iter_moe_ffns as module_iter_moe_ffns
-from xtuner.v1.model_core.stack_hooks import StackHooks
 from xtuner.v1.module import RMSNorm
 from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.residual.mhc import MHCConfig
-from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouter, NoAuxRouterConfig, RouterResults
-from xtuner.v1.module_core.decoder_layer import (
+from xtuner.v1.module.decoder_layer import (
     BaseMoEDecoderLayer,
     LayerForwardOutput,
     MoEActFnConfig,
@@ -66,7 +68,9 @@ from xtuner.v1.module_core.decoder_layer import (
     MoEInput,
     StandardDecoderLayer,
 )
-from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher
+from xtuner.v1.module.dispatcher.base import NaiveDispatcher
+from xtuner.v1.module.residual.mhc import MHCConfig
+from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouter, NoAuxRouterConfig, RouterResults
 from xtuner.v1.utils.activation_offload import OffloadManager
 
 
@@ -113,8 +117,8 @@ def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("xtuner.v1.loss.ce_loss.DEVICE", "cpu")
     monkeypatch.setattr("xtuner.v1.loss.moe_loss.DEVICE", "cpu")
     monkeypatch.setattr("xtuner.v1.loss.mtp_loss.DEVICE", "cpu")
-    monkeypatch.setattr("xtuner.v1.model_hf.checkpoint_io.DEVICE", "cpu")
-    monkeypatch.setattr("xtuner.v1.model_core.moe.DEVICE", "cpu")
+    monkeypatch.setattr("xtuner.v1.model.hf.checkpoint_io.DEVICE", "cpu")
+    monkeypatch.setattr("xtuner.v1.model.core.backbone.DEVICE", "cpu")
     monkeypatch.setattr("xtuner.v1.module.rope.rope.DEVICE", "cpu")
     orig_histc = torch.histc
 

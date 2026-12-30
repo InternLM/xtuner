@@ -3,18 +3,18 @@ from typing import Any
 import torch
 
 from xtuner.v1.data_proto import DeepStackExtra, SequenceContext
-from xtuner.v1.model.qwen3 import Qwen3Dense2BConfig, Qwen3Dense4BConfig, Qwen3Dense8BConfig, Qwen3DenseConfig
-from xtuner.v1.model_core import (
+from xtuner.v1.model.core import (
     Dense,
     StackHooks,
     TransformerConfig,
 )
-from xtuner.v1.model_hf import (
+from xtuner.v1.model.hf import (
     StandardHFWeightAdapter,
     WeightDequantizer,
     bind_hf_checkpoint_io,
 )
-from xtuner.v1.module_core.decoder_layer import LayerForwardOutput
+from xtuner.v1.model.qwen3 import Qwen3Dense2BConfig, Qwen3Dense4BConfig, Qwen3Dense8BConfig, Qwen3DenseConfig
+from xtuner.v1.module.decoder_layer import LayerForwardOutput
 
 
 class Qwen3VLDeepStackHooks(StackHooks[DeepStackExtra, None, None]):

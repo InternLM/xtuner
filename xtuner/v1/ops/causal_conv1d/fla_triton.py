@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 import torch
 
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 from .protocol import CausalConv1dOp
 from .torch import TORCH_CAUSAL_CONV1D, TorchCausalConv1dOp

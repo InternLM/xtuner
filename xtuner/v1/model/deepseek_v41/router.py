@@ -18,8 +18,8 @@ from pydantic import ConfigDict
 from torch.distributed.tensor import DTensor
 from typing_extensions import override
 
+from xtuner.v1.module.decoder_layer.contract import RouterResults
 from xtuner.v1.module.router.noaux_router import NoAuxRouter, NoAuxRouterConfig, _sqrt_softplus
-from xtuner.v1.module_core.decoder_layer.contract import RouterResults
 from xtuner.v1.ops.fp32_linear import fp32_linear
 from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.init_weight import init_params

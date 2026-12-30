@@ -103,8 +103,8 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.loss import LogProbConfig
 from xtuner.v1.model import Qwen3Dense4BConfig, Qwen3MoE30BA3Config
+from xtuner.v1.model.core.compose import BaseComposeModel
 from xtuner.v1.model.qwen3_vl import Qwen3VLDense4BConfig
-from xtuner.v1.model_core.compose import BaseComposeModel
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.rl import model_utils as model_utils_module
 from xtuner.v1.rl.distillation import (
@@ -1090,11 +1090,9 @@ class TestDeviceMeshReuse(unittest.TestCase):
 
         real_init_device_mesh = dist_utils_module.init_device_mesh
         with (
-            patch("xtuner.v1.model_hf.checkpoint_io.DEVICE", "cpu"),
-            patch("xtuner.v1.model_core.fsdp_topology.DEVICE", "cpu"),
-            patch("xtuner.v1.model_core.backbone.DEVICE", "cpu"),
-            patch("xtuner.v1.model_core.dense.DEVICE", "cpu"),
-            patch("xtuner.v1.model_core.moe.DEVICE", "cpu"),
+            patch("xtuner.v1.model.hf.checkpoint_io.DEVICE", "cpu"),
+            patch("xtuner.v1.model.core.fsdp.DEVICE", "cpu"),
+            patch("xtuner.v1.model.core.backbone.DEVICE", "cpu"),
             patch("xtuner.v1.rl.distillation.train_teacher_manager.DEVICE", "cpu"),
             patch("torch.cuda.Stream", return_value=MagicMock()),
             patch.object(dist_utils_module, "init_device_mesh", wraps=real_init_device_mesh) as init_mesh_spy,

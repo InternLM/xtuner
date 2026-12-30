@@ -35,11 +35,11 @@ from xtuner.v1.model.qwen3_vl.modeling import Qwen3VLForConditionalGeneration
 from xtuner.v1.model.qwen3_vl.text_dense import Qwen3VLDeepStackHooks, Qwen3VLTextDense, Qwen3VLTextDense2BConfig
 from xtuner.v1.model.qwen3_vl.text_moe import Qwen3VLTextMoE, Qwen3VLTextMoE30BA3Config
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig, MLAConfig
+from xtuner.v1.module.decoder_layer import DenseMLP, MoEFFN, StandardDecoderLayer
 from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer import DenseMLP, MoEFFN, StandardDecoderLayer
 
 
 def _mha(**overrides):
@@ -203,7 +203,7 @@ def _qwen3vl_text_dense_cfg() -> Qwen3VLTextDense2BConfig:
 
 def _install_torch_compile_spy(monkeypatch: pytest.MonkeyPatch, *, passthrough: bool = False) -> dict[int, bool]:
     """Patch torch.compile to record fullgraph per wrapper, optionally delegating to real torch.compile."""
-    from xtuner.v1.model_core.compile_resolver import clear_compiled_method_cache
+    from xtuner.v1.model.core.runtime_compile import clear_compiled_method_cache
 
     clear_compiled_method_cache()
     fullgraph_by_wrapper_id: dict[int, bool] = {}
@@ -262,7 +262,7 @@ def _qwen3vl_moe_cfg(**overrides) -> Qwen3VLTextMoE30BA3Config:
 
 def _run_stack_hooks(hooks: Qwen3VLDeepStackHooks, hidden: torch.Tensor, seq_ctx: SequenceContext) -> torch.Tensor:
     h, meta, carry, acc = hooks.before_stack(hidden, seq_ctx)
-    from xtuner.v1.module_core.decoder_layer import LayerForwardOutput
+    from xtuner.v1.module.decoder_layer import LayerForwardOutput
 
     for layer_idx in range(2):
         h, carry = hooks.on_layer_end(layer_idx, h, LayerForwardOutput(h), meta, carry, acc)
@@ -496,7 +496,7 @@ class TestPost3BLayerAndWeightMapping:
         assert set(d35.default_compile_cfg).isdisjoint(
             {
                 "xtuner.v1.module.attention.gated_deltanet.GatedDeltaNet.forward",
-                "xtuner.v1.module_core.decoder_layer.standard_decoder_layer.StandardDecoderLayer.forward",
+                "xtuner.v1.module.decoder_layer.standard_decoder_layer.StandardDecoderLayer.forward",
             }
         )
 

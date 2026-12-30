@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops.base import use_hf_oracle
 
 from .protocol import RMSNormOp
 

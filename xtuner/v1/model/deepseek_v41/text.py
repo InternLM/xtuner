@@ -31,7 +31,7 @@ from typing_extensions import override
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import ModalityId, SequenceContext
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT, V41ImageMarkersExtra
-from xtuner.v1.model_core import (
+from xtuner.v1.model.core import (
     BatchForwardInfo,
     DataBatchInfo,
     DecoderLayerDict,
@@ -42,14 +42,14 @@ from xtuner.v1.model_core import (
     TorchCompileOption,
     unwrap_checkpoint,
 )
-from xtuner.v1.model_core.moe import MoE, MoELossContextDict, MoEModelOutputs
-from xtuner.v1.model_hf import CheckpointIO, bind_hf_checkpoint_io
+from xtuner.v1.model.core.backbone import MoE, MoELossContextDict, MoEModelOutputs
+from xtuner.v1.model.hf import CheckpointIO, bind_hf_checkpoint_io
+from xtuner.v1.module.decoder_layer.contract import LayerForwardOutput
+from xtuner.v1.module.decoder_layer.draft_head import DraftHead
+from xtuner.v1.module.decoder_layer.moe_components import MoEMLP
+from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN
+from xtuner.v1.module.grouped_linear.moe_block import MoEBlock
 from xtuner.v1.module.residual import hc_collapse
-from xtuner.v1.module_core.decoder_layer.contract import LayerForwardOutput
-from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEMLP
-from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFN
-from xtuner.v1.module_core.grouped_linear.moe_block import MoEBlock
 from xtuner.v1.utils.device import get_device
 
 from .csa2.compressor import CSA2Compressor

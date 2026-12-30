@@ -119,6 +119,9 @@ from tests.model.deepseek_v41._helpers.deepseek_v41_vision_checkpoint import DEL
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.model import BaseModel
+from xtuner.v1.model.core.compose import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing
+from xtuner.v1.model.core.types import XTunerBaseModelConfig
 from xtuner.v1.model.deepseek_v41 import (
     DeepseekV41AlignerConfig,
     DeepseekV41VisionConfig,
@@ -137,9 +140,6 @@ from xtuner.v1.model.deepseek_v41.vision_utils import (
     host_grid,
     merged_tokens,
 )
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
-from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
-from xtuner.v1.model_core.types import XTunerBaseModelConfig
 
 
 RELEASED_WEIGHTS = "XTUNER_TEST_DEEPSEEK_V41_WEIGHTS"
@@ -241,7 +241,7 @@ class _TowerUnderAShardingParent(BaseModel):
         return self.vision_tower(pixel_values, grid_thw)
 
     def fully_shard(self, fsdp_config: FSDPConfig):  # type: ignore[override]
-        from xtuner.v1.model_core.fsdp_topology import ParallelTopology
+        from xtuner.v1.model.core.fsdp import ParallelTopology
 
         self.fsdp_config = fsdp_config
         self.vision_tower.fully_shard(fsdp_config)
@@ -311,8 +311,8 @@ def save_on_cpu(model, target):
     class profiles accelerator memory while saving and empties the accelerator
     cache before the save; a CPU-only process has neither."""
     with (
-        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
-        patch("xtuner.v1.model_hf.checkpoint_io.DEVICE_MODULE", SimpleNamespace(empty_cache=lambda: None)),
+        patch("xtuner.v1.model.hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model.hf.checkpoint_io.DEVICE_MODULE", SimpleNamespace(empty_cache=lambda: None)),
     ):
         model.save_hf(target)
 

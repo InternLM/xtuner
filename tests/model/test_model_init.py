@@ -10,9 +10,9 @@ from xtuner.v1.float8.float8_gmm_tile_wise import TileWiseFloat8GroupedLinear
 from xtuner.v1.model.qwen3 import Qwen3MoEConfig
 from xtuner.v1.module import RMSNorm
 from xtuner.v1.module.attention import MHAConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEGate
+from xtuner.v1.module.grouped_linear.moe_group_linear import GroupedLinear
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEGate
-from xtuner.v1.module_core.grouped_linear.moe_group_linear import GroupedLinear
 
 
 def _get_model_config() -> Qwen3MoEConfig:

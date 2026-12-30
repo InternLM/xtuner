@@ -20,7 +20,7 @@ from unittest.mock import patch
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from xtuner.v1.ops_core.base import OpBackend, OptionalDep
+from xtuner.v1.ops.base import OpBackend, OptionalDep
 
 
 # 默认算子一致性容差基线；任何超出以下默认值的放宽容差必须在 APPROVED_OP_TOLERANCE_BOUNDS 中登记。

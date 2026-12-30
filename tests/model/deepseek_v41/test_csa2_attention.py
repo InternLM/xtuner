@@ -16,15 +16,15 @@ from torch.nn import functional as F
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8 import Float8Config, ScalingGranularity
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing
 from xtuner.v1.model.deepseek_v41.csa2 import indexer as indexer_mod
 from xtuner.v1.model.deepseek_v41.csa2.attention import GroupedLinear
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.model.deepseek_v41.csa2.sequence import CSA2StaticMeta, compression_aligned_row
 from xtuner.v1.model.deepseek_v41.csa2.sparse import sparse_attention
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
+from xtuner.v1.module.decoder_layer.contract import AttentionOutput
 from xtuner.v1.module.rope import RopeParametersConfig
-from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
-from xtuner.v1.ops_core.base import OpBackendConfig
+from xtuner.v1.ops.base import OpBackendConfig
 
 
 TINY = dict(

@@ -50,6 +50,15 @@ from pydantic import ValidationError
 import xtuner.v1.ops as ops
 from xtuner.v1.ops.act_fn import SWIGLU_ACT
 from xtuner.v1.ops.attn import FLASH_ATTN_V2, FLASH_ATTN_V3, TORCH_EAGER_ATTN
+from xtuner.v1.ops.base import (
+    OpBackend,
+    OpBackendConfig,
+    OptionalDep,
+    merge_op_choice,
+    resolve_backend_choice,
+    resolve_device_type,
+    use_hf_oracle,
+)
 from xtuner.v1.ops.causal_conv1d import TORCH_CAUSAL_CONV1D
 from xtuner.v1.ops.moe import (
     CUTLASS_GROUP_GEMM,
@@ -59,15 +68,6 @@ from xtuner.v1.ops.moe import (
     TRITON_GROUP_GEMM,
 )
 from xtuner.v1.ops.rms_norm import TORCH_RMS_NORM, TRITON_RMS_NORM, ZERO_CENTERED_RMS_NORM
-from xtuner.v1.ops_core.base import (
-    OpBackend,
-    OpBackendConfig,
-    OptionalDep,
-    merge_op_choice,
-    resolve_backend_choice,
-    resolve_device_type,
-    use_hf_oracle,
-)
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]

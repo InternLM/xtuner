@@ -9,8 +9,8 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import Shard as DTensorShard
 from torch.distributed.tensor import distribute_tensor
 
-from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.hf import bind_hf_checkpoint_io
 from xtuner.v1.utils import load_spec as load_spec_module
 from xtuner.v1.utils.interleaved_shard import InterleavedShard, RuntimeLayout
 from xtuner.v1.utils.load_spec import LoadSpec, ShardDescriptor, unshard_tensors_for_hf_save
@@ -343,11 +343,11 @@ class TestHFLoadPlan:
         single_rank_group: dist.ProcessGroup,
         set_shard_rank: Callable[[int, int], None],
     ) -> None:
+        from xtuner.v1.model.hf.adapter import StandardHFWeightAdapter
         from xtuner.v1.model.qwen3_5.text_moe import Qwen3_5_VLTextMoE
-        from xtuner.v1.model_hf.adapter import StandardHFWeightAdapter
 
         set_shard_rank(2, 0)
-        from xtuner.v1.model_hf import CheckpointIO
+        from xtuner.v1.model.hf import CheckpointIO
 
         model = object.__new__(Qwen3_5_VLTextMoE)
         model._checkpoint_io = CheckpointIO(
@@ -375,11 +375,11 @@ class TestHFLoadPlan:
         single_rank_group: dist.ProcessGroup,
         set_shard_rank: Callable[[int, int], None],
     ) -> None:
+        from xtuner.v1.model.hf.adapter import StandardHFWeightAdapter
         from xtuner.v1.model.qwen3_vl.text_moe import Qwen3VLTextMoE
-        from xtuner.v1.model_hf.adapter import StandardHFWeightAdapter
 
         set_shard_rank(2, 0)
-        from xtuner.v1.model_hf import CheckpointIO
+        from xtuner.v1.model.hf import CheckpointIO
 
         model = object.__new__(Qwen3VLTextMoE)
         model._checkpoint_io = CheckpointIO(
@@ -409,7 +409,7 @@ class TestHFLoadPlan:
     ) -> None:
         from xtuner.v1.model.gpt_oss import GptOss
         from xtuner.v1.model.gpt_oss.weight_adapter import GptOssWeightAdapter
-        from xtuner.v1.model_hf import CheckpointIO
+        from xtuner.v1.model.hf import CheckpointIO
 
         set_shard_rank(2, 0)
         model = object.__new__(GptOss)
@@ -437,8 +437,8 @@ class TestHFLoadPlan:
         set_shard_rank: Callable[[int, int], None],
     ) -> None:
         from xtuner.v1.model.glm52 import Glm52MoE
-        from xtuner.v1.model_hf import CheckpointIO
-        from xtuner.v1.model_hf.adapter import StandardHFWeightAdapter
+        from xtuner.v1.model.hf import CheckpointIO
+        from xtuner.v1.model.hf.adapter import StandardHFWeightAdapter
 
         set_shard_rank(2, 0)
         model = object.__new__(Glm52MoE)

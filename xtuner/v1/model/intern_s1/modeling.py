@@ -8,9 +8,15 @@ from typing_extensions import override
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss import CELossContext
 from xtuner.v1.loss.utils import sp_split
-from xtuner.v1.model_core import DEFAULT_FLOAT8_CFG, ModuleCompiler, MoEModelOutputs, TorchCompileOption, TowerSpec
-from xtuner.v1.model_core.compose import BaseComposeModel
-from xtuner.v1.model_hf import bind_compose_checkpoint_io
+from xtuner.v1.model.core import (
+    DEFAULT_FLOAT8_CFG,
+    ModuleCompiler,
+    MoEModelOutputs,
+    TorchCompileOption,
+    TowerSpec,
+)
+from xtuner.v1.model.core.compose import BaseComposeModel
+from xtuner.v1.model.hf import bind_compose_checkpoint_io
 from xtuner.v1.utils import get_padding_length
 
 from .config import InternS1BaseConfig

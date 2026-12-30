@@ -265,13 +265,13 @@ class TestCSA2StaticMetaDocSpans:
         #   lengths=[3, 5], padding=3, SP=2 -> 每 rank static_meta.doc_spans == ((0, 3), (4, 9)) 且与 row_token_valid 等价
         from xtuner.v1.model.deepseek_v41 import DeepseekV41Config
         from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+        from xtuner.v1.module.decoder_layer.dense_mlp import DenseMLPConfig
+        from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
+        from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFNConfig
+        from xtuner.v1.module.rms_norm import RMSNormConfig
         from xtuner.v1.module.rope import RopeParametersConfig
         from xtuner.v1.module.router import NoAuxRouterConfig
-        from xtuner.v1.module_core.decoder_layer.dense_mlp import DenseMLPConfig
-        from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
-        from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFNConfig
-        from xtuner.v1.module_core.rms_norm import RMSNormConfig
-        from xtuner.v1.ops_core.base import OpBackendConfig
+        from xtuner.v1.ops.base import OpBackendConfig
 
         cfg = DeepseekV41Config(
             vocab_size=64,

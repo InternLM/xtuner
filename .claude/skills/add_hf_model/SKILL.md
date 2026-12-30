@@ -5,13 +5,14 @@ description: >
   full set of parallelism strategies and optimization switches. The user can
   provide a HuggingFace Hub repo id, a local model directory, or a model family
   already supported by `transformers`. This skill walks through the full path
-  in the Stage 2 seven-package layout: locating the reference implementation,
-  classifying the model, building a self-contained flattened
-  `xtuner/v1/model/<family>/` package (reusing read-only `ops_core`, `ops`,
-  `module_core`, `module`, `model_core`, `model_hf` seams), registering only in
-  static-match `xtuner/v1/model_registry.py`, and validating via Option A
-  two-tier conformance (strict mounted-disk F3 in `tests/model/<family>/test_conformance.py`)
-  before enabling parallelism and training optimizations.
+  in the Stage 2 three-package layout (`ops < module < model` with a 7-rank
+  subpath DAG): locating the reference implementation, classifying the model,
+  building a self-contained flattened `xtuner/v1/model/<family>/` package
+  (reusing read-only `ops`, `module`, `model/core`, `model/hf` seams),
+  registering only in static-match `xtuner/v1/model/registry.py`, and validating
+  via Option A two-tier conformance (strict mounted-disk F3 in
+  `tests/model/<family>/test_conformance.py`) before enabling parallelism and
+  training optimizations.
 ---
 
 # Add a HuggingFace model to XTuner
@@ -25,15 +26,15 @@ Core separation:
 
 - **What the model is**: `*Config` inside `xtuner/v1/model/<family>/`.
 - **What it computes**: `TransformerBackbone` / `Dense` / `MoE` /
-  `BaseComposeModel` from `model_core`, or a `DecoderLayerContract` custom
+  `BaseComposeModel` from `model/core`, or a `DecoderLayerContract` custom
   frontier layer inside `model/<family>/`.
 - **How weights map to HF safetensors**: `StandardHFWeightAdapter` + `MTPKeyRule`
-  in `model_hf/adapter.py`, bound via `bind_hf_checkpoint_io` /
+  in `model/hf/adapter.py`, bound via `bind_hf_checkpoint_io` /
   `bind_compose_checkpoint_io`.
-- **Never** add `if model_name == "..."` branches to `*_core`, `model_hf`, or
-  `module*`. All new code stays inside `model/<family>/` plus the two write-zone
-  registrations below (`tests/model/<family>/test_conformance.py` and
-  `xtuner/v1/model_registry.py`).
+- **Never** add `if model_name == "..."` branches to `model/core`, `model/hf`,
+  `module`, or `ops`. All new code stays inside `model/<family>/` plus the two
+  write-zone registrations below (`tests/model/<family>/test_conformance.py` and
+  `xtuner/v1/model/registry.py`).
 
 ## 0. Locate the source code
 
@@ -44,10 +45,10 @@ Core separation:
 2. Confirm weights are training-suitable (at least BF16); flag FP8/INT4-only
    checkpoints to the user.
 3. Read raw `config.json` with `CheckpointIO.load_raw_hf_config(path)` from
-   `xtuner.v1.model_hf` — it works for Day-0 `model_type` values unknown to the
+   `xtuner.v1.model.hf` — it works for Day-0 `model_type` values unknown to the
    installed `transformers`:
    ```python
-   from xtuner.v1.model_hf import load_raw_hf_config
+   from xtuner.v1.model.hf import load_raw_hf_config
 
    raw_cfg = load_raw_hf_config(path)
    model_type = raw_cfg.get("model_type") or raw_cfg["text_config"]["model_type"]
@@ -56,24 +57,28 @@ Core separation:
    Do not rely on `AutoConfig` for registration; preserve raw compatibility keys
    consumed by inference engines.
 
-## 1. Seven-package DAG and write scope
+## 1. Three-package 7-rank subpath DAG and write scope
 
-Stage 2 has seven peer packages under `xtuner/v1/` with a strict unidirectional
-DAG (`R1`, checked at module scope AND in function bodies, zero allowlist):
+Stage 2 has three top-level packages (`xtuner/v1/{ops,module,model}/`) enforced
+by a strict 7-rank subpath unidirectional DAG (`R1`, checked at module scope AND
+in function bodies, zero allowlist):
 
 ```text
-ops_core(1) < ops(2) < module_core(3) < module(4) < model_core(5) < model_hf(6) < model(7)
+ops/{base,comm,tensor_parallel}(1) < ops/**(2)
+  < module/{linear,grouped_linear,rms_norm,head,dispatcher,decoder_layer,rope/protocol}(3)
+  < module/**(4) < model/core/**(5) < model/hf/**(6) < model/{registry,__init__,<family>/**}(7)
 ```
 
-Rank `i` may only import Rank `j <= i`. Read
-`xtuner/v1/model/README.md`, `model_core/README.md`, `model_hf/README.md`,
-`module_core/README.md`, `module/README.md`, `ops/README.md`, and
-`ops_core/README.md` before coding.
+Rank `i` may only import Rank `j <= i`. Read `xtuner/v1/model/README.md`,
+`model/core/README.md`, `model/hf/README.md`, `module/README.md`, and
+`ops/README.md` before coding.
 
 - **Read-only core zone (0 lines modified for a new model):**
-  `xtuner/v1/{ops_core,module_core,model_core,model_hf}/**`,
+  `xtuner/v1/ops/{base.py,comm/**,tensor_parallel/**}`,
+  Rank-3 `xtuner/v1/module/{linear,grouped_linear,rms_norm,head,dispatcher,decoder_layer,rope/protocol.py}`,
+  `xtuner/v1/model/{core,hf}/**`,
   `xtuner/_testing/**`, and mirrored core tests
-  `tests/{ops_core,module_core,model_core,model_hf}/**`.
+  `tests/{ops/core,module/core,model/core,model/hf}/**`.
   Also frozen: `xtuner/v1/model/__init__.py` (`__all__` / `model_mapping`),
   `xtuner/v1/ops/__init__.py` (static exports, zero `__getattr__`), and the
   synthetic rollout tests `tests/model/test_synthetic_{text,vlm}_models.py`.
@@ -81,7 +86,7 @@ Rank `i` may only import Rank `j <= i`. Read
   - `xtuner/v1/model/<family>/**` — self-contained family package.
   - `tests/model/<family>/test_conformance.py` — Tier 2 strict mounted-disk F3
     `ModelConformanceSpec` / `ModelConformanceSuite` slice.
-  - `xtuner/v1/model_registry.py` — add one static `match model_type:` branch.
+  - `xtuner/v1/model/registry.py` — add one static `match model_type:` branch.
   - Optional smoke deliverable: `ci/config/<name>.py` + design doc under
     `docs/design/`.
 - **Cross-family reuse inside Rank 7:** only public Config/Model imports along
@@ -89,11 +94,12 @@ Rank `i` may only import Rank `j <= i`. Read
   `internvl -> intern_s1 & qwen3`, `qwen3_vl` text configs reusing `qwen3`).
   Importing another family's private `model/<family_b>/ops/` is forbidden (`R3`);
   promote an op to L1 `ops/` only when a second family genuinely reuses it.
-- **Canonical imports only (`R15`):** import from the seven canonical packages
-  (`xtuner.v1.model_core.*`, `model_hf.*`, `module_core.*`, `module.*`,
-  `ops.*`, `ops_core.*`, or `model/<family>/*`). Never import legacy compatibility
-  shims from new code or tests; `model/{dense,moe,compose}/**` are pure
-  re-export shims (`R13`). Never create new shim files (`R15` frozen allowlist).
+- **Canonical imports only (`R15`):** import from the three canonical packages
+  (`xtuner.v1.model.core.*`, `xtuner.v1.model.hf.*`, `xtuner.v1.module.*`,
+  `xtuner.v1.ops.*`, or `xtuner.v1.model.<family>.*`). Never import legacy
+  compatibility shims or deleted top-level names from new code or tests;
+  `model/{dense,moe,compose}/**` are pure re-export shims (`R13`). Never create
+  new shim files (`R15` frozen allowlist).
 
 ## 2. Choose the reference implementation
 
@@ -123,13 +129,13 @@ Do not copy legacy hand-written VisionSP from the five existing VLMs.
    For VLMs declare `text_config`, `vision_config`, `projector_config` and
    `named_towers()` `TowerSpec.config_scope` accurately.
 2. **Model (`modeling.py`, `text.py`, `vision.py`, `projector.py`)**:
-   - Inherit `Dense`/`MoE` (`model_core`) or `BaseComposeModel`
-     (`model_core/compose.py`). `BaseModel` only holds
+   - Inherit `Dense`/`MoE` (`model/core`) or `BaseComposeModel`
+     (`model/core/compose.py`). `BaseModel` only holds
      `_checkpoint_io: CheckpointService | None` (`CheckpointService(ABC)`).
    - Standard decoder layers reuse `StandardDecoderLayer(DecoderLayerContract)`
-     (`module_core`) with `DenseMLP` / `MoEFFN`; non-standard frontier layers
-     (CSA², `SinglePassHC`, Engram) compose primitives inside `model/<family>/`
-     and never enter `module_core/`.
+     (Rank-3 `module/decoder_layer/`) with `DenseMLP` / `MoEFFN`; non-standard
+     frontier layers (CSA², `SinglePassHC`, Engram) compose primitives inside
+     `model/<family>/` and never enter `module/`.
    - Attention variants live in `module/attention/` (`MHAConfig`, `MLAConfig`,
      `GatedDeltaNetConfig`, `KDAConfig`); model-private frontier attention such as
      `CSA2Config` lives in `xtuner/v1/model/deepseek_v41/csa2/config.py`; routers in
@@ -144,14 +150,14 @@ Do not copy legacy hand-written VisionSP from the five existing VLMs.
    `expert_layout` including `per_expert_split`/`stacked_3d_gate_up_down`/
    `stacked_3d_in_out`, `mtp_rule`, rewrites) and bind in `__init__`:
    ```python
-   from xtuner.v1.model_hf import bind_hf_checkpoint_io
+   from xtuner.v1.model.hf import bind_hf_checkpoint_io
 
    io = bind_hf_checkpoint_io(self, adapter=adapter)
    super().__init__(config, checkpoint_io=io)
    ```
    For compose models bind `ComposeCheckpointIO` and implement `named_towers()`
    with accurate `config_scope`. `save_hf`/`from_hf`/`prepare_hf` strict paths and
-   index bijection checks are provided by `model_hf`; do not hand-roll key
+   index bijection checks are provided by `model/hf`; do not hand-roll key
    rewriting in `forward`.
 4. **Private L2 ops**: place under `model/<family>/ops/` with `OptionalDep` and
    static `match` resolver (`resolve_*_op`); private JIT leaves (`_*.py`,
@@ -159,7 +165,7 @@ Do not copy legacy hand-written VisionSP from the five existing VLMs.
    No `OP_REGISTRY` / `@register_op` (`OPS-R5`), no try/except ImportError
    wrapping internal imports (`OPS-R3`), and each L2 package needs an anchored
    `OpConformanceSpec` (`OPS-R6`).
-5. **Register (`xtuner/v1/model_registry.py`)**: add only a branch inside
+5. **Register (`xtuner/v1/model/registry.py`)**: add only a branch inside
    `resolve_model_config_cls`:
    ```python
    case "your_model_type":
@@ -211,7 +217,7 @@ Put test code under `tests/model/<family>/`. Option A two-tier structure:
    - `HFCheckpointLoader` reads only the needed shard.
 
 ```python
-from xtuner.v1.model_registry import get_model_config_from_hf
+from xtuner.v1.model.registry import get_model_config_from_hf
 
 with torch.device("meta"):
     cfg = get_model_config_from_hf(hf_model_path)
@@ -257,8 +263,8 @@ environment):
 ```bash
 python .dev_scripts/check_model_boundaries.py
 python .dev_scripts/check_agent_boundaries.py
-ruff check xtuner/v1/model/<family> xtuner/v1/model_registry.py tests/model/<family>
-ruff format --check xtuner/v1/model/<family> xtuner/v1/model_registry.py tests/model/<family>
+ruff check xtuner/v1/model/<family> xtuner/v1/model/registry.py tests/model/<family>
+ruff format --check xtuner/v1/model/<family> xtuner/v1/model/registry.py tests/model/<family>
 .dev_scripts/mypy_entrypoint.sh
 python .dev_scripts/test_pydantic.py
 pytest tests/model/<family>/ tests/model/test_boundaries_*.py --durations=0

@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 
 from xtuner.v1.config.optim import MuonConfig
-from xtuner.v1.model_core.base import BaseModel, TransformerConfig
+from xtuner.v1.model.core.base import BaseModel, TransformerConfig
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.residual.hyper_connection import (
     HCMix,

@@ -16,7 +16,7 @@ These switches are only meant for the bitwise-parity tests. Production / trainin
 XTuner path (compile-friendly custom_op wraps).
 """
 
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops.base import use_hf_oracle
 
 
 def _hf_impl_enabled() -> bool:

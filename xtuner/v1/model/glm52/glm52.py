@@ -17,8 +17,8 @@ except ImportError:
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss import BalancingLossConfig, ZLossConfig
-from xtuner.v1.model_core import MoE, MoEConfig, StackHooks
-from xtuner.v1.model_hf import (
+from xtuner.v1.model.core import MoE, MoEConfig, StackHooks
+from xtuner.v1.model.hf import (
     CheckpointIO,
     HFWeightAdapter,
     MTPKeyRule,
@@ -26,12 +26,12 @@ from xtuner.v1.model_hf import (
     WeightDequantizer,
     bind_hf_checkpoint_io,
 )
+from xtuner.v1.module.decoder_layer import DenseMLPConfig, LayerForwardOutput, MoEFFNConfig
 from xtuner.v1.module.mtp import MTPBlock, MTPConfig, MTPLayer
 from xtuner.v1.module.mtp.mtp_block import MTPInternalOutput
+from xtuner.v1.module.rms_norm import RMSNormConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, LayerForwardOutput, MoEFFNConfig
-from xtuner.v1.module_core.rms_norm import RMSNormConfig
 
 from .dsa_mla import DSAMLAConfig, Glm52DSACarry
 from .dsa_topk_sharing import dsa_topk_source_layer, dsa_topk_source_layers

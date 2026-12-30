@@ -47,8 +47,8 @@ from xtuner.v1.datasets.config import BaseDataloaderConfig, DataloaderConfig, Da
 from xtuner.v1.engine import TrainEngine
 from xtuner.v1.engine.train_engine import TrainStepInfo
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model_core.base import ModelItem, XTunerBaseModelConfig
-from xtuner.v1.model_core.moe import MoEConfig
+from xtuner.v1.model.core.backbone import MoEConfig
+from xtuner.v1.model.core.base import ModelItem, XTunerBaseModelConfig
 from xtuner.v1.patch import (
     patch_dcp_async_daemon_port,
     patch_dcp_save_state_dict,

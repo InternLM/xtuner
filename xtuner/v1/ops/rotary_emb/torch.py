@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from xtuner.v1.ops_core.base import OpBackend
+from xtuner.v1.ops.base import OpBackend
 
 from ..attn.protocol import _doc_ids_from_cu_seqlens
 from .protocol import RoPEOp

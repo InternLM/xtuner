@@ -5,7 +5,7 @@ description: Synchronize xtuner's supported model documentation (docs/en/pretrai
 
 # Update XTuner Supported Model Docs
 
-Keep the English and Chinese `model.md` files synchronized with the actual Config classes in `xtuner/v1/model/` (with base hierarchy resolved from `xtuner/v1/model_core/`).
+Keep the English and Chinese `model.md` files synchronized with the actual Config classes in `xtuner/v1/model/` (with base hierarchy resolved from `xtuner/v1/model/core/`).
 
 ## Scan the Codebase
 
@@ -15,10 +15,10 @@ Run the bundled scan script from the xtuner project root to discover all top-lev
 python3 .agents/skills/xtuner-sync-supported-models/scripts/scan_model_configs.py .
 ```
 
-The script scans both `xtuner/v1/model_core/` (to resolve the `XTunerBaseModelConfig` → `TransformerConfig` / `MoEConfig` / `BaseComposeConfig` base chain) and `xtuner/v1/model/`, and filters out non-top-level component sub-configs (`*VisionConfig`, `*ProjectorConfig`, `*AlignerConfig`, `CSA2Config`, `EngramConfig`, `*MTPConfig`, `*LossConfig`, `*RouterConfig`, `*MLAConfig`, `HeadConfig`).
+The script scans both `xtuner/v1/model/core/` (to resolve the `XTunerBaseModelConfig` → `TransformerConfig` / `MoEConfig` / `BaseComposeConfig` base chain) and family packages under `xtuner/v1/model/`, and filters out non-top-level component sub-configs (`*VisionConfig`, `*ProjectorConfig`, `*AlignerConfig`, `CSA2Config`, `EngramConfig`, `*MTPConfig`, `*LossConfig`, `*RouterConfig`, `*MLAConfig`, `HeadConfig`).
 
 It outputs JSON with three keys:
-- `core_bases`: core hierarchy classes from `xtuner/v1/model_core/` (`XTunerBaseModelConfig`, `TransformerConfig`, `MoEConfig`, `BaseComposeConfig`)
+- `core_bases`: core hierarchy classes from `xtuner/v1/model/core/` (`XTunerBaseModelConfig`, `TransformerConfig`, `MoEConfig`, `BaseComposeConfig`)
 - `configs`: list of every supported model `*Config` class under `xtuner/v1/model/` with its `parents`, `category` (`dense` / `moe` / `compose`), and `file` path
 - `children`: parent-to-children mapping for the full hierarchy tree starting at `XTunerBaseModelConfig`
 
@@ -42,7 +42,7 @@ Include direct descendants of `TransformerConfig` and `MoEConfig` that define a 
 - MoE bases: `DeepSeekV3Config`, `DeepseekV41Config`, `Glm52MoEConfig`, `Glm53TextMoEConfig`, `GptOssConfig`, `Qwen3MoEConfig`, `Qwen3_5_VLTextMoEConfig`, `Qwen3_5_VLTextMoESplitConfig`
 
 Exclude from the base table:
-- `MoEConfig` — it is an intermediate core class in `xtuner/v1/model_core/`, not a usable model family
+- `MoEConfig` — it is an intermediate core class in `xtuner/v1/model/core/`, not a usable model family
 
 ### Rules for the Concrete Model table
 

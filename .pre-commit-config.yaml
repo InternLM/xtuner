@@ -4,7 +4,7 @@ files: >
     xtuner/_testing/.* |
     plugins/mini_agent/.* |
     tests/plugins/mini_agent/.* |
-    tests/(ops_core|ops|module_core|module|model_core|model_hf|model)/.* |
+    tests/(ops|module|model)/.* |
     tests/rl/(test_direct_session_contracts|test_rollout_observability|test_sandbox_runtime_v3|test_trial_ray|test_session_finish_integration|test_attempt_contract|test_sandbox_agent_loop_v3)\.py |
     .dev_scripts/check_agent_boundaries.py |
     .dev_scripts/check_model_boundaries.py |

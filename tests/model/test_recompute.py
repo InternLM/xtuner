@@ -5,7 +5,7 @@ import torch
 from torch import nn
 from torch.autograd.graph import saved_tensors_hooks
 
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, reuse_during_recompute
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing, reuse_during_recompute
 from xtuner.v1.utils import clean_param_name
 
 

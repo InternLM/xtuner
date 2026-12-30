@@ -6,13 +6,14 @@ from pathlib import Path
 from typing import Any
 
 from _model_boundary_constants import (
-    _CORE_EXTERNAL_ISOLATION_PACKAGES,
     _FORBIDDEN_CORE_HF_ATTRS,
     _FROZEN_MODEL_EXPORTS,
     _HF_FORBIDDEN_IMPORT_ROOTS,
     _INIT_PACKAGES,
     _MIXED_DENSE_MOE_FAMILIES,
+    _MODEL_NON_FAMILY_DIRS,
     _MOE_MODEL_FAMILIES,
+    _R11_PURE_RANKS,
     _R14_CORE_FILES,
     _STRING_REF_RE,
     _UNWAIVABLE_GATES,
@@ -36,7 +37,10 @@ from _model_boundary_index import (
     _iter_module_level_stmts,
     _module_expr_bindings,
     _op_conformance_test_files,
+    _rank_check_targets,
     _RepoIndex,
+    rank_of_module,
+    resolve_subpath_rank,
 )
 
 
@@ -47,29 +51,33 @@ def _is_forbidden_hf_attr(attr: str) -> bool:
 def check_r11_core_external_isolation(root: Path, repo: _RepoIndex | None = None) -> list[str]:
     index = repo or _RepoIndex(root)
     out: list[str] = []
-    for sub in _CORE_EXTERNAL_ISOLATION_PACKAGES:
+    for sub in ("ops", "module", "model"):
         for path in index.py_files_under(root / "xtuner" / "v1" / sub):
             rel = index.rel(path)
+            if resolve_subpath_rank(rel) not in _R11_PURE_RANKS:
+                continue
             _, pkg, _ = index.module_info(path)
-            # 模块顶层、函数体乃至 TYPE_CHECKING 分支均禁止引入 transformers / safetensors / huggingface_hub / model_hf
+            # 模块顶层、函数体乃至 TYPE_CHECKING 分支均禁止引入 transformers / safetensors / huggingface_hub / model.hf
             for node in index.iter_nodes(path):
                 if not isinstance(node, (ast.Import, ast.ImportFrom)):
                     continue
                 for imp_target in _import_targets(node, pkg):
                     if imp_target.split(".")[0] in _HF_FORBIDDEN_IMPORT_ROOTS:
                         out.append(
-                            f"R11: {rel}:{node.lineno}: *_core must not import {imp_target} (external HF isolation)"
+                            f"R11: {rel}:{node.lineno}: pure core domain must not import {imp_target} (external HF isolation)"
                         )
                         break
-                    if _in_module_tree(imp_target, "xtuner.v1.model_hf"):
+                    if _in_module_tree(imp_target, "xtuner.v1.model.hf") or _in_module_tree(
+                        imp_target, "xtuner.v1.model_hf"
+                    ):
                         out.append(
-                            f"R11: {rel}:{node.lineno}: *_core must not import {imp_target} "
-                            "(incl. TYPE_CHECKING; model_hf isolation)"
+                            f"R11: {rel}:{node.lineno}: pure core domain must not import {imp_target} "
+                            "(incl. TYPE_CHECKING; model/hf isolation)"
                         )
                         break
     for rel, cls_name in (
-        ("xtuner/v1/model_core/base.py", "BaseModel"),
-        ("xtuner/v1/model_core/compose.py", "BaseComposeModel"),
+        ("xtuner/v1/model/core/base.py", "BaseModel"),
+        ("xtuner/v1/model/core/compose.py", "BaseComposeModel"),
     ):
         path = root / rel
         if not path.is_file():
@@ -132,15 +140,15 @@ def check_r12_static_entrypoints(root: Path, repo: _RepoIndex | None = None) -> 
     v1_root = root / "xtuner" / "v1"
     scanned: set[Path] = set()
     if v1_root.is_dir():
-        # R12 严格限定在七包（含嵌套 __init__.py）、全部 ops*/ 模块，以及 D2 后的顶层 model_registry.py。
+        # R12 严格限定在三顶层包（含嵌套 __init__.py）、全部 ops/ 模块，以及 model/registry.py。
         for pkg in _INIT_PACKAGES:
             pkg_root = v1_root / pkg
             if pkg_root.is_dir():
                 scanned.update(p for p in pkg_root.rglob("__init__.py") if "__pycache__" not in p.parts)
-        for ops_root in sorted(v1_root.glob("ops*")):
-            if ops_root.is_dir():
-                scanned.update(index.py_files_under(ops_root))
-        model_registry = v1_root / "model_registry.py"
+        ops_root = v1_root / "ops"
+        if ops_root.is_dir():
+            scanned.update(index.py_files_under(ops_root))
+        model_registry = v1_root / "model" / "registry.py"
         if model_registry.is_file():
             scanned.add(model_registry)
     for path in sorted(scanned):
@@ -165,7 +173,7 @@ def check_r12_static_entrypoints(root: Path, repo: _RepoIndex | None = None) -> 
                 and stmt.target.id == "__getattr__"
             ):
                 out.append(f"R12: {rel}:{stmt.lineno}: static entrypoint module must not assign __getattr__ (D2)")
-    reg_path = root / "xtuner" / "v1" / "model_registry.py"
+    reg_path = root / "xtuner" / "v1" / "model" / "registry.py"
     if reg_path.is_file():
         rel = index.rel(reg_path)
         tree = index.tree(reg_path)
@@ -173,15 +181,23 @@ def check_r12_static_entrypoints(root: Path, repo: _RepoIndex | None = None) -> 
         for stmt in index.module_stmts(reg_path):
             if isinstance(stmt, ast.ImportFrom) and stmt.level > 0:
                 out.append(
-                    f"R12: {rel}:{stmt.lineno}: model_registry.py forbids module-scope eager model family import (D2)"
+                    f"R12: {rel}:{stmt.lineno}: model/registry.py forbids module-scope eager relative model import (D2)"
                 )
                 continue
-            if isinstance(stmt, (ast.Import, ast.ImportFrom)) and any(
-                t == "xtuner.v1.model" or t.startswith("xtuner.v1.model.") for t in _import_targets(stmt, reg_pkg)
-            ):
-                out.append(
-                    f"R12: {rel}:{stmt.lineno}: model_registry.py forbids module-scope eager model family import (D2)"
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                bad_eager = next(
+                    (
+                        t
+                        for t in _rank_check_targets(stmt, reg_pkg)
+                        if rank_of_module(t) in (6, 7) or _in_module_tree(t, "xtuner.v1.model_hf")
+                    ),
+                    None,
                 )
+                if bad_eager is not None:
+                    out.append(
+                        f"R12: {rel}:{stmt.lineno}: model/registry.py forbids module-scope eager model family/hf "
+                        f"import {bad_eager!r} (only model.core allowed at module scope; D2)"
+                    )
         has_static_match_import = False
         for node in index.iter_nodes(reg_path):
             if isinstance(node, ast.Match):
@@ -191,20 +207,22 @@ def check_r12_static_entrypoints(root: Path, repo: _RepoIndex | None = None) -> 
                         and stmt.level == 0
                         and stmt.module is not None
                         and stmt.module.startswith("xtuner.v1.model.")
-                        and bool(stmt.module[len("xtuner.v1.model.") :].split(".")[0])
+                        and (fam := stmt.module[len("xtuner.v1.model.") :].split(".")[0])
+                        and fam not in _MODEL_NON_FAMILY_DIRS
+                        and fam != "registry"
                         for stmt in case.body
                     ):
                         has_static_match_import = True
             if isinstance(node, ast.Attribute) and node.attr in {"import_module", "locate", "__import__"}:
-                out.append(f"R12: {rel}:{node.lineno}: model_registry.py forbids reflection {node.attr} (D2)")
+                out.append(f"R12: {rel}:{node.lineno}: model/registry.py forbids reflection {node.attr} (D2)")
             elif isinstance(node, ast.Name) and node.id in {"import_module", "locate", "AutoConfig", "__import__"}:
-                out.append(f"R12: {rel}:{node.lineno}: model_registry.py forbids symbol {node.id} (D2)")
+                out.append(f"R12: {rel}:{node.lineno}: model/registry.py forbids symbol {node.id} (D2)")
             elif isinstance(node, ast.Attribute) and node.attr == "AutoConfig":
-                out.append(f"R12: {rel}:{node.lineno}: model_registry.py forbids AutoConfig (D2)")
+                out.append(f"R12: {rel}:{node.lineno}: model/registry.py forbids AutoConfig (D2)")
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name.split(".")[0] == "pydoc":
-                        out.append(f"R12: {rel}:{node.lineno}: model_registry.py forbids import {alias.name} (D2)")
+                        out.append(f"R12: {rel}:{node.lineno}: model/registry.py forbids import {alias.name} (D2)")
                         break
             elif isinstance(node, ast.ImportFrom):
                 for alias in node.names:
@@ -212,24 +230,39 @@ def check_r12_static_entrypoints(root: Path, repo: _RepoIndex | None = None) -> 
                         "pydoc",
                         "importlib",
                     ):
-                        out.append(f"R12: {rel}:{node.lineno}: model_registry.py forbids import {alias.name} (D2)")
+                        out.append(f"R12: {rel}:{node.lineno}: model/registry.py forbids import {alias.name} (D2)")
                         break
             elif (
                 isinstance(node, ast.Constant) and isinstance(node.value, str) and _STRING_REF_RE.fullmatch(node.value)
             ):
                 out.append(
-                    f"R12: {rel}:{node.lineno}: model_registry.py forbids string-reflection literal {node.value!r}"
+                    f"R12: {rel}:{node.lineno}: model/registry.py forbids string-reflection literal {node.value!r}"
                 )
         if not has_static_match_import:
             out.append(
-                f"R12: {rel}:1: model_registry.py requires static match with branch-local "
+                f"R12: {rel}:1: model/registry.py requires static match with branch-local "
                 "from xtuner.v1.model.<family> import ... (D2)"
             )
     init_path = root / "xtuner" / "v1" / "model" / "__init__.py"
     if init_path.is_file():
         rel = index.rel(init_path)
         tree = index.tree(init_path)
+        _, init_pkg, _ = index.module_info(init_path)
         module_stmts = index.module_stmts(init_path)
+        for imp in index.module_imports(init_path):
+            bad_init_imp = next(
+                (
+                    t
+                    for t in _rank_check_targets(imp, init_pkg)
+                    if rank_of_module(t) in (6, 7) or _in_module_tree(t, "xtuner.v1.model_hf")
+                ),
+                None,
+            )
+            if bad_init_imp is not None:
+                out.append(
+                    f"R12: {rel}:{imp.lineno}: model/__init__.py module-scope import {bad_init_imp!r} forbidden "
+                    "(only model.core allowed at module scope; move registry/family into PEP 562 __getattr__)"
+                )
         for call in _iter_eager_calls(module_stmts):
             func = call.func
             fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
@@ -418,7 +451,7 @@ def _check_r14_waivers(
 
 def _registered_model_families(root: Path, repo: _RepoIndex | None = None) -> set[str]:
     index = repo or _RepoIndex(root)
-    reg_path = root / "xtuner" / "v1" / "model_registry.py"
+    reg_path = root / "xtuner" / "v1" / "model" / "registry.py"
     if not reg_path.is_file():
         return set()
     families: set[str] = set()
@@ -430,7 +463,7 @@ def _registered_model_families(root: Path, repo: _RepoIndex | None = None) -> se
             and node.module.startswith("xtuner.v1.model.")
         ):
             parts = node.module.split(".")
-            if len(parts) >= 4 and parts[3]:
+            if len(parts) >= 4 and parts[3] and parts[3] not in _MODEL_NON_FAMILY_DIRS and parts[3] != "registry":
                 families.add(parts[3])
     return families
 

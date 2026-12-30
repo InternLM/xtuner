@@ -29,13 +29,13 @@ from pydantic import ConfigDict, Field
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config
-from xtuner.v1.module_core.decoder_layer.contract import AttentionConfig, AttentionOutput
-from xtuner.v1.module_core.linear import build_linear
+from xtuner.v1.module.decoder_layer.contract import AttentionConfig, AttentionOutput
+from xtuner.v1.module.linear import build_linear
 from xtuner.v1.ops import CausalConv1dOp, resolve_causal_conv1d_op
+from xtuner.v1.ops.base import Conv1dBackendName, OpBackendConfig, resolve_backend_choice, use_hf_oracle
+from xtuner.v1.ops.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.ops.fp32_linear import fp32_linear
 from xtuner.v1.ops.kda import get_chunk_kda_fn, get_fused_kda_gate_fn
-from xtuner.v1.ops_core.base import Conv1dBackendName, OpBackendConfig, resolve_backend_choice, use_hf_oracle
-from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
 

@@ -311,7 +311,7 @@ class TestGlm53TextMoEForwardBackward:
         assert model.mtp_block is not None
         assert len(model.mtp_block.layers) == 1
         mtp_decoder = model.mtp_block.layers[0].decoder_layer
-        from xtuner.v1.module_core.decoder_layer.residual_connector import PlainResidual
+        from xtuner.v1.module.decoder_layer.residual_connector import PlainResidual
 
         assert isinstance(mtp_decoder.attn_residual, PlainResidual)  # checkpoint layers.45 has no hc_* params
 
@@ -647,7 +647,7 @@ class TestGlm53StandardLayerHFRoundTrip:
         from safetensors import safe_open
         from safetensors.torch import save_file
 
-        from xtuner.v1.model_hf.checkpoint_io import CheckpointIO
+        from xtuner.v1.model.hf.checkpoint_io import CheckpointIO
         from xtuner.v1.utils.load_spec import LoadSpec
 
         torch.manual_seed(23)
@@ -699,6 +699,6 @@ class TestGlm53StandardLayerHFRoundTrip:
             torch.testing.assert_close(param.detach(), ref, rtol=0, atol=0, msg=lambda m, n=name: f"{n}: {m}")
 
         assert model.stack_hooks.hc_mult == cfg.mhc.hc_mult
-        from xtuner.v1.module_core.decoder_layer.residual_connector import PlainResidual
+        from xtuner.v1.module.decoder_layer.residual_connector import PlainResidual
 
         assert isinstance(model.mtp_block.layers[0].decoder_layer.attn_residual, PlainResidual)

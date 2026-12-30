@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 from .protocol import GROUPED_GEMM_BACKEND_DEP, MINDSPEED_GMM_EXT, GroupGemmOp
 

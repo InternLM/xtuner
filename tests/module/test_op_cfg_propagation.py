@@ -31,14 +31,14 @@ from xtuner.v1.module.attention.gated_deltanet import GatedDeltaNetConfig
 from xtuner.v1.module.attention.kda import KDAConfig
 from xtuner.v1.module.attention.mha import MHAConfig
 from xtuner.v1.module.attention.mla import MLAConfig
-from xtuner.v1.module.mtp import MTPBlock, MTPConfig, MTPLayer
-from xtuner.v1.module.residual import HyperConnection, MHCConfig, SinglePassHC, SinglePassHCConfig
-from xtuner.v1.module_core.decoder_layer import (
+from xtuner.v1.module.decoder_layer import (
     MoEFFNConfig,
     StandardDecoderLayerConfig,
 )
-from xtuner.v1.module_core.grouped_linear import GroupedLinear, MoEBlock, build_grouped_linear
-from xtuner.v1.module_core.rms_norm import RMSNormConfig
+from xtuner.v1.module.grouped_linear import GroupedLinear, MoEBlock, build_grouped_linear
+from xtuner.v1.module.mtp import MTPBlock, MTPConfig, MTPLayer
+from xtuner.v1.module.residual import HyperConnection, MHCConfig, SinglePassHC, SinglePassHCConfig
+from xtuner.v1.module.rms_norm import RMSNormConfig
 from xtuner.v1.ops import AttnOp, AttnOpOutputs, OpBackendConfig
 from xtuner.v1.ops.attn import FLEX_ATTN, TORCH_EAGER_ATTN
 from xtuner.v1.ops.causal_conv1d import TORCH_CAUSAL_CONV1D
@@ -63,9 +63,7 @@ class _DummyOverrideAttnOp(AttnOp):
 class TestOpCfgFourTierPrecedence:
     """验证 op_override > attn_by_layer_type > op_cfg > module_local > auto 四级优先级。"""
 
-    def test_mha_preserves_local_flex_when_op_cfg_only_sets_group_gemm(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_mha_preserves_local_flex_when_op_cfg_only_sets_group_gemm(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证只传 OpBackendConfig(group_gemm='torch') 时 MHAConfig(attn_impl='flex_attention') 保持 flex 零误伤，并验证四级优先级与 q/k norm 透传
         # 示例:
         #   op_cfg = OpBackendConfig(group_gemm="torch") -> attn_op is FLEX_ATTN
@@ -124,7 +122,9 @@ class TestOpCfgFourTierPrecedence:
             op_backend="flex",
         )
         # 仅设置 group_gemm 时保持局部 op_backend="flex"
-        mla_flex = mla_cfg.build(hidden_size=8, layer_type="full_attention", op_cfg=OpBackendConfig(group_gemm="torch"))
+        mla_flex = mla_cfg.build(
+            hidden_size=8, layer_type="full_attention", op_cfg=OpBackendConfig(group_gemm="torch")
+        )
         assert mla_flex.attn_op is FLEX_ATTN and mla_flex.op_backend == "flex"
 
         # op_cfg.attn_by_layer_type 与 rms_norm 透传

@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 from torch.distributed.tensor import DTensor, Shard
 
-from xtuner.v1.ops_core.comm.foreach_allgather import foreach_all_gather
+from xtuner.v1.ops.comm.foreach_allgather import foreach_all_gather
 from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.interleaved_shard import RuntimeLayout
 

@@ -44,13 +44,13 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.ops.base import OptionalDep
+from xtuner.v1.ops.comm import gather_for_sequence_parallel
 from xtuner.v1.ops.sparse_mla.sequence_parallel_indexer import (
     get_indexer_sp_partition,
     redistribute_indexer_queries,
 )
 from xtuner.v1.ops.sparse_mla.tilelang import tilelang_indexer_topk_from_ranges
-from xtuner.v1.ops_core import OptionalDep
-from xtuner.v1.ops_core.comm import gather_for_sequence_parallel
 
 from .protocol import KPoolOp
 

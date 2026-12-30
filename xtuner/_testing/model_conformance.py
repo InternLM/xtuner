@@ -45,10 +45,10 @@ from torch.utils._pytree import tree_flatten
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model_core.base import BaseModel
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
-from xtuner.v1.model_core.compose import BaseComposeModel
-from xtuner.v1.model_hf.checkpoint_io import (
+from xtuner.v1.model.core.base import BaseModel
+from xtuner.v1.model.core.compose import BaseComposeModel
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing, clean_checkpoint_fqn
+from xtuner.v1.model.hf.checkpoint_io import (
     assert_dcp_dir_not_pre_3b_legacy,
     bind_compose_checkpoint_io,
     bind_hf_checkpoint_io,

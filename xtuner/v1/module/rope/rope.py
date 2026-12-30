@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from pydantic import BaseModel, ConfigDict
 from typing_extensions import deprecated, overload
 
-from xtuner.v1.module_core.rope import BaseRotaryEmbedding, DefaultRoPEConfig
+from xtuner.v1.module.rope.protocol import BaseRotaryEmbedding, DefaultRoPEConfig
 from xtuner.v1.ops import RoPEOp, RoPEStyleName, resolve_rope_op
 from xtuner.v1.utils import get_logger, log_rank0
 from xtuner.v1.utils.device import get_device

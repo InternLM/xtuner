@@ -8,7 +8,7 @@ from typing import Any, Literal, assert_never, cast
 import torch
 import torch.nn.functional as F
 
-from xtuner.v1.ops_core.base import (
+from xtuner.v1.ops.base import (
     GroupGemmBackendName,
     OptionalDep,
     resolve_device_type,

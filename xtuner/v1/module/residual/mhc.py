@@ -33,10 +33,10 @@ import torch
 from pydantic import ConfigDict, Field
 from torch import Tensor, nn
 
-from xtuner.v1.module_core.decoder_layer.contract import ResidualConfig
+from xtuner.v1.module.decoder_layer.contract import ResidualConfig
 from xtuner.v1.ops import hc_post as hc_post_ops
+from xtuner.v1.ops.base import MHCBackendName, OpBackendConfig, resolve_device_type, use_hf_oracle
 from xtuner.v1.ops.fp32_linear import fp32_linear
-from xtuner.v1.ops_core.base import MHCBackendName, OpBackendConfig, resolve_device_type, use_hf_oracle
 from xtuner.v1.utils.compile import maybe_compile
 
 

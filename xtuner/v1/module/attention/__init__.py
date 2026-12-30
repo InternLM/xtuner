@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
+from xtuner.v1.module.decoder_layer.contract import AttentionOutput
 
 from .gated_deltanet import GatedDeltaNet, GatedDeltaNetConfig
 from .kda import KDAConfig, KimiDeltaAttention

@@ -5,7 +5,7 @@
 own entry point, which is the numerical reference but breaks the graph when compiled.
 """
 
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops.base import use_hf_oracle
 
 
 def _hf_impl_enabled() -> bool:

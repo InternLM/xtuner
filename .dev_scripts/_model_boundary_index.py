@@ -6,7 +6,114 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from _model_boundary_constants import _LEGACY_SHIM_MODEL_MODULES, _LEGACY_SHIM_PKG_PREFIXES
+from _model_boundary_constants import (
+    _LEGACY_SHIM_MODEL_MODULES,
+    _LEGACY_SHIM_PKG_PREFIXES,
+    _MODULE_RANK3_DIRS,
+    _MODULE_RANK3_FILES,
+    _OPS_RANK1_DIRS,
+    _OPS_RANK1_FILES,
+)
+
+
+def resolve_subpath_rank(rel_path: str) -> int | None:
+    """Map a repo-relative path under ``xtuner/v1/{ops,module,model}`` to its 1..7 DAG rank."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    parts = norm.split("/")
+    if len(parts) < 4 or parts[0] != "xtuner" or parts[1] != "v1":
+        return None
+    top = parts[2]
+    rest = parts[3:]
+    sub_rel = "/".join(rest)
+
+    if top == "ops":
+        if (len(rest) == 1 and rest[0] in _OPS_RANK1_FILES) or rest[0] in _OPS_RANK1_DIRS:
+            return 1
+        return 2
+
+    if top == "module":
+        if sub_rel in _MODULE_RANK3_FILES or rest[0] in _MODULE_RANK3_DIRS:
+            return 3
+        return 4
+
+    if top == "model":
+        if rest[0] == "core":
+            return 5
+        if rest[0] == "hf":
+            return 6
+        return 7
+
+    return None
+
+
+def rank_of_module(dotted: str) -> int | None:
+    """Map an imported dotted module name under ``xtuner.v1.{ops,module,model}`` to its 1..7 DAG rank."""
+    segs = dotted.split(".")
+    if len(segs) < 3 or segs[0] != "xtuner" or segs[1] != "v1":
+        return None
+    top = segs[2]
+    rest = segs[3:]
+
+    if top == "ops":
+        if not rest:
+            return 2
+        if rest[0] == "base" or rest[0] in _OPS_RANK1_DIRS:
+            return 1
+        return 2
+
+    if top == "module":
+        if not rest:
+            return 4
+        if rest[0] in _MODULE_RANK3_DIRS:
+            return 3
+        if len(rest) >= 2 and rest[0] == "rope" and rest[1] == "protocol":
+            return 3
+        return 4
+
+    if top == "model":
+        if not rest:
+            return 7
+        if rest[0] == "core":
+            return 5
+        if rest[0] == "hf":
+            return 6
+        return 7
+
+    return None
+
+
+_RANK_CONTAINER_ROOTS = frozenset(
+    {
+        "xtuner.v1",
+        "xtuner.v1.ops",
+        "xtuner.v1.module",
+        "xtuner.v1.module.rope",
+        "xtuner.v1.model",
+    }
+)
+
+
+def _rank_check_targets(node: ast.Import | ast.ImportFrom, pkg: str) -> list[str]:
+    """Return dotted module targets for rank-aware import checks without blaming container roots for lower subpackages."""
+    if isinstance(node, ast.Import):
+        return [a.name for a in node.names]
+    try:
+        base = (
+            importlib.util.resolve_name("." * node.level + (node.module or ""), pkg)
+            if node.level
+            else (node.module or "")
+        )
+    except ValueError:
+        base = node.module or ""
+    if base in _RANK_CONTAINER_ROOTS:
+        out: list[str] = []
+        for a in node.names:
+            if a.name == "*":
+                out.append(base)
+            else:
+                out.append(f"{base}.{a.name}")
+        return out
+    return [base] if base else []
 
 
 def _rel(path: Path, root: Path) -> str:
@@ -192,13 +299,6 @@ def _d15_testing_shim_reasons(tree: ast.Module, allowed_prefix: str) -> list[tup
 
 def _is_legacy_shim_file_rel(rel: str) -> bool:
     """True for files located at the explicit external compatibility shim locations."""
-    if any(rel.startswith(f"xtuner/v1/ops/{pkg}/") for pkg in ("comm", "tensor_parallel")):
-        return True
-    if any(
-        rel.startswith(f"xtuner/v1/module/{pkg}/")
-        for pkg in ("linear", "grouped_linear", "rms_norm", "dispatcher", "decoder_layer")
-    ):
-        return True
     if any(rel.startswith(f"xtuner/v1/model/{cat}/") for cat in ("dense", "moe", "compose", "utils")):
         return True
     if rel in {f"xtuner/v1/model/{name}.py" for name in _LEGACY_SHIM_MODEL_MODULES}:

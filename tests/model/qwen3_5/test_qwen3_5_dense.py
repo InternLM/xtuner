@@ -124,7 +124,7 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
         self._patch_fast_pos_embed_interpolate()
         from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
         from xtuner.v1.ops.attn import TORCH_EAGER_ATTN
-        from xtuner.v1.ops_core.base import use_hf_oracle
+        from xtuner.v1.ops.base import use_hf_oracle
         from xtuner.v1.utils import HFCheckpointLoader
 
         raw_data = {

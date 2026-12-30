@@ -1,3 +1,4 @@
+from .protocol import BaseRotaryEmbedding, DefaultRoPEConfig, DefaultRotaryEmbedding, RoPEConfig
 from .rope import (
     InterleavedMRoPEEmbedding,
     RopeParametersConfig,
@@ -9,6 +10,10 @@ from .rope import (
 
 
 __all__ = [
+    "BaseRotaryEmbedding",
+    "DefaultRoPEConfig",
+    "DefaultRotaryEmbedding",
+    "RoPEConfig",
     "RopeParametersConfig",
     "RopeScalingConfig",
     "RotaryEmbedding",

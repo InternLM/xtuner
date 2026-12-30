@@ -36,7 +36,7 @@ from torch.testing._internal.common_distributed import DistributedTestBase
 from torch.utils.checkpoint import checkpoint
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing
 from xtuner.v1.module.attention.kda import KDAConfig, KimiDeltaAttention, fused_kda_gate
 from xtuner.v1.utils.test_utils import init_data_mesh
 
@@ -374,7 +374,7 @@ def _check_ulysses_packed_parity(mesh: DeviceMesh, *, triton_pack: bool, token_m
         triton_pack: Value of the all-to-all module's Triton pack flag.
         token_major: Value of the all-to-all module's token-major flag.
     """
-    import xtuner.v1.ops_core.comm.all_to_all as a2a_module
+    import xtuner.v1.ops.comm.all_to_all as a2a_module
 
     original_pack = a2a_module._A2A_TRITON_PACK
     original_token_major = a2a_module._A2A_TOKEN_MAJOR

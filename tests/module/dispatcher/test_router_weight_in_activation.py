@@ -35,17 +35,16 @@ from torch.distributed.tensor import DTensor
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module.router import NoAuxRouterConfig, RouterResults
-from xtuner.v1.module_core.decoder_layer import (
+from xtuner.v1.module.decoder_layer import (
     BaseMoEDecoderLayer,
     LayerForwardOutput,
     MoEFFN,
     MoEFFNConfig,
     MoEInput,
 )
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig, MoEBlock
-from xtuner.v1.module_core.dispatcher import PostDispatchResult, build_dispatcher
-from xtuner.v1.module_core.dispatcher.agrs import (
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig, MoEBlock
+from xtuner.v1.module.dispatcher import PostDispatchResult, build_dispatcher
+from xtuner.v1.module.dispatcher.agrs import (
     MoEAGRSCombineResult,
     MoEAGRSDispatcher,
     MoEAGRSDispatchResult,
@@ -53,14 +52,15 @@ from xtuner.v1.module_core.dispatcher.agrs import (
     MoEAGRSPreCombineResult,
     MoEAGRSPreDispatchResult,
 )
-from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher, NaivePostDispatchResult
-from xtuner.v1.module_core.dispatcher.deepep import DeepEPPostDispatchResult
-from xtuner.v1.module_core.dispatcher.torch_all2all import (
+from xtuner.v1.module.dispatcher.base import NaiveDispatcher, NaivePostDispatchResult
+from xtuner.v1.module.dispatcher.deepep import DeepEPPostDispatchResult
+from xtuner.v1.module.dispatcher.torch_all2all import (
     TorchAll2AllDispatcher,
     TorchAll2AllDispatchResult,
     TorchAll2AllPostDispatchResult,
     TorchAll2AllPreDispatchResult,
 )
+from xtuner.v1.module.router import NoAuxRouterConfig, RouterResults
 from xtuner.v1.ops.act_fn import native_clamped_swiglu_fp32
 
 
@@ -534,7 +534,7 @@ class TestDistributedRouterWeightInActivation(DeterministicDDPTestCase):
 
     def test_fp32_combine_precision_witness_dispatchers(self):
         # 验证 Naive/TorchAll2All/DeepEP/AGRS 在 RWA 下本地 combine 以 FP32 累加得 130.0，而非 BF16 逐次舍入的 128.0
-        from xtuner.v1.module_core.dispatcher.deepep import DeepEPDispatcher
+        from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
 
         pg = self.create_pg("cuda")
         rank = dist.get_rank()
@@ -751,7 +751,7 @@ class TestDistributedRouterWeightInActivation(DeterministicDDPTestCase):
     @unittest.skipUnless(is_installed("deep_ep"), "deep_ep is not installed")
     def test_deepep_sync_and_async_parity(self):
         # 验证 2-GPU DeepEP（recv_topk_weights 已可微）同步与异步微批前向及 router 梯度等价
-        from xtuner.v1.module_core.dispatcher.deepep import DeepEPDispatcher
+        from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
 
         pg = self.create_pg("cuda")
         rank = dist.get_rank()

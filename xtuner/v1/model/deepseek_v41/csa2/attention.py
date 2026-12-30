@@ -9,11 +9,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
-from xtuner.v1.module_core.linear import build_linear
-from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.module.decoder_layer.contract import AttentionOutput
+from xtuner.v1.module.linear import build_linear
+from xtuner.v1.module.rms_norm import RMSNorm
+from xtuner.v1.ops.base import OpBackendConfig, use_hf_oracle
 from xtuner.v1.ops.sparse_mla import SparseMLAOp
-from xtuner.v1.ops_core.base import OpBackendConfig, use_hf_oracle
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
 

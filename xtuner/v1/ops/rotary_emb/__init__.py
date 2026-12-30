@@ -4,7 +4,7 @@ from typing import assert_never
 
 import torch
 
-from xtuner.v1.ops_core.base import RoPEStyleName, resolve_device_type, use_hf_oracle
+from xtuner.v1.ops.base import RoPEStyleName, resolve_device_type, use_hf_oracle
 
 from ...utils import get_logger
 from .npu import NPURoPEOp, NPUSepHeadRoPEOp

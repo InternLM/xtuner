@@ -7,9 +7,9 @@ from pydantic import ConfigDict
 from typing_extensions import Self
 
 from xtuner.v1.loss import BalancingLossConfig
+from xtuner.v1.model.core import BaseComposeConfig, TransformerConfig, XTunerBaseModelConfig
+from xtuner.v1.model.hf import CheckpointIO
 from xtuner.v1.model.qwen3 import Qwen3MoE30BA3Config, Qwen3MoE235BA22Config
-from xtuner.v1.model_core import BaseComposeConfig, TransformerConfig, XTunerBaseModelConfig
-from xtuner.v1.model_hf import CheckpointIO
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig

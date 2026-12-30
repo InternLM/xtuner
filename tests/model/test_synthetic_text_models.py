@@ -57,13 +57,17 @@ from xtuner._testing.synthetic_conformance import (
     SyntheticModelConformanceSuite,
 )
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.model.core.runtime_compile import (
+    apply_activation_checkpointing,
+    clean_checkpoint_fqn,
+    unwrap_checkpoint,
+)
 from xtuner.v1.model.qwen3 import Qwen3MoEFoPEConfig
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn, unwrap_checkpoint
+from xtuner.v1.module.decoder_layer import DenseMLP, MoEFFN, StandardDecoderLayer
 from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.module.residual.hyper_connection import HyperConnection
 from xtuner.v1.module.rope import RopeParametersConfig
-from xtuner.v1.module_core.decoder_layer import DenseMLP, MoEFFN, StandardDecoderLayer
-from xtuner.v1.ops_core.base import OpBackendConfig
+from xtuner.v1.ops.base import OpBackendConfig
 
 
 @pytest.fixture(autouse=True)
@@ -212,12 +216,12 @@ class TestQwen3_5DenseConformance(SyntheticModelConformanceSuite):
 
     def test_hybrid_compile_auto_downgrade_targets(self) -> None:
         # 验证 Qwen3.5 默认编译目标避开 GDN forward 与整层 forward，且 GDN 层子树触发 fullgraph 自动降级
-        from xtuner.v1.model_core.compile_resolver import _subtree_supports_fullgraph
+        from xtuner.v1.model.core.runtime_compile import _subtree_supports_fullgraph
 
         model = _q35_dense_cfg().build()
         assert not set(model.default_compile_cfg) & {
             "xtuner.v1.module.attention.gated_deltanet.GatedDeltaNet.forward",
-            "xtuner.v1.module_core.decoder_layer.standard_decoder_layer.StandardDecoderLayer.forward",
+            "xtuner.v1.module.decoder_layer.standard_decoder_layer.StandardDecoderLayer.forward",
         }
         l0 = model.layers["0"]
         l3 = model.layers["3"]
@@ -313,7 +317,7 @@ class TestQwen3_5SplitMoEConformance(SyntheticModelConformanceSuite):
         # 验证 Split 模型同样避开 GDN 整层编译目标
         model = _q35_split_cfg().build()
         assert (
-            "xtuner.v1.module_core.decoder_layer.standard_decoder_layer.StandardDecoderLayer.forward"
+            "xtuner.v1.module.decoder_layer.standard_decoder_layer.StandardDecoderLayer.forward"
             not in model.default_compile_cfg
         )
 

@@ -7,8 +7,8 @@ from pydantic import ConfigDict
 from torch import nn
 
 from xtuner.v1.float8.config import Float8Config
-from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead, DraftHeadConfig
-from xtuner.v1.ops_core.base import OpBackendConfig
+from xtuner.v1.module.decoder_layer.draft_head import DraftHead, DraftHeadConfig
+from xtuner.v1.ops.base import OpBackendConfig
 
 
 class MTPConfig(DraftHeadConfig):
@@ -75,7 +75,7 @@ class MTPConfig(DraftHeadConfig):
 
     def validate_with_backbone(self, backbone_cfg: Any) -> None:
         """Validate generic Dense MTP constraints against the owning backbone config."""
-        # Rank 4 module/ 不导入 Rank 5 model_core；按 MoEConfig 标志字段判定 Dense 与 MoE
+        # Rank 4 module/ 不导入 Rank 5 model/core；按 MoEConfig 标志字段判定 Dense 与 MoE
         is_moe = getattr(backbone_cfg, "moe_ffn_cfg", None) is not None
         if not is_moe:
             if not self.frozen:

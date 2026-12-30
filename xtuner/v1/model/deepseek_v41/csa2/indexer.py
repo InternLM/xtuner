@@ -8,10 +8,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from xtuner.v1.model_core.checkpointing import reuse_during_recompute
-from xtuner.v1.module_core.linear import build_linear
-from xtuner.v1.module_core.rms_norm import RMSNorm
-from xtuner.v1.ops_core.base import OpBackendConfig
+from xtuner.v1.model.core.runtime_compile import reuse_during_recompute
+from xtuner.v1.module.linear import build_linear
+from xtuner.v1.module.rms_norm import RMSNorm
+from xtuner.v1.ops.base import OpBackendConfig
 
 from ..ops import quantize_cache
 from .compressor import linear_as_input
@@ -160,7 +160,9 @@ def _csa2_select_indices(
     block_count = math.ceil(width / indexer.candidate_block_size)
     if indexer.uses_candidates and (candidates is None or candidates.shape != (batch, sequence, block_count)):
         raise ValueError("A hierarchical Reindex layer requires a candidate pool from its source layer")
-    indices = torch.full((batch, sequence, min(indexer.topk, width)), -1, dtype=torch.long, device=hidden_states.device)
+    indices = torch.full(
+        (batch, sequence, min(indexer.topk, width)), -1, dtype=torch.long, device=hidden_states.device
+    )
     if width == 0:
         if indexer.is_candidate_source:
             candidates = torch.zeros(batch, sequence, 0, dtype=torch.bool, device=hidden_states.device)
@@ -181,9 +183,7 @@ def _csa2_select_indices(
         candidates = torch.zeros(batch, sequence, block_count, dtype=torch.bool, device=hidden_states.device)
     # 生产路径已由 CSA2StaticMeta.doc_spans 在 CPU 预填，零 cumsum / 零 .tolist() 同步；
     # 仅外部单测直接构造且未提供 doc_spans 时按 offsets 推导兜底。
-    doc_spans = (
-        static_meta.doc_spans if static_meta.doc_spans is not None else tuple(zip(offsets[:-1], offsets[1:]))
-    )
+    doc_spans = static_meta.doc_spans if static_meta.doc_spans is not None else tuple(zip(offsets[:-1], offsets[1:]))
     for begin, end in doc_spans:
         key_begin, key_end = begin // ratio, end // ratio
         if key_begin * ratio != begin or key_end < key_begin:

@@ -30,12 +30,12 @@ import torch.distributed as dist
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing
 from xtuner.v1.model.glm52 import DSAMLAConfig
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
 from xtuner.v1.module.attention.mla import mla_apply_rotary_pos_emb
-from xtuner.v1.module_core.decoder_layer.dense_mlp import DenseMLPConfig
-from xtuner.v1.module_core.decoder_layer.standard_decoder_layer import StandardDecoderLayer
-from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.module.decoder_layer.dense_mlp import DenseMLPConfig
+from xtuner.v1.module.decoder_layer.standard_decoder_layer import StandardDecoderLayer
+from xtuner.v1.module.rms_norm import RMSNorm
 from xtuner.v1.ops.sparse_mla import dsa_topk_indices, sparse_mla
 from xtuner.v1.utils.test_utils import init_data_mesh
 

@@ -11,14 +11,14 @@ from typing import TYPE_CHECKING, Any, cast
 from typing_extensions import Self, override
 
 from xtuner.v1.loss import BalancingLossConfig
-from xtuner.v1.model_core import MoEConfig
-from xtuner.v1.model_hf import CheckpointIO
+from xtuner.v1.model.core import MoEConfig
+from xtuner.v1.model.hf import CheckpointIO
+from xtuner.v1.module.decoder_layer.dense_mlp import DenseMLPConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
+from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFNConfig
 from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.module.residual import SinglePassHCConfig
-from xtuner.v1.module_core.decoder_layer.dense_mlp import DenseMLPConfig
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
-from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFNConfig
-from xtuner.v1.module_core.rms_norm import RMSNormConfig
+from xtuner.v1.module.rms_norm import RMSNormConfig
 
 from .csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from .dspark import DeepseekV41MTPConfig

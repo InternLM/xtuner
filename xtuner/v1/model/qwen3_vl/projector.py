@@ -5,8 +5,8 @@ import torch.nn as nn
 from packaging.version import Version
 from typing_extensions import override
 
-from xtuner.v1.model_core import BaseModel, ModuleCompiler, TorchCompileOption
-from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
+from xtuner.v1.model.core import BaseModel, ModuleCompiler, TorchCompileOption
+from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.ops import get_act_fn
 from xtuner.v1.utils import default_init_weights, get_device, get_torch_device_module
 

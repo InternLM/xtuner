@@ -87,7 +87,7 @@ class TestRMSNormBehavior:
 
     def test_mixed_dtype_preserves_input_dtype(self) -> None:
         # 验证 bf16 输入配 fp32 weight 时 TORCH_RMS_NORM 与 HF oracle RMSNorm 都按 fp32 计算并返回 bf16
-        from xtuner.v1.module_core.rms_norm import RMSNorm
+        from xtuner.v1.module.rms_norm import RMSNorm
 
         x = torch.randn(2, 5, 16, dtype=torch.bfloat16)
         w = torch.randn(16, dtype=torch.float32)

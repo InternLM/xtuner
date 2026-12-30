@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 from pydantic import BaseModel, ConfigDict, Field
 
-from xtuner.v1.module_core.linear import build_linear
+from xtuner.v1.module.linear import build_linear
 from xtuner.v1.utils.compile import maybe_compile
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params

@@ -1,6 +1,6 @@
 import torch
 
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 
 _NPU_EXT = OptionalDep(

@@ -14,7 +14,7 @@ nothing is copied.
 
 import torch
 
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 
 _FLA_L2NORM_DEP = OptionalDep("fla.modules.l2norm", install_hint="pip install flash-linear-attention")

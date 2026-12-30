@@ -8,10 +8,10 @@ from torch.nn import functional as F
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.model.glm53.text import Glm53TextMoEConfig
 from xtuner.v1.module.attention.kda import KDAConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEGate
 from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.module.residual.mhc import MHCConfig, hc_pre
 from xtuner.v1.module.router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEGate
 
 
 class TestProjectionPrecision:

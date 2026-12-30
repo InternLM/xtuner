@@ -29,6 +29,7 @@ from xtuner.v1.float8.float8_gmm_tile_wise import (
     view_weight,
     weight_to_per_block_float8_dynamic,
 )
+from xtuner.v1.ops.base import OpBackend
 from xtuner.v1.ops.moe import (
     ADAPTIVE_GEMM_DEP,
     ADAPTIVE_GEMM_FP8_GROUP_GEMM,
@@ -40,7 +41,6 @@ from xtuner.v1.ops.moe import (
     TorchFloat8BlockGroupGemmOp,
     resolve_fp8_group_gemm_op,
 )
-from xtuner.v1.ops_core.base import OpBackend
 
 
 def _make_fp8_gg_inputs(dtype: torch.dtype, device: str) -> tuple[torch.Tensor, ...]:

@@ -21,8 +21,8 @@ from xtuner.v1.model.qwen3_vl.config import (
 )
 from xtuner.v1.model.qwen3_vl.text_dense import Qwen3VLTextDenseConfig
 from xtuner.v1.module.attention import MHAConfig
+from xtuner.v1.module.rms_norm import RMSNormConfig
 from xtuner.v1.module.rope import RopeParametersConfig
-from xtuner.v1.module_core.rms_norm import RMSNormConfig
 
 
 IMAGE_TOKEN_ID = 99

@@ -19,9 +19,9 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.loss.ce_loss import CELossConfig
+from xtuner.v1.model.core.base import ModelItem
 from xtuner.v1.model.qwen3 import Qwen3Dense4BConfig
 from xtuner.v1.model.qwen3_vl import Qwen3VLDense4BConfig
-from xtuner.v1.model_core.base import ModelItem
 from xtuner.v1.utils import pad_to_max_length
 from xtuner.v1.utils.device import get_device
 
@@ -33,7 +33,6 @@ DEVICE = get_device()
 
 
 class TestQwen3Dense4B(DistributedTestBase):
-
     @parametrize.parametrize(
         "device,tp_size",
         [
@@ -45,13 +44,8 @@ class TestQwen3Dense4B(DistributedTestBase):
         dense_cfg = Qwen3Dense4BConfig()
         optim_cfg: AdamWConfig = AdamWConfig()
         lr_cfg: LRConfig = LRConfig(lr_min=1e-3)
-        fsdp_cfg: FSDPConfig = FSDPConfig(
-            cpu_offload=False,
-            tp_size=tp_size
-        )
-        engine = TrainEngine(
-            model_cfg=dense_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg
-        )
+        fsdp_cfg: FSDPConfig = FSDPConfig(cpu_offload=False, tp_size=tp_size)
+        engine = TrainEngine(model_cfg=dense_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg)
         engine.from_hf(hf_path=QWEN3_PATH)
 
         loss_cfg = CELossConfig()
@@ -101,7 +95,6 @@ class TestQwen3Dense4B(DistributedTestBase):
         except:
             pass
 
-
     @parametrize.parametrize(
         "device,tp_size",
         [
@@ -113,13 +106,8 @@ class TestQwen3Dense4B(DistributedTestBase):
         dense_cfg = Qwen3VLDense4BConfig()
         optim_cfg: AdamWConfig = AdamWConfig()
         lr_cfg: LRConfig = LRConfig(lr_min=1e-3)
-        fsdp_cfg: FSDPConfig = FSDPConfig(
-            cpu_offload=False,
-            tp_size=tp_size
-        )
-        engine = TrainEngine(
-            model_cfg=dense_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg
-        )
+        fsdp_cfg: FSDPConfig = FSDPConfig(cpu_offload=False, tp_size=tp_size)
+        engine = TrainEngine(model_cfg=dense_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg)
         engine.from_hf(hf_path=QWEN3_VL_DENSE_PATH)
 
         loss_cfg = CELossConfig()
@@ -133,8 +121,11 @@ class TestQwen3Dense4B(DistributedTestBase):
         lr_scheduler = LambdaLR(engine.optimizer, warmup_fn)
 
         tok = AutoTokenizer.from_pretrained(QWEN3_VL_DENSE_PATH)
-        image_str = '<|vision_start|><|image_pad|><|vision_end|>'
-        txt = image_str+"根据国际地球自转和参考系服务机构的数据，今年夏天是自2020年以来第六次地球自转加速。7月9日将成为有史以来最短的一天，比平时短1.3到1.6毫秒。 "
+        image_str = "<|vision_start|><|image_pad|><|vision_end|>"
+        txt = (
+            image_str
+            + "根据国际地球自转和参考系服务机构的数据，今年夏天是自2020年以来第六次地球自转加速。7月9日将成为有史以来最短的一天，比平时短1.3到1.6毫秒。 "
+        )
         input_ids = tok.encode(txt, return_tensors="pt").view(1, -1)
         labels = input_ids.clone()
         input_ids = input_ids[:, :-1]
@@ -146,8 +137,8 @@ class TestQwen3Dense4B(DistributedTestBase):
         for _ in range(10):
             seq_ctx = SequenceContext.from_input_ids((input_ids,), device=DEVICE)
 
-            pixel_values = torch.randn(4, 1536, device='cuda', dtype=torch.bfloat16)
-            image_grid_thw = torch.tensor([[1, 2, 2]], device='cuda')
+            pixel_values = torch.randn(4, 1536, device="cuda", dtype=torch.bfloat16)
+            image_grid_thw = torch.tensor([[1, 2, 2]], device="cuda")
             seq_ctx.pixel_values = pixel_values
             seq_ctx.image_grid_thw = image_grid_thw
 

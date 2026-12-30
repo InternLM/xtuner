@@ -6,8 +6,8 @@ import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 
-import xtuner.v1.module_core.dispatcher.torch_all2all as all2all
-from xtuner.v1.module_core.dispatcher.torch_all2all import _AsyncCombine, _AsyncDispatch, _record_stream
+import xtuner.v1.module.dispatcher.torch_all2all as all2all
+from xtuner.v1.module.dispatcher.torch_all2all import _AsyncCombine, _AsyncDispatch, _record_stream
 
 
 @pytest.mark.parametrize("wrapped", [False, True])

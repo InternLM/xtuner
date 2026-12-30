@@ -7,7 +7,7 @@ from collections.abc import Callable
 
 import torch
 
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 
 _TRITON_DEP = OptionalDep("triton", install_hint="pip install triton")

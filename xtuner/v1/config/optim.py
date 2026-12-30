@@ -140,7 +140,7 @@ class MuonConfig(OptimConfig):
                     muon_split_sizes.update(get_muon_split_sizes())
 
         # F5: BaseModel / BaseComposeModel 汇总模块角色并清洗 AC 包装前缀；非 BaseModel 模型回退到模块钩子。
-        from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn
+        from xtuner.v1.model.core.runtime_compile import clean_checkpoint_fqn
 
         collect_roles = getattr(model, "collect_optim_param_roles", None)
         fqn_roles: dict[str, str] = collect_roles() if callable(collect_roles) else {}

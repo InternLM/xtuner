@@ -43,9 +43,9 @@ from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM
 from xtuner._testing.model_conformance import verify_hf_checkpoint_dir
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model_core.base import BaseModel
-from xtuner.v1.model_core.fsdp_topology import materialize_meta_preserving_ties
-from xtuner.v1.ops_core.base import OpBackendConfig
+from xtuner.v1.model.core.base import BaseModel
+from xtuner.v1.model.core.fsdp import materialize_meta_preserving_ties
+from xtuner.v1.ops.base import OpBackendConfig
 from xtuner.v1.utils import IGNORE_INDEX
 
 

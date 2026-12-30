@@ -15,8 +15,8 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.datasets import Qwen3VLTokenizeFnConfig
 from xtuner.v1.loss.ce_loss import CELossConfig
 from xtuner.v1.model import Qwen3VLDense4BConfig, Qwen3VLMoE30BA3Config
+from xtuner.v1.model.core.backbone import SequenceContext
 from xtuner.v1.model.qwen3_vl.vision import init_world_mesh
-from xtuner.v1.model_core.moe import SequenceContext
 from xtuner.v1.utils.test_utils import init_data_mesh
 
 
@@ -26,69 +26,109 @@ VIDEO_ROOT = os.environ["VIDEO_ROOT"]
 
 
 class TestQwen3VL(DeterministicDDPTestCase):
-
     # 在没有 sp 情况下，可以实现和 hf loss 完全一致
     # 在开启 sp 后，纯文本的 loss 会差 0.01，非常不合理。其余模态 loss 完全对齐
     # TODO(hha) 可能是一个隐患，后续要排查
     def _test_all(self, hf_model, qwen3vl_model, type, device, sp_size, tol):
-        if type == 'image':
+        if type == "image":
             tokenizer = AutoTokenizer.from_pretrained(QWEN3_VL_DENSE_PATH)
             tokenize_fn = Qwen3VLTokenizeFnConfig(processor_path=QWEN3_VL_DENSE_PATH, add_vision_id=True).build(
-                tokenizer)
+                tokenizer
+            )
 
-            raw_data = {"id": 3, "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {
-                "url": "tests/resource/mscoco_twocat_000000039769.jpg", "image_wh": [640, 480]}}, {"type": "image_url",
-                                                                                                   "image_url": {
-                                                                                                       "url": "tests/resource/mscoco_dog_000000319154.jpg",
-                                                                                                       "image_wh": [375,
-                                                                                                                    500]}},
-                                                                           {"type": "text",
-                                                                            "text": "<IMG_CONTEXT>\n<IMG_CONTEXT>\n请描述下第二幅图片中的狗是什么颜色？"}]},
-                                              {"role": "assistant", "content": "图片中的狗是棕色的。"}]}
+            raw_data = {
+                "id": 3,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "tests/resource/mscoco_twocat_000000039769.jpg",
+                                    "image_wh": [640, 480],
+                                },
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "tests/resource/mscoco_dog_000000319154.jpg",
+                                    "image_wh": [375, 500],
+                                },
+                            },
+                            {
+                                "type": "text",
+                                "text": "<IMG_CONTEXT>\n<IMG_CONTEXT>\n请描述下第二幅图片中的狗是什么颜色？",
+                            },
+                        ],
+                    },
+                    {"role": "assistant", "content": "图片中的狗是棕色的。"},
+                ],
+            }
             tokenized_data = tokenize_fn(raw_data)
-            input_ids = torch.tensor(tokenized_data['input_ids'])[None].cuda()
-            labels = torch.tensor(tokenized_data['labels'])[None].cuda()
-            pixel_values = tokenized_data['pixel_values'].cuda()
-            image_grid_thw = tokenized_data['image_grid_thw'].cuda()
-            position_ids = tokenized_data['position_ids'].cuda()
-        elif type == 'video':
+            input_ids = torch.tensor(tokenized_data["input_ids"])[None].cuda()
+            labels = torch.tensor(tokenized_data["labels"])[None].cuda()
+            pixel_values = tokenized_data["pixel_values"].cuda()
+            image_grid_thw = tokenized_data["image_grid_thw"].cuda()
+            position_ids = tokenized_data["position_ids"].cuda()
+        elif type == "video":
             tokenizer = AutoTokenizer.from_pretrained(QWEN3_VL_DENSE_PATH)
-            tokenize_fn = Qwen3VLTokenizeFnConfig(processor_path=QWEN3_VL_DENSE_PATH, rand_video_max_frames=14,
-                                                  add_vision_id=True).build(tokenizer)
+            tokenize_fn = Qwen3VLTokenizeFnConfig(
+                processor_path=QWEN3_VL_DENSE_PATH, rand_video_max_frames=14, add_vision_id=True
+            ).build(tokenizer)
 
-            raw_data = {"id": 9, "messages": [{"role": "user", "content": [{"type": "video_url",
-                                                                            "video_url": {"url": "tennis_frames_4fps/",
-                                                                                          "image_wh": [1280, 720],
-                                                                                          "origin_video_length": 182,
-                                                                                          "origin_fps": 30.0,
-                                                                                          "processed_video_length": 23,
-                                                                                          "processed_fps": 4}},
-                                                                           {"type": "video_url",
-                                                                            "video_url": {"url": "tennis_frames_2fps/",
-                                                                                          "image_wh": [1280, 720],
-                                                                                          "origin_video_length": 182,
-                                                                                          "origin_fps": 30.0,
-                                                                                          "processed_video_length": 13,
-                                                                                          "processed_fps": 2}},
-                                                                           {"type": "text",
-                                                                            "text": "<VIDEO_CONTEXT><VIDEO_CONTEXT>两个视频中都在做什么？"}]},
-                                              {"role": "assistant", "content": "打网球"}]}
+            raw_data = {
+                "id": 9,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "video_url",
+                                "video_url": {
+                                    "url": "tennis_frames_4fps/",
+                                    "image_wh": [1280, 720],
+                                    "origin_video_length": 182,
+                                    "origin_fps": 30.0,
+                                    "processed_video_length": 23,
+                                    "processed_fps": 4,
+                                },
+                            },
+                            {
+                                "type": "video_url",
+                                "video_url": {
+                                    "url": "tennis_frames_2fps/",
+                                    "image_wh": [1280, 720],
+                                    "origin_video_length": 182,
+                                    "origin_fps": 30.0,
+                                    "processed_video_length": 13,
+                                    "processed_fps": 2,
+                                },
+                            },
+                            {"type": "text", "text": "<VIDEO_CONTEXT><VIDEO_CONTEXT>两个视频中都在做什么？"},
+                        ],
+                    },
+                    {"role": "assistant", "content": "打网球"},
+                ],
+            }
 
             tokenized_data = tokenize_fn(raw_data, media_root=VIDEO_ROOT)
-            input_ids = torch.tensor(tokenized_data['input_ids'])[None].cuda()
-            labels = torch.tensor(tokenized_data['labels'])[None].cuda()
-            pixel_values = tokenized_data['pixel_values'].cuda()
-            image_grid_thw = tokenized_data['image_grid_thw'].cuda()
-            position_ids = tokenized_data['position_ids'].cuda()
+            input_ids = torch.tensor(tokenized_data["input_ids"])[None].cuda()
+            labels = torch.tensor(tokenized_data["labels"])[None].cuda()
+            pixel_values = tokenized_data["pixel_values"].cuda()
+            image_grid_thw = tokenized_data["image_grid_thw"].cuda()
+            position_ids = tokenized_data["position_ids"].cuda()
         else:
             rank = dist.get_rank()
             tokenizer = AutoTokenizer.from_pretrained(QWEN3_VL_DENSE_PATH)
             if sp_size == 1:
-                input_ids = tokenizer("今天天气不错，是学习的好日子。请听题： 1+1 等于多少？",
-                                      return_tensors="pt").input_ids.to(device)
+                input_ids = tokenizer(
+                    "今天天气不错，是学习的好日子。请听题： 1+1 等于多少？", return_tensors="pt"
+                ).input_ids.to(device)
             else:
-                input_ids = tokenizer(f"今天天气不错，是学习的好日子。请听题： 1+{rank} 等于多少？",
-                                      return_tensors="pt").input_ids.to(device)
+                input_ids = tokenizer(
+                    f"今天天气不错，是学习的好日子。请听题： 1+{rank} 等于多少？", return_tensors="pt"
+                ).input_ids.to(device)
             labels = input_ids.clone()
             pixel_values = None
             image_grid_thw = None
@@ -96,7 +136,7 @@ class TestQwen3VL(DeterministicDDPTestCase):
 
         hf_model.to(device)
         with torch.no_grad():
-            if type == 'video':
+            if type == "video":
                 output = hf_model(
                     input_ids=input_ids,
                     labels=labels,
@@ -129,12 +169,12 @@ class TestQwen3VL(DeterministicDDPTestCase):
             data_mesh = init_data_mesh(device, sp_size=sp_size)
             sp_mesh = data_mesh["sp"]
 
-        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
         seq_ctx.image_grid_thw = image_grid_thw
         seq_ctx.pixel_values = pixel_values
         if position_ids is not None:
             seq_ctx.position_ids = position_ids
-        seq_ctx.to('cuda')
+        seq_ctx.to("cuda")
         if sp_size > 1:
             seq_ctx = seq_ctx.split(sp_mesh)
 
@@ -161,17 +201,14 @@ class TestQwen3VL(DeterministicDDPTestCase):
         [
             ("cuda", 1, 1e-2),
             ("cuda", 2, 1e-2),
-            ("cuda", 8, 1e-2)  # important
+            ("cuda", 8, 1e-2),  # important
         ],
     )
     def test_qwen3vl_run(self, device, sp_size, tol):
         self.create_pg(device)
 
         hf_model = AutoModelForImageTextToText.from_pretrained(
-            QWEN3_VL_DENSE_PATH,
-            dtype=torch.bfloat16,
-            attn_implementation="flash_attention_2",
-            device_map="cuda"
+            QWEN3_VL_DENSE_PATH, dtype=torch.bfloat16, attn_implementation="flash_attention_2", device_map="cuda"
         ).eval()
         patch_hf_rms_norm(hf_model)
         patch_hf_rope(hf_model)
@@ -183,9 +220,9 @@ class TestQwen3VL(DeterministicDDPTestCase):
         qwen3vl_model.from_hf(QWEN3_VL_DENSE_PATH)
         qwen3vl_model.eval()
 
-        self._test_all(hf_model, qwen3vl_model, 'text', device, sp_size, tol)
-        self._test_all(hf_model, qwen3vl_model, 'image', device, sp_size, tol)
-        self._test_all(hf_model, qwen3vl_model, 'video', device, sp_size, tol)
+        self._test_all(hf_model, qwen3vl_model, "text", device, sp_size, tol)
+        self._test_all(hf_model, qwen3vl_model, "image", device, sp_size, tol)
+        self._test_all(hf_model, qwen3vl_model, "video", device, sp_size, tol)
 
     # TODO: sp+ compile
     @parametrize.parametrize(
@@ -193,17 +230,14 @@ class TestQwen3VL(DeterministicDDPTestCase):
         [
             ("cuda", 1, False, 1e-2),
             ("cuda", 2, False, 1e-2),
-            ("cuda", 8, False, 1e-2)  # important
+            ("cuda", 8, False, 1e-2),  # important
         ],
     )
     def test_fsdp_qwen3_run(self, device, sp_size, compile, tol):
         self.create_pg(device)
 
         hf_model = AutoModelForImageTextToText.from_pretrained(
-            QWEN3_VL_DENSE_PATH,
-            dtype=torch.bfloat16,
-            attn_implementation="flash_attention_2",
-            device_map="cuda"
+            QWEN3_VL_DENSE_PATH, dtype=torch.bfloat16, attn_implementation="flash_attention_2", device_map="cuda"
         ).eval()
         patch_hf_rms_norm(hf_model)
         patch_hf_rope(hf_model)
@@ -222,9 +256,9 @@ class TestQwen3VL(DeterministicDDPTestCase):
         qwen3vl_model.from_hf(QWEN3_VL_DENSE_PATH)
         qwen3vl_model.eval()
 
-        self._test_all(hf_model, qwen3vl_model, 'text', device, sp_size, tol)
-        self._test_all(hf_model, qwen3vl_model, 'image', device, sp_size, tol)
-        self._test_all(hf_model, qwen3vl_model, 'video', device, sp_size, tol)
+        self._test_all(hf_model, qwen3vl_model, "text", device, sp_size, tol)
+        self._test_all(hf_model, qwen3vl_model, "image", device, sp_size, tol)
+        self._test_all(hf_model, qwen3vl_model, "video", device, sp_size, tol)
 
     @parametrize.parametrize(
         "device,tp_size",

@@ -33,8 +33,8 @@ from torch.testing._internal.common_distributed import DistributedTestBase
 from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.config.optim import LRConfig
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
+from xtuner.v1.model.core.base import HeadConfig
 from xtuner.v1.model.qwen3 import Qwen3Dense0P6BConfig
-from xtuner.v1.model_core.base import HeadConfig
 from xtuner.v1.rl.advantage import (
     DecoupledGAEAdvantageConfig,
     DecoupledGAEEstimator,

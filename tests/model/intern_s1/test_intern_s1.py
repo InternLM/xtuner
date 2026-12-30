@@ -34,9 +34,9 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.datasets.mllm_tokenize_fn.intern_s1_vl_process import build_transform, dynamic_preprocess
 from xtuner.v1.loss.ce_loss import CELossConfig
 from xtuner.v1.model import InternS1MiniConfig
+from xtuner.v1.model.core.backbone import SequenceContext
 from xtuner.v1.model.intern_s1 import InternS1VisionConfig
 from xtuner.v1.model.internvl import InternVLVisionConfig
-from xtuner.v1.model_core.moe import SequenceContext
 from xtuner.v1.utils.test_utils import init_data_mesh, preprocess_intern_s1
 
 
@@ -547,7 +547,7 @@ class TestInternComposeFailFastAndFullyShard:
         )
         from xtuner.v1.model.qwen3 import Qwen3DenseConfig
         from xtuner.v1.module.attention import MHAConfig
-        from xtuner.v1.module_core.rms_norm import RMSNormConfig
+        from xtuner.v1.module.rms_norm import RMSNormConfig
 
         cfg = InternS1BaseConfig(
             vision_config=InternS1VisionConfig(
@@ -594,8 +594,8 @@ class TestInternComposeFailFastAndFullyShard:
 
     def test_inherits_base_compose_fully_shard_and_prefetch_chain(self) -> None:
         # 验证 InternS1ForConditionalGeneration 直接继承 BaseComposeModel.fully_shard，且自动推导的 4 条预取边完整对齐
+        from xtuner.v1.model.core.compose import BaseComposeModel
         from xtuner.v1.model.intern_s1.modeling import InternS1ForConditionalGeneration
-        from xtuner.v1.model_core.compose import BaseComposeModel
 
         assert InternS1ForConditionalGeneration.fully_shard is BaseComposeModel.fully_shard
 

@@ -382,7 +382,7 @@ class TestGlm52StackHooks:
 
     def test_hooks_deliver_source_topk_to_shared_only_and_offload_last_consumer(self, monkeypatch):
         from xtuner.v1.model.glm52 import Glm52DSACarry, Glm52StackHooks
-        from xtuner.v1.module_core.decoder_layer import LayerForwardOutput
+        from xtuner.v1.module.decoder_layer import LayerForwardOutput
 
         hooks = Glm52StackHooks([0, 0, 2, 2])
         assert hooks.last_consumers == frozenset({1, 3})
@@ -423,7 +423,7 @@ class TestGlm52StackHooks:
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_stack_forward_uses_layer_ctx_without_shared_indexers(self):
         # 公开 model(seq_ctx=...) 走 Glm52StackHooks：shared 层不建 indexer、跨层复用 source topk，缺 hooks 时在 shared 层明确报错
-        from xtuner.v1.model_core.stack_hooks import StackHooks
+        from xtuner.v1.model.core.stack_hooks import StackHooks
 
         cfg = _tiny_glm52_config()
         cfg.num_hidden_layers = 4
@@ -458,7 +458,7 @@ class TestGlm52StackHooks:
     def test_offload_skips_solo_full_source_layers(self, monkeypatch):
         # source_layers=[0,1,2,2,4,5,5] 中所有 source 层（含 solo full 0/1/2/4/5）都不 offload；仅 shared 末消费层 3/6 offload
         from xtuner.v1.model.glm52 import Glm52StackHooks
-        from xtuner.v1.module_core.decoder_layer import LayerForwardOutput
+        from xtuner.v1.module.decoder_layer import LayerForwardOutput
 
         monkeypatch.setenv("XTUNER_DSA_TOPK_OFFLOAD", "1")
         hooks = Glm52StackHooks([0, 1, 2, 2, 4, 5, 5])
@@ -485,8 +485,8 @@ class TestGlm52StackHooks:
         # 真实 DSAMultiLatentAttention（torch 后端）+ StandardDecoderLayer + MTPLayer + _Glm52MTPBlock 在 CPU 验证跨深度索引共享
         from xtuner.v1.model.glm52.glm52 import _Glm52MTPBlock, _Glm52MTPLayer
         from xtuner.v1.module import RMSNorm
-        from xtuner.v1.module_core.decoder_layer.dense_mlp import DenseMLPConfig
-        from xtuner.v1.module_core.decoder_layer.standard_decoder_layer import StandardDecoderLayer
+        from xtuner.v1.module.decoder_layer.dense_mlp import DenseMLPConfig
+        from xtuner.v1.module.decoder_layer.standard_decoder_layer import StandardDecoderLayer
 
         monkeypatch.delenv("XTUNER_HF_IMPL", raising=False)
         main_layers = 2

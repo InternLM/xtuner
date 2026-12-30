@@ -28,7 +28,7 @@ from torch.nn.utils.clip_grad import _no_grad
 from xtuner.v1.config import FSDPConfig, OptimConfig
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.loss import LogProbContext
-from xtuner.v1.model_core import (
+from xtuner.v1.model.core import (
     BaseModel,
     BatchForwardInfo,
     DataBatchInfo,
@@ -36,8 +36,8 @@ from xtuner.v1.model_core import (
     ModelOutputs,
     XTunerBaseModelConfig,
 )
-from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn
-from xtuner.v1.model_hf import assert_dcp_dir_not_pre_3b_legacy
+from xtuner.v1.model.core.runtime_compile import clean_checkpoint_fqn
+from xtuner.v1.model.hf import assert_dcp_dir_not_pre_3b_legacy
 from xtuner.v1.optim import Muon, Optimizer
 from xtuner.v1.patch import InterleavedShardLoadPlanner, InterleavedShardSavePlanner
 from xtuner.v1.patch.xtuner_storage import XtunerCacheWriter, _get_async_dcp_save_timeout

@@ -31,10 +31,10 @@ from xtuner.v1.loss import CELossConfig
 from xtuner.v1.model.deepseek_v41 import DeepseekV41Config, DeepseekV41MTPConfig
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.model.deepseek_v41.engram import EngramConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
 from xtuner.v1.module.residual import SinglePassHCConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
 from xtuner.v1.train import TrainerConfig
 
 

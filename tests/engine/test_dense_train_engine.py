@@ -13,9 +13,9 @@ from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.loss.ce_loss import CELossConfig
+from xtuner.v1.model.core.backbone import SequenceContext
+from xtuner.v1.model.core.base import ModelItem
 from xtuner.v1.model.qwen3 import Qwen3Dense8BConfig
-from xtuner.v1.model_core.base import ModelItem
-from xtuner.v1.model_core.moe import SequenceContext
 from xtuner.v1.utils import pad_to_max_length
 from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.test_utils import init_data_mesh
@@ -38,9 +38,7 @@ class TestDenseEngine(DeterministicDDPTestCase):
             tp_size=tp_size,
             # hsdp_sharding_size=hsdp_sharding_size,
         )
-        engine = TrainEngine(
-            model_cfg=dense_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg
-        )
+        engine = TrainEngine(model_cfg=dense_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg)
         engine.from_hf(hf_path=QWEN3_PATH)
 
         loss_cfg = CELossConfig()
@@ -67,7 +65,7 @@ class TestDenseEngine(DeterministicDDPTestCase):
         sp_mesh = None
         if sp_size > 1:
             data_mesh = init_data_mesh(str(DEVICE), sp_size)
-            sp_mesh = data_mesh['sp']
+            sp_mesh = data_mesh["sp"]
 
         for _ in range(10):
             seq_ctx = SequenceContext.from_input_ids((input_ids,), device=DEVICE)
@@ -91,7 +89,9 @@ class TestDenseEngine(DeterministicDDPTestCase):
             losses.append(loss_log["reduced_llm_loss"])
         losses_ref = [2.57, 2.57, 2.58, 2.53, 2.43, 2.39, 2.10, 2.02, 1.54, 1.42]
         for loss, loss_ref in zip(losses, losses_ref):
-            self.assertTrue(abs(loss - loss_ref) < 0.02, f"loss={loss}, loss_ref={loss_ref}, diff={abs(loss - loss_ref)}")
+            self.assertTrue(
+                abs(loss - loss_ref) < 0.02, f"loss={loss}, loss_ref={loss_ref}, diff={abs(loss - loss_ref)}"
+            )
 
         torch.cuda.empty_cache()
         try:
@@ -170,8 +170,10 @@ class TestDenseEngine(DeterministicDDPTestCase):
             val2 = state_dict2[key]
             val = val.full_tensor().bfloat16()
             val2 = val2.full_tensor().bfloat16()
-            self.assertTrue(torch.equal(val, val2[:val.shape[0]]),
-                            f"Mismatch in {key} between bf16 and fp8, {val} and {val2[:val.shape[0]]}")
+            self.assertTrue(
+                torch.equal(val, val2[: val.shape[0]]),
+                f"Mismatch in {key} between bf16 and fp8, {val} and {val2[: val.shape[0]]}",
+            )
 
         if dist.get_rank() == 0:
             shutil.rmtree(temp_dir)

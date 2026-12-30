@@ -4,7 +4,7 @@ together."""
 
 import torch
 
-from xtuner.v1.ops_core.comm import gather_for_sequence_parallel
+from xtuner.v1.ops.comm import gather_for_sequence_parallel
 
 from .sequence import ShardAlignedRow
 

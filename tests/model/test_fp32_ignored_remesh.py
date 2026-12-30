@@ -16,9 +16,9 @@ from torch.distributed.tensor import DTensor, Replicate
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
+from xtuner.v1.model.core.backbone import MoE
+from xtuner.v1.model.core.fsdp import FSDPSharder
 from xtuner.v1.model.qwen3 import Qwen3MoEConfig
-from xtuner.v1.model_core.fsdp_topology import FSDPSharder
-from xtuner.v1.model_core.moe import MoE
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 

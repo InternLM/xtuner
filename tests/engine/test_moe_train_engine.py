@@ -18,10 +18,10 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.loss.ce_loss import CELossConfig
 from xtuner.v1.model import get_model_config_from_hf
+from xtuner.v1.model.core.backbone import BalancingLossConfig, SequenceContext, ZLossConfig
+from xtuner.v1.model.core.base import HFSaveCfg, ModelItem
 from xtuner.v1.model.qwen3 import Qwen3MoE30BA3Config, Qwen3MoEConfig
-from xtuner.v1.model_core.base import HFSaveCfg, ModelItem
-from xtuner.v1.model_core.moe import BalancingLossConfig, SequenceContext, ZLossConfig
-from xtuner.v1.module_core.decoder_layer import MoEFFN
+from xtuner.v1.module.decoder_layer import MoEFFN
 from xtuner.v1.utils import pad_to_max_length
 from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.test_utils import init_data_mesh
@@ -122,7 +122,7 @@ class TestMoEEngine(DeterministicDDPTestCase):
                 # 16-rank/default-4-GiB batch size from the production OOM.
                 # Safetensors writing is external to the CUDA reconstruction
                 # under test and would otherwise write roughly 60 GB.
-                with patch("xtuner.v1.model_hf.checkpoint_io.save_file"):
+                with patch("xtuner.v1.model.hf.checkpoint_io.save_file"):
                     engine.save_hf(save_dir[0])
                 dist.barrier()
 

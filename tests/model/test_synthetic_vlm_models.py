@@ -23,8 +23,6 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.device_mesh import init_device_mesh
-
 from model._synthetic_smoke_builders import (
     _CFG_BY_KEY,
     _HAS_CUDA,
@@ -49,6 +47,8 @@ from model._synthetic_smoke_builders import (
     _text_sample,
     timedelta_s,
 )
+from torch.distributed.device_mesh import init_device_mesh
+
 from xtuner._testing.synthetic_conformance import (
     SyntheticModelConformanceSpec,
     SyntheticModelConformanceSuite,
@@ -56,9 +56,9 @@ from xtuner._testing.synthetic_conformance import (
 )
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import ContextExtra, DeepStackExtra, ModalityId, SequenceContext
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing, clean_checkpoint_fqn
 from xtuner.v1.model.glm53 import Glm53BaseConfig, Glm53ProjectorConfig, Glm53VisionConfig
 from xtuner.v1.model.qwen3_vl.config import Qwen3VLBaseConfig, Qwen3VLProjectorConfig, Qwen3VLVisionConfig
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 

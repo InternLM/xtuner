@@ -11,7 +11,7 @@ from typing_extensions import override
 from xtuner.v1.data_proto import DeepStackExtra, SequenceContext
 from xtuner.v1.data_proto.utils import split_for_sequence_parallel
 from xtuner.v1.loss import CELossContext
-from xtuner.v1.model_core import (
+from xtuner.v1.model.core import (
     DEFAULT_FLOAT8_CFG,
     BaseComposeModel,
     ModuleCompiler,
@@ -19,7 +19,7 @@ from xtuner.v1.model_core import (
     TorchCompileOption,
     TowerSpec,
 )
-from xtuner.v1.model_hf import bind_compose_checkpoint_io
+from xtuner.v1.model.hf import bind_compose_checkpoint_io
 from xtuner.v1.utils import log_rank0
 
 from .config import Qwen3VLBaseConfig

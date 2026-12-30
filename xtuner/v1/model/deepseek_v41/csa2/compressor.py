@@ -7,8 +7,8 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
-from xtuner.v1.module_core.rms_norm import RMSNorm
-from xtuner.v1.ops_core.base import OpBackendConfig
+from xtuner.v1.module.rms_norm import RMSNorm
+from xtuner.v1.ops.base import OpBackendConfig
 from xtuner.v1.utils.dtensor import materialize_full
 
 

@@ -5,7 +5,7 @@ import torch
 from cyclopts import Parameter
 from pydantic import ConfigDict
 
-from xtuner.v1.module_core.decoder_layer.contract import Router, RouterConfig, RouterResults
+from xtuner.v1.module.decoder_layer.contract import Router, RouterConfig, RouterResults
 from xtuner.v1.utils.device import get_device
 
 

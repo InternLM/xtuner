@@ -21,9 +21,9 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import ConfigDict
 from typing_extensions import Self
 
-from xtuner.v1.model_core import XTunerBaseModelConfig
-from xtuner.v1.model_core.compose import BaseComposeConfig
-from xtuner.v1.model_hf import CheckpointIO
+from xtuner.v1.model.core import XTunerBaseModelConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig
+from xtuner.v1.model.hf import CheckpointIO
 
 from .text import Glm53TextMoEConfig
 

@@ -15,10 +15,10 @@ from torch.distributed.tensor import DTensor, Replicate
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
+from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.core.compose import BaseComposeModel
+from xtuner.v1.model.hf import bind_hf_checkpoint_io
 from xtuner.v1.model.qwen3 import Qwen3Dense, Qwen3DenseConfig
-from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model_core.compose import BaseComposeModel
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig
 
 

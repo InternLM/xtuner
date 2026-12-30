@@ -3,8 +3,8 @@ from pathlib import Path
 from typing import Any
 
 from xtuner.v1.loss import BalancingLossConfig
+from xtuner.v1.model.hf import CheckpointIO
 from xtuner.v1.model.qwen3_vl import Qwen3VLBaseConfig, Qwen3VLProjectorConfig, Qwen3VLVisionConfig
-from xtuner.v1.model_hf import CheckpointIO
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig

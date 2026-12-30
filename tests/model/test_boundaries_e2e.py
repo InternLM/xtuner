@@ -55,12 +55,12 @@ class TestModelBoundaryCheckerR13R15Rules:
         clean_root = Path(self._tmp.name) / "clean"
         _write(
             clean_root,
-            "xtuner/v1/model_core/precision.py",
+            "xtuner/v1/model/core/precision.py",
             "class PrecisionPolicy:\n    def __init__(self, *, cast_forward_inputs: bool = True) -> None:\n        self.cast_forward_inputs = cast_forward_inputs\n",
         )
         _write(
             clean_root,
-            "xtuner/v1/model_core/base.py",
+            "xtuner/v1/model/core/base.py",
             "class BaseModel:\n    @property\n    def checkpoint_io(self):\n        return self._checkpoint_io\n    def from_hf(self, path):\n        return None\n",
         )
         assert mod.check_core_deep1_zero_backpointer_and_base_proxies(clean_root) == []
@@ -68,7 +68,7 @@ class TestModelBoundaryCheckerR13R15Rules:
         bad_root = Path(self._tmp.name) / "bad"
         _write(
             bad_root,
-            "xtuner/v1/model_core/fsdp_topology.py",
+            "xtuner/v1/model/core/fsdp.py",
             "class BadSharder:\n"
             "    def __init__(self, m):\n"
             "        self._model = m\n"
@@ -79,12 +79,12 @@ class TestModelBoundaryCheckerR13R15Rules:
         )
         _write(
             bad_root,
-            "xtuner/v1/model_core/compile_resolver.py",
+            "xtuner/v1/model/core/runtime_compile.py",
             "class BadCompiler:\n    def __init__(self, m):\n        self.model = m\n",
         )
         _write(
             bad_root,
-            "xtuner/v1/model_core/base.py",
+            "xtuner/v1/model/core/base.py",
             "class BaseModel:\n"
             "    def to_hf_key_list(self, k):\n        return [k]\n"
             "    def _model_hf_keys(self, k):\n        return [k]\n"
@@ -112,7 +112,7 @@ class TestModelBoundaryCheckerR13R15Rules:
         root = Path(self._tmp.name)
         _write(
             root,
-            "xtuner/v1/module_core/decoder_layer/moe_ffn.py",
+            "xtuner/v1/module/decoder_layer/moe_ffn.py",
             "from collections.abc import Callable\n"
             "class MoEFFNConfig:\n"
             "    act_fn: Callable | None = None\n"
@@ -126,7 +126,7 @@ class TestModelBoundaryCheckerR13R15Rules:
 
         _write(
             root,
-            "xtuner/v1/module_core/decoder_layer/moe_ffn.py",
+            "xtuner/v1/module/decoder_layer/moe_ffn.py",
             "from collections.abc import Callable\n"
             "class PreMLPStep:\n"
             "    pass\n"
@@ -171,7 +171,7 @@ class TestModelBoundaryCheckerR13R15Rules:
         assert mod.check_r13_flattened_model_hygiene(root) == []
 
     def test_r1_r13_non_literal_all_rejected(self) -> None:
-        # 验证 R13 拒绝非字面量 __all__，且含非字面量 __all__ 的文件失去 R1 兼容 shim 上行导入豁免
+        # 验证 R13 拒绝非字面量 __all__，且 Rank-3 module/decoder_layer 上行导入始终被 R1 拦截
         mod = _load_checker()
         root = Path(self._tmp.name)
         _write(root, "xtuner/v1/model/moe/evil.py", "__all__ = modules.__setitem__('evil', 1) or []\n")
@@ -180,14 +180,13 @@ class TestModelBoundaryCheckerR13R15Rules:
         assert len(r13) == 2 and all("non-literal value" in v for v in r13), r13
 
         contract_rel = "xtuner/v1/module/decoder_layer/mhc.py"
-        bad_all_shim = "from xtuner.v1.model_core.types import TransformerConfig\n__all__ = [make_all()]\n"
-        _write(root, contract_rel, bad_all_shim)
+        _write(
+            root,
+            contract_rel,
+            "from xtuner.v1.model.core.types import TransformerConfig\n__all__ = ('TransformerConfig',)\n",
+        )
         r1 = mod.check_r1_reverse_imports(root)
         assert len(r1) == 1 and "mhc.py" in r1[0], r1
-
-        good_all_shim = "from xtuner.v1.model_core.types import TransformerConfig\n__all__ = ('TransformerConfig',)\n"
-        _write(root, contract_rel, good_all_shim)
-        assert not any("mhc.py" in v for v in mod.check_r1_reverse_imports(root))
 
         _write(root, contract_rel, "VALUE = 1\n")
         for rel in ("xtuner/v1/model/moe/evil.py", "xtuner/v1/model/dense/exec_all.py"):
@@ -195,52 +194,52 @@ class TestModelBoundaryCheckerR13R15Rules:
         assert mod.check_r13_flattened_model_hygiene(root) == []
 
     def test_r13_no_model_private_dirs_in_module_core(self) -> None:
-        # 验证 R13 拦截 module_core 内模型私有目录与 decoder_layer 下二级子包（含 foo），放行扁平核心组件目录
+        # 验证 R13 拦截 module/ 内模型私有目录与 Rank-3 目录下的二级子包（含 decoder_layer/foo），放行扁平核心组件目录
         mod = _load_checker()
         root = Path(self._tmp.name)
-        _write(root, "xtuner/v1/module_core/decoder_layer/deepseek_v41/__init__.py", "")
-        _write(root, "xtuner/v1/module_core/decoder_layer/foo/__init__.py", "")
-        _write(root, "xtuner/v1/module_core/qwen3/helper.py", "X = 1\n")
+        _write(root, "xtuner/v1/module/decoder_layer/deepseek_v41/__init__.py", "")
+        _write(root, "xtuner/v1/module/decoder_layer/foo/__init__.py", "")
+        _write(root, "xtuner/v1/module/qwen3/helper.py", "X = 1\n")
         r13 = mod.check_r13_flattened_model_hygiene(root)
         assert len(r13) == 3 and all(v.startswith("R13:") for v in r13), r13
 
         import shutil
 
-        shutil.rmtree(root / "xtuner" / "v1" / "module_core")
-        _write(root, "xtuner/v1/module_core/decoder_layer/standard_decoder_layer.py", "X = 1\n")
-        _write(root, "xtuner/v1/module_core/linear/__init__.py", "")
+        shutil.rmtree(root / "xtuner" / "v1" / "module")
+        _write(root, "xtuner/v1/module/decoder_layer/standard_decoder_layer.py", "X = 1\n")
+        _write(root, "xtuner/v1/module/linear/__init__.py", "")
         assert mod.check_r13_flattened_model_hygiene(root) == []
 
     def test_r13_ops_module_model_hf_pure_cross_package_shims_banned(self) -> None:
-        # 验证 R13 禁止 ops/module/model_hf 纯跨包 re-export 垫片，放行同包公共 barrel 与非纯转发模块
+        # 验证 R13 禁止 ops/module/model/hf 纯跨包 re-export 垫片，放行同包公共 barrel 与非纯转发模块
         mod = _load_checker()
         root = Path(self._tmp.name)
         _write(
             root,
-            "xtuner/v1/ops/comm.py",
-            "from xtuner.v1.ops_core import OptionalDep\n__all__ = ['OptionalDep']\n",
+            "xtuner/v1/ops/utils_shim.py",
+            "from xtuner.v1.utils import get_device\n__all__ = ['get_device']\n",
         )
         _write(
             root,
-            "xtuner/v1/module/linear.py",
-            "from xtuner.v1.module_core import build_linear\n__all__ = ['build_linear']\n",
+            "xtuner/v1/module/ops_shim.py",
+            "from xtuner.v1.ops.base import OptionalDep\n__all__ = ['OptionalDep']\n",
         )
         _write(
             root,
-            "xtuner/v1/model_hf/dequant.py",
+            "xtuner/v1/model/hf/dequant.py",
             "from xtuner.v1.ops.quant import WeightDequantizer\n__all__ = ['WeightDequantizer']\n",
         )
         _write(root, "xtuner/v1/module/barrel/__init__.py", "from .impl import VALUE\n__all__ = ['VALUE']\n")
         _write(root, "xtuner/v1/module/impl.py", "def build():\n    return 1\n")
         r13 = mod.check_r13_flattened_model_hygiene(root)
         assert len(r13) == 3 and all(v.startswith("R13:") for v in r13), r13
-        assert any("ops/comm.py" in v for v in r13)
-        assert any("module/linear.py" in v for v in r13)
-        assert any("model_hf/dequant.py" in v for v in r13)
+        assert any("ops/utils_shim.py" in v for v in r13)
+        assert any("module/ops_shim.py" in v for v in r13)
+        assert any("model/hf/dequant.py" in v for v in r13)
         assert not any("barrel" in v or "impl.py" in v for v in r13)
 
     def test_r15_unfrozen_shim_and_test_shim_import(self) -> None:
-        # 验证 R15 拦截未冻结 model shim 文件与模型测试导入 shim，放行显式兼容测试文件
+        # 验证 R15 拦截未冻结 model shim 文件、已删 7 包重建与模型测试导入 shim，放行 registry.py 与显式兼容测试文件
         mod = _load_checker()
         root = Path(self._tmp.name)
         _write(
@@ -248,26 +247,28 @@ class TestModelBoundaryCheckerR13R15Rules:
             "xtuner/v1/model/dense/unapproved_shim.py",
             "from xtuner.v1.model.qwen3 import Qwen3DenseConfig\n__all__ = ['Qwen3DenseConfig']\n",
         )
+        _write(root, "xtuner/v1/model/registry.py", "VALUE = 1\n")
         _write(root, "tests/model/fam/test_unit.py", "from xtuner.v1.model.base import BaseModel\n")
         _write(
             root,
-            "tests/model_hf/test_model_init_and_handoff.py",
+            "tests/model/hf/test_model_init_and_handoff.py",
             "from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41BaseConfig\n",
         )
         _write(
             root,
             "tests/model/fam/test_canonical.py",
-            "from xtuner.v1.model_core.base import BaseModel\n",
+            "from xtuner.v1.model.core.base import BaseModel\n",
         )
         r15 = mod.check_r15_no_internal_legacy_shim_imports(root)
         assert len(r15) == 2 and all(v.startswith("R15:") for v in r15), r15
         assert any("model/dense/unapproved_shim.py" in v for v in r15)
         assert any("tests/model/fam/test_unit.py" in v for v in r15)
+        assert not any("model/registry.py" in v for v in r15)
         assert not any("test_model_init_and_handoff.py" in v for v in r15)
         assert not any("test_canonical.py" in v for v in r15)
 
     def test_r15_non_shim_files_never_import_legacy_shims(self) -> None:
-        # 验证 R15 拦截非 shim 文件经绝对/相对/函数体导入全部类别遗留 shim 路径，放行 shim 自身与 canonical 路径
+        # 验证 R15 拦截非 shim 文件经绝对/函数体导入遗留 shim 与已删 7 包路径，放行 shim 自身与 3 包规范路径
         mod = _load_checker()
         root = Path(self._tmp.name)
         _write(
@@ -283,13 +284,15 @@ class TestModelBoundaryCheckerR13R15Rules:
         _write(
             root,
             "xtuner/v1/module/attention/mha.py",
-            "from xtuner.v1.ops.comm import all_to_all_single_autograd\n",
+            "from xtuner.v1.ops_core.comm import all_to_all_single_autograd\n",
         )
         _write(
             root,
-            "xtuner/v1/module_core/x.py",
-            "from ..module.decoder_layer import StandardDecoderLayer\n"
-            "from xtuner.v1.ops.tensor_parallel import attn_row_parallel\n",
+            "xtuner/v1/module/decoder_layer/x.py",
+            "from xtuner.v1.module_core.decoder_layer import StandardDecoderLayer\n"
+            "from xtuner.v1.model_core.base import BaseModel\n"
+            "from xtuner.v1.model_hf import CheckpointIO\n"
+            "from xtuner.v1.model_registry import get_model_config_from_hf\n",
         )
         _write(
             root,
@@ -297,7 +300,7 @@ class TestModelBoundaryCheckerR13R15Rules:
             "def f():\n    from xtuner.v1.model.moe import qwen3\nfrom xtuner.v1.model.compose.deepseek_v41 import C\n",
         )
         r15 = mod.check_r15_no_internal_legacy_shim_imports(root)
-        assert len(r15) == 8 and all(v.startswith("R15:") for v in r15), r15
+        assert len(r15) == 10 and all(v.startswith("R15:") for v in r15), r15
 
         for p in list(root.rglob("*.py")):
             p.write_text("VALUE = 1\n", encoding="utf-8")
@@ -308,15 +311,15 @@ class TestModelBoundaryCheckerR13R15Rules:
         )
         _write(
             root,
-            "xtuner/v1/module_core/canonical_consumer.py",
-            "from xtuner.v1.model_core.base import BaseModel\n"
-            "from xtuner.v1.module_core.linear import build_linear\n"
-            "from xtuner.v1.module_core.decoder_layer.contract import StandardDecoderLayer\n"
-            "from xtuner.v1.ops_core.base import OpBackend\n"
-            "from xtuner.v1.ops_core.comm import all_to_all_single_autograd\n"
-            "from xtuner.v1.ops_core.tensor_parallel import attn_row_parallel\n"
+            "xtuner/v1/module/decoder_layer/canonical_consumer.py",
+            "from xtuner.v1.model.core.base import BaseModel\n"
+            "from xtuner.v1.module.linear import build_linear\n"
+            "from xtuner.v1.module.decoder_layer.contract import StandardDecoderLayer\n"
+            "from xtuner.v1.ops.base import OpBackend\n"
+            "from xtuner.v1.ops.comm import all_to_all_single_autograd\n"
+            "from xtuner.v1.ops.tensor_parallel import attn_row_parallel\n"
             "from xtuner.v1.model.qwen3 import Qwen3DenseConfig\n"
-            "from xtuner.v1.module.linear_utils import helper\n",
+            "from xtuner.v1.model.registry import get_model_config_from_hf\n",
         )
         assert mod.check_r15_no_internal_legacy_shim_imports(root) == []
 
@@ -355,7 +358,7 @@ class TestModelBoundaryCheckerR13R15Rules:
         # 验证 R11-R15 五条新规则全部真实接入 run_all_checks 统一出口且违规前缀正确
         mod = _load_checker()
         root = Path(self._tmp.name)
-        _write(root, "xtuner/v1/ops_core/r11.py", "import transformers\n")
+        _write(root, "xtuner/v1/ops/base.py", "import transformers\n")
         frozen_all = "__all__ = " + repr(sorted(mod._FROZEN_MODEL_EXPORTS)) + "\n"
         _write(root, "xtuner/v1/model/__init__.py", frozen_all)
         _write(root, "xtuner/v1/ops/__init__.py", "def __getattr__(name):\n    return 1\n")
@@ -431,15 +434,15 @@ class TestModelBoundaryCheckerEndToEnd:
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _write(root, "xtuner/v1/ops_core/bad.py", "from xtuner.v1.ops.attn import X\n")
-            _write(root, "xtuner/v1/model_core/bad.py", "import transformers\n")
+            _write(root, "xtuner/v1/ops/base.py", "from xtuner.v1.ops.attn import X\n")
+            _write(root, "xtuner/v1/model/core/bad.py", "import transformers\n")
             monkeypatch.setattr(mod, "ROOT", root)
             assert mod.main(["--skip-subprocess"]) == 1
             err_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
             assert err_lines == sorted(err_lines)
             assert all(re.match(r"^[A-Z0-9-]+: [^:]+:\d+: .+$", line) for line in err_lines), err_lines
-            assert any(line.startswith("R1: xtuner/v1/ops_core/bad.py:") for line in err_lines)
-            assert any(line.startswith("R11: xtuner/v1/model_core/bad.py:") for line in err_lines)
+            assert any(line.startswith("R1: xtuner/v1/ops/base.py:") for line in err_lines)
+            assert any(line.startswith("R11: xtuner/v1/model/core/bad.py:") for line in err_lines)
 
     def test_checker_stdlib_only_and_executable(self) -> None:
         # 验证检查脚本保持可执行权限且顶层仅导入标准库模块
@@ -489,7 +492,8 @@ class TestModelBoundaryCheckerEndToEnd:
         runs = [step.get("run", "") for step in steps if "run" in step]
         assert any(
             "xtuner/_testing" in r
-            and "tests/ops_core" in r
+            and "tests/ops" in r
+            and "tests/module" in r
             and "tests/model" in r
             and ".dev_scripts/check_model_boundaries.py" in r
             and ".dev_scripts/_model_boundary_*.py" in r
@@ -504,7 +508,9 @@ class TestModelBoundaryCheckerEndToEnd:
         mod = _load_checker()
         root = Path(tmp_path)
         core_rels = (
-            "xtuner/v1/model_core/core.py",
+            "xtuner/v1/model/core/core.py",
+            "xtuner/v1/module/rope/protocol.py",
+            "tests/model/core/test_core.py",
             ".dev_scripts/_model_boundary_constants.py",
             ".dev_scripts/check_model_boundaries.py",
             "tests/model/_mounted_conformance.py",
@@ -537,7 +543,7 @@ class TestModelBoundaryCheckerEndToEnd:
         monkeypatch.setattr(mod, "ROOT", root)
         assert mod.main(["--check-new-model-diff", base_ref]) == 1
         err = capsys.readouterr().err
-        assert "NEW-MODEL-DIFF: xtuner/v1/model_core/core.py" in err
+        assert "NEW-MODEL-DIFF: xtuner/v1/model/core/core.py" in err
         assert "NEW-MODEL-DIFF: .dev_scripts/_model_boundary_constants.py" in err
         assert "NEW-MODEL-DIFF: xtuner/v1/model/__init__.py" in err
         assert "xtuner/v1/model/newfam/model.py" not in err
@@ -560,9 +566,10 @@ class TestModelBoundaryCheckerEndToEnd:
             "            raise ModuleNotFoundError('Blocked HF dependency: ' + fullname)\n"
             "        return None\n"
             "sys.meta_path.insert(0, _Blocker())\n"
-            "for _mod in ('xtuner.v1.ops_core', 'xtuner.v1.module_core', 'xtuner.v1.model_core',\n"
-            "             'xtuner.v1.module_core.dispatcher.deepep'):\n"
+            "for _mod in ('xtuner.v1.ops', 'xtuner.v1.module', 'xtuner.v1.model', 'xtuner.v1.model.registry',\n"
+            "             'xtuner.v1.model.core', 'xtuner.v1.module.dispatcher.deepep'):\n"
             "    importlib.import_module(_mod)\n"
+            "assert 'xtuner.v1.model.hf' not in sys.modules\n"
             "assert not any(name.split('.', 1)[0] in BLOCKED for name in sys.modules), sys.modules.keys()\n"
             "print('COLD_START_HF_ISOLATED_OK')\n"
         )
@@ -735,7 +742,7 @@ class TestMergedRuntimeBoundaryBehaviors:
 
     def test_moe_ffn_linear_contract_and_no_transition_glue(self) -> None:
         # 验证 moe_ffn.py 遵循 L3 纯净契约（无 PreMLPStep/forward_domino_moe_layer/LayerForwardOutput），_run_tickets 调 _combine_epilogue 与 maybe_mark_dynamic，且主干无过渡胶水
-        path = REPO_ROOT / "xtuner" / "v1" / "module_core" / "decoder_layer" / "moe_ffn.py"
+        path = REPO_ROOT / "xtuner" / "v1" / "module" / "decoder_layer" / "moe_ffn.py"
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))
         classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
@@ -772,8 +779,8 @@ class TestMergedRuntimeBoundaryBehaviors:
         )
         fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
         assert "forward_domino_moe_layer" not in fns
-        from xtuner.v1.module_core.decoder_layer import BaseMoEDecoderLayer, LayerForwardOutput, MoEInput
-        from xtuner.v1.module_core.decoder_layer.moe_ffn import DispatchTicket
+        from xtuner.v1.module.decoder_layer import BaseMoEDecoderLayer, LayerForwardOutput, MoEInput
+        from xtuner.v1.module.decoder_layer.moe_ffn import DispatchTicket
 
         assert (
             issubclass(LayerForwardOutput, tuple) and issubclass(DispatchTicket, tuple) and issubclass(MoEInput, tuple)
@@ -782,11 +789,10 @@ class TestMergedRuntimeBoundaryBehaviors:
         assert not dataclasses.is_dataclass(MoEInput)
         assert LayerForwardOutput._fields == ("hidden_states", "router_results", "next_carry", "tap_feature")
         assert hasattr(BaseMoEDecoderLayer, "_before_mlp") and hasattr(BaseMoEDecoderLayer, "_after_mlp")
-        backbone_src = (REPO_ROOT / "xtuner" / "v1" / "model_core" / "backbone.py").read_text(encoding="utf-8")
+        backbone_path = REPO_ROOT / "xtuner" / "v1" / "model" / "core" / "backbone.py"
+        backbone_src = backbone_path.read_text(encoding="utf-8")
         assert "seq_ctx.inputs_embeds.clone()" in backbone_src
         assert "normalize_stage1" not in backbone_src and "_call_decoder_layer" not in backbone_src
-        moe_path = REPO_ROOT / "xtuner" / "v1" / "model_core" / "moe.py"
-        moe_src = moe_path.read_text(encoding="utf-8")
-        moe_tree = ast.parse(moe_src, filename=str(moe_path))
-        moe_cls = next(n for n in moe_tree.body if isinstance(n, ast.ClassDef) and n.name == "MoE")
+        backbone_tree = ast.parse(backbone_src, filename=str(backbone_path))
+        moe_cls = next(n for n in backbone_tree.body if isinstance(n, ast.ClassDef) and n.name == "MoE")
         assert not any(isinstance(n, ast.FunctionDef) and n.name == "_call_decoder_layer" for n in moe_cls.body)

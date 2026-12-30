@@ -64,7 +64,7 @@ class _LayoutCase:
 
 class TestUlyssesCPU:
     def test_import_without_triton(self) -> None:
-        path = Path(__file__).resolve().parents[2] / "xtuner/v1/ops_core/comm/all_to_all.py"
+        path = Path(__file__).resolve().parents[2] / "xtuner/v1/ops/comm/all_to_all.py"
         script = """
 import builtins
 import runpy
@@ -198,7 +198,7 @@ class TestUlyssesLayout:
 
 def _a2a_module() -> ModuleType:
     # Delay CUDA/Triton dependencies until after pytest's CUDA skip.
-    return importlib.import_module("xtuner.v1.ops_core.comm.all_to_all")
+    return importlib.import_module("xtuner.v1.ops.comm.all_to_all")
 
 
 def _device() -> torch.device:

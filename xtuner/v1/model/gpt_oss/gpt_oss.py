@@ -12,19 +12,18 @@ from pydantic import Field, computed_field
 from typing_extensions import Self, override
 
 from xtuner.v1.loss import BalancingLossConfig
-from xtuner.v1.model_core import MoE, MoEConfig
-from xtuner.v1.model_hf import (
+from xtuner.v1.model.core import MoE, MoEConfig
+from xtuner.v1.model.hf import (
     CheckpointIO,
     HFWeightAdapter,
     WeightDequantizer,
     bind_hf_checkpoint_io,
 )
 from xtuner.v1.module.attention import MHAConfig
+from xtuner.v1.module.decoder_layer import DenseMLPConfig, MoEActFnConfig, MoEFFNConfig, StandardDecoderLayerConfig
+from xtuner.v1.module.rms_norm import RMSNormConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
-from xtuner.v1.module_core import MoEActFnConfig
-from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, MoEFFNConfig, StandardDecoderLayerConfig
-from xtuner.v1.module_core.rms_norm import RMSNormConfig
 from xtuner.v1.utils import get_device
 
 from .ops import GPT_OSS_FLASH_SINK_ATTN

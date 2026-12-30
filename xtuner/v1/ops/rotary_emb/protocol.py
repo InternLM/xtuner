@@ -5,7 +5,7 @@ from typing import Protocol, Tuple, runtime_checkable
 
 import torch
 
-from xtuner.v1.ops_core.base import OpBackend
+from xtuner.v1.ops.base import OpBackend
 
 
 class RoPEOp(OpBackend, ABC):

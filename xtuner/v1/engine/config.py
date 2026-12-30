@@ -4,7 +4,7 @@ from pydantic import BaseModel as PydanticBaseModel
 
 from xtuner.v1.config import FSDPConfig, OptimConfig
 from xtuner.v1.engine.train_engine import TrainEngine
-from xtuner.v1.model_core.base import BaseModel, ConfigDict
+from xtuner.v1.model.core.base import BaseModel, ConfigDict
 
 
 @runtime_checkable

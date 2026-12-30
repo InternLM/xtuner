@@ -300,7 +300,7 @@ class TestGptOssL2AdapterAndOps:
         from safetensors import safe_open
         from safetensors.torch import save_file
 
-        from xtuner.v1.model_hf import CheckpointIO
+        from xtuner.v1.model.hf import CheckpointIO
         from xtuner.v1.utils.load_spec import LoadSpec
 
         torch.manual_seed(7)

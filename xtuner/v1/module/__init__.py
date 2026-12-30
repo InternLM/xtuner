@@ -1,7 +1,3 @@
-from xtuner.v1.module_core.dispatcher import NaiveDispatcher, TorchAll2AllDispatcher, build_dispatcher
-from xtuner.v1.module_core.head import LMHead, ValueHead
-from xtuner.v1.module_core.rms_norm import RMSNorm, RMSNormConfig
-
 from .attention import (
     AttentionOutput,
     GatedDeltaNet,
@@ -13,6 +9,9 @@ from .attention import (
     MultiHeadAttention,
     MultiLatentAttention,
 )
+from .dispatcher import NaiveDispatcher, TorchAll2AllDispatcher, build_dispatcher
+from .head import LMHead, ValueHead
+from .rms_norm import RMSNorm, RMSNormConfig
 from .rope import (
     InterleavedMRoPEEmbedding,
     RopeScalingConfig,

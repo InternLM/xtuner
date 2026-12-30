@@ -28,10 +28,10 @@ from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing, clean_checkpoint_fqn
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.model.deepseek_v41.engram import EngramConfig, compressed_token_map
 from xtuner.v1.model.deepseek_v41.router import DeepseekV41NoAuxRouterConfig
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
 from xtuner.v1.utils.test_utils import init_data_mesh
 
 

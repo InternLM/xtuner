@@ -5,8 +5,8 @@ from typing import Any, cast
 import torch
 import torch.distributed as dist
 
-from xtuner.v1.model_core.compose import BaseComposeConfig
-from xtuner.v1.model_core.ports import CheckpointService
+from xtuner.v1.model.core.base import CheckpointService
+from xtuner.v1.model.core.compose import BaseComposeConfig
 from xtuner.v1.utils import get_device, get_torch_device_module
 
 from .data import RolloutWeightUpdateInfo, WeightUpdateBatch

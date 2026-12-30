@@ -5,8 +5,7 @@ from collections.abc import Set as AbstractSet
 
 import torch
 
-from xtuner.v1.ops_core.base import OpBackend, OptionalDep, use_hf_oracle
-from xtuner.v1.ops_core.quant import WeightDequantizer
+from xtuner.v1.ops.base import OpBackend, OptionalDep, WeightDequantizer, use_hf_oracle
 
 
 class FP8Block128Dequantizer(OpBackend, WeightDequantizer):

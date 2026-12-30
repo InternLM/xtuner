@@ -11,8 +11,8 @@ from pydantic import Field, computed_field
 from typing_extensions import Self, override
 
 from xtuner.v1.loss import BalancingLossConfig
-from xtuner.v1.model_core import MoE, MoEConfig, StackHooks
-from xtuner.v1.model_hf import (
+from xtuner.v1.model.core import MoE, MoEConfig, StackHooks
+from xtuner.v1.model.hf import (
     CheckpointIO,
     HFWeightAdapter,
     MTPKeyRule,
@@ -21,17 +21,17 @@ from xtuner.v1.model_hf import (
     bind_hf_checkpoint_io,
 )
 from xtuner.v1.module.attention.kda import KDAConfig
-from xtuner.v1.module.mtp import MTPConfig
-from xtuner.v1.module.residual import MHCConfig
-from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer import (
+from xtuner.v1.module.decoder_layer import (
     DenseMLPConfig,
     DraftHeadConfig,
     MoEFFNConfig,
     StandardDecoderLayerConfig,
 )
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
-from xtuner.v1.module_core.rms_norm import RMSNormConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
+from xtuner.v1.module.mtp import MTPConfig
+from xtuner.v1.module.residual import MHCConfig
+from xtuner.v1.module.rms_norm import RMSNormConfig
+from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
 
 from .nope_dsa_mla import NoPEDSAMLAConfig
 

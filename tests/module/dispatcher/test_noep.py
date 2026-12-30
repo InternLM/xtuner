@@ -3,7 +3,7 @@ from unittest import TestCase
 import parametrize
 import torch
 
-from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher
+from xtuner.v1.module.dispatcher.base import NaiveDispatcher
 
 
 def mock_experts(hidden_states: torch.Tensor, tokens_per_exprts: torch.Tensor):
@@ -38,14 +38,19 @@ class TestNoEPDispatcher(TestCase):
         #   e(h[2]) + e(h[3]), -> 4
         #   e(h[3]) + e(h[0]), -> 6
         # ]
-        target_results = torch.tensor(
-            [
-                [0],
-                [2],
-                [4],
-                [6],
-            ]
-        ).to(device).to(dtype).repeat(1, 32)
+        target_results = (
+            torch.tensor(
+                [
+                    [0],
+                    [2],
+                    [4],
+                    [6],
+                ]
+            )
+            .to(device)
+            .to(dtype)
+            .repeat(1, 32)
+        )
         pre_dispatched = self.dispatcher.dispatch_preprocess(
             hidden_states=hidden_states,
             topk_ids=topk_ids,

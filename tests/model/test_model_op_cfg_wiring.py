@@ -38,9 +38,9 @@ from xtuner.v1.model.intern_s1.config import InternS1VisionConfig
 from xtuner.v1.model.intern_s1.vision import InternS1VisionAttention, _Dropout
 from xtuner.v1.model.qwen3 import Qwen3MoE30BA3Config, Qwen3MoEConfig
 from xtuner.v1.module.attention import KDAConfig, MHAConfig
+from xtuner.v1.module.grouped_linear import GroupedLinear
 from xtuner.v1.module.residual import HyperConnection, MHCConfig, SinglePassHCConfig
 from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouterConfig
-from xtuner.v1.module_core.grouped_linear import GroupedLinear
 from xtuner.v1.ops import OpBackendConfig
 from xtuner.v1.ops.attn import FLEX_ATTN, TORCH_EAGER_ATTN
 from xtuner.v1.ops.causal_conv1d import TORCH_CAUSAL_CONV1D
@@ -221,9 +221,7 @@ class TestBackboneModelOpCfgWiring:
 class TestRank7SparseModelsOpCfgAndLiveOracle:
     """验证 DeepSeek-V4.1（CSA2/DSpark）、GLM-5.2 与 GLM-5.3 的 op_cfg 接线与实时 oracle 切换。"""
 
-    def test_deepseek_v41_backbone_and_dspark_op_cfg_and_live_oracle(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_deepseek_v41_backbone_and_dspark_op_cfg_and_live_oracle(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证 DeepseekV41 主干与 DSpark 透传全套 op_cfg，CSA2 构建期校验 sink 且前向零重复解析并实时响应 XTUNER_HF_IMPL
         monkeypatch.setenv("XTUNER_USE_NATIVE_RMSNORM", "0")
         monkeypatch.delenv("XTUNER_HF_IMPL", raising=False)

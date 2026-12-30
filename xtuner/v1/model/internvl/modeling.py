@@ -1,5 +1,5 @@
+from xtuner.v1.model.hf import bind_compose_checkpoint_io
 from xtuner.v1.model.intern_s1.modeling import InternS1ForConditionalGeneration
-from xtuner.v1.model_hf import bind_compose_checkpoint_io
 
 from .config import InternVLBaseConfig
 

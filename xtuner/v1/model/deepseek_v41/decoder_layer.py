@@ -17,21 +17,21 @@ import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module.residual import SinglePassHC, SinglePassHCConfig
-from xtuner.v1.module.residual.hyper_connection import _SinglePassHCState
-from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer.contract import (
+from xtuner.v1.module.decoder_layer.contract import (
     AttentionOutput,
     LayerForwardOutput,
     MoEInput,
     PositionEmbeddings,
     RouterResults,
 )
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig, MoEBlock, MoEMLP
-from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig
-from xtuner.v1.module_core.decoder_layer.standard_decoder_layer import BaseMoEDecoderLayer
-from xtuner.v1.module_core.rms_norm import RMSNorm, RMSNormConfig
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig, MoEBlock, MoEMLP
+from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig
+from xtuner.v1.module.decoder_layer.standard_decoder_layer import BaseMoEDecoderLayer
+from xtuner.v1.module.residual import SinglePassHC, SinglePassHCConfig
+from xtuner.v1.module.residual.hyper_connection import _SinglePassHCState
+from xtuner.v1.module.rms_norm import RMSNorm, RMSNormConfig
+from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
+from xtuner.v1.ops.base import use_hf_oracle
 
 from .csa2.sequence import AlignedRow, CSA2Carry, CSA2StaticMeta, ShardAlignedRow
 from .engram import DeepseekV41Engram

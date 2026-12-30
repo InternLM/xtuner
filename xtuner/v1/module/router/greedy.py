@@ -7,7 +7,7 @@ from cyclopts import Parameter
 from pydantic import ConfigDict
 from torch.nn import functional as F
 
-from xtuner.v1.module_core.decoder_layer.contract import Router, RouterConfig, RouterResults
+from xtuner.v1.module.decoder_layer.contract import Router, RouterConfig, RouterResults
 
 
 class GreedyRouterConfig(RouterConfig):

@@ -6,7 +6,7 @@ import torch
 
 from xtuner.v1.ops.attn.protocol import AttnOp, AttnOpOutputs
 from xtuner.v1.ops.attn.torch_eager import TORCH_EAGER_ATTN, TorchEagerAttnOp
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 
 _TRITON_EXT = OptionalDep("triton", install_hint="pip install triton")

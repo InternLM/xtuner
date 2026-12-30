@@ -20,11 +20,10 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     IMAGE_START,
     V41ImageMarkersExtra,
 )
-from xtuner.v1.model_core import TorchCompileOption, TowerSpec
-from xtuner.v1.model_core.compose import BaseComposeModel
-from xtuner.v1.model_core.moe import MoELossContextDict, MoEModelOutputs
-from xtuner.v1.model_core.vision_sp import splice_sharded_visual_features
-from xtuner.v1.model_hf import ComposeCheckpointIO, bind_compose_checkpoint_io
+from xtuner.v1.model.core import TorchCompileOption, TowerSpec
+from xtuner.v1.model.core.backbone import MoELossContextDict, MoEModelOutputs
+from xtuner.v1.model.core.compose import BaseComposeModel, splice_sharded_visual_features
+from xtuner.v1.model.hf import ComposeCheckpointIO, bind_compose_checkpoint_io
 
 from .aligner import AlignedImages, DeepseekV41Aligner
 from .config import DeepseekV41BaseConfig

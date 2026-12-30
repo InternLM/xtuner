@@ -3,15 +3,14 @@
 import re
 
 
-_PACKAGE_RANKS = {
-    "ops_core": 1,
-    "ops": 2,
-    "module_core": 3,
-    "module": 4,
-    "model_core": 5,
-    "model_hf": 6,
-    "model": 7,
-}
+_OPS_RANK1_DIRS = frozenset({"comm", "tensor_parallel"})
+_OPS_RANK1_FILES = frozenset({"base.py"})
+_MODULE_RANK3_DIRS = frozenset({"linear", "grouped_linear", "rms_norm", "head", "dispatcher", "decoder_layer"})
+_MODULE_RANK3_FILES = frozenset({"rope/protocol.py"})
+_MODULE_RANK4_DIRS = frozenset({"attention", "router", "residual", "mtp", "rope"})
+_MODEL_NON_FAMILY_DIRS = frozenset({"core", "hf", "dense", "moe", "compose", "utils"})
+_MODEL_NON_SHIM_ROOT_FILES = frozenset({"__init__.py", "registry.py"})
+_DELETED_LEGACY_TOP_PACKAGES = frozenset({"ops_core", "module_core", "model_core", "model_hf", "model_registry"})
 _D11_SOURCE_PACKAGES = frozenset({"loss", "data_proto"})
 _D11_MODEL_PACKAGES = ("model", "model_core", "model_hf")
 
@@ -82,22 +81,13 @@ _DELETED_LEGACY_SYMBOLS = frozenset(
     }
 )
 _CORE_DEEP1_INTERNAL_DEEPCLASS_PATHS = (
-    "xtuner/v1/model_core/fsdp_topology.py",
-    "xtuner/v1/model_core/precision.py",
-    "xtuner/v1/model_core/compile_resolver.py",
-    "xtuner/v1/model_core/fsdp_sharder.py",
-    "xtuner/v1/model_core/parallel_topology.py",
-    "xtuner/v1/model_core/module_compiler.py",
     "xtuner/v1/model/core/fsdp.py",
     "xtuner/v1/model/core/precision.py",
     "xtuner/v1/model/core/runtime_compile.py",
 )
 _CORE_DEEP1_FORBIDDEN_OWNER_ATTRS = frozenset({"_model", "model", "_owner"})
 _CORE_DEEP1_FORBIDDEN_PRIVATE_HOOKS = frozenset({"_before_fsdp_shard", "_fsdp_ignored_params", "_init_load_spec"})
-_CORE_DEEP1_BASEMODEL_PATHS = (
-    "xtuner/v1/model_core/base.py",
-    "xtuner/v1/model/core/base.py",
-)
+_CORE_DEEP1_BASEMODEL_PATHS = ("xtuner/v1/model/core/base.py",)
 _CORE_DEEP1_FORBIDDEN_BASEMODEL_HF_PROXIES = frozenset(
     {
         "to_hf_key_list",
@@ -115,10 +105,7 @@ _CORE_DEEP1_FORBIDDEN_BASEMODEL_HF_PROXIES = frozenset(
         "weight_dequantizer",
     }
 )
-_CORE_DEEP2_MOE_FFN_PATHS = (
-    "xtuner/v1/module_core/decoder_layer/moe_ffn.py",
-    "xtuner/v1/module/decoder_layer/moe_ffn.py",
-)
+_CORE_DEEP2_MOE_FFN_PATHS = ("xtuner/v1/module/decoder_layer/moe_ffn.py",)
 _CORE_DEEP2_FORBIDDEN_MOE_FFN_SYMBOLS = frozenset(
     {
         "PreMLPStep",
@@ -142,14 +129,14 @@ _FORBIDDEN_SC_FIELDS = frozenset(
         "visual_pos_masks",
     }
 )
-_R9_PACKAGES = ("ops_core", "module_core", "module", "model_core", "model_hf")
+_R9_ALLOWED_RANKS = frozenset({1, 3, 4, 5, 6})
 # 共享算法类名（非单模型私有符号），仅允许在 xtuner.v1.module 命名空间内导入。
 _R9_ALLOWED_SHARED_SYMBOLS = frozenset({"KimiDeltaAttention"})
 # D15 外部兼容纯 re-export 测试垫片白名单（路径 -> 允许的唯一目标模块前缀；必须通过结构+目标双校验）。
 _D15_TESTING_SHIMS: dict[str, str] = {
     "xtuner/_testing/deepseek_v41_torch_moe.py": "tests.model.deepseek_v41._helpers.deepseek_v41_torch_moe",
 }
-_CORE_EXTERNAL_ISOLATION_PACKAGES = ("ops_core", "module_core", "model_core")
+_R11_PURE_RANKS = frozenset({1, 2, 3, 5})
 _HF_FORBIDDEN_IMPORT_ROOTS = frozenset({"transformers", "safetensors", "huggingface_hub"})
 _FORBIDDEN_CORE_HF_ATTRS = frozenset(
     {
@@ -160,7 +147,7 @@ _FORBIDDEN_CORE_HF_ATTRS = frozenset(
         "load_spec_mapping",
     }
 )
-_INIT_PACKAGES = ("ops_core", "ops", "module_core", "module", "model_core", "model_hf", "model")
+_INIT_PACKAGES = ("ops", "module", "model")
 _FROZEN_MODEL_EXPORTS = frozenset(
     {
         "BaseModel",
@@ -303,27 +290,21 @@ _MOE_MODEL_FAMILIES = frozenset(
 _MIXED_DENSE_MOE_FAMILIES = frozenset({"qwen3", "qwen3_vl"})
 _R15_COMPAT_EXEMPT_FILES = frozenset(
     {
-        "tests/model_hf/test_model_init_and_handoff.py",
-        "tests/model_core/test_base_and_purity.py",
-        "tests/ops_core/test_ops_core_contracts.py",
+        "tests/model/hf/test_model_init_and_handoff.py",
+        "tests/model/core/test_base_and_purity.py",
+        "tests/ops/core/test_ops_core_contracts.py",
     }
 )
 _R15_TEST_DIRS = (
-    "tests/ops_core",
     "tests/ops",
-    "tests/module_core",
     "tests/module",
-    "tests/model_core",
-    "tests/model_hf",
     "tests/model",
 )
 _README_BUDGETS = (
-    ("xtuner/v1/ops_core/README.md", 60, 3600),
     ("xtuner/v1/ops/README.md", 60, 3600),
-    ("xtuner/v1/module_core/README.md", 60, 3600),
     ("xtuner/v1/module/README.md", 60, 3600),
-    ("xtuner/v1/model_core/README.md", 60, 3600),
-    ("xtuner/v1/model_hf/README.md", 60, 3600),
+    ("xtuner/v1/model/core/README.md", 60, 3600),
+    ("xtuner/v1/model/hf/README.md", 60, 3600),
     ("xtuner/v1/model/README.md", 60, 3600),
     ("xtuner/v1/model/deepseek_v41/README.md", 60, 3600),
 )
@@ -340,19 +321,27 @@ _FROZEN_MODEL_SHIM_FILES = frozenset(
     }
 )
 _NEW_MODEL_DIFF_CORE_PREFIXES = (
-    "xtuner/v1/ops_core/",
-    "xtuner/v1/module_core/",
-    "xtuner/v1/model_core/",
-    "xtuner/v1/model_hf/",
+    "xtuner/v1/ops/base.py",
+    "xtuner/v1/ops/comm/",
+    "xtuner/v1/ops/tensor_parallel/",
+    "xtuner/v1/module/linear/",
+    "xtuner/v1/module/grouped_linear/",
+    "xtuner/v1/module/rms_norm/",
+    "xtuner/v1/module/head/",
+    "xtuner/v1/module/dispatcher/",
+    "xtuner/v1/module/decoder_layer/",
+    "xtuner/v1/module/rope/protocol.py",
+    "xtuner/v1/model/core/",
+    "xtuner/v1/model/hf/",
+    "xtuner/v1/model/__init__.py",
     "xtuner/_testing/",
-    "tests/ops_core/",
-    "tests/module_core/",
-    "tests/model_core/",
-    "tests/model_hf/",
+    "tests/ops/core/",
+    "tests/module/core/",
+    "tests/model/core/",
+    "tests/model/hf/",
+    "tests/model/_mounted_conformance.py",
     ".dev_scripts/check_model_boundaries.py",
     ".dev_scripts/_model_boundary_",
-    "tests/model/_mounted_conformance.py",
-    "xtuner/v1/model/__init__.py",
 )
 _NEW_MODEL_DIFF_ALLOWED_CORE_FILES: frozenset[str] = frozenset()
 
@@ -360,13 +349,11 @@ _LEGACY_SHIM_PKG_PREFIXES = (
     "xtuner.v1.model.dense",
     "xtuner.v1.model.moe",
     "xtuner.v1.model.compose",
-    "xtuner.v1.module.linear",
-    "xtuner.v1.module.grouped_linear",
-    "xtuner.v1.module.rms_norm",
-    "xtuner.v1.module.dispatcher",
-    "xtuner.v1.module.decoder_layer",
-    "xtuner.v1.ops.comm",
-    "xtuner.v1.ops.tensor_parallel",
+    "xtuner.v1.ops_core",
+    "xtuner.v1.module_core",
+    "xtuner.v1.model_core",
+    "xtuner.v1.model_hf",
+    "xtuner.v1.model_registry",
 )
 _LEGACY_SHIM_MODEL_MODULES = (
     "base",

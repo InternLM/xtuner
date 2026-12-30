@@ -13,10 +13,10 @@ from typing_extensions import overload
 from xtuner.v1.config import GenerateConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config
+from xtuner.v1.module.decoder_layer.contract import AttentionOutput, SelfAttentionConfig
+from xtuner.v1.module.linear import build_linear
+from xtuner.v1.module.rms_norm import RMSNorm
 from xtuner.v1.module.rope import RopeScalingConfig
-from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput, SelfAttentionConfig
-from xtuner.v1.module_core.linear import build_linear
-from xtuner.v1.module_core.rms_norm import RMSNorm
 from xtuner.v1.ops import (
     AttnOp,
     AttnOpOutputs,
@@ -31,8 +31,8 @@ from xtuner.v1.ops import (
     slice_sinks_for_sp,
     use_hf_oracle,
 )
-from xtuner.v1.ops_core.base import AttnBackendName
-from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
+from xtuner.v1.ops.base import AttnBackendName
+from xtuner.v1.ops.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_device, get_logger, log_rank0
 
 from .kv_cache import fill_paged_kv_cache

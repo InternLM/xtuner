@@ -17,8 +17,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
-from xtuner.v1.model_core import BaseModel
-from xtuner.v1.model_hf import HFWeightAdapter, bind_hf_checkpoint_io
+from xtuner.v1.model.core import BaseModel
+from xtuner.v1.model.hf import HFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.utils.init_weight import default_init_weights
 
 from .config import DeepseekV41AlignerConfig

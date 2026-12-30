@@ -32,9 +32,9 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.float8 import Float8Config, ScalingGranularity
 from xtuner.v1.float8.fsdp_utils import WeightWithDynamicTilewiseFloat8CastTensor
 from xtuner.v1.float8.triton_kernels.per_block_quant_gemm import per_block_quant_torch
-from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel
-from xtuner.v1.model_hf import (
+from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model.hf import (
     CheckpointIO,
     HFWeightAdapter,
     StandardHFWeightAdapter,

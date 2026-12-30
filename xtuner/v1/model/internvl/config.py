@@ -6,6 +6,9 @@ from mmengine import is_installed
 from pydantic import ConfigDict, model_validator
 from typing_extensions import Self
 
+from xtuner.v1.model.core import TransformerConfig, XTunerBaseModelConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig
+from xtuner.v1.model.hf import CheckpointIO
 from xtuner.v1.model.qwen3 import (
     Qwen3Dense0P6BConfig,
     Qwen3Dense8BConfig,
@@ -13,9 +16,6 @@ from xtuner.v1.model.qwen3 import (
     Qwen3MoE30BA3Config,
     Qwen3MoEConfig,
 )
-from xtuner.v1.model_core import TransformerConfig, XTunerBaseModelConfig
-from xtuner.v1.model_core.compose import BaseComposeConfig
-from xtuner.v1.model_hf import CheckpointIO
 from xtuner.v1.utils import get_device, get_logger, log_rank0
 
 

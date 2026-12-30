@@ -11,7 +11,26 @@ from .cuda.permute_unpermute import (
     resolve_triton_unpermute_sum,
     try_triton_unpermute_sum_fp32,
 )
-from .protocol import GROUPED_GEMM_BACKEND_DEP, NPU_EXT, MoEPermuteHandle, MoEPermuteOp
+from .protocol import (
+    GROUPED_GEMM_BACKEND_DEP,
+    NPU_EXT,
+    MoEPermuteHandle,
+    MoEPermuteOp,
+    permuted_rows_of,
+    routing_weights_by_row,
+)
+
+
+__all__ = [
+    "CUDA_GROUPED_GEMM_PERMUTE",
+    "CudaGroupedGemmPermuteOp",
+    "NPU_MOE_PERMUTE",
+    "NPUMoEPermuteOp",
+    "TORCH_MOE_PERMUTE",
+    "TorchMoEPermuteOp",
+    "permuted_rows_of",
+    "routing_weights_by_row",
+]
 
 
 class TorchMoEPermuteOp(MoEPermuteOp):

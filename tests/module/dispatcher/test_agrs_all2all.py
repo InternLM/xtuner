@@ -5,10 +5,10 @@ import parametrize
 import torch
 from torch.testing._internal.common_distributed import DistributedTestBase
 
+from xtuner.v1.module.dispatcher.agrs import MoEAGRSDispatcher
+from xtuner.v1.module.dispatcher.base import DispacherInterface
+from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllDispatcher
 from xtuner.v1.module.router.greedy import GreedyGroupedRouter
-from xtuner.v1.module_core.dispatcher.agrs import MoEAGRSDispatcher
-from xtuner.v1.module_core.dispatcher.base import DispacherInterface
-from xtuner.v1.module_core.dispatcher.torch_all2all import TorchAll2AllDispatcher
 
 
 EP_SIZE = 8

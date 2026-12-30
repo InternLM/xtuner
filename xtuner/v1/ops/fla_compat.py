@@ -19,7 +19,7 @@ from functools import lru_cache
 
 import torch
 
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 
 _FLA_UTILS_DEP = OptionalDep("fla.utils", install_hint="pip install flash-linear-attention")

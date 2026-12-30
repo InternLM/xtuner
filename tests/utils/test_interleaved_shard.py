@@ -31,7 +31,7 @@ from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.model.hf import bind_hf_checkpoint_io
 from xtuner.v1.utils.interleaved_shard import (
     HasLogicalRows,
     InterleavedShard,
@@ -93,7 +93,7 @@ class TestInterleavedShard2D(DeterministicDDPTestCase):
     def test_hf_round_trip(self) -> None:
         """Exercise the public BaseModel HF save/load path."""
         from transformers import PretrainedConfig
-        from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
+        from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
 
         class _ToyConfig(XTunerBaseModelConfig):
             @property

@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 from torch.compiler import is_compiling as _is_compiling
 
-from xtuner.v1.ops_core.base import ActFnName, resolve_device_type, use_hf_oracle
+from xtuner.v1.ops.base import ActFnName, resolve_device_type, use_hf_oracle
 
 from .npu import _NPU_EXT, NPUGELUOp, NPUGELUTanhOp, NPUSwiGLUOp
 from .protocol import ActFnOp

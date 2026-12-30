@@ -12,14 +12,14 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
-from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
+from xtuner.v1.module.decoder_layer.contract import AttentionOutput
 from xtuner.v1.utils import get_logger, log_rank0
 
 
 if TYPE_CHECKING:
     # Don't import model and module here to avoid circular import.
     # Because the model and module may import ProberList to debug.
-    from xtuner.v1.module_core import RouterResults
+    from xtuner.v1.module.decoder_layer import RouterResults
 else:
     RouterResults = dict
 

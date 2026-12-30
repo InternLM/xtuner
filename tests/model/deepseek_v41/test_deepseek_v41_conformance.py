@@ -63,6 +63,8 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     V41ImageMarkersExtra,
     image_span,
 )
+from xtuner.v1.model.core.compose import BaseComposeModel
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing, clean_checkpoint_fqn
 from xtuner.v1.model.deepseek_v41 import (
     DeepseekV41AlignerConfig,
     DeepseekV41BaseConfig,
@@ -72,8 +74,6 @@ from xtuner.v1.model.deepseek_v41 import (
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.model.deepseek_v41.csa2.sequence import initial_state
 from xtuner.v1.model.deepseek_v41.text import _DeepseekV41Carry, _DeepseekV41StaticMeta
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
-from xtuner.v1.model_core.compose import BaseComposeModel
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.rl.weight_update.data import RolloutWeightUpdateInfo, RolloutWeightUpdateTarget
 from xtuner.v1.rl.weight_update.weight_iterator import WeightIterator
@@ -245,11 +245,10 @@ def _ac_carry_check(spec: SyntheticModelConformanceSpec) -> None:
         torch_moe_path(),
         patch("xtuner.v1.loss.ce_loss.DEVICE", "cpu"),
         patch("xtuner.v1.loss.moe_loss.DEVICE", "cpu"),
-        patch("xtuner.v1.model_core.base.DEVICE", "cpu"),
-        patch("xtuner.v1.model_core.backbone.DEVICE", "cpu"),
-        patch("xtuner.v1.model_core.fsdp_topology.DEVICE", "cpu"),
-        patch("xtuner.v1.model_core.moe.DEVICE", "cpu"),
-        patch("xtuner.v1.model_core.types.DEVICE", "cpu"),
+        patch("xtuner.v1.model.core.base.DEVICE", "cpu"),
+        patch("xtuner.v1.model.core.backbone.DEVICE", "cpu"),
+        patch("xtuner.v1.model.core.fsdp.DEVICE", "cpu"),
+        patch("xtuner.v1.model.core.types.DEVICE", "cpu"),
     ):
         model_eager = _build_cpu_model(2026)
         model_ac = _build_cpu_model(2026)

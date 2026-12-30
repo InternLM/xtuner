@@ -15,9 +15,9 @@ import pytest
 import torch
 import torch.nn as nn
 
-from xtuner.v1.model_core.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model_core.compose import BaseComposeConfig, BaseComposeModel, TowerSpec
-from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
+from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig, BaseComposeModel, TowerSpec
+from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
 from xtuner.v1.rl.weight_update.data import (
     RolloutBackend,
     RolloutWeightUpdateInfo,

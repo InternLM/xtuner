@@ -6,8 +6,8 @@ import torch.distributed as dist
 from torch.testing._comparison import default_tolerances
 
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner.v1.module_core.dispatcher import build_dispatcher
-from xtuner.v1.module_core.dispatcher.deepep import DeepEPDispatcher
+from xtuner.v1.module.dispatcher import build_dispatcher
+from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
 
 
 BF16_RTOL, BF16_ATOL = default_tolerances(torch.bfloat16)
@@ -94,9 +94,9 @@ class TestDeepEPExpertTPDispatcher(DeterministicDDPTestCase):
             async_op=False,
         )
 
-        expected_output = (
-            hidden_leaf.detach().float() * topk_weights_leaf.detach().sum(dim=1, keepdim=True)
-        ).to(result["hidden_states"].dtype)
+        expected_output = (hidden_leaf.detach().float() * topk_weights_leaf.detach().sum(dim=1, keepdim=True)).to(
+            result["hidden_states"].dtype
+        )
         torch.testing.assert_close(
             result["hidden_states"],
             expected_output,

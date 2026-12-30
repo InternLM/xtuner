@@ -37,13 +37,13 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.loss.critic_loss import CriticLossConfig
+from xtuner.v1.model.core.base import BaseModel, HeadConfig, XTunerBaseModelConfig
+from xtuner.v1.model.hf import bind_hf_checkpoint_io
 from xtuner.v1.model.qwen3 import Qwen3Dense2BConfig
 from xtuner.v1.model.qwen3_5.config import Qwen3_5_VLMoE35BA3Config
 from xtuner.v1.model.qwen3_5.text_moe import Qwen3_5_VLTextMoE35BA3BConfig
-from xtuner.v1.model_core.base import BaseModel, HeadConfig, XTunerBaseModelConfig
-from xtuner.v1.model_hf import bind_hf_checkpoint_io
+from xtuner.v1.module.head import ValueHead
 from xtuner.v1.module.mtp.config import MTPConfig
-from xtuner.v1.module_core.head import ValueHead
 from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.loader import HFCheckpointLoader
 

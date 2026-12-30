@@ -21,9 +21,9 @@ import torch.nn as nn
 
 from xtuner.v1.config import AdamWConfig, LRConfig
 from xtuner.v1.datasets.config import DataloaderConfig
-from xtuner.v1.model_core.compose import BaseComposeConfig
-from xtuner.v1.model_core.types import TransformerConfig, XTunerBaseModelConfig
-from xtuner.v1.module_core.decoder_layer.contract import SelfAttentionConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig
+from xtuner.v1.model.core.types import TransformerConfig, XTunerBaseModelConfig
+from xtuner.v1.module.decoder_layer.contract import SelfAttentionConfig
 from xtuner.v1.train.trainer import LoadCheckpointConfig, Trainer, TrainerConfig
 
 

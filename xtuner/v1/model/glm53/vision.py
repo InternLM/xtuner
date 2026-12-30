@@ -19,12 +19,12 @@ from typing_extensions import override
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.utils import pad_to_max_length, split_for_sequence_parallel
-from xtuner.v1.model_core import BaseModel, FSDPBlockGroup, ModuleCompiler, TorchCompileOption
-from xtuner.v1.model_hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
-from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
+from xtuner.v1.model.core import BaseModel, FSDPBlockGroup, ModuleCompiler, TorchCompileOption
+from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
+from xtuner.v1.module.decoder_layer.contract import AttentionOutput
 from xtuner.v1.ops import AttnBackendName, AttnOp, AttnOpOutputs, resolve_attn_op, use_hf_oracle
 from xtuner.v1.ops.act_fn import get_act_fn
-from xtuner.v1.ops_core.comm.all_to_all import ulysses_all_to_all
+from xtuner.v1.ops.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_device, get_torch_device_module
 from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.init_weight import default_init_weights

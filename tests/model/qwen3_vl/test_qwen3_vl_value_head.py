@@ -11,8 +11,8 @@ import torch.distributed as dist
 from torch.distributed.tensor import DeviceMesh, Replicate, distribute_tensor
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.model.core import HeadConfig
 from xtuner.v1.model.qwen3_5 import Qwen3_5_VLTextDenseConfig
-from xtuner.v1.model_core import HeadConfig
 from xtuner.v1.module.attention import MHAConfig
 
 

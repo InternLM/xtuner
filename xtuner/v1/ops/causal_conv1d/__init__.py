@@ -4,7 +4,7 @@ from typing import assert_never
 
 import torch
 
-from xtuner.v1.ops_core.base import Conv1dBackendName, resolve_device_type, use_hf_oracle
+from xtuner.v1.ops.base import Conv1dBackendName, resolve_device_type, use_hf_oracle
 
 from .dao_cuda import DaoCausalConv1dOp
 from .fla_triton import FLACausalConv1dOp

@@ -3,13 +3,13 @@ from typing import Callable, Literal, cast
 from pydantic import Field, computed_field
 from typing_extensions import override
 
+from xtuner.v1.model.core import TransformerConfig
+from xtuner.v1.model.hf import MTPKeyRule, StandardHFWeightAdapter
 from xtuner.v1.model.qwen3_vl import Qwen3VLTextDense
-from xtuner.v1.model_core import TransformerConfig
-from xtuner.v1.model_hf import MTPKeyRule, StandardHFWeightAdapter
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig
+from xtuner.v1.module.decoder_layer import DenseMLPConfig, DraftHeadConfig
+from xtuner.v1.module.rms_norm import RMSNormConfig
 from xtuner.v1.module.rope import RopeParametersConfig
-from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, DraftHeadConfig
-from xtuner.v1.module_core.rms_norm import RMSNormConfig
 
 
 def make_qwen3_5_layer_rewrite(layers_type: list[str]) -> Callable[[int, str], str]:

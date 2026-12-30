@@ -35,9 +35,8 @@ from torch.utils._pytree import tree_flatten
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing, reuse_during_recompute
-from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouterConfig, RouterResults
-from xtuner.v1.module_core.decoder_layer import (
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing, reuse_during_recompute
+from xtuner.v1.module.decoder_layer import (
     BaseMoEDecoderLayer,
     DispatchTicket,
     LayerForwardOutput,
@@ -45,8 +44,9 @@ from xtuner.v1.module_core.decoder_layer import (
     MoEFFNConfig,
     MoEInput,
 )
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEBlock
-from xtuner.v1.module_core.dispatcher.base import NaiveDispatcher
+from xtuner.v1.module.decoder_layer.moe_components import MoEBlock
+from xtuner.v1.module.dispatcher.base import NaiveDispatcher
+from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouterConfig, RouterResults
 from xtuner.v1.utils.compile import is_compiled_function
 
 
@@ -149,7 +149,12 @@ class TestMoEFFNSeams:
         assert MoEInput._fields == ("ffn_input", "shared_input", "route_step_idx", "router_kwargs")
         x = torch.randn(2, 4)
         inp = MoEInput(x)
-        assert inp.ffn_input is x and inp.shared_input is None and inp.route_step_idx is None and inp.router_kwargs is None
+        assert (
+            inp.ffn_input is x
+            and inp.shared_input is None
+            and inp.route_step_idx is None
+            and inp.router_kwargs is None
+        )
         leaves, _ = tree_flatten(inp)
         assert any(l is x for l in leaves)
 
@@ -496,7 +501,12 @@ class TestMoEFFNSeams:
                 assert pos_emb is None and carry == "ctx_tag"
                 in_ids = seq_ctx.input_ids
                 assert in_ids is not None
-                return torch.nn.functional.rms_norm(hidden_states, (hidden,)), f"state-{in_ids[0, 0].item()}", None, None
+                return (
+                    torch.nn.functional.rms_norm(hidden_states, (hidden,)),
+                    f"state-{in_ids[0, 0].item()}",
+                    None,
+                    None,
+                )
 
             def _after_mlp(
                 self,
@@ -872,7 +882,7 @@ class TestMoEFFNSeams:
                 return None
 
         monkeypatch.setattr(
-            "xtuner.v1.module_core.grouped_linear.moe_group_linear.distribute_tensor",
+            "xtuner.v1.module.grouped_linear.moe_group_linear.distribute_tensor",
             lambda weight, *args, **kwargs: weight,
         )
         md_calls: list[tuple[tuple[int, ...], int]] = []

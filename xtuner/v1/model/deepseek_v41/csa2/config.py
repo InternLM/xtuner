@@ -2,17 +2,17 @@
 """Configuration of the DeepSeek-V4.1 CSA² attention.
 
 The configuration imports nothing from the model package and inherits the Rank-3 ``SelfAttentionConfig``
-contract on ``TransformerConfig``; the rope parameters come from module_core/config defaults.
+contract on ``TransformerConfig``; the rope parameters come from ``module/rope/protocol.py`` defaults.
 """
 
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ConfigDict, model_validator
 
+from xtuner.v1.module.decoder_layer.contract import SelfAttentionConfig
 from xtuner.v1.module.rope import RopeParametersConfig
-from xtuner.v1.module_core.decoder_layer.contract import SelfAttentionConfig
+from xtuner.v1.ops.base import OpBackendConfig, SparseMLABackendName, resolve_backend_choice, use_hf_oracle
 from xtuner.v1.ops.sparse_mla.flash_mla import _FLASH_MLA_HEAD_ALIGNMENT
-from xtuner.v1.ops_core.base import OpBackendConfig, SparseMLABackendName, resolve_backend_choice, use_hf_oracle
 
 
 if TYPE_CHECKING:
@@ -248,8 +248,7 @@ def resolve_csa2_sparse_mla_op(config: CSA2Config, *, op_cfg: OpBackendConfig | 
         module_local_choice=config.sparse_attn_backend,
     )
     shape_ok_for_flash_mla = (
-        config.num_attention_heads % _FLASH_MLA_HEAD_ALIGNMENT == 0
-        and config.head_dim == _FLASH_MLA_CUDNN_HEAD_DIM
+        config.num_attention_heads % _FLASH_MLA_HEAD_ALIGNMENT == 0 and config.head_dim == _FLASH_MLA_CUDNN_HEAD_DIM
     )
     if resolved_backend == "auto":
         sparse_mla_op: SparseMLAOp = resolve_sparse_mla_op("auto", with_sink=True, respect_hf_oracle=False)

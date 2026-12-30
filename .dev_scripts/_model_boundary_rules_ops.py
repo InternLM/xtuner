@@ -11,18 +11,20 @@ from _model_boundary_constants import (
     _D11_SOURCE_PACKAGES,
     _D15_TESTING_SHIMS,
     _LEGACY_OPS_FILE_ALLOWLIST,
+    _MODEL_NON_FAMILY_DIRS,
     _OPTIONAL_OP_DEPS,
-    _PACKAGE_RANKS,
     _SINGLE_MODEL_TOKENS,
 )
 from _model_boundary_index import (
     _d15_testing_shim_reasons,
     _import_targets,
-    _in_module_tree,
     _is_legacy_shim_file_rel,
     _module_defined_names,
     _pure_reexport_shim_reasons,
+    _rank_check_targets,
     _RepoIndex,
+    rank_of_module,
+    resolve_subpath_rank,
 )
 
 
@@ -41,12 +43,15 @@ def _l1_ops_dir(root: Path) -> Path:
 
 def _ops_py_files(root: Path, repo: _RepoIndex | None = None) -> list[Path]:
     index = repo or _RepoIndex(root)
-    files: list[Path] = []
-    for sub in ("xtuner/v1/ops_core", "xtuner/v1/ops"):
-        files.extend(index.py_files_under(root / sub))
+    files: list[Path] = list(index.py_files_under(root / "xtuner" / "v1" / "ops"))
     model_root = root / "xtuner" / "v1" / "model"
     if model_root.is_dir():
-        files.extend(p for p in index.py_files_under(model_root) if "ops" in p.relative_to(model_root).parts[:-1])
+        files.extend(
+            p
+            for p in index.py_files_under(model_root)
+            if p.relative_to(model_root).parts[0] not in ("core", "hf")
+            and "ops" in p.relative_to(model_root).parts[:-1]
+        )
     return sorted(set(files))
 
 
@@ -160,19 +165,20 @@ def check_r1_reverse_imports(root: Path, repo: _RepoIndex | None = None) -> list
     out: list[str] = []
     v1_root = root / "xtuner" / "v1"
     for path in index.py_files_under(v1_root):
+        rel = index.rel(path)
         rel_parts = path.relative_to(v1_root).parts
-        src_pkg = "model" if path == v1_root / "model_registry.py" else rel_parts[0]
-        in_dag = src_pkg in _PACKAGE_RANKS
+        src_pkg = rel_parts[0]
+        src_rank = resolve_subpath_rank(rel)
+        in_dag = src_rank is not None
         if not in_dag and src_pkg not in _D11_SOURCE_PACKAGES:
             continue
-        rel = index.rel(path)
         _, pkg, _ = index.module_info(path)
         # 豁免仅限已识别的外部兼容 shim 路径且内容经 R13 同等纯 re-export 校验的文件；rope.py 无任何豁免
         shim_exempt = _is_legacy_shim_file_rel(rel) and not _pure_reexport_shim_reasons(index.tree(path))
         mod_import_ids = index.module_import_ids(path)
-        src_rank = _PACKAGE_RANKS.get(src_pkg, 0)
         for node in index.all_imports(path):
             targets = _import_targets(node, pkg)
+            rank_targets = _rank_check_targets(node, pkg)
             scope = "module-scope" if id(node) in mod_import_ids else "function-body"
             if src_pkg in _D11_SOURCE_PACKAGES:
                 d11_hit = next(
@@ -188,48 +194,41 @@ def check_r1_reverse_imports(root: Path, repo: _RepoIndex | None = None) -> list
                 if d11_hit is not None:
                     out.append(f"R1: {rel}:{node.lineno}: {scope} {src_pkg} -> {d11_hit} forbidden (D11)")
                     continue
-            if src_pkg == "model_core":
-                # F12.1：model_core 仅可依赖 ops_core/module_core 等核心契约层，禁止直连易变扩展包。
+            if src_rank == 5:
+                # F12.1：model/core（Rank 5）仅可依赖 Rank 1（ops 底座）与 Rank 3（module 核心原语），禁止直连 Rank 2/4 扩展子包。
                 f12_hit = next(
-                    (t for t in targets if t.split(".")[:3] in (["xtuner", "v1", "module"], ["xtuner", "v1", "ops"])),
+                    (t for t in rank_targets if rank_of_module(t) in (2, 4)),
                     None,
                 )
                 if f12_hit is not None:
                     out.append(
-                        f"R1: {rel}:{node.lineno}: {scope} {src_pkg} -> {f12_hit} forbidden "
-                        "(F12.1: model_core may import only ops_core/module_core)"
+                        f"R1: {rel}:{node.lineno}: {scope} model/core (rank 5) -> {f12_hit} forbidden "
+                        "(F12.1: model/core may import only rank-1 ops core and rank-3 module core)"
                     )
-            elif src_pkg == "module_core":
-                # F12.1：module_core 禁止穿透导入 ops 的具体 CUDA 实现模块。
+            elif src_rank == 3:
+                # F12.1：Rank-3 module 核心原语禁止穿透导入 ops 的具体 CUDA 实现模块。
                 cuda_hit = next(
                     (t for t in targets if (tp := t.split("."))[:3] == ["xtuner", "v1", "ops"] and "cuda" in tp[3:]),
                     None,
                 )
                 if cuda_hit is not None:
                     out.append(
-                        f"R1: {rel}:{node.lineno}: {scope} {src_pkg} -> {cuda_hit} forbidden "
-                        "(F12.1: module_core must not import xtuner.v1.ops.*.cuda.*)"
+                        f"R1: {rel}:{node.lineno}: {scope} rank-3 module -> {cuda_hit} forbidden "
+                        "(F12.1: rank-3 module must not import xtuner.v1.ops.*.cuda.*)"
                     )
             if not in_dag or shim_exempt:
                 continue
+            assert src_rank is not None
             upward_hit = next(
-                (
-                    t
-                    for t in targets
-                    if (tp := t.split("."))[:2] == ["xtuner", "v1"]
-                    and len(tp) >= 3
-                    and tp[2] in _PACKAGE_RANKS
-                    and _PACKAGE_RANKS[tp[2]] > src_rank
-                ),
+                ((t, dst_r) for t in rank_targets if (dst_r := rank_of_module(t)) is not None and dst_r > src_rank),
                 None,
             )
             if upward_hit is not None:
-                dst_pkg = upward_hit.split(".")[2]
+                hit_target, dst_rank = upward_hit
                 out.append(
-                    f"R1: {rel}:{node.lineno}: {scope} upward import {src_pkg} (rank {src_rank}) -> "
-                    f"{dst_pkg} (rank {_PACKAGE_RANKS[dst_pkg]}): {upward_hit}"
+                    f"R1: {rel}:{node.lineno}: {scope} upward import rank {src_rank} -> rank {dst_rank}: {hit_target}"
                 )
-    # 扩围至只读测试基础设施 xtuner/_testing/：除通过纯 re-export 与目标模块双校验的 D15 垫片外，严禁导入 xtuner.v1.model.<family>。
+    # 扩围至只读测试基础设施 xtuner/_testing/：允许 Rank 1..6（含 model.core 与 model.hf），严禁导入 Rank 7（model.<family>/registry/根 model）。
     for path in index.py_files_under(root / "xtuner" / "_testing"):
         rel = index.rel(path)
         if rel in _D15_TESTING_SHIMS and not _d15_testing_shim_reasons(index.tree(path), _D15_TESTING_SHIMS[rel]):
@@ -237,13 +236,13 @@ def check_r1_reverse_imports(root: Path, repo: _RepoIndex | None = None) -> list
         _, pkg, _ = index.module_info(path)
         mod_import_ids = index.module_import_ids(path)
         for node in index.all_imports(path):
-            targets = _import_targets(node, pkg)
-            model_hit = next((t for t in targets if _in_module_tree(t, "xtuner.v1.model")), None)
+            rank_targets = _rank_check_targets(node, pkg)
+            model_hit = next((t for t in rank_targets if rank_of_module(t) == 7), None)
             if model_hit is not None:
                 scope = "module-scope" if id(node) in mod_import_ids else "function-body"
                 out.append(
                     f"R1: {rel}:{node.lineno}: {scope} _testing -> {model_hit} forbidden "
-                    "(test ACL forbids importing xtuner.v1.model)"
+                    "(test ACL forbids importing rank-7 xtuner.v1.model)"
                 )
     return sorted(out)
 
@@ -251,14 +250,14 @@ def check_r1_reverse_imports(root: Path, repo: _RepoIndex | None = None) -> list
 def check_r2_single_model_ops_files(root: Path, repo: _RepoIndex | None = None) -> list[str]:
     index = repo or _RepoIndex(root)
     out: list[str] = []
-    for sub in ("xtuner/v1/ops_core", "xtuner/v1/ops", "xtuner/v1/module", "xtuner/_testing"):
+    for sub in ("xtuner/v1/ops", "xtuner/v1/module", "xtuner/_testing"):
         scan_dir = root / sub
         for path in index.py_files_under(scan_dir):
             rel = index.rel(path)
             if rel in _D15_TESTING_SHIMS and not _d15_testing_shim_reasons(index.tree(path), _D15_TESTING_SHIMS[rel]):
                 continue
             rel_path = path.relative_to(scan_dir)
-            if sub in ("xtuner/v1/ops_core", "xtuner/v1/ops") and rel_path.as_posix() in _LEGACY_OPS_FILE_ALLOWLIST:
+            if sub == "xtuner/v1/ops" and rel_path.as_posix() in _LEGACY_OPS_FILE_ALLOWLIST:
                 continue
             hit = next(
                 (
@@ -289,13 +288,13 @@ def check_r3_cross_model_ops_imports(root: Path, repo: _RepoIndex | None = None)
             owner = rel.parts[0]
         else:
             continue
-        if owner == "__init__":
+        if owner in _MODEL_NON_FAMILY_DIRS or owner in ("__init__", "registry"):
             continue
         _, pkg, _ = index.module_info(path)
         for node in index.all_imports(path):
             for target in _import_targets(node, pkg):
                 m = pattern.match(target)
-                if m and m.group(1) != owner:
+                if m and m.group(1) not in ("core", "hf") and m.group(1) != owner:
                     out.append(
                         f"R3: {index.rel(path)}:{node.lineno}: model {owner!r} imports private ops of {m.group(1)!r} ({target})"
                     )
@@ -313,8 +312,10 @@ def check_r4_optional_dep_imports(root: Path, repo: _RepoIndex | None = None) ->
     float8_files = set(index.py_files_under(root / "xtuner" / "v1" / "float8"))
     files = sorted(set(_ops_py_files(root, index)) | set(ref_files) | float8_files)
     file_set = set(files)
-    module_core_files = set(index.py_files_under(root / "xtuner" / "v1" / "module_core"))
-    all_scan = sorted(file_set | module_core_files | set(index.py_files_under(root / "xtuner")))
+    rank3_module_files = {
+        p for p in index.py_files_under(root / "xtuner" / "v1" / "module") if resolve_subpath_rank(index.rel(p)) == 3
+    }
+    all_scan = sorted(file_set | rank3_module_files | set(index.py_files_under(root / "xtuner")))
     opt_imports: dict[Path, list[tuple[int, str]]] = {}
     for path in all_scan:
         _, pkg, _ = index.module_info(path)
@@ -344,10 +345,10 @@ def check_r4_optional_dep_imports(root: Path, repo: _RepoIndex | None = None) ->
     out: list[str] = []
     for path, hits in opt_imports.items():
         rel = index.rel(path)
-        if path in module_core_files:
+        if path in rank3_module_files:
             for lineno, target in hits:
                 out.append(
-                    f"R4: {rel}:{lineno}: bare top-level optional dep import {target!r} in public module_core module"
+                    f"R4: {rel}:{lineno}: bare top-level optional dep import {target!r} in public rank-3 module"
                 )
             continue
         if path not in file_set:

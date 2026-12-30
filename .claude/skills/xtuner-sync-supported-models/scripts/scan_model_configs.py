@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan xtuner/v1/model_core and xtuner/v1/model for model Config classes and output JSON."""
+"""Scan xtuner/v1/model/core and xtuner/v1/model family packages for model Config classes and output JSON."""
 
 from __future__ import annotations
 
@@ -83,8 +83,9 @@ def _classify_model_config(ancestors: set[str]) -> str | None:
 
 def main() -> None:
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
-    model_core_dir = root / "xtuner" / "v1" / "model_core"
     model_dir = root / "xtuner" / "v1" / "model"
+    model_core_dir = model_dir / "core"
+    model_hf_dir = model_dir / "hf"
     if not model_core_dir.exists():
         print(f"Model core directory not found: {model_core_dir}", file=sys.stderr)
         sys.exit(1)
@@ -98,6 +99,8 @@ def main() -> None:
 
     model_scanned: list[dict[str, Any]] = []
     for py_file in sorted(model_dir.rglob("*.py")):
+        if py_file.is_relative_to(model_core_dir) or py_file.is_relative_to(model_hf_dir):
+            continue
         model_scanned.extend(scan_file(py_file, root))
 
     parent_map: dict[str, list[str]] = {}

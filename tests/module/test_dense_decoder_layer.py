@@ -11,7 +11,7 @@ import torch
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model.glm52 import DSAMLAConfig
 from xtuner.v1.module import RMSNorm
-from xtuner.v1.module_core.decoder_layer import DenseMLPConfig, StandardDecoderLayer
+from xtuner.v1.module.decoder_layer import DenseMLPConfig, StandardDecoderLayer
 
 
 def _build_dense_dsa_layer() -> StandardDecoderLayer:

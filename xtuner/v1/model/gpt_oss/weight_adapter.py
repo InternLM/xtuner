@@ -4,8 +4,8 @@ from dataclasses import dataclass, field
 
 import torch
 
-from xtuner.v1.model_hf import StandardHFWeightAdapter
-from xtuner.v1.model_hf.adapter import HFWeightAdapter
+from xtuner.v1.model.hf import StandardHFWeightAdapter
+from xtuner.v1.model.hf.adapter import HFWeightAdapter
 
 
 __all__ = ["GptOssWeightAdapter"]

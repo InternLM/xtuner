@@ -46,7 +46,7 @@ from xtuner.v1.ops.attn_imp import (
     flash_attention,
     get_attn_impl_fn,
 )
-from xtuner.v1.ops_core.base import use_hf_oracle
+from xtuner.v1.ops.base import use_hf_oracle
 
 
 def _hf_llama_eager_gold(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu: torch.Tensor) -> torch.Tensor:

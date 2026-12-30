@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing
 from xtuner.v1.model.deepseek_v41.csa2 import indexer as indexer_mod
 from xtuner.v1.model.deepseek_v41.csa2.config import CSA2Config
 from xtuner.v1.model.deepseek_v41.csa2.indexer import (
@@ -35,8 +36,7 @@ from xtuner.v1.model.deepseek_v41.csa2.sequence import (
     compression_aligned_row,
     initial_state,
 )
-from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
-from xtuner.v1.ops_core.base import OpBackendConfig
+from xtuner.v1.ops.base import OpBackendConfig
 
 
 def _naive_scores(queries, keys, weights, allowed):

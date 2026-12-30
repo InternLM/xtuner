@@ -83,6 +83,8 @@ from xtuner.v1.model import (
     DeepseekV41MTPConfig,
     get_model_config_from_hf,
 )
+from xtuner.v1.model.core.base import HeadConfig
+from xtuner.v1.model.core.runtime_compile import clean_checkpoint_fqn, unwrap_checkpoint
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.model.deepseek_v41.dspark import (
     DeepseekV41DSparkHeadInputs,
@@ -92,8 +94,6 @@ from xtuner.v1.model.deepseek_v41.dspark import (
     sample_anchor_positions,
 )
 from xtuner.v1.model.deepseek_v41.weight_dequant import dequantize_released_weight
-from xtuner.v1.model_core.base import HeadConfig
-from xtuner.v1.model_core.checkpointing import clean_checkpoint_fqn, unwrap_checkpoint
 from xtuner.v1.module import RMSNorm
 from xtuner.v1.ops.act_fn import ClampedSwiGLUFP32Op
 
@@ -188,11 +188,10 @@ def cpu_runtime_devices():
     targets = (
         "xtuner.v1.loss.ce_loss.DEVICE",
         "xtuner.v1.loss.moe_loss.DEVICE",
-        "xtuner.v1.model_core.base.DEVICE",
-        "xtuner.v1.model_core.backbone.DEVICE",
-        "xtuner.v1.model_core.fsdp_topology.DEVICE",
-        "xtuner.v1.model_core.moe.DEVICE",
-        "xtuner.v1.model_core.types.DEVICE",
+        "xtuner.v1.model.core.base.DEVICE",
+        "xtuner.v1.model.core.backbone.DEVICE",
+        "xtuner.v1.model.core.fsdp.DEVICE",
+        "xtuner.v1.model.core.types.DEVICE",
         "xtuner.v1.model.deepseek_v41.text.DEVICE",
         "xtuner.v1.model.deepseek_v41.dspark.DEVICE",
         "xtuner.v1.model.deepseek_v41.dspark_loss.DEVICE",
@@ -205,7 +204,7 @@ def cpu_runtime_devices():
 
 def load_on_cpu(model, source):
     with (
-        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model.hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
         patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
     ):
         return model.from_hf(source, strict=True)
@@ -323,7 +322,7 @@ class TestDSparkConfig:
         assert "mtp.0.ffn.experts.2.w1.weight" not in key_set
 
         # F13: 真实 nn.Module 草稿头直接挂载于 self.mtp，state_dict / named_parameters 键名零漂移。
-        from xtuner.v1.module_core.decoder_layer.draft_head import DraftHead
+        from xtuner.v1.module.decoder_layer.draft_head import DraftHead
 
         assert isinstance(model.mtp, torch.nn.ModuleList) and isinstance(model.mtp, DraftHead)
         assert model.get_draft_head() is model.mtp
@@ -472,8 +471,8 @@ class TestDSparkConfig:
         assert model.config.moe_ffn_cfg.router_projection_block_size == 8
 
         import xtuner.v1.model.deepseek_v41.router as router_mod
+        import xtuner.v1.module.decoder_layer.moe_components as moe_comp_mod
         import xtuner.v1.module.residual.hyper_connection as hc_mod
-        import xtuner.v1.module_core.decoder_layer.moe_components as moe_comp_mod
 
         recorded: list[int] = []
         for mod, attr in (
@@ -998,7 +997,7 @@ class TestDSparkTraining:
 
     def test_activation_checkpointing_matches_uncheckpointed_mtp(self) -> None:
         # 重计算前后草稿损失和梯度一致。
-        from xtuner.v1.model_core.checkpointing import apply_activation_checkpointing
+        from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing
 
         batch = _packed_sft_batch(pack_max_length=18)
         seq_ctx = batch[0]["seq_ctx"]

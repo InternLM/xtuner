@@ -14,14 +14,17 @@ from _model_boundary_constants import (
     _CORE_DEEP2_MOE_FFN_PATHS,
     _D15_TESTING_SHIMS,
     _DELETED_LEGACY_SYMBOLS,
+    _DELETED_LEGACY_TOP_PACKAGES,
     _FORBIDDEN_CORE_HF_ATTRS,
     _FORBIDDEN_SC_FIELDS,
     _FROZEN_MODEL_SHIM_FILES,
     _HF_FORBIDDEN_IMPORT_ROOTS,
+    _MODEL_NON_SHIM_ROOT_FILES,
+    _MODULE_RANK3_DIRS,
     _NEW_MODEL_DIFF_ALLOWED_CORE_FILES,
     _NEW_MODEL_DIFF_CORE_PREFIXES,
+    _R9_ALLOWED_RANKS,
     _R9_ALLOWED_SHARED_SYMBOLS,
-    _R9_PACKAGES,
     _R15_COMPAT_EXEMPT_FILES,
     _R15_TEST_DIRS,
     _README_BUDGETS,
@@ -34,7 +37,10 @@ from _model_boundary_index import (
     _is_legacy_shim_file_rel,
     _is_legacy_shim_target,
     _pure_reexport_shim_reasons,
+    _rank_check_targets,
     _RepoIndex,
+    rank_of_module,
+    resolve_subpath_rank,
 )
 
 
@@ -45,7 +51,7 @@ def _is_forbidden_hf_attr(attr: str) -> bool:
 def check_r5_base_purity(root: Path, repo: _RepoIndex | None = None) -> list[str]:
     index = repo or _RepoIndex(root)
     out: list[str] = []
-    core_rel = "xtuner/v1/model_core/base.py"
+    core_rel = "xtuner/v1/model/core/base.py"
     core_path = root / core_rel
     if core_path.is_file():
         _, pkg, _ = index.module_info(core_path)
@@ -54,12 +60,12 @@ def check_r5_base_purity(root: Path, repo: _RepoIndex | None = None) -> list[str
                 continue
             for imp_target in _import_targets(node, pkg):
                 if (
-                    imp_target == "xtuner.v1.model_hf"
-                    or imp_target.startswith("xtuner.v1.model_hf.")
+                    _in_module_tree(imp_target, "xtuner.v1.model.hf")
+                    or _in_module_tree(imp_target, "xtuner.v1.model_hf")
                     or imp_target.split(".")[0] in _HF_FORBIDDEN_IMPORT_ROOTS
                 ):
                     out.append(
-                        f"R5: {core_rel}:{node.lineno}: model_core/base.py must not import {imp_target} (HF isolation)"
+                        f"R5: {core_rel}:{node.lineno}: model/core/base.py must not import {imp_target} (HF isolation)"
                     )
                     break
         for cls in index.tree(core_path).body:
@@ -209,7 +215,7 @@ def check_r7_sequence_context_hygiene(root: Path, repo: _RepoIndex | None = None
 
 def check_r8_compile_resolver_no_class_mutation(root: Path, repo: _RepoIndex | None = None) -> list[str]:
     index = repo or _RepoIndex(root)
-    path = root / "xtuner" / "v1" / "model_core" / "compile_resolver.py"
+    path = root / "xtuner" / "v1" / "model" / "core" / "runtime_compile.py"
     if not path.is_file():
         return []
     rel = index.rel(path)
@@ -261,62 +267,66 @@ def check_r9_no_model_branching_in_core_infra(root: Path, repo: _RepoIndex | Non
     )
     compare_tokens = ("qwen", "glm", "deepseek", "gpt_oss", "intern_s1", "interns1", "internvl")
     allowed_shared_lower = frozenset(sym.lower() for sym in _R9_ALLOWED_SHARED_SYMBOLS)
-    scan_dirs = [root / "xtuner" / "v1" / sub for sub in _R9_PACKAGES] + [root / "xtuner" / "_testing"]
+    scan_paths: list[Path] = [
+        p
+        for sub in ("ops", "module", "model")
+        for p in index.py_files_under(root / "xtuner" / "v1" / sub)
+        if resolve_subpath_rank(index.rel(p)) in _R9_ALLOWED_RANKS
+    ]
+    scan_paths.extend(index.py_files_under(root / "xtuner" / "_testing"))
     out: list[str] = []
-    for scan_dir in scan_dirs:
-        for path in index.py_files_under(scan_dir):
-            rel = index.rel(path)
-            if rel in _D15_TESTING_SHIMS:
-                # D15 外部兼容垫片必须保持纯 re-export 结构且目标模块锁定在允许前缀内，否则立即报红并失去豁免。
-                shim_reasons = _d15_testing_shim_reasons(index.tree(path), _D15_TESTING_SHIMS[rel])
-                if not shim_reasons:
-                    continue
-                for lineno, desc in shim_reasons:
-                    out.append(f"R9: {rel}:{lineno}: D15 testing shim forbids {desc}")
-            _, pkg, _ = index.module_info(path)
-            for node in index.all_imports(path):
-                for target in _import_targets(node, pkg):
-                    if _in_module_tree(target, "xtuner.v1.model"):
-                        out.append(f"R9: {rel}:{node.lineno}: core infra imports concrete model family {target!r}")
-                        break
-                    segs = target.lower().split(".")
-                    bad_segs = [seg for seg in segs if any(seg.startswith(tok) for tok in import_tokens)]
-                    if bad_segs:
-                        # 仅对 xtuner.v1.module 命名空间内的共享算法符号（如 KimiDeltaAttention）精准放行。
-                        if _in_module_tree(target, "xtuner.v1.module") and all(
-                            seg in allowed_shared_lower for seg in bad_segs
-                        ):
-                            continue
-                        out.append(f"R9: {rel}:{node.lineno}: core infra imports concrete model family {target!r}")
-                        break
-            for ast_node in index.iter_nodes(path):
-                consts: list[str] = []
-                lineno = getattr(ast_node, "lineno", 1)
-                if isinstance(ast_node, ast.Compare):
-                    consts = _compare_string_consts(ast_node)
-                elif isinstance(ast_node, ast.MatchValue) and isinstance(ast_node.value, ast.Constant):
-                    if isinstance(ast_node.value.value, str):
-                        consts = [ast_node.value.value]
-                elif (
-                    isinstance(ast_node, ast.Call)
-                    and isinstance(ast_node.func, ast.Attribute)
-                    and ast_node.func.attr in {"startswith", "endswith"}
-                    and ast_node.args
-                ):
-                    arg0 = ast_node.args[0]
-                    if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                        consts = [arg0.value]
-                    elif isinstance(arg0, (ast.Tuple, ast.List)):
-                        consts = [
-                            elt.value
-                            for elt in arg0.elts
-                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                        ]
-                for val in consts:
-                    norm_val = val.lower().replace("-", "_")
-                    if any(tok in norm_val for tok in compare_tokens):
-                        out.append(f"R9: {rel}:{lineno}: model-name string comparison {val!r} in core infra")
-                        break
+    for path in sorted(set(scan_paths)):
+        rel = index.rel(path)
+        if rel in _D15_TESTING_SHIMS:
+            # D15 外部兼容垫片必须保持纯 re-export 结构且目标模块锁定在允许前缀内，否则立即报红并失去豁免。
+            shim_reasons = _d15_testing_shim_reasons(index.tree(path), _D15_TESTING_SHIMS[rel])
+            if not shim_reasons:
+                continue
+            for lineno, desc in shim_reasons:
+                out.append(f"R9: {rel}:{lineno}: D15 testing shim forbids {desc}")
+        _, pkg, _ = index.module_info(path)
+        for node in index.all_imports(path):
+            rank_hit = next((t for t in _rank_check_targets(node, pkg) if rank_of_module(t) == 7), None)
+            if rank_hit is not None:
+                out.append(f"R9: {rel}:{node.lineno}: core infra imports concrete model family {rank_hit!r}")
+                continue
+            for target in _import_targets(node, pkg):
+                segs = target.lower().split(".")
+                bad_segs = [seg for seg in segs if any(seg.startswith(tok) for tok in import_tokens)]
+                if bad_segs:
+                    # 仅对 xtuner.v1.module 命名空间内的共享算法符号（如 KimiDeltaAttention）精准放行。
+                    if _in_module_tree(target, "xtuner.v1.module") and all(
+                        seg in allowed_shared_lower for seg in bad_segs
+                    ):
+                        continue
+                    out.append(f"R9: {rel}:{node.lineno}: core infra imports concrete model family {target!r}")
+                    break
+        for ast_node in index.iter_nodes(path):
+            consts: list[str] = []
+            lineno = getattr(ast_node, "lineno", 1)
+            if isinstance(ast_node, ast.Compare):
+                consts = _compare_string_consts(ast_node)
+            elif isinstance(ast_node, ast.MatchValue) and isinstance(ast_node.value, ast.Constant):
+                if isinstance(ast_node.value.value, str):
+                    consts = [ast_node.value.value]
+            elif (
+                isinstance(ast_node, ast.Call)
+                and isinstance(ast_node.func, ast.Attribute)
+                and ast_node.func.attr in {"startswith", "endswith"}
+                and ast_node.args
+            ):
+                arg0 = ast_node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    consts = [arg0.value]
+                elif isinstance(arg0, (ast.Tuple, ast.List)):
+                    consts = [
+                        elt.value for elt in arg0.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    ]
+            for val in consts:
+                norm_val = val.lower().replace("-", "_")
+                if any(tok in norm_val for tok in compare_tokens):
+                    out.append(f"R9: {rel}:{lineno}: model-name string comparison {val!r} in core infra")
+                    break
     return sorted(set(out))
 
 
@@ -359,22 +369,24 @@ def check_r13_flattened_model_hygiene(root: Path, repo: _RepoIndex | None = None
         for path in index.py_files_under(model_root / cat):
             for lineno, desc in _pure_reexport_shim_reasons(index.tree(path)):
                 out.append(f"R13: {index.rel(path)}:{lineno}: model/{cat}/ shim-only tree forbids {desc}")
-    for sub in ("ops", "module", "model_hf"):
+    for sub in ("ops", "module", "model/hf"):
         for path in index.py_files_under(root / "xtuner" / "v1" / sub):
             if _is_cross_package_reexport_shim(path, index.tree(path), index):
                 out.append(
                     f"R13: {index.rel(path)}:1: pure cross-package re-export shim module forbidden under {sub}/"
                 )
-    mc_root = root / "xtuner" / "v1" / "module_core"
-    if mc_root.is_dir():
-        for d in sorted(p for p in mc_root.rglob("*") if p.is_dir()):
-            rel_parts = d.relative_to(mc_root).parts
+    mod_root = root / "xtuner" / "v1" / "module"
+    if mod_root.is_dir():
+        for d in sorted(p for p in mod_root.rglob("*") if p.is_dir()):
+            rel_parts = d.relative_to(mod_root).parts
             if "__pycache__" in rel_parts or any(part.startswith(".") for part in rel_parts):
                 continue
-            # module_core 为扁平核心组件目录：禁止组件下二级子包（如 decoder_layer/<model>/）与顶层单模型目录
-            if len(rel_parts) >= 2 or any(tok in rel_parts[0].lower() for tok in _SINGLE_MODEL_TOKENS):
+            # Rank-3 核心组件目录禁止二级子包（如 decoder_layer/<model>/），且 module/ 顶层禁止单模型私有目录
+            if (len(rel_parts) >= 2 and rel_parts[0] in _MODULE_RANK3_DIRS) or any(
+                tok in rel_parts[0].lower() for tok in _SINGLE_MODEL_TOKENS
+            ):
                 out.append(
-                    f"R13: {index.rel(d)}:1: model-private subdirectory {'/'.join(rel_parts)!r} forbidden in module_core/"
+                    f"R13: {index.rel(d)}:1: model-private subdirectory {'/'.join(rel_parts)!r} forbidden in module/"
                 )
     return sorted(set(out))
 
@@ -382,7 +394,16 @@ def check_r13_flattened_model_hygiene(root: Path, repo: _RepoIndex | None = None
 def _check_r15_frozen_model_shims(root: Path, index: _RepoIndex | None = None) -> list[str]:
     idx = index or _RepoIndex(root)
     out: list[str] = []
-    model_root = root / "xtuner" / "v1" / "model"
+    v1_root = root / "xtuner" / "v1"
+    for deleted in sorted(_DELETED_LEGACY_TOP_PACKAGES):
+        legacy_dir = v1_root / deleted
+        legacy_file = v1_root / f"{deleted}.py"
+        if legacy_dir.is_dir() or legacy_file.is_file():
+            rel = idx.rel(legacy_dir if legacy_dir.is_dir() else legacy_file)
+            out.append(
+                f"R15: {rel}:1: deleted legacy 7-package entry {deleted!r} must not be recreated (use 3-package layout)"
+            )
+    model_root = v1_root / "model"
     if not model_root.is_dir():
         return out
     for path in idx.py_files_under(model_root):
@@ -390,11 +411,11 @@ def _check_r15_frozen_model_shims(root: Path, index: _RepoIndex | None = None) -
         if rel in _FROZEN_MODEL_SHIM_FILES:
             continue
         rel_parts = path.relative_to(model_root).parts
-        is_root_module = len(rel_parts) == 1 and rel_parts[0] != "__init__.py"
+        is_root_module = len(rel_parts) == 1 and rel_parts[0] not in _MODEL_NON_SHIM_ROOT_FILES
         in_frozen_cat_tree = len(rel_parts) >= 2 and rel_parts[0] in ("dense", "moe", "compose", "utils")
         if _is_legacy_shim_file_rel(rel) or is_root_module or in_frozen_cat_tree:
             out.append(
-                f"R15: {rel}:1: unapproved model shim/module file (only the 7 frozen model/ shim files may remain)"
+                f"R15: {rel}:1: unapproved model shim/module file (only the 7 frozen model/ shim files and registry.py may remain)"
             )
     return out
 
@@ -418,8 +439,8 @@ def check_r15_no_internal_legacy_shim_imports(root: Path, repo: _RepoIndex | Non
             bad = next((t for t in _import_targets(node, pkg) if _is_legacy_shim_target(t)), None)
             if bad is not None:
                 out.append(
-                    f"R15: {rel}:{node.lineno}: non-shim internal module imports legacy shim path {bad!r} "
-                    "(use canonical 7-package path)"
+                    f"R15: {rel}:{node.lineno}: non-shim internal module imports legacy shim/deleted path {bad!r} "
+                    "(use canonical 3-package path)"
                 )
     return sorted(set(out))
 

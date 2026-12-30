@@ -23,21 +23,21 @@ from xtuner.v1.config import GenerateConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config
 from xtuner.v1.module.attention.mla import MLAConfig, MultiLatentAttention
+from xtuner.v1.module.decoder_layer.contract import AttentionOutput
+from xtuner.v1.module.linear import build_linear
+from xtuner.v1.module.rms_norm import LayerNorm
 from xtuner.v1.module.rope import RopeScalingConfig
-from xtuner.v1.module_core.decoder_layer.contract import AttentionOutput
-from xtuner.v1.module_core.linear import build_linear
-from xtuner.v1.module_core.rms_norm import LayerNorm
-from xtuner.v1.ops.fp32_linear import fp32_linear
-from xtuner.v1.ops.sparse_mla import TORCH_SPARSE_MLA, SparseMLAOp, SparseMLAProtocol, resolve_sparse_mla_op
-from xtuner.v1.ops.sparse_mla.flash_mla import _FLASH_MLA_HEAD_ALIGNMENT
-from xtuner.v1.ops_core.base import (
+from xtuner.v1.ops.base import (
     AttnBackendName,
     OpBackendConfig,
     SparseMLABackendName,
     resolve_backend_choice,
     use_hf_oracle,
 )
-from xtuner.v1.ops_core.comm import gather_for_sequence_parallel
+from xtuner.v1.ops.comm import gather_for_sequence_parallel
+from xtuner.v1.ops.fp32_linear import fp32_linear
+from xtuner.v1.ops.sparse_mla import TORCH_SPARSE_MLA, SparseMLAOp, SparseMLAProtocol, resolve_sparse_mla_op
+from xtuner.v1.ops.sparse_mla.flash_mla import _FLASH_MLA_HEAD_ALIGNMENT
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
 

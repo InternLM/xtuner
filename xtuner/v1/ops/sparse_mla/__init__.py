@@ -6,7 +6,7 @@ from typing import assert_never
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.ops_core.base import OptionalDep, SparseMLABackendName, resolve_device_type, use_hf_oracle
+from xtuner.v1.ops.base import OptionalDep, SparseMLABackendName, resolve_device_type, use_hf_oracle
 
 from .protocol import (
     DSAIndexerBackend,

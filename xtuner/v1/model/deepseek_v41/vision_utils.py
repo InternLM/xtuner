@@ -4,7 +4,7 @@ vision-language model, and image encoding over sequence parallelism.
 
 Patch grids are checked against the patches on the host. Encoding over sequence parallelism
 delegates whole-image partitioning, empty-rank dummy forward and variable-length gather-unpad to
-:class:`~xtuner.v1.model_core.vision_sp.ImageFrameSharder`, so the vision-language model only
+:class:`~xtuner.v1.model.core.compose.ImageFrameSharder`, so the vision-language model only
 merges ``AlignedImages`` into its token embeddings.
 """
 
@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch.distributed.device_mesh import DeviceMesh
 
-from xtuner.v1.model_core.vision_sp import ImageFrameSharder
+from xtuner.v1.model.core.compose import ImageFrameSharder
 
 
 if TYPE_CHECKING:

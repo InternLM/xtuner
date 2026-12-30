@@ -4,7 +4,7 @@ from typing import Any
 
 import torch
 
-from xtuner.v1.ops_core.base import OptionalDep
+from xtuner.v1.ops.base import OptionalDep
 
 from .protocol import RoPEOp
 from .torch import FOPE_SEP_HEAD_ROPE, SPLIT_HALF_ROPE, repeat_kv

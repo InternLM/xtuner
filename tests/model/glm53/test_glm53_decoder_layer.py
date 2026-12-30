@@ -18,14 +18,14 @@ import torch
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module import KDAConfig, RMSNorm
+from xtuner.v1.module.decoder_layer.dense_mlp import DenseMLPConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
+from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFNConfig
+from xtuner.v1.module.decoder_layer.residual_connector import PlainResidual, ResidualConnector
+from xtuner.v1.module.decoder_layer.standard_decoder_layer import StandardDecoderLayer
 from xtuner.v1.module.residual.hyper_connection import HyperConnection
 from xtuner.v1.module.residual.mhc import MHCConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
-from xtuner.v1.module_core.decoder_layer.dense_mlp import DenseMLPConfig
-from xtuner.v1.module_core.decoder_layer.moe_components import MoEActFnConfig
-from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFNConfig
-from xtuner.v1.module_core.decoder_layer.residual_connector import PlainResidual, ResidualConnector
-from xtuner.v1.module_core.decoder_layer.standard_decoder_layer import StandardDecoderLayer
 
 
 HIDDEN = 256

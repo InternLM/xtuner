@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Horizontal mHC residual connectors (HyperConnection, SinglePassHC) built on module_core contracts."""
+"""Horizontal mHC residual connectors (HyperConnection, SinglePassHC) built on Rank-3 module contracts."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any, NamedTuple
 import torch
 import torch.nn as nn
 
+from xtuner.v1.module.decoder_layer.residual_connector import ResidualConnector
 from xtuner.v1.module.residual.mhc import (
     MHCConfig,
     _hc_post_eager,
@@ -17,10 +18,9 @@ from xtuner.v1.module.residual.mhc import (
     resolve_mhc_backend,
     sinkhorn_normalize,
 )
-from xtuner.v1.module_core.decoder_layer.residual_connector import ResidualConnector
 from xtuner.v1.ops import use_hf_oracle
+from xtuner.v1.ops.base import MHCBackendName, OpBackendConfig, resolve_backend_choice
 from xtuner.v1.ops.fp32_linear import fp32_linear
-from xtuner.v1.ops_core.base import MHCBackendName, OpBackendConfig, resolve_backend_choice
 from xtuner.v1.utils.compile import maybe_compile
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params

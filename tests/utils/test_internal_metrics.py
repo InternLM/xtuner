@@ -6,9 +6,9 @@ import torch
 from transformers import AutoTokenizer
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
+from xtuner.v1.model.core.backbone import SequenceContext
+from xtuner.v1.model.core.base import ModelItem
 from xtuner.v1.model.qwen3 import Qwen3MoEConfig
-from xtuner.v1.model_core.base import ModelItem
-from xtuner.v1.model_core.moe import SequenceContext
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 from xtuner.v1.utils.device import get_device

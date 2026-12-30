@@ -42,10 +42,10 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
 from xtuner.v1.config.optim import MuonConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41BaseConfig, DeepseekV41Config
+from xtuner.v1.model.core.types import DEVICE_MODULE
 from xtuner.v1.model.deepseek_v41 import DeepseekV41AlignerConfig, DeepseekV41VisionConfig
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.model.deepseek_v41.engram import EngramConfig, EngramTable, compressed_token_map
-from xtuner.v1.model_core.types import DEVICE_MODULE
 from xtuner.v1.train.trainer import LoadCheckpointConfig, Trainer
 from xtuner.v1.utils.interleaved_shard import HasLogicalRows, RuntimeLayout
 
@@ -246,7 +246,9 @@ def _worker_routing_parity(rank: int, world_size: int, store: Path) -> None:
         assert ib_elems_by_coalesce[True] < 0.6 * ib_elems_by_coalesce[False], ib_elems_by_coalesce
 
         # 2) BF16 高频重复行精度证人：[128.0, 0.5*4] -> 130.0 / 4 = 32.5（纯 BF16 累加丢 0.5 得 32.0）。
-        witness_rows = torch.full((1, 5), 109, dtype=torch.long) if rank == 0 else torch.zeros((1, 5), dtype=torch.long)
+        witness_rows = (
+            torch.full((1, 5), 109, dtype=torch.long) if rank == 0 else torch.zeros((1, 5), dtype=torch.long)
+        )
         witness_up = torch.zeros((1, 5, width), dtype=torch.bfloat16)
         if rank == 0:
             witness_up[0, :, 0] = torch.tensor([128.0, 0.5, 0.5, 0.5, 0.5], dtype=torch.bfloat16)
@@ -293,7 +295,11 @@ def _worker_routing_parity(rank: int, world_size: int, store: Path) -> None:
             t_frozen.weight.copy_(base_fp32)
         t_frozen.requires_grad_(False)
         t_frozen.apply_routing_policy(
-            "intra_group_fsdp", device="cpu", mesh_prefix="frozen_fsdp", intra_group_size=2, frozen_dtype=torch.bfloat16
+            "intra_group_fsdp",
+            device="cpu",
+            mesh_prefix="frozen_fsdp",
+            intra_group_size=2,
+            frozen_dtype=torch.bfloat16,
         )
         frozen_out = t_frozen(rows, dtype=torch.bfloat16)
         assert not frozen_out.requires_grad and frozen_out.dtype == torch.bfloat16
@@ -473,7 +479,7 @@ def _runtime_cpu_patches():
         patch("torch.cuda.Stream"),
         patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
         patch.object(DEVICE_MODULE, "empty_cache", create=True),
-        patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.model.hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
         patch("xtuner.v1.engine.train_engine.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
     )
 
@@ -512,9 +518,7 @@ def _worker_dcp_save_4rank(rank: int, world_size: int, store: Path, workdir: Pat
                     num_embeddings=logical_rows, routing_policy="intra_group_fsdp", intra_group_size=2
                 )
                 cfg.mesh_prefix = f"save4_{opt_name}"
-                fsdp_cfg = FSDPConfig(
-                    torch_compile=False, param_dtype=torch.float32, reduce_dtype=torch.float32
-                )
+                fsdp_cfg = FSDPConfig(torch_compile=False, param_dtype=torch.float32, reduce_dtype=torch.float32)
                 engine = TrainEngine(cfg, opt_cfg, fsdp_cfg)
                 model = cast(Any, engine.model)
                 model.init_weights()
@@ -601,9 +605,7 @@ def _worker_dcp_load_6rank(rank: int, world_size: int, store: Path, workdir: Pat
                         intra_group_size=group_size,
                     )
                     cfg.mesh_prefix = f"load6_{target_policy}_{opt_name}"
-                    fsdp_cfg = FSDPConfig(
-                        torch_compile=False, param_dtype=torch.float32, reduce_dtype=torch.float32
-                    )
+                    fsdp_cfg = FSDPConfig(torch_compile=False, param_dtype=torch.float32, reduce_dtype=torch.float32)
                     engine = TrainEngine(cfg, opt_cfg, fsdp_cfg)
                     model = cast(Any, engine.model)
                     model.init_weights()
@@ -676,7 +678,9 @@ def _worker_microbatch_cache(rank: int, world_size: int, store: Path) -> None:
 
         batches = [_make_batch(mb) for mb in range(num_mbs)]
 
-        def _run_cached_vs_uncached(cache_enabled: bool, prefix: str) -> tuple[list[float], torch.Tensor, torch.Tensor, int]:
+        def _run_cached_vs_uncached(
+            cache_enabled: bool, prefix: str
+        ) -> tuple[list[float], torch.Tensor, torch.Tensor, int]:
             torch.manual_seed(13)
             cfg = _tiny_model_config(
                 num_embeddings=logical_rows,
@@ -736,14 +740,18 @@ def _worker_microbatch_cache(rank: int, world_size: int, store: Path) -> None:
             table_grad = _reconstruct_logical_rows(table.weight.grad, logical_rows)
             wkv_grad = model.layers["1"].engram.wkv.weight.grad
             assert wkv_grad is not None
-            wkv_full = wkv_grad.full_tensor().detach().clone() if isinstance(wkv_grad, DTensor) else wkv_grad.detach().clone()
+            wkv_full = (
+                wkv_grad.full_tensor().detach().clone() if isinstance(wkv_grad, DTensor) else wkv_grad.detach().clone()
+            )
             return losses, table_grad, wkv_full, unshard_from_sharded[0]
 
         losses_uncached, g_tab_uncached, g_wkv_uncached, unshards_uncached = _run_cached_vs_uncached(False, "mb_off")
         losses_cached, g_tab_cached, g_wkv_cached, unshards_cached = _run_cached_vs_uncached(True, "mb_on")
 
         assert unshards_uncached == num_mbs, f"expected {num_mbs} unshards when cache=False, got {unshards_uncached}"
-        assert unshards_cached == 1, f"expected 1 unshard across {num_mbs} microbatches when cache=True, got {unshards_cached}"
+        assert unshards_cached == 1, (
+            f"expected 1 unshard across {num_mbs} microbatches when cache=True, got {unshards_cached}"
+        )
         torch.testing.assert_close(torch.tensor(losses_cached), torch.tensor(losses_uncached), rtol=1e-5, atol=1e-6)
         torch.testing.assert_close(g_tab_cached, g_tab_uncached, rtol=1e-5, atol=1e-6)
         torch.testing.assert_close(g_wkv_cached, g_wkv_uncached, rtol=1e-5, atol=1e-6)

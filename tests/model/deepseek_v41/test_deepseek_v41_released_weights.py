@@ -75,10 +75,10 @@ from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
+from xtuner.v1.model.core.runtime_compile import unwrap_checkpoint
 from xtuner.v1.model.deepseek_v41.csa2.config import CSA2Config
 from xtuner.v1.model.deepseek_v41.ops import quantize_cache
 from xtuner.v1.model.deepseek_v41.weight_dequant import dequantize_released_weight
-from xtuner.v1.model_core.checkpointing import unwrap_checkpoint
 from xtuner.v1.module.residual.mhc import _hc_post_eager
 from xtuner.v1.utils.dtensor import is_sharded_placement
 from xtuner.v1.utils.loader import HFCheckpointLoader
@@ -1095,7 +1095,7 @@ class TestFourLayersAgainstAutoModelOnCPU(unittest.TestCase):
             if any(parameter.is_meta for parameter in module.parameters(recurse=False)):
                 module.to_empty(device="cpu")
         with (
-            patch("xtuner.v1.model_hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+            patch("xtuner.v1.model.hf.checkpoint_io.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
             patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
         ):
             loaded, unloaded, missing = mine.from_hf(cropped, strict=True)

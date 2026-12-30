@@ -14,13 +14,13 @@ from xtuner.v1.model import (
     Qwen3MoE30BA3Config,
     Qwen3VLMoE30BA3Config,
 )
+from xtuner.v1.model.core.backbone import MOE_BLOCK_FORWARD, MoE
+from xtuner.v1.model.core.runtime_compile import ModuleCompiler
 from xtuner.v1.model.qwen3_5.text_moe import Qwen3_5_VLTextMoE, Qwen3_5_VLTextMoE35BA3BConfig
-from xtuner.v1.model_core.compile_resolver import ModuleCompiler
-from xtuner.v1.model_core.moe import MOE_BLOCK_FORWARD, MoE
-from xtuner.v1.module_core.decoder_layer.moe_ffn import MoEFFN
-from xtuner.v1.module_core.decoder_layer.standard_decoder_layer import StandardDecoderLayer
-from xtuner.v1.module_core.dispatcher.agrs import MoEAGRSPostDispatchResult
-from xtuner.v1.module_core.dispatcher.base import (
+from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN
+from xtuner.v1.module.decoder_layer.standard_decoder_layer import StandardDecoderLayer
+from xtuner.v1.module.dispatcher.agrs import MoEAGRSPostDispatchResult
+from xtuner.v1.module.dispatcher.base import (
     NaiveCombineResult,
     NaiveDispatchResult,
     NaivePostDispatchResult,
@@ -28,15 +28,15 @@ from xtuner.v1.module_core.dispatcher.base import (
     NaivePreDispatchResult,
     PostDispatchResult,
 )
-from xtuner.v1.module_core.dispatcher.torch_all2all import TorchAll2AllPostDispatchResult
-from xtuner.v1.module_core.grouped_linear.moe_block import MoEBlock
+from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllPostDispatchResult
+from xtuner.v1.module.grouped_linear.moe_block import MoEBlock
 from xtuner.v1.utils import get_logger
 
 
 logger = get_logger()
 
-STD_PREFIX = "xtuner.v1.module_core.decoder_layer.standard_decoder_layer.StandardDecoderLayer"
-MOE_FFN_PREFIX = "xtuner.v1.module_core.decoder_layer.moe_ffn.MoEFFN"
+STD_PREFIX = "xtuner.v1.module.decoder_layer.standard_decoder_layer.StandardDecoderLayer"
+MOE_FFN_PREFIX = "xtuner.v1.module.decoder_layer.moe_ffn.MoEFFN"
 
 
 @pytest.mark.parametrize(
@@ -89,9 +89,7 @@ def test_compile_model_exception():
 
     with pytest.raises(Exception):
         with torch.device("meta"):
-            Qwen3Dense8BConfig(
-                compile_cfg={"xtuner.v1.module_core.decoder_layer.moe_components.MoEBlock.fuck": {}}
-            ).build()
+            Qwen3Dense8BConfig(compile_cfg={"xtuner.v1.module.decoder_layer.moe_components.MoEBlock.fuck": {}}).build()
 
 
 @pytest.mark.parametrize("ep_size,expert_tp_size", [(1, 1), (2, 1), (1, 2), (2, 2)])

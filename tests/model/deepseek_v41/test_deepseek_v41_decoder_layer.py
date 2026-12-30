@@ -29,6 +29,9 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.model.core.backbone import MoE, MoEConfig, iter_moe_blocks, iter_moe_ffns
+from xtuner.v1.model.core.base import BaseModel, TransformerConfig
+from xtuner.v1.model.core.stack_hooks import StackHooks
 from xtuner.v1.model.deepseek_v41.csa2.attention import CSA2Attention
 from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.model.deepseek_v41.csa2.sequence import CSA2Carry, CSA2StaticMeta
@@ -44,20 +47,17 @@ from xtuner.v1.model.deepseek_v41.router import (
     DeepseekV41NoAuxRouter,
     DeepseekV41NoAuxRouterConfig,
 )
-from xtuner.v1.model_core.base import BaseModel, TransformerConfig
-from xtuner.v1.model_core.moe import MoE, MoEConfig, iter_moe_blocks, iter_moe_ffns
-from xtuner.v1.model_core.stack_hooks import StackHooks
 from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.residual.hyper_connection import SinglePassHC, SinglePassHCConfig, hc_coefficients
-from xtuner.v1.module.rope import RopeParametersConfig
-from xtuner.v1.module_core.decoder_layer import (
+from xtuner.v1.module.decoder_layer import (
     BaseMoEDecoderLayer,
     DecoderLayerContract,
     LayerForwardOutput,
     MoEActFnConfig,
     MoEFFN,
 )
-from xtuner.v1.module_core.rms_norm import RMSNorm
+from xtuner.v1.module.residual.hyper_connection import SinglePassHC, SinglePassHCConfig, hc_coefficients
+from xtuner.v1.module.rms_norm import RMSNorm
+from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.ops.act_fn import ClampedSwiGLUFP32Op
 from xtuner.v1.utils.init_weight import default_init_weights
 
@@ -448,9 +448,7 @@ class TestDeepseekV41DecoderLayerForward:
         x = torch.randn(1, 16, HC_MULT, HIDDEN, device=dev, dtype=torch.bfloat16, requires_grad=True)
 
         assert state is not None
-        meta_det = DeepseekV41StaticMeta(
-            state, None, dspark_capture_layers=frozenset({0}), detach_dspark_target=True
-        )
+        meta_det = DeepseekV41StaticMeta(state, None, dspark_capture_layers=frozenset({0}), detach_dspark_target=True)
         out = layer(
             x,
             seq_ctx=ctx,
@@ -491,9 +489,7 @@ class TestDeepseekV41DecoderLayerForward:
             grads = [p.grad for n, p in layer.named_parameters() if n.startswith(prefix) and p.grad is not None]
             assert grads and any(g.abs().sum() > 0 for g in grads), f"missing non-zero grad for {prefix}"
 
-        meta_att = DeepseekV41StaticMeta(
-            state, None, dspark_capture_layers=frozenset({0}), detach_dspark_target=False
-        )
+        meta_att = DeepseekV41StaticMeta(state, None, dspark_capture_layers=frozenset({0}), detach_dspark_target=False)
         # 传入预计算 engram_embeddings 时，本层消费完毕后 next_carry.engram_embeddings 必须立刻清空为 None
         assert layer.engram is not None and state.engram_hash_ids is not None
         pre_emb = layer.engram.embed(state.engram_hash_ids[:, :, layer.engram.layer_hash_index], dtype=x.dtype)
@@ -719,8 +715,12 @@ class TestDeepseekV41DecoderLayerForward:
             seq_ctx=[ctx0, ctx1],
             position_embeddings=[pos, pos],
             static_meta=[
-                DeepseekV41StaticMeta(CSA2StaticMeta(), None, dspark_capture_layers=frozenset(), detach_dspark_target=True),
-                DeepseekV41StaticMeta(CSA2StaticMeta(), None, dspark_capture_layers=frozenset({0}), detach_dspark_target=False),
+                DeepseekV41StaticMeta(
+                    CSA2StaticMeta(), None, dspark_capture_layers=frozenset(), detach_dspark_target=True
+                ),
+                DeepseekV41StaticMeta(
+                    CSA2StaticMeta(), None, dspark_capture_layers=frozenset({0}), detach_dspark_target=False
+                ),
             ],
         )
         assert isinstance(outs, list) and len(outs) == 2 and all(isinstance(o, LayerForwardOutput) for o in outs)

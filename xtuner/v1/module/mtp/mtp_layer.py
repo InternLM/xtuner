@@ -6,10 +6,10 @@ import torch
 import torch.nn as nn
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module_core.decoder_layer.contract import LayerForwardOutput
-from xtuner.v1.module_core.linear import build_linear
-from xtuner.v1.module_core.rms_norm import RMSNorm
-from xtuner.v1.ops_core.base import OpBackendConfig
+from xtuner.v1.module.decoder_layer.contract import LayerForwardOutput
+from xtuner.v1.module.linear import build_linear
+from xtuner.v1.module.rms_norm import RMSNorm
+from xtuner.v1.ops.base import OpBackendConfig
 
 
 class MTPOutput(TypedDict):
@@ -53,7 +53,7 @@ class MTPLayer(nn.Module):
         float8_cfg: Float8 configuration for the projection layer.
 
     Example:
-        >>> from xtuner.v1.module_core.decoder_layer import StandardDecoderLayer
+        >>> from xtuner.v1.module.decoder_layer import StandardDecoderLayer
         >>> decoder_layer: StandardDecoderLayer = build_decoder_layer(...)
         >>> mtp_layer = MTPLayer(
         ...     hidden_size=512,
