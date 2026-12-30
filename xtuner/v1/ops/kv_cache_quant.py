@@ -116,13 +116,13 @@ if _HAS_TRITON:
         normal_bits = (bits + 0x7FFFF + ((bits >> 20) & 1)) & -1048576
         normal_val = normal_bits.to(tl.float32, bitcast=True)
         # Subnormal range: nearest multiple of 2^-9, ties to the even multiple.
-        scaled = mag * 512.0
+        scaled = mag * 512.0  # 2^9
         floor_v = tl.floor(scaled)
         frac = scaled - floor_v
         odd = (floor_v.to(tl.int32) & 1) != 0
         round_up = (frac > 0.5) | ((frac == 0.5) & odd)
-        sub_val = (floor_v + tl.where(round_up, 1.0, 0.0)) * 0.001953125
-        val = tl.where(mag >= 0.015625, normal_val, sub_val)
+        sub_val = (floor_v + tl.where(round_up, 1.0, 0.0)) * 0.001953125  # 2^-9
+        val = tl.where(mag >= 0.015625, normal_val, sub_val)  # 2^-6
         # Saturate at the largest finite E4M3FN value in case rounding carried past it.
         val = tl.where(val > 448.0, 448.0, val)
         signed = (val.to(tl.int32, bitcast=True) | sign_mask).to(tl.float32, bitcast=True)
@@ -167,12 +167,14 @@ if _HAS_TRITON:
         else:
             if FMT == 2:
                 # nvfp4: E4M3FN scale clamped to [6*2^-9, 6*448] and divided by 6.
-                mc = tl.where(maximum < 0.01171875, 0.01171875, maximum)
-                mc = tl.where(mc > 2688.0, 2688.0, mc)
+                mc = tl.where(maximum < 0.01171875, 0.01171875, maximum)  # 6 * 2^-9
+                mc = tl.where(mc > 2688.0, 2688.0, mc)  # 6 * 448
                 scale = _e4m3_round_f32(tl.div_rn(mc, 6.0))
+                normalized = tl.div_rn(x, scale)
             else:
-                # mxfp4: power-of-two scale.
-                mc = tl.where(maximum < 6.0 * 1.1754943508222875e-38, 6.0 * 1.1754943508222875e-38, maximum)
+                # mxfp4: power-of-two scale (exp_sum in [1, 253] for finite inputs, 255 for inf).
+                min_mxfp4_max = 6.0 * 1.1754943508222875e-38  # 6 * 2^-126
+                mc = tl.where(maximum < min_mxfp4_max, min_mxfp4_max, maximum)
                 v = mc * (1.0 / 6.0)
                 bits = v.to(tl.int32, bitcast=True)
                 exponent = (bits >> 23) & 255
@@ -180,7 +182,14 @@ if _HAS_TRITON:
                 exp_sum = tl.minimum(exponent + increment.to(tl.int32), 255)
                 ceiling = (exp_sum << 23).to(tl.float32, bitcast=True)
                 scale = tl.where(v != v, v, ceiling)
-            normalized = tl.div_rn(x, scale)
+                # Multiply by the exact power-of-two reciprocal 2^(127 - exp_sum) instead of
+                # tl.div_rn (which emits div.rn.ftz.f32 and flushes subnormal blocks to zero).
+                inv_scale = tl.where(
+                    v != v,
+                    v,
+                    tl.where(exp_sum == 255, 0.0, ((254 - exp_sum) << 23).to(tl.float32, bitcast=True)),
+                )
+                normalized = x * inv_scale
             normalized = tl.where(normalized < -6.0, -6.0, normalized)
             normalized = tl.where(normalized > 6.0, 6.0, normalized)
             # Round the magnitude through the seven E2M1 midpoints with tie-to-even; `lower`
@@ -197,7 +206,8 @@ if _HAS_TRITON:
             )
             # Exact odd-index midpoints (0.75, 1.75, 3.5) round up to the next even level.
             tie = (mag == 0.75) | (mag == 1.75) | (mag == 3.5)
-            selected = lower + tie.to(tl.int32)
+            # Match torch.bucketize(NaN, midpoints) == 7 (e.g. inf-only block -> +inf).
+            selected = tl.where(mag != mag, 7, lower + tie.to(tl.int32))
             # Decode the E2M1 magnitude code (0..7) directly: subnormal half, or 1.mant * 2^(exp-1).
             is_sub = selected < 2
             sub_val = selected.to(tl.float32) * 0.5
