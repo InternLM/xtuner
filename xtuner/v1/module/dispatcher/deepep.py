@@ -503,6 +503,7 @@ class DeepEPDispatcher(
                 hidden_states=permuted_hidden_states,
                 row_ids_map=row_ids_map,
                 tokens_per_expert=tokens_per_expert,
+                router_weights=None,
             )
 
     @override

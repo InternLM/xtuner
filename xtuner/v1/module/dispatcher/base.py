@@ -10,6 +10,7 @@ import torch
 from typing_extensions import TypedDict, override
 
 from xtuner.v1.ops import permute, unpermute
+from xtuner.v1.ops.moe.cuda.permute_unpermute import routing_weights_by_row, token_unpermute_sum_fp32
 
 from .expert_tp import ExpertTP
 
@@ -59,6 +60,10 @@ class PostDispatchResult(TypedDict):
     # TODO:
     hidden_states: torch.Tensor
     tokens_per_expert: torch.Tensor
+    # The routing weight of every dispatched row, in the rows' order, when the weights are to be applied in
+    # the experts' activation rather than when combining; None otherwise. The key is always there: a dispatcher
+    # runs under torch.compile, which does not trace a TypedDict with optional keys.
+    router_weights: torch.Tensor | None
 
 
 class PreCombineResult(TypedDict):
@@ -204,6 +209,9 @@ class NaiveDispatchResult(DispatchResult):
 
 class NaivePostDispatchResult(PostDispatchResult):
     row_ids_map: torch.Tensor
+    # For every (token, slot), the row of ``router_weights`` that holds it; None when the weights are
+    # applied while combining.
+    row_of_slot: torch.Tensor | None
 
 
 class NaivePreCombineResult(PreCombineResult):
@@ -239,7 +247,20 @@ class NaiveDispatcher(
         tp_group: torch.distributed.ProcessGroup | None = None,
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
+        router_weight_in_activation: bool = False,
     ):
+        """The dispatcher without expert parallelism: every expert is local.
+
+        Args:
+            n_routed_experts (int): Number of routed experts.
+            process_group (torch.distributed.ProcessGroup | None): A group of one rank, or None.
+            tp_group (torch.distributed.ProcessGroup | None): The expert-tensor-parallel group.
+            training_dtype (Literal["fp8", "bf16"]): Dtype of the activations while training.
+            generate_dtype (Literal["fp8", "bf16"]): Dtype of the activations while generating.
+            router_weight_in_activation (bool): Hand every row's routing weight to the experts, for
+                their activation to multiply it in (float32, before the down projection), and add a
+                token's experts up in float32 when they come back. Not with expert tensor parallelism.
+        """
         super().__init__(
             n_routed_experts=n_routed_experts,
             process_group=process_group,
@@ -248,6 +269,8 @@ class NaiveDispatcher(
         )
         if self._process_group is not None:
             assert self._process_group.size() == 1, "Naive dispatcher is only for ep=1."
+        self._router_weight_in_activation = router_weight_in_activation
+        # ``build_dispatcher`` refuses the combinations this dispatcher cannot run.
         self._expert_tp = ExpertTP(tp_group) if tp_group is not None and tp_group.size() > 1 else None
         if self._expert_tp is not None and NaiveDispatcher._comm_stream is None:
             NaiveDispatcher._comm_stream = torch.cuda.Stream()
@@ -404,12 +427,20 @@ class NaiveDispatcher(
 
         if decoding:
             raise NotImplementedError
+        router_weights: torch.Tensor | None
+        row_of_slot: torch.Tensor | None
+        if self._router_weight_in_activation:
+            # The weights follow the rows ``permute`` made (see ``combine_preprocess``).
+            router_weights, row_of_slot = routing_weights_by_row(topk_ids, dispatched["topk_weights"])
         else:
-            return NaivePostDispatchResult(
-                hidden_states=hidden_states,
-                row_ids_map=row_id_maps,
-                tokens_per_expert=tokens_per_expert,
-            )
+            router_weights = row_of_slot = None
+        return NaivePostDispatchResult(
+            hidden_states=hidden_states,
+            row_ids_map=row_id_maps,
+            tokens_per_expert=tokens_per_expert,
+            router_weights=router_weights,
+            row_of_slot=row_of_slot,
+        )
 
     @override
     def combine_preprocess(
@@ -426,11 +457,17 @@ class NaiveDispatcher(
             if self._expert_tp is None:
                 raise NotImplementedError("Naive dispatcher async_op=True requires ExpertTP.")
 
-        hidden_states = unpermute(
-            input_act=hidden_states,
-            row_id_map=post_dispatched["row_ids_map"],
-            probs=dispatched["topk_weights"],
-        )
+        if self._router_weight_in_activation:
+            # The routing weights are in the experts' outputs already; a token's experts are added in float32.
+            row_of_slot = post_dispatched["row_of_slot"]
+            assert row_of_slot is not None  # set by dispatch_postprocess in this mode
+            hidden_states = token_unpermute_sum_fp32(hidden_states, row_of_slot, dispatched["topk_weights"].shape[1])
+        else:
+            hidden_states = unpermute(
+                input_act=hidden_states,
+                row_id_map=post_dispatched["row_ids_map"],
+                probs=dispatched["topk_weights"],
+            )
         if async_op:
             backward_previous_event = torch.cuda.Event()
             forward_finished_event = torch.cuda.Event()
