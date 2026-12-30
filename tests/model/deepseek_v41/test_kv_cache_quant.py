@@ -7,7 +7,12 @@ import math
 import pytest
 import torch
 
-from xtuner.v1.model.deepseek_v41.ops import quantize_cache
+from xtuner.v1.model.deepseek_v41.ops import (
+    quantize_cache,
+    quantize_flashmla_kv_cache,
+    quantize_fp8_per_block,
+    quantize_fp8_ue8m0,
+)
 
 
 FP4_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -133,3 +138,31 @@ class TestOverflowAndNaN:
         quantized = quantize_cache(values, format=fmt, block_size=block_size)
         assert torch.isnan(quantized[1]).all()
         assert torch.isfinite(quantized[0]).all()
+
+
+class TestLMDeploySM90CacheQuant:
+    """LMDeploy SM90 FlashMLA 584B KV 与非 UE8M0 精确 FP32 块缩放 FP8 直通量化测试。"""
+
+    def test_quantize_fp8_per_block_exact_scale_and_ste_grad(self):
+        # quantize_fp8_per_block 使用 amax/448 精确 FP32 缩放而非 2 的幂次上取整，且梯度恒等直通
+        x = torch.zeros((1, 128), dtype=torch.bfloat16)
+        x[0, 0] = 300.0  # amax=300 -> exact scale=300/448≈0.66964，而 UE8M0 scale=1.0
+        x[0, 1] = 1.75
+        x.requires_grad_(True)
+        q_exact = quantize_fp8_per_block(x, block_size=128, amax_min=1e-6, out_dtype=torch.float32)
+        q_ue8m0 = quantize_fp8_ue8m0(x.detach(), block_size=128, amax_min=1e-6).float()
+        assert abs(q_exact[0, 1].item() - (2.5 * (300.0 / 448.0))) < 1e-5
+        assert q_ue8m0[0, 1].item() == 1.75
+        q_exact.sum().backward()
+        assert x.grad is not None and x.grad.dtype == torch.bfloat16
+        torch.testing.assert_close(x.grad, torch.ones_like(x), rtol=0, atol=0)
+
+    def test_quantize_flashmla_kv_cache_preserves_rope_tail_and_ste_grad(self):
+        # 前 nope_dim=448 走 64 宽 UE8M0 FP8 量化，末尾 64 维 RoPE 保持原 BF16 逐 bit 不变且梯度直通
+        torch.manual_seed(7)
+        kv = torch.randn(1, 3, 512, dtype=torch.bfloat16, requires_grad=True)
+        q_kv = quantize_flashmla_kv_cache(kv, nope_dim=448, tile_size=64)
+        assert torch.equal(q_kv[..., 448:], kv[..., 448:])
+        grad = torch.randn_like(q_kv)
+        q_kv.backward(grad)
+        assert kv.grad is not None and torch.equal(kv.grad, grad)

@@ -9,7 +9,7 @@ E4M3 with power-of-two block scales, indexer queries and keys are MXFP4, and the
 the same rounding (quantization-aware training) and passes the activation gradient through unchanged.
 """
 
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 import torch
 from torch.autograd.function import FunctionCtx
@@ -97,6 +97,114 @@ def quantize_cache(values: torch.Tensor, *, format: CacheQuantFormat, block_size
     if format not in ("fp8", "mxfp4", "nvfp4") or block_size <= 0:
         raise ValueError("Cache quantization requires fp8/mxfp4/nvfp4 and a positive block_size")
     return _CacheQuantization.apply(values, block_size, format)
+
+
+class _Fp8Ue8m0Quantization(torch.autograd.Function):
+    """FP8 E4M3 + UE8M0 block quantization matching LMDeploy ``quant_fp8`` /
+    ``fill_compressed_kv``."""
+
+    @staticmethod
+    def forward(
+        ctx: FunctionCtx, values: torch.Tensor, block_size: int, scale_inv_min: float, amax_min: float
+    ) -> torch.Tensor:
+        if values.numel() == 0:
+            return values
+        channels = values.shape[-1]
+        padding = -channels % block_size
+        work = F.pad(values, (0, padding)) if padding else values
+        grouped = work.float().unflatten(-1, (-1, block_size))
+        amax = grouped.abs().amax(-1, keepdim=True)
+        if amax_min > 0.0:
+            amax = amax.clamp_min(amax_min)
+        raw_scale = amax * (1.0 / 448.0)
+        if scale_inv_min > 0.0:
+            raw_scale = raw_scale.clamp_min(scale_inv_min)
+        scale = _power_of_two_ceiling(raw_scale).clamp(2.0**-126, 2.0**127)
+        rounded = ((grouped / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * scale).flatten(-2)
+        return rounded[..., :channels].to(values.dtype)
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, gradient: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
+        return gradient, None, None, None
+
+
+def quantize_fp8_ue8m0(
+    values: torch.Tensor,
+    *,
+    block_size: int = 128,
+    scale_inv_min: float = 0.0,
+    amax_min: float = 1e-6,
+) -> torch.Tensor:
+    """Straight-through FP8 E4M3 + UE8M0 quantization matching LMDeploy runtime
+    kernels."""
+    if block_size <= 0:
+        raise ValueError(f"block_size must be positive, got {block_size}")
+    return _Fp8Ue8m0Quantization.apply(values, block_size, scale_inv_min, amax_min)
+
+
+class _Fp8PerBlockQuantization(torch.autograd.Function):
+    """FP8 E4M3 per-block quantization with exact FP32 scale (``amax / 448.0``,
+    ``round_scale=False``).
+
+    Matches ``DeepEP.low_latency_dispatch(use_fp8=True, round_scale=False)`` and
+    LMDeploy ``quant_fp8(..., scale_fmt=None)``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        values: torch.Tensor,
+        block_size: int,
+        amax_min: float,
+        out_dtype: torch.dtype | None,
+    ) -> torch.Tensor:
+        ctx.in_dtype = values.dtype
+        target_dtype = values.dtype if out_dtype is None else out_dtype
+        if values.numel() == 0:
+            return values.to(target_dtype)
+        channels = values.shape[-1]
+        padding = -channels % block_size
+        work = F.pad(values, (0, padding)) if padding else values
+        grouped = work.float().unflatten(-1, (-1, block_size))
+        amax = grouped.abs().amax(-1, keepdim=True)
+        if amax_min > 0.0:
+            amax = amax.clamp_min(amax_min)
+        scale = amax * (1.0 / 448.0)
+        rscale = 448.0 / amax
+        rounded = ((grouped * rscale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * scale).flatten(-2)
+        return rounded[..., :channels].to(target_dtype)
+
+    @staticmethod
+    def backward(ctx: Any, gradient: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
+        return gradient.to(ctx.in_dtype), None, None, None
+
+
+def quantize_fp8_per_block(
+    values: torch.Tensor,
+    *,
+    block_size: int = 128,
+    amax_min: float = 1e-6,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Straight-through FP8 E4M3 quantization with exact FP32 per-block scale
+    (non-UE8M0)."""
+    if block_size <= 0:
+        raise ValueError(f"block_size must be positive, got {block_size}")
+    return _Fp8PerBlockQuantization.apply(values, block_size, amax_min, out_dtype)
+
+
+def quantize_flashmla_kv_cache(
+    values: torch.Tensor,
+    *,
+    nope_dim: int = 448,
+    tile_size: int = 64,
+) -> torch.Tensor:
+    """Straight-through 584B FlashMLA V4/V4.1 KV cache quantization (NoPE FP8 +
+    RoPE BF16)."""
+    if nope_dim <= 0 or nope_dim >= values.shape[-1]:
+        return quantize_fp8_ue8m0(values, block_size=tile_size, scale_inv_min=1e-4, amax_min=0.0)
+    nope_q = quantize_fp8_ue8m0(values[..., :nope_dim], block_size=tile_size, scale_inv_min=1e-4, amax_min=0.0)
+    return torch.cat((nope_q, values[..., nope_dim:]), dim=-1)
 
 
 class CacheQuantOp(OpBackend):
