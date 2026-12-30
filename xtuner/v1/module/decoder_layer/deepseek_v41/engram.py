@@ -48,8 +48,8 @@ class EngramConfig(BaseModel):
             next to the model. ``False`` keeps a whole copy of each table wherever the parameters of
             the model are kept whole: where FSDP splits them, the first lookup of such a table is
             refused.
-        lookup_group_size (int | None): Ranks per contiguous group for two-hop row lookup.
-            Set to the number of GPUs per host when ranks are host contiguous. Requires
+        lookup_inner_group_size (int | None): Number of contiguous ranks in the first hop of a row lookup.
+            Set it to the GPU count per host for a host-local first hop. Requires
             row sharding and at least two groups. By default requests go directly to owners.
         fp32_row_accumulation (bool): Accumulate repeated rows in FP32 for BF16 row-sharded
             tables. Only requested rows need an FP32 buffer. The gradient remains dense BF16.
@@ -69,7 +69,7 @@ class EngramConfig(BaseModel):
     tokenizer_path: str | None = None
     token_map: list[int] | None = None
     shard_rows: bool = True
-    lookup_group_size: int | None = Field(default=None, ge=2)
+    lookup_inner_group_size: int | None = Field(default=None, ge=2)
     fp32_row_accumulation: bool = False
 
 

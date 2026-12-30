@@ -89,7 +89,7 @@ def _tiny_engram_config(**overrides):
     return EngramConfig(**values)
 
 
-def _tiny_config(shard_rows=True, lookup_group_size=None):
+def _tiny_config(shard_rows=True, lookup_inner_group_size=None):
     return DeepseekV41Config(
         vocab_size=64,
         max_position_embeddings=64,
@@ -126,7 +126,7 @@ def _tiny_config(shard_rows=True, lookup_group_size=None):
         n_routed_experts=8,
         n_shared_experts=1,
         num_experts_per_tok=2,
-        engram=_tiny_engram_config(shard_rows=shard_rows, lookup_group_size=lookup_group_size),
+        engram=_tiny_engram_config(shard_rows=shard_rows, lookup_inner_group_size=lookup_inner_group_size),
     )
 
 
@@ -356,7 +356,7 @@ def _check_split_table(mesh: DeviceMesh):
     assert not frozen(rows).requires_grad
 
 
-def _check_model_with_split_tables(mesh: DeviceMesh, lookup_group_size=None):
+def _check_model_with_split_tables(mesh: DeviceMesh, lookup_inner_group_size=None):
     """Inside a model, a split table gives the loss and the table gradient of a
     whole one."""
     rank, world_size = mesh.get_local_rank(), mesh.size()
@@ -364,13 +364,13 @@ def _check_model_with_split_tables(mesh: DeviceMesh, lookup_group_size=None):
     torch.manual_seed(0)
     whole = _build(_tiny_config())
     torch.manual_seed(0)
-    split = _split_model(_tiny_config(lookup_group_size=lookup_group_size), mesh)
+    split = _split_model(_tiny_config(lookup_inner_group_size=lookup_inner_group_size), mesh)
     table = split.layers["1"].engram.embed
     assert table.weight.device_mesh.ndim == 1
-    if lookup_group_size is None:
+    if lookup_inner_group_size is None:
         assert table.lookup_mesh is None
     else:
-        assert table.lookup_mesh.shape == (world_size // lookup_group_size, lookup_group_size)
+        assert table.lookup_mesh.shape == (world_size // lookup_inner_group_size, lookup_inner_group_size)
     start, end = shard_row_range(rank, table.num_embeddings, world_size)
     with torch.no_grad():
         for name, parameter in whole.named_parameters():
@@ -686,12 +686,12 @@ def _check_fsdp_resume(source: Path) -> None:
 
 def _check_two_hop(mesh: DeviceMesh):
     """Exercise uneven shards, including a rank with no local requests that owns requested rows."""
-    with pytest.raises(ValueError, match="lookup_group_size"):
-        _split_model(_tiny_config(lookup_group_size=3), mesh)
-    with pytest.raises(ValueError, match="lookup_group_size"):
-        _split_model(_tiny_config(shard_rows=False, lookup_group_size=2), mesh)
-    _check_model_with_split_tables(mesh, lookup_group_size=2)
-    model = _split_model(_tiny_config(lookup_group_size=2), mesh)
+    with pytest.raises(ValueError, match="lookup_inner_group_size"):
+        _split_model(_tiny_config(lookup_inner_group_size=3), mesh)
+    with pytest.raises(ValueError, match="lookup_inner_group_size"):
+        _split_model(_tiny_config(shard_rows=False, lookup_inner_group_size=2), mesh)
+    _check_model_with_split_tables(mesh, lookup_inner_group_size=2)
+    model = _split_model(_tiny_config(lookup_inner_group_size=2), mesh)
     table = model.layers["1"].engram.embed
     whole = table.weight.full_tensor().detach()
     rank = mesh.get_local_rank()
@@ -713,7 +713,7 @@ def _check_two_hop(mesh: DeviceMesh):
         assert torch.equal(table.weight.grad.full_tensor(), expected / mesh.size())
 
     # 重复命中同一行时先以 FP32 累加，未收到请求的 owner 也必须正常返回零梯度。
-    config = _tiny_config(lookup_group_size=2)
+    config = _tiny_config(lookup_inner_group_size=2)
     config.engram.fp32_row_accumulation = True
     table = _split_model(config, mesh).layers["1"].engram.embed
     table.bfloat16()

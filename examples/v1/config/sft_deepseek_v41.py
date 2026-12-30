@@ -110,6 +110,14 @@ model_cfg.lm_loss_cfg = loss_cfg
 # where the environment is read.
 model_cfg.ep_size = EP_SIZE
 model_cfg.freeze_engram_tables = _get_bool_env("FREEZE_ENGRAM_TABLES", True)
+# Use contiguous ranks for the first lookup hop. Unset keeps direct lookup.
+lookup_inner_group_size = (
+    os.environ.get("V41_ENGRAM_LOOKUP_INNER_GROUP_SIZE")
+    or os.environ.get("V41_ENGRAM_LOOKUP_GROUP_SIZE")
+    or os.environ.get("V41_ENGRAM_LOCAL_SIZE")
+)
+if lookup_inner_group_size and model_cfg.engram is not None:
+    model_cfg.engram.lookup_inner_group_size = int(lookup_inner_group_size)
 model_cfg.freeze_backbone = _get_bool_env("FREEZE_BACKBONE", False)
 if model_cfg.freeze_backbone and model_cfg.dspark is None:
     raise ValueError("FREEZE_BACKBONE=1 requires ENABLE_MTP=1 for draft-only training.")
