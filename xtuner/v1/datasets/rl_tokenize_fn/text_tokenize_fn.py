@@ -11,7 +11,7 @@ from xtuner.v1.utils import get_logger
 
 from ..data_item import CacheItem
 from ..utils import CachableTokenizeFunction, tokenizer_xxhash
-from .prefix_injection import TeacherPrefixConfig
+from .prefix_injection import TeacherPrefixConfig, build_teacher_prefix_injector
 
 
 logger = get_logger()
@@ -34,7 +34,7 @@ class RLTextTokenizeFn(CachableTokenizeFunction[RolloutState]):
         self.tools_schema = tools_schema if tools_schema is not None else []
         self.data_judger_mapping = data_judger_mapping
         self.system_prompt = system_prompt
-        self._teacher_prefix = teacher_prefix.build(tokenizer) if teacher_prefix is not None else None
+        self._teacher_prefix = build_teacher_prefix_injector(teacher_prefix, tokenizer)
         self._hash: str | None = None
 
     def __call__(self, item: dict, **kwargs) -> RolloutState | CacheItem:
@@ -83,20 +83,21 @@ class RLTextTokenizeFn(CachableTokenizeFunction[RolloutState]):
         if self.max_length is not None:
             assert num_tokens <= self.max_length, f"num_tokens {num_tokens} > max_length {self.max_length}"
 
-        extra_info = copy.deepcopy(item.get("extra_info", {}))
-        if self._teacher_prefix is not None:
-            prefix_text, prefix_ids, prefix_ratio = self._teacher_prefix.inject(
+        raw_extra = item.get("extra_info")
+        extra_info = copy.deepcopy(raw_extra) if raw_extra is not None else {}
+        if not isinstance(extra_info, dict):
+            raise TypeError(f"RLTextTokenizeFn expects dict extra_info, got {type(raw_extra).__name__}")
+        if (
+            injected := self._teacher_prefix.apply_extra(
                 raw_prompt,
                 extra_info,
                 current_num_tokens=num_tokens,
                 max_length=self.max_length,
             )
-            if prefix_ids:
-                raw_prompt = raw_prompt + prefix_text
-                prompt_token_ids = list(prompt_token_ids) + prefix_ids
-                num_tokens = len(prompt_token_ids)
-                extra_info["teacher_prefix_ratio"] = prefix_ratio
-                extra_info["teacher_prefix_tokens"] = len(prefix_ids)
+        ) is not None:
+            raw_prompt += injected.text
+            prompt_token_ids = list(prompt_token_ids) + injected.token_ids
+            num_tokens = len(prompt_token_ids)
         extra_info["raw_prompt"] = raw_prompt
 
         data_source = item.get("data_source")

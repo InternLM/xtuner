@@ -252,7 +252,7 @@ def render_glm52_chat(
 def _content_tokenizer(tokenizer):
     """Private encode-only backend; do not change the tokenizer used for decode
     or VL."""
-    if not hasattr(tokenizer, "backend_tokenizer"):
+    if getattr(tokenizer, "backend_tokenizer", None) is None:
         raise ValueError("GLM special-token literals require a fast tokenizer with a tokenizers backend.")
     backend = copy.deepcopy(tokenizer.backend_tokenizer)
     backend.add_special_tokens(list(tokenizer.added_tokens_decoder.values()))
@@ -263,6 +263,15 @@ def _content_tokenizer(tokenizer):
     backend.no_padding()
     backend.no_truncation()
     return backend
+
+
+def encode_literal_text(tokenizer, text: str) -> list[int]:
+    """Encode ``text`` strictly as literal content without matching
+    added/special control tokens."""
+    if not text:
+        return []
+    backend = _content_tokenizer(tokenizer)
+    return list(backend.encode(text, add_special_tokens=False).ids)
 
 
 def _encode_glm_text(tokenizer, text: str, literal_spans: list[tuple[int, int]] | None = None):

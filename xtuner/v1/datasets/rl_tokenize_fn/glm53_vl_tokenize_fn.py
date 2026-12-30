@@ -36,7 +36,7 @@ from xtuner.v1.datasets.utils import CachableTokenizeFunction
 from xtuner.v1.utils import get_logger, trim_memory
 
 from .failed_image import failed_image_rollout
-from .prefix_injection import TeacherPrefixConfig
+from .prefix_injection import TeacherPrefixConfig, build_teacher_prefix_injector
 
 
 logger = get_logger()
@@ -84,7 +84,7 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
         # 与 Qwen3VL RL tokenizer 保持相同的两项专属选项：媒体元信息开关、数据源到评分器权重的映射。
         self.ignore_multimodal_info = ignore_multimodal_info
         self.data_judger_mapping = data_judger_mapping
-        self._teacher_prefix = teacher_prefix.build(tokenizer) if teacher_prefix is not None else None
+        self._teacher_prefix = build_teacher_prefix_injector(teacher_prefix, tokenizer)
         self._tokenizer_hash = tokenizer_hash
         self._hash_override = hash
         self._hash: str | None = None
@@ -269,20 +269,18 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
             raise TypeError(f"RLGlm53VLTokenizeFunction expects dict extra_info, got {type(raw_extra).__name__}")
         train_prompt_ids = sample.input_ids
         mm_token_type_ids = sample.mm_token_type_ids
-        if self._teacher_prefix is not None:
-            prefix_text, prefix_ids, prefix_ratio = self._teacher_prefix.inject(
+        if (
+            injected := self._teacher_prefix.apply_extra(
                 raw_prompt,
                 extra,
                 current_num_tokens=len(train_prompt_ids),
                 max_length=self.max_length,
             )
-            if prefix_ids:
-                raw_prompt = raw_prompt + prefix_text
-                prompt_ids = list(prompt_ids) + prefix_ids
-                train_prompt_ids = list(train_prompt_ids) + prefix_ids
-                mm_token_type_ids = list(mm_token_type_ids) + [0] * len(prefix_ids)
-                extra["teacher_prefix_ratio"] = prefix_ratio
-                extra["teacher_prefix_tokens"] = len(prefix_ids)
+        ) is not None:
+            raw_prompt += injected.text
+            prompt_ids = list(prompt_ids) + injected.token_ids
+            train_prompt_ids = list(train_prompt_ids) + injected.token_ids
+            mm_token_type_ids = list(mm_token_type_ids) + [0] * len(injected.token_ids)
         extra.update(raw_prompt=raw_prompt, train_prompt_ids=train_prompt_ids)
         # 5. 补齐相对路径供 rollout 加载，图片 data URI 保持原样。
         if media.image_paths:
