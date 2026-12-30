@@ -194,6 +194,9 @@ class TrainBatchAttr(TypedDict):
     pack_loss_keys (list[str]): Batch-level optional loss inputs (e.g.
         ``rollout_logprobs``) required on every pack, including padding packs.
     has_routed_experts (bool): Whether the batch carries routed experts.
+    aux_token_field_dtypes (dict[str, str]): Per-token auxiliary field names and
+        their numpy dtype names, shared by every sample of the batch. Omitted
+        when the batch carries no auxiliary fields.
     """
 
     rollout_idx: int
@@ -202,6 +205,7 @@ class TrainBatchAttr(TypedDict):
     has_routed_experts: bool
     # Pre-IS trial totals in global rollout item order, only for sample reduction.
     trial_supervised_tokens: NotRequired[list[int]]
+    aux_token_field_dtypes: NotRequired[dict[str, str]]
 
 
 class WorkerTrainLogItem(TypedDict, total=False):

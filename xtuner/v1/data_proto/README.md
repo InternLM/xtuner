@@ -18,6 +18,7 @@
 - 保留 `RolloutState` 为唯一 Pydantic `BaseModel`（零破坏兼容 `.model_copy()`、`ReplayBuffer` checkpoint 与外部配方扩展）。
 - 克隆新尝试态统一调用 `RolloutState.clone_for_attempt()`：共享只读 `prompt_ids`/`position_ids`/`mm_info`/`message`/`extra_fields["task"]`，隔离顶层 `extra_fields`、`sample_params` 与身份字段；禁止新增 `copy.deepcopy+memo`。
 - Ray Ref 对称保护：`mm_info_shared` 与 `routed_experts_shared` 遵循同一规则——标记为 `True` 时 `free_rollout_state_refs()` 只 detach 不 `ray.internal.free`；`TrialAgentLoop` 重算私有 `mm_info` 后重置 `mm_info_shared=False`。
+- 可选逐 token 辅助字段 `aux_token_fields` 在 `set_training_fields` 中按与 `input_ids` 等长、一维、受支持 dtype 校验后发布连续副本；`None`、`reset_response`、`discard_rollout_state` 清空，`validate_training` 拒绝篡改，`clone_for_attempt` 隔离顶层字典。
 
 ## 验证入口
 

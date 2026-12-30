@@ -56,6 +56,7 @@ Rollout Teacher 与 Train Teacher 都写入 `TrainSample.teacher_targets: Compac
 - **SP 往返**：只走 `SequenceContext.split()` / `gather_sequence()`；切分不得覆写原全长路由表，业务层禁止手写裁 pad。
 - **Loss 构建**：loss 字段先 CPU SP 切分再上设备；外部 `BaseLossConfig.build()` 必须接受 `like=None` 或 `**kwargs`。
 - **采样与工具字段**：`trial_grad_tokens` 在真实与空 pack 上对称生成；`tool_protocol` padding 为 `(1, L, 2)`、`int32`、`-1`。
+- **逐 token 辅助字段**：`RolloutState.aux_token_fields` 经 Controller 推导批次 schema 写入 `TrainBatchAttr`，Actor 阶段在 `PackSpec.loss_keys` 请求 `"aux_token_fields"`。打包先丢每条样本首项，真实与空 pack 都按 schema 零填充（padding-only rank 也生成同构字典），`BaseRLLossKwargs` 的 chunk/cat/sp_split/to 保留原 dtype；未声明 schema 的批次不出现该字段。
 
 ## 验证入口
 

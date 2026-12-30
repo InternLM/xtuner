@@ -130,6 +130,23 @@ Similar to `CELossContext`, we only need to implement two interfaces in `GRPOLos
 What is global calibration? You might want to check out this tutorial: [Global Calibration](global-average)
 ```
 
+## Per-token fields for custom RL losses
+
+Pass a named array for each extra signal when publishing a sample. Unlike `extra_fields`, these arrays follow the labels through packing and sequence parallelism.
+
+```python
+state.set_training_fields(
+    input_ids=ids,
+    labels=labels,
+    logprobs=logprobs,
+    aux_token_fields={"turn": turn_ids},
+)
+```
+
+Each nonempty string key names a one-dimensional list or NumPy array covering **all** input tokens, including the prompt. Lists use NumPy dtype inference. Supported dtypes are bool, uint8, int8/16/32/64 and float16/32/64. All samples in a training batch must use the same keys and dtypes. Omitting the argument clears previously published fields.
+
+Packs materialize the `aux_token_fields` dict only when `PackSpec.loss_keys` requests `"aux_token_fields"` (or is `None`); the training actor requests it automatically when the batch declares a schema. In a custom loss using `BaseRLLossConfig.build` or `DistillationLossConfig.build`, `loss_kwargs.aux_token_fields["turn"]` has the same shape and device as `shifted_labels`. Each sample drops its first entry before packing. Pack and sequence-parallel padding use zero, including on padding-only ranks. Use the label mask, not a zero value, to identify ignored positions. In chunk mode the loss receives only the current chunk; no additional all-gather is performed.
+
 ## Custom Loss
 
 To customize the loss form, you need to re-implement two data structures: `CustomLossConfig` and `CustomLossContext`.

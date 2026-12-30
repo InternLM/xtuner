@@ -147,6 +147,23 @@ loss, extra_info = loss_ctx.forward(hidden_states, head_weight)
 什么是全局校准？可以参考 [预训练/SFT loss 文档](../../pretrain_sft/advanced_tutorial/loss.md) 中的全局校准说明。
 ```
 
+## 自定义 RL 损失的逐 token 字段
+
+发布样本时可以为每个附加信号传入一个命名数组。与 `extra_fields` 不同，这些数组会随标签一起打包和做序列并行切分。
+
+```python
+state.set_training_fields(
+    input_ids=ids,
+    labels=labels,
+    logprobs=logprobs,
+    aux_token_fields={"turn": turn_ids},
+)
+```
+
+键必须是非空字符串，值是一维列表或 NumPy 数组，覆盖包含提示词在内的**全部**输入 token。列表按 NumPy 规则推断类型。支持 bool、uint8、int8/16/32/64 和 float16/32/64。同一训练批次的所有样本必须使用相同的键和类型。省略参数会清空此前发布的字段。
+
+只有 `PackSpec.loss_keys` 请求 `"aux_token_fields"`（或为 `None`）时 pack 才物化 `aux_token_fields` 字典；批次声明了 schema 时训练 actor 会自动请求。使用 `BaseRLLossConfig.build` 或 `DistillationLossConfig.build` 的自定义损失可以读取 `loss_kwargs.aux_token_fields["turn"]`，其形状和设备与 `shifted_labels` 一致。每个样本先去掉首项再打包，打包和序列并行补齐的位置均填零，纯填充的 rank 也一样。请用标签掩码识别忽略位置，不能用零值判断。分块模式下损失只收到当前块，不引入额外的 all-gather。
+
 ## Custom Loss
 
 如需自定义 RL loss，建议基于当前的 RL loss 基类实现：

@@ -218,6 +218,8 @@ class ActorWorker(RoleWorker):
         keys = ["advantages"]
         if "rollout_logprobs" in batch.attrs["pack_loss_keys"]:
             keys.append("rollout_logprobs")
+        if batch.aux_token_field_dtypes:
+            keys.append("aux_token_fields")
         if "trial_supervised_tokens" in batch.attrs:
             # sample 级归约的 pack 必须带 trial_grad_tokens，空调度 pack 也要全零补齐。
             keys.append("trial_grad_tokens")

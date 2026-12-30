@@ -18,6 +18,7 @@ from xtuner.v1.utils import get_logger
 from xtuner.v1.utils.profile import timer
 
 from .pack import PackPlan, RLDataPacker, TokenBatchProto
+from .train_batch import check_aux_token_fields
 from .worker import TrainBatchAttr, TrainingWorker, WorkerConfig, WorkerLogItem
 
 
@@ -372,6 +373,7 @@ class TrainingController:
         use_3d_position_ids = False
         has_rollout_logprobs = False
         has_routed_experts = False
+        aux_dtypes: dict[str, str] | None = None
         for group in rollout_groups:
             # Phase 1: session reward clustering keeps one reward per agentic session so
             # rewards/* and advantages are not amplified by per-session segment counts.
@@ -397,19 +399,23 @@ class TrainingController:
                 use_3d_position_ids = use_3d_position_ids or meta.position_layout == "mrope_3d"
                 has_rollout_logprobs = has_rollout_logprobs or meta.has_rollout_logprobs
                 has_routed_experts = has_routed_experts or meta.has_routed_experts
+                aux_dtypes = check_aux_token_fields(state, aux_dtypes)
 
         pack_loss_keys = ["rollout_logprobs"] if has_rollout_logprobs else []
         if self._has_critic:
             pack_loss_keys += ["returns", "old_values"]
+        batch_attr: TrainBatchAttr = {
+            "rollout_idx": rollout_idx,
+            "use_3d_position_ids": use_3d_position_ids,
+            "pack_loss_keys": pack_loss_keys,
+            "has_routed_experts": has_routed_experts,
+        }
+        if aux_dtypes:
+            batch_attr["aux_token_field_dtypes"] = aux_dtypes
         return {
             "rollout_items": rollout_items,
             "reward_groups": reward_groups,
-            "batch_attr": {
-                "rollout_idx": rollout_idx,
-                "use_3d_position_ids": use_3d_position_ids,
-                "pack_loss_keys": pack_loss_keys,
-                "has_routed_experts": has_routed_experts,
-            },
+            "batch_attr": batch_attr,
             "cluster_rewards": cluster_rewards_list,
             "distillation_reward_observations": distillation_reward_observations,
         }
