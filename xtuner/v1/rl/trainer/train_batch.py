@@ -23,7 +23,7 @@ from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 from .compact_teacher_targets import CompactTeacherTargets
-from .pack import RankPlan, TokenBatchProto, fold_route_block_hashes_into_match_ids
+from .pack import RankPlan, TokenBatchProto, fold_tree_match_input_ids
 from .routed_experts import (
     _build_routed_experts_shard,
     _language_cfg,
@@ -1390,16 +1390,24 @@ class TrainBatch:
 
         match_input_ids_list: list[tuple[int, ...] | torch.Tensor] | None = None
         folded_matches: list[tuple[int, ...] | torch.Tensor] = []
-        key_to_neg: dict[tuple[str, int, int, int], int] = {}
-        for sample, tokens in zip(samples, full_tokens):
-            if sample.route_block_hashes is not None:
-                folded, _ = fold_route_block_hashes_into_match_ids(
-                    tokens.tolist(), sample.route_block_hashes, key_to_neg
-                )
-                folded_matches.append(folded)
+        key_to_neg: dict[Any, int] = {}
+        any_folded = False
+        for sample, tokens, spans in zip(samples, full_tokens, sample_img_specs):
+            match_ids, _, _, unsupported_position_layout = fold_tree_match_input_ids(
+                tokens.tolist(),
+                spans,
+                sample.route_block_hashes,
+                sample.seq_ctx.position_ids,
+                key_to_neg,
+            )
+            if unsupported_position_layout:
+                return None
+            if match_ids is not None:
+                any_folded = True
+                folded_matches.append(match_ids)
             else:
                 folded_matches.append(tokens)
-        if any(sample.route_block_hashes is not None for sample in samples):
+        if any_folded:
             match_input_ids_list = folded_matches
 
         # Always keep RL fork-on-dual-supervision semantics even when a stage requests
@@ -1431,7 +1439,8 @@ class TrainBatch:
             pad_to_length_fn=pad_to_length_fn,
         )
         total_tokens = sum(lengths)
-        has_image_dedup = len(out.surviving_images) < total_input_images
+        unique_surviving_keys = {sample_img_specs[src_b][src_m][2] for _, src_b, src_m in out.surviving_images}
+        has_image_dedup = len(unique_surviving_keys) < total_input_images
         if (
             not has_image_dedup
             and total_tokens <= target_length

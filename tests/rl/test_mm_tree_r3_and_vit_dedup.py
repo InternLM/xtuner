@@ -169,6 +169,21 @@ def _build_batch(states: list[RolloutState], plan, pack_max_length: int) -> tupl
     return batch, rank_plan
 
 
+def _random_pixel_payload(rng: np.random.Generator, patches: int) -> torch.Tensor:
+    values = rng.integers(0, 1 << 20, size=(patches, 3)).astype(np.float32)
+    return torch.from_numpy(values)
+
+
+def _route_block_lengths(num_edges: int, block_size: int) -> tuple[int, ...]:
+    lengths: list[int] = []
+    remaining = num_edges
+    while remaining > 0:
+        take = min(block_size, remaining)
+        lengths.append(int(take))
+        remaining -= take
+    return tuple(lengths)
+
+
 class TestMultimodalAtomicRouteDigest:
     def test_matching_image_block_digest_unlocks_tree_capacity_and_dedup(self):
         routes_a, routes_b = _mm_routes(mid_image_mismatch=False)
@@ -255,6 +270,35 @@ class TestMultimodalAtomicRouteDigest:
         unique_vit_patches = int((ctx.image_grid_thw.prod(dim=-1) // 4).sum().item()) * 4
         assert plan.metrics["tree_packed_mm_patches"] >= unique_vit_patches
 
+    def test_codex_p1_capacity_14_keeps_tree_pack_and_vit_dedup(self):
+        # total_tokens=14 <= pack_max_length=14 and 14/13 < 1.15 triggered a false linear
+        # fallback when has_image_dedup only compared surviving LLM spans instead of unique img_keys.
+        routes_a, routes_b = _mm_routes(mid_image_mismatch=True)
+        hashes_a = _route_block_hashes(routes_a, (1, 4, 2))
+        hashes_b = _route_block_hashes(routes_b, (1, 4, 2))
+        states = [
+            _mm_state(0, response=[20, 21], routes=routes_a, hashes=hashes_a),
+            _mm_state(1, response=[30, 31], routes=routes_b, hashes=hashes_b),
+        ]
+        plan = TrainingController(workers=[object()])._build_pack_plan(
+            states, 14, _worker_snapshot(), data_replicate_size=1
+        )
+        assert plan.metrics["tree_pack_count"] == 1.0
+        assert plan.metrics["tree_linear_tokens"] == 14.0
+        assert plan.metrics["tree_packed_tokens"] == 13.0
+
+        batch, rank_plan = _build_batch(states, plan, pack_max_length=14)
+        pack = batch.pack(rank_plan.steps[0][0], PackSpec(need_visual=True, need_routed_experts=True, device="cpu"))
+        ctx = pack.seq_ctx
+        assert ctx.tree_meta is not None and ctx.tree_meta.num_real_tokens == 13
+        assert ctx.pixel_values is not None and ctx.pixel_values.shape == (16, 3)
+        assert ctx.image_grid_thw is not None and ctx.image_grid_thw.shape[0] == 1
+        assert ctx.image_grid_thw.tolist() == [[1, 4, 4]]
+        assert ctx.num_img_tokens == [[16]]
+        assert ctx.visual_feature_indices is not None
+        assert ctx.visual_feature_indices.tolist() == [0, 1, 2, 3, 0, 1, 2, 3]
+        assert int((ctx.mm_token_type_ids == 1).sum().item()) == 8
+
     def test_combined_3d_mrope_and_route_digest_folding(self):
         # 3D MRoPE positions are identical inside the shared image; only response positions differ.
         full_len = len(PROMPT) + 2 - 1  # 7 edges
@@ -292,6 +336,230 @@ class TestMultimodalAtomicRouteDigest:
         )
         assert plan_div.metrics["tree_packed_tokens"] == 13.0
         assert plan_div.metrics["tree_packed_mm_patches"] == 32.0
+
+
+class TestMultimodalPlannerMaterializerIsomorphism:
+    def test_randomized_mm_tree_r3_dual_supervision_differential_200(self):
+        rng = np.random.default_rng(20261230)
+        grid_options = [(1, 2, 2), (1, 2, 4), (1, 4, 4)]
+        num_tree_packs = 0
+        num_dedup_packs = 0
+        num_mrope_cases = 0
+        for case_idx in range(200):
+            num_samples = int(rng.integers(2, 5))
+            num_imgs = int(rng.integers(1, 3))
+            grids = [grid_options[int(rng.integers(0, len(grid_options)))] for _ in range(num_imgs)]
+
+            text_segments: list[list[int]] = []
+            for seg in range(num_imgs + 1):
+                seg_len = int(rng.integers(2, 5)) if seg == 0 else int(rng.integers(1, 4))
+                text_segments.append([int(v) for v in rng.integers(2, 12, size=seg_len)])
+            prompt_base: list[int] = []
+            image_positions: list[tuple[int, int]] = []
+            for slot in range(num_imgs):
+                prompt_base.extend(text_segments[slot])
+                span_len = int(grids[slot][0] * grids[slot][1] * grids[slot][2]) // 4
+                start = len(prompt_base)
+                prompt_base.extend([IMG] * span_len)
+                image_positions.append((start, len(prompt_base)))
+            prompt_base.extend(text_segments[-1])
+            prompt_len = len(prompt_base)
+            mm_mask = np.zeros((1, prompt_len), dtype=np.int64)
+            for start, end in image_positions:
+                mm_mask[0, start:end] = 1
+
+            prompts: list[list[int]] = []
+            for _ in range(num_samples):
+                prompt = list(prompt_base)
+                if rng.random() < 0.4:
+                    for pos in range(2, prompt_len):
+                        if mm_mask[0, pos] == 1:
+                            continue
+                        if rng.random() < 0.25:
+                            prompt[pos] = int(rng.integers(2, 12))
+                prompts.append(prompt)
+
+            shared_bank = [int(v) for v in rng.integers(20, 50, size=int(rng.integers(0, 5)))]
+            responses: list[list[int]] = []
+            tokens_list: list[list[int]] = []
+            labels_list: list[list[int]] = []
+            for idx in range(num_samples):
+                resp_len = int(rng.integers(2, 8))
+                share = min(len(shared_bank), resp_len)
+                if share > 0 and rng.random() < 0.7:
+                    resp = shared_bank[:share] + [int(v) for v in rng.integers(20, 50, size=resp_len - share)]
+                else:
+                    resp = [int(v) for v in rng.integers(20, 50, size=resp_len)]
+                tokens = prompts[idx] + resp
+                labels = [IGNORE_IDX] * len(tokens)
+                for j, tok in enumerate(resp):
+                    labels[prompt_len + j] = tok
+                if rng.random() < 0.6:
+                    for _ in range(int(rng.integers(1, 3))):
+                        t = int(rng.integers(0, max(1, prompt_len - 1)))
+                        if t + 1 < prompt_len:
+                            labels[t + 1] = tokens[t + 1]
+                responses.append(resp)
+                tokens_list.append(tokens)
+                labels_list.append(labels)
+
+            common_prefix = min(len(tok) for tok in tokens_list)
+            for pos in range(common_prefix):
+                first = tokens_list[0][pos]
+                if any(tokens[pos] != first for tokens in tokens_list[1:]):
+                    common_prefix = pos
+                    break
+            assert common_prefix >= 2
+            dual_edge = int(rng.integers(0, common_prefix - 1))
+            for idx in range(num_samples):
+                labels_list[idx][dual_edge + 1] = tokens_list[idx][dual_edge + 1]
+
+            patches_list = [int(g[0] * g[1] * g[2]) for g in grids]
+            shared_payloads = [_random_pixel_payload(rng, patches) for patches in patches_list]
+            image_grid_thw = np.array(grids, dtype=np.int64)
+            total_patches = sum(patches_list)
+            sample_mm_infos: list[dict] = []
+            for _ in range(num_samples):
+                payloads: list[torch.Tensor] = []
+                for slot, patches in enumerate(patches_list):
+                    if rng.random() < 0.7:
+                        payloads.append(shared_payloads[slot])
+                    else:
+                        payloads.append(_random_pixel_payload(rng, patches))
+                sample_mm_infos.append(
+                    {
+                        "pixel_values": torch.cat(payloads, dim=0),
+                        "image_grid_thw": image_grid_thw.copy(),
+                        "num_img_tokens": [total_patches],
+                        "mm_token_type_ids": mm_mask.copy(),
+                    }
+                )
+
+            max_edges = max(len(tok) - 1 for tok in tokens_list)
+            base_routes = rng.integers(0, N_EXPERTS, size=(max_edges, NUM_LAYERS, TOPK), dtype=np.uint16)
+            routes_list: list[np.ndarray] = []
+            for tokens in tokens_list:
+                n_edges = len(tokens) - 1
+                routes = base_routes[:n_edges].copy()
+                if rng.random() < 0.6:
+                    n_mut = int(rng.integers(1, min(3, n_edges) + 1))
+                    for pos in rng.choice(n_edges, size=n_mut, replace=False).tolist():
+                        delta = int(rng.integers(1, N_EXPERTS))
+                        routes[int(pos)] = ((routes[int(pos)].astype(np.int64) + delta) % N_EXPERTS).astype(np.uint16)
+                routes_list.append(routes)
+            block_size = int(rng.integers(1, 6))
+            hashes_list = [
+                _route_block_hashes(routes, _route_block_lengths(int(routes.shape[0]), block_size))
+                for routes in routes_list
+            ]
+
+            use_mrope = bool(rng.random() < 0.55)
+            prompt_only_pos = bool(rng.random() < 0.3)
+            position_ids_list: list[np.ndarray | None] = []
+            if use_mrope:
+                row_axis = np.arange(max_edges, dtype=np.int64)
+                base_pos = np.stack(
+                    [row_axis, row_axis // 2, row_axis + 3],
+                    axis=0,
+                )[:, None, :]
+                for tokens in tokens_list:
+                    n_edges = len(tokens) - 1
+                    pos_len = prompt_len if prompt_only_pos else n_edges
+                    pos = base_pos[:, :, :pos_len].copy()
+                    if rng.random() < 0.5:
+                        mut_pos = int(rng.integers(0, pos_len))
+                        axis = int(rng.integers(0, 3))
+                        pos[axis, 0, mut_pos] += int(rng.integers(1, 5))
+                    position_ids_list.append(pos)
+            else:
+                position_ids_list = [None] * num_samples
+            use_3d_attr = use_mrope
+
+            group_ids = [int(rng.integers(0, 2)) for _ in range(num_samples)]
+            states: list[RolloutState] = []
+            for idx in range(num_samples):
+                prompt = prompts[idx]
+                resp = responses[idx]
+                tokens = tokens_list[idx]
+                labels = labels_list[idx]
+                logprobs = [0.0] * prompt_len + [-0.1] * len(resp)
+                state = RolloutState(
+                    rollout_id=idx,
+                    group_id=group_ids[idx],
+                    message=[{"role": "user", "content": "prompt"}],
+                    prompt_ids=list(prompt),
+                    response_ids=list(resp),
+                    response="resp",
+                    logprobs=logprobs,
+                    reward={"score": 1.0},
+                    status=Status.COMPLETED,
+                    finish_reason="stop",
+                    position_ids=position_ids_list[idx],
+                    mm_info=sample_mm_infos[idx],
+                    input_ids=list(tokens),
+                    labels=list(labels),
+                )
+                state.response_model_steps = [1] * len(resp)
+                state.set_training_fields(input_ids=list(tokens), labels=list(labels), logprobs=logprobs)
+                state.routed_experts = _ROUTE_STORE.put(routes_list[idx])
+                state.route_block_hashes = hashes_list[idx]
+                states.append(state)
+
+            max_len = max(len(tok) - 1 for tok in tokens_list)
+            if rng.random() < 0.35:
+                pack_max_length = max_len
+            else:
+                pack_max_length = max_len + int(rng.integers(0, max_len + 1))
+
+            plan = TrainingController(workers=[object()])._build_pack_plan(
+                states, pack_max_length, _worker_snapshot(), data_replicate_size=1
+            )
+            rank_plan = plan.ranks[0]
+            local_states = [states[i] for i in rank_plan.global_indices]
+            batch = TrainBatch(
+                local_states,
+                rank_plan,
+                {
+                    "rollout_idx": 0,
+                    "use_3d_position_ids": use_3d_attr,
+                    "pack_loss_keys": ["rollout_logprobs"],
+                    "has_routed_experts": True,
+                    "tree_packing": True,
+                },
+                DistillationTrainerAdapter(None),
+                pack_max_length=pack_max_length,
+                model_cfg=VLM_CFG,
+                teacher_loss_keys=[],
+                distillation_config=None,
+            )
+            batch.set_advantages([0.2 if i % 2 == 0 else -0.2 for i in range(len(local_states))])
+            spec = PackSpec(need_visual=True, need_routed_experts=True, device="cpu")
+            actual_tokens = 0
+            pack_count = 0
+            for step in rank_plan.steps:
+                for pack_indices in step:
+                    if not pack_indices:
+                        continue
+                    pack = batch.pack(pack_indices, spec)
+                    meta = pack.seq_ctx.tree_meta
+                    real_tokens = meta.num_real_tokens if meta is not None else sum(pack.lengths)
+                    assert real_tokens <= pack_max_length, f"case {case_idx}: {real_tokens} > {pack_max_length}"
+                    actual_tokens += real_tokens
+                    pack_count += 1
+                    if meta is not None:
+                        num_tree_packs += 1
+                    if pack.seq_ctx.visual_feature_indices is not None:
+                        num_dedup_packs += 1
+            num_mrope_cases += int(use_mrope)
+            planned_tokens = int(plan.metrics["tree_packed_tokens"])
+            assert actual_tokens == planned_tokens, (
+                f"case {case_idx}: actual {actual_tokens} != planned {planned_tokens} "
+                f"(pack_max_length={pack_max_length}, use_mrope={use_mrope}, use_3d={use_3d_attr})"
+            )
+            assert actual_tokens <= pack_max_length * pack_count, f"case {case_idx}"
+        assert num_tree_packs > 0
+        assert num_dedup_packs > 0
+        assert num_mrope_cases > 0
 
 
 class TestSequenceContextVisualFeatureIndices:

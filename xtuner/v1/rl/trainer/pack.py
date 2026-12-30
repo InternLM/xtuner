@@ -5,9 +5,9 @@ import itertools
 import math
 import random
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass, field
-from typing import Literal, NamedTuple, TypeAlias, cast
+from typing import Any, Literal, NamedTuple, TypeAlias, cast
 
 import numpy as np
 import torch
@@ -249,6 +249,9 @@ class TreePackSample:
             unverified visual layouts).
         image_spans (tuple[tuple[int, int, int], ...]): Verified ``(start, end, patches)``
             spans of images eligible for prefix-tree deduplication.
+        image_keys (tuple[Hashable, ...]): Zero-I/O identity keys aligned with
+            ``image_spans``; equal keys share one ViT feature pass even when the LLM trie
+            forks inside the image span.
     """
 
     input_ids: tuple[int, ...]
@@ -259,28 +262,37 @@ class TreePackSample:
     has_r3_digest: bool = False
     is_multimodal: bool = False
     image_spans: tuple[tuple[int, int, int], ...] = ()
+    image_keys: tuple[Hashable, ...] = ()
 
 
 def fold_route_block_hashes_into_match_ids(
     input_ids: Sequence[int],
     route_block_hashes: Sequence[tuple[int, int]],
-    key_to_neg: dict[tuple[str, int, int, int], int],
+    key_to_neg: dict[Any, int],
     *,
     rollout_id: int | None = None,
+    match_ids: Sequence[int] | None = None,
+    image_spans: Sequence[tuple[int, int]] = (),
 ) -> tuple[tuple[int, ...], bool]:
     """Fold block-aligned R3 route digests onto the first token of each block.
 
     Each ``route_block_hashes`` entry ``(blk_len, blk_hash)`` replaces the comparison token
     at its block start with a shared negative sentinel derived from ``(token, blk_len, blk_hash)``,
     so both the planner and the trie materializer fork at exactly the same block boundaries.
+    Image-span starts overlapped by any R3 block additionally fold their complete in-span
+    block list into an atomic ``("img_r3", ...)`` sentinel.
 
     Args:
         input_ids (Sequence[int]): Full unshifted token ids of one sample.
         route_block_hashes (Sequence[tuple[int, int]]): ``(block_len, hash64)`` entries
             partitioning ``len(input_ids) - 1`` edges.
-        key_to_neg (dict[tuple[str, int, int, int], int]): Shared mapping from folded key
-            to negative sentinel; identical keys map to identical sentinels.
+        key_to_neg (dict[Any, int]): Shared mapping from folded key to negative sentinel;
+            identical keys map to identical sentinels.
         rollout_id (int | None): Rollout id used in validation error messages.
+        match_ids (Sequence[int] | None): Optional pre-folded comparison ids (same length as
+            ``input_ids``), e.g. carrying collision-free image-span sentinels.
+        image_spans (Sequence[tuple[int, int]]): Optional ``(start, end)`` image spans whose
+            start position receives the atomic R3 fold.
 
     Returns:
         tuple[tuple[int, ...], bool]: Folded comparison token ids and ``True``.
@@ -290,7 +302,17 @@ def fold_route_block_hashes_into_match_ids(
         raise ValueError(
             f"Invalid route_block_hashes for rollout {rollout_id}: lengths must partition num_edges={num_edges}"
         )
-    match_input_ids = list(input_ids)
+    if match_ids is None:
+        match_input_ids = list(input_ids)
+    else:
+        if len(match_ids) != len(input_ids):
+            raise ValueError(
+                f"match_ids length {len(match_ids)} must match input_ids length {len(input_ids)} "
+                f"for rollout {rollout_id}"
+            )
+        match_input_ids = list(match_ids)
+    spans = list(image_spans)
+    span_blocks: dict[int, list[tuple[int, int, int]]] = {}
     cursor = 0
     for entry in route_block_hashes:
         if not isinstance(entry, tuple) or len(entry) != 2:
@@ -301,10 +323,106 @@ def fold_route_block_hashes_into_match_ids(
                 f"Invalid route_block_hashes block length for rollout {rollout_id}: "
                 f"blk_len={blk_len!r}, cursor={cursor}, num_edges={num_edges}"
             )
+        if spans:
+            for start, end in spans:
+                if cursor < end and cursor + blk_len > start:
+                    span_blocks.setdefault(start, []).append((cursor - start, blk_len, blk_hash))
         key = ("r3blk", match_input_ids[cursor], blk_len, blk_hash)
         match_input_ids[cursor] = key_to_neg.setdefault(key, -(len(key_to_neg) + 2))
         cursor += blk_len
+    for start, blocks in span_blocks.items():
+        span_key = ("img_r3", match_input_ids[start], tuple(blocks))
+        match_input_ids[start] = key_to_neg.setdefault(span_key, -(len(key_to_neg) + 2))
     return tuple(match_input_ids), True
+
+
+def fold_tree_match_input_ids(
+    input_ids: Sequence[int],
+    spans: Sequence[tuple[int, int, Hashable, int]],
+    route_block_hashes: Sequence[tuple[int, int]] | None,
+    position_ids: np.ndarray | torch.Tensor | None,
+    key_to_neg: dict[Any, int],
+    *,
+    rollout_id: int | None = None,
+) -> tuple[tuple[int, ...] | None, bool, tuple[tuple[int, int, int], ...], bool]:
+    """Build one sample's folded tree-packing comparison key.
+
+    Shared by the planner (``TrainingController._build_pack_plan``) and the trie
+    materializer (``TrainBatch._build_tree_pack_from_tokens``) so both fork at identical
+    positions for image spans, atomic R3 route digests, and 3D MRoPE coordinates.
+
+    Args:
+        input_ids (Sequence[int]): Full unshifted token ids of one sample (length ``L``).
+        spans (Sequence[tuple[int, int, Hashable, int]]): Verified image spans
+            ``(start, end, img_key, patches)``; empty for pure-text samples.
+        route_block_hashes (Sequence[tuple[int, int]] | None): ``(block_len, hash64)``
+            entries partitioning ``L - 1`` edges, or ``None`` when no digest is available.
+        position_ids (np.ndarray | torch.Tensor | None): Optional 3D MRoPE positions shaped
+            ``(3, 1, L')``; positions not equal to ``arange`` are folded onto the comparison
+            token.
+        key_to_neg (dict[Any, int]): Shared mapping from folded key to negative sentinel.
+        rollout_id (int | None): Rollout id used in validation error messages.
+
+    Returns:
+        tuple[tuple[int, ...] | None, bool, tuple[tuple[int, int, int], ...], bool]: Folded
+        comparison ids (``None`` when no folding applies), ``has_r3_digest``, ``(start, end,
+        patches)`` span records, and whether an unsupported 3D position layout requires
+        routing the sample to linear packing.
+    """
+    match_list: list[int] | None = None
+    image_spans: list[tuple[int, int]] = []
+    span_records: list[tuple[int, int, int]] = []
+    if spans:
+        match_list = list(input_ids)
+        for start, end, img_key, patches in spans:
+            neg_id = key_to_neg.setdefault(img_key, -(len(key_to_neg) + 2))
+            match_list[start:end] = [neg_id] * (end - start)
+            image_spans.append((start, end))
+            span_records.append((start, end, patches))
+    has_r3_digest = False
+    if route_block_hashes is not None:
+        folded, has_r3_digest = fold_route_block_hashes_into_match_ids(
+            input_ids,
+            route_block_hashes,
+            key_to_neg,
+            rollout_id=rollout_id,
+            match_ids=match_list if match_list is not None else input_ids,
+            image_spans=image_spans,
+        )
+        match_list = list(folded)
+    if position_ids is not None:
+        if isinstance(position_ids, torch.Tensor):
+            pos_arr = position_ids.detach().cpu().numpy()
+        else:
+            pos_arr = np.asarray(position_ids)
+        pos_arr = np.asarray(pos_arr, dtype=np.int64)
+        if pos_arr.ndim == 3:
+            if pos_arr.shape[0] != 3 or pos_arr.shape[1] != 1:
+                return None, False, (), True
+            num_edges = len(input_ids) - 1
+            p3 = pos_arr[:, 0, :]
+            if p3.shape[1] < num_edges:
+                max_v = int(p3.max()) if p3.size else -1
+                ext = np.arange(1, num_edges - p3.shape[1] + 1, dtype=np.int64) + max_v
+                p3 = np.concatenate([p3, np.broadcast_to(ext, (3, ext.shape[0]))], axis=1)
+            else:
+                p3 = p3[:, :num_edges]
+            ar = np.arange(num_edges, dtype=np.int64)
+            diff_pos = np.flatnonzero((p3[0] != ar) | (p3[1] != ar) | (p3[2] != ar))
+            if diff_pos.size:
+                if match_list is None:
+                    match_list = list(input_ids)
+                for pos_idx in diff_pos.tolist():
+                    pos_key = (
+                        "mrope",
+                        match_list[pos_idx],
+                        int(p3[0, pos_idx]),
+                        int(p3[1, pos_idx]),
+                        int(p3[2, pos_idx]),
+                    )
+                    match_list[pos_idx] = key_to_neg.setdefault(pos_key, -(len(key_to_neg) + 2))
+    match_ids = tuple(match_list) if match_list is not None else None
+    return match_ids, has_r3_digest, tuple(span_records), False
 
 
 @dataclass
@@ -564,6 +682,23 @@ def _lcp_len(left: np.ndarray, right: np.ndarray) -> int:
     if not bool(diff.any()):
         return limit
     return int(np.argmax(diff))
+
+
+def _unique_image_patches(indices: Sequence[int], tree_samples: Sequence[TreePackSample]) -> int:
+    """Count distinct-image patches in one pack, mirroring materializer ViT
+    dedup."""
+    seen: set[Hashable] = set()
+    total = 0
+    for index in indices:
+        sample = tree_samples[index]
+        if len(sample.image_keys) != len(sample.image_spans):
+            total += sum(patches for _, _, patches in sample.image_spans)
+            continue
+        for (_, _, patches), key in zip(sample.image_spans, sample.image_keys):
+            if key not in seen:
+                seen.add(key)
+                total += patches
+    return total
 
 
 def _assign_tree_units_2d_lpt(
@@ -908,10 +1043,8 @@ class RLDataPacker:
             text_indices,
             key=lambda index: (
                 tree_samples[index].group_id if tree_samples[index].group_id is not None else -1,
-                (tree_samples[index].match_input_ids or tree_samples[index].input_ids)[0]
-                if tree_samples[index].input_ids
-                else -1,
-                tree_samples[index].match_input_ids or tree_samples[index].input_ids,
+                tree_samples[index].input_ids[0] if tree_samples[index].input_ids else -1,
+                tree_samples[index].input_ids,
             ),
         )
 
@@ -1084,7 +1217,8 @@ class RLDataPacker:
         for pack, tree, lin, t_patches, l_patches in zip(
             text_packs, text_tree_tokens, text_linear_tokens, text_tree_patches, text_linear_patches
         ):
-            has_img_dedup = t_patches < l_patches
+            unique_patches = _unique_image_patches(pack, tree_samples)
+            has_img_dedup = t_patches < l_patches or unique_patches < l_patches
             falls_back = len(pack) < 2 or (
                 not has_img_dedup
                 and lin <= self.pack_max_length
