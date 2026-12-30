@@ -47,7 +47,11 @@ from xtuner.v1.module.decoder_layer import (
 from xtuner.v1.module.decoder_layer.moe_components import MoEBlock
 from xtuner.v1.module.dispatcher.base import NaiveDispatcher
 from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouterConfig, RouterResults
+from xtuner.v1.ops.base import OpBackendConfig
 from xtuner.v1.utils.compile import is_compiled_function
+
+
+_CPU_MOE_OP_CFG = OpBackendConfig(moe_permute="torch", group_gemm="torch")
 
 
 def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -270,11 +274,11 @@ class TestMoEFFNSeams:
             n_shared_experts=1,
             with_shared_expert_gate=True,
         )
-        mlp = MoEFFN(config=cfg, layer_idx=0)
+        mlp = MoEFFN(config=cfg, layer_idx=0, op_cfg=_CPU_MOE_OP_CFG)
         for p in mlp.parameters():
             torch.nn.init.normal_(p, std=0.05)
 
-        mlp.dispatcher = _RecordingDispatcher(n_routed_experts=n_exp)
+        mlp.dispatcher = _RecordingDispatcher(n_routed_experts=n_exp, moe_permute_backend="torch")
         assert mlp.shared_experts is not None
 
         def _on_shared_pre(mod: nn.Module, args: tuple[Any, ...]) -> None:
@@ -381,7 +385,7 @@ class TestMoEFFNSeams:
                 super().__init__()
                 self.self_attn = nn.Linear(hidden, hidden, bias=False)
                 self.norm = nn.RMSNorm(hidden)
-                self.mlp = MoEFFN(config=cfg, layer_idx=0)
+                self.mlp = MoEFFN(config=cfg, layer_idx=0, op_cfg=_CPU_MOE_OP_CFG)
                 for p in self.parameters():
                     torch.nn.init.normal_(p, std=0.05)
 
@@ -420,6 +424,7 @@ class TestMoEFFNSeams:
                 hidden_factor=1.0,
             ),
             layer_idx=0,
+            op_cfg=_CPU_MOE_OP_CFG,
         )
         m2 = MoEFFN(
             config=MoEFFNConfig(
@@ -431,6 +436,7 @@ class TestMoEFFNSeams:
                 hidden_factor=2.5,
             ),
             layer_idx=0,
+            op_cfg=_CPU_MOE_OP_CFG,
         )
         for m in (m1, m2):
             for p in m.parameters():
@@ -476,7 +482,7 @@ class TestMoEFFNSeams:
             n_shared_experts=1,
         )
         torch.manual_seed(17)
-        m = MoEFFN(config=cfg, layer_idx=0)
+        m = MoEFFN(config=cfg, layer_idx=0, op_cfg=_CPU_MOE_OP_CFG)
         for p in m.parameters():
             torch.nn.init.normal_(p, std=0.05)
         assert isinstance(m.dispatcher, NaiveDispatcher) and m.dispatcher._expert_tp is None
@@ -555,9 +561,14 @@ class TestMoEFFNSeams:
     def test_reuse_during_recompute_outside_fullgraph_with_ac_and_compile(self, monkeypatch: pytest.MonkeyPatch):
         # 验证稳定 callable 的 reuse_during_recompute 放在标准 self.mlp(normed, seq_ctx) 外层，在重入 AC 与 fullgraph=False 编译下正常工作
         _apply_cpu_moe_shims(monkeypatch)
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        is_cuda = torch.cuda.is_available()
+        device = "cuda" if is_cuda else "cpu"
+        # CUDA TMA group_gemm (m_grouped_gemm/k_grouped_gemm) 仅支持 BF16/FP16；CPU eager 保持 FP32
+        dtype = torch.bfloat16 if is_cuda else torch.float32
         cfg = MoEFFNConfig(hidden_size=32, moe_intermediate_size=32, n_routed_experts=4, num_experts_per_tok=2)
-        mlp = MoEFFN(config=cfg, layer_idx=0).to(device=device, dtype=torch.float32)
+        mlp = MoEFFN(config=cfg, layer_idx=0, op_cfg=None if is_cuda else _CPU_MOE_OP_CFG).to(
+            device=device, dtype=dtype
+        )
         for p in mlp.parameters():
             torch.nn.init.normal_(p, std=0.05)
         seq_ctx = SequenceContext.from_input_ids(
@@ -585,7 +596,7 @@ class TestMoEFFNSeams:
 
         layer = _FrozenScaleLayer(mlp)
         ckpt_layer = apply_activation_checkpointing(layer, preserve_rng_state=True)
-        h = torch.randn(1, 8, 32, device=device, dtype=torch.float32, requires_grad=True)
+        h = torch.randn(1, 8, 32, device=device, dtype=dtype, requires_grad=True)
         out = ckpt_layer(h)
         out.float().square().mean().backward()
         assert layer.scale_calls == 1, f"expected frozen scale computed once and replayed, got {layer.scale_calls}"
@@ -633,12 +644,12 @@ class TestMoEFFNSeams:
             )
 
         # shared=None 且 factor==1.0 严格返回原张量对象；shared 非 None 且 factor==1.0 与 routed+shared 逐位一致
-        m_plain = MoEFFN(config=_cfg(0, 1.0), layer_idx=0).to("cpu")
+        m_plain = MoEFFN(config=_cfg(0, 1.0), layer_idx=0, op_cfg=_CPU_MOE_OP_CFG).to("cpu")
         assert m_plain._combine_epilogue(routed, None) is routed
         assert torch.equal(m_plain._combine_epilogue(routed, shared), routed + shared)
 
         # factor!=1.0 时有/无 shared 均正确缩放
-        m_scaled = MoEFFN(config=_cfg(1, 2.5), layer_idx=0).to("cpu")
+        m_scaled = MoEFFN(config=_cfg(1, 2.5), layer_idx=0, op_cfg=_CPU_MOE_OP_CFG).to("cpu")
         assert torch.equal(m_scaled._combine_epilogue(routed, None), routed * 2.5)
         assert torch.equal(m_scaled._combine_epilogue(routed, shared), (routed + shared) * 2.5)
 
@@ -659,12 +670,12 @@ class TestMoEFFNSeams:
                 return out
 
         # e_score_correction_bias 在 __init__ 中按 get_device() 分配且未初始化：先显式落到 CPU 并清零 buffer、初始化参数
-        m = _RecordingMoEFFN(config=_cfg(1, 1.0), layer_idx=0).to("cpu")
+        m = _RecordingMoEFFN(config=_cfg(1, 1.0), layer_idx=0, op_cfg=_CPU_MOE_OP_CFG).to("cpu")
         for b in m.buffers():
             b.zero_()
         for p in m.parameters():
             nn.init.normal_(p, std=0.05)
-        m.dispatcher = _RecordingDispatcher(n_routed_experts=4)
+        m.dispatcher = _RecordingDispatcher(n_routed_experts=4, moe_permute_backend="torch")
         assert m.shared_experts is not None
         m.shared_experts.register_forward_pre_hook(lambda mod, args: events.append("shared_experts_start"))
 
@@ -736,7 +747,7 @@ class TestMoEFFNSeams:
 
         events.clear()
         epilogue_rets.clear()
-        m.dispatcher = _CpuAsyncDispatcher(_RecordingDispatcher(n_routed_experts=4))
+        m.dispatcher = _CpuAsyncDispatcher(_RecordingDispatcher(n_routed_experts=4, moe_permute_backend="torch"))
         async_tickets = [
             m.pre_dispatch(torch.nn.functional.rms_norm(h, (hidden,)), s_ctx, async_op=True)
             for h, s_ctx in zip(xs, seq_ctxs, strict=True)
@@ -915,6 +926,7 @@ class TestMoEFFNSeams:
                     layer_idx=0,
                     ep_mesh=ep_mesh,
                     expert_tp_mesh=etp_mesh,
+                    op_cfg=_CPU_MOE_OP_CFG,
                 ).to("cpu", dtype=torch.float32)
                 for b in m.buffers():
                     b.zero_()

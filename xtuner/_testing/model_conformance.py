@@ -1913,34 +1913,82 @@ def _m3_default_worker(spec: ModelConformanceSpec, hf_dir: Path | None = None) -
     hf_logits_all: list[torch.Tensor] = []
     xt_loss_weighted = torch.zeros((), dtype=torch.float64)
     hf_loss_weighted = torch.zeros((), dtype=torch.float64)
+    xt_free_samples: list[tuple[Any, Any]] | None = None
+    xt_free_logits_all: list[torch.Tensor] = []
+    xt_free_loss_weighted = torch.zeros((), dtype=torch.float64)
+    used_route_replay = False
     resolved_probes = False
 
     for idx in range(len(xt_samples)):
         weight = token_counts[idx] / total_tokens
-        xt_sample_in, xt_target = xt_samples[idx]
-        if hasattr(xt_model, "zero_grad"):
-            xt_model.zero_grad(set_to_none=True)
-        xt_input_tensors = _xt_input_grad_tensors(xt_sample_in) if not isinstance(xt_sample_in, torch.Tensor) else {}
-        # M3 生产路径直接调用模型，不经 spec.forward_fn 的测试替换（禁用 configure_eager_backends / torch_moe_path）。
-        xt_out = xt_model(xt_sample_in, xt_target)
-        xt_loss = _scalar_loss(xt_out)
-        xt_loss.backward()
-        if callable(getattr(xt_model, "scale_and_reduce_grad", None)):
-            xt_model.scale_and_reduce_grad()
-        xt_loss_weighted += xt_loss.detach().float().cpu().to(torch.float64) * weight
-        xt_logits_all.append(_full_tensor(_twin_logits(xt_out)).detach().float().cpu().reshape(-1))
-
         hf_out = hf_twin_runner(hf_samples[idx][0], hf_samples[idx][1])
         hf_loss = hf_out.get("loss")
         hf_logits = hf_out.get("logits")
         if not isinstance(hf_loss, torch.Tensor) or not isinstance(hf_logits, torch.Tensor):
             raise AssertionError(f"{spec.name}: hf_twin_runner must return tensors under 'logits' and 'loss'")
-        if xt_input_tensors:
-            _assert_both_sides_media_grad(xt_input_tensors, hf_out, f"{spec.name} M3 sample {idx}")
         hf_loss_weighted += hf_loss.detach().float().cpu().to(torch.float64) * weight
         hf_logits_all.append(hf_logits.detach().float().cpu().reshape(-1))
-
         hf_grads = _hf_param_grads(hf_out, hf_twin_runner)
+        hf_routed = hf_out.get("routed_experts")
+
+        xt_sample_in, xt_target = xt_samples[idx]
+        if hasattr(xt_model, "zero_grad"):
+            # FSDP2 必须在进入任意前向（含 Pass 1 no_grad）前清空上一微批残留梯度，避免下一次反向复用旧 grad 缓冲。
+            xt_model.zero_grad(set_to_none=True)
+        replay_this_sample = isinstance(hf_routed, torch.Tensor) and isinstance(xt_sample_in, SequenceContext)
+        if replay_this_sample:
+            # Pass 1：独立无回放样本验证真实自由路由前向 loss/logits，严守原 M3 锁定容差。
+            used_route_replay = True
+            if xt_free_samples is None:
+                xt_free_samples = make_samples()
+                if len(xt_free_samples) != len(xt_samples):
+                    raise AssertionError(
+                        f"{spec.name}: M3 free-routing make_samples() returned {len(xt_free_samples)} "
+                        f"samples, expected {len(xt_samples)}"
+                    )
+            xt_free_in, xt_free_target = xt_free_samples[idx]
+            assert getattr(xt_free_in, "rollout_routed_experts", None) is None, (
+                f"{spec.name}: M3 free-routing sample must keep rollout_routed_experts=None"
+            )
+            with torch.no_grad():
+                xt_free_out = xt_model(xt_free_in, xt_free_target)
+            xt_free_loss = _scalar_loss(xt_free_out)
+            xt_free_loss_weighted += xt_free_loss.detach().float().cpu().to(torch.float64) * weight
+            xt_free_logits_all.append(_full_tensor(_twin_logits(xt_free_out)).detach().float().cpu().reshape(-1))
+
+        xt_input_tensors = _xt_input_grad_tensors(xt_sample_in) if not isinstance(xt_sample_in, torch.Tensor) else {}
+        # M3 生产路径直接调用模型，不经 spec.forward_fn 的测试替换（禁用 configure_eager_backends / torch_moe_path）。
+        if replay_this_sample:
+            assert isinstance(hf_routed, torch.Tensor) and isinstance(xt_sample_in, SequenceContext)
+            # Pass 2：回放 HF top-k 专家路由索引后跑真实 FSDP2 前反向，剥离离散平局翻转噪声检验梯度。
+            routed_dev = (
+                xt_sample_in.input_ids.device
+                if xt_sample_in.input_ids is not None
+                else (
+                    xt_sample_in.inputs_embeds.device
+                    if xt_sample_in.inputs_embeds is not None
+                    else next(xt_model.parameters()).device
+                )
+            )
+            prev_routed = xt_sample_in.rollout_routed_experts
+            xt_sample_in.rollout_routed_experts = hf_routed.to(device=routed_dev, dtype=torch.long)
+            try:
+                xt_out = xt_model(xt_sample_in, xt_target)
+                xt_loss = _scalar_loss(xt_out)
+                xt_loss.backward()
+            finally:
+                xt_sample_in.rollout_routed_experts = prev_routed
+        else:
+            xt_out = xt_model(xt_sample_in, xt_target)
+            xt_loss = _scalar_loss(xt_out)
+            xt_loss.backward()
+        if callable(getattr(xt_model, "scale_and_reduce_grad", None)):
+            xt_model.scale_and_reduce_grad()
+        xt_loss_weighted += xt_loss.detach().float().cpu().to(torch.float64) * weight
+        xt_logits_all.append(_full_tensor(_twin_logits(xt_out)).detach().float().cpu().reshape(-1))
+        if xt_input_tensors:
+            _assert_both_sides_media_grad(xt_input_tensors, hf_out, f"{spec.name} M3 sample {idx}")
+
         if not resolved_probes and not probes:
             probes = list(_auto_key_probes(xt_model, hf_grads))
             for xt_name, _hf_name in probes:
@@ -1965,6 +2013,22 @@ def _m3_default_worker(spec: ModelConformanceSpec, hf_dir: Path | None = None) -
         )
         assert torch.isfinite(hg).all() and float(hg.norm()) > 0, (
             f"{spec.name}: M3 HF probe {hf_name!r} gradient must be finite and strictly non-zero"
+        )
+
+    if used_route_replay:
+        assert len(xt_free_logits_all) == len(xt_samples), (
+            f"{spec.name}: M3 routed_experts must be returned consistently across all samples"
+        )
+        free_loss_rel_err = float(
+            ((xt_free_loss_weighted - hf_loss_weighted).abs() / hf_loss_weighted.abs().clamp_min(1e-12)).item()
+        )
+        assert free_loss_rel_err <= M3_LOSS_RTOL, (
+            f"{spec.name}: M3 free-routing token-weighted loss mismatch: xt={xt_free_loss_weighted.item():.6g} "
+            f"hf={hf_loss_weighted.item():.6g} rel_err={free_loss_rel_err:.4g} > {M3_LOSS_RTOL}"
+        )
+        free_logits_rel_l2 = _rel_l2(torch.cat(xt_free_logits_all), torch.cat(hf_logits_all))
+        assert free_logits_rel_l2 <= M3_LOGITS_REL_L2_TOL, (
+            f"{spec.name}: M3 free-routing logits relative L2 {free_logits_rel_l2:.4g} > tol {M3_LOGITS_REL_L2_TOL}"
         )
 
     loss_rel_err = float(

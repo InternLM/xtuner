@@ -1602,10 +1602,11 @@ class TestAutoModelDSparkParity:
 
     def test_released_mtp_tensors_dequantize_bitwise_equal_to_automodel(self) -> None:
         # 抽取发布权重对照 FP8 和 FP4 反量化。
-        weights_dir = os.environ.get("XTUNER_TEST_DEEPSEEK_V41_WEIGHTS")
+        weights_dir = os.environ.get("XTUNER_TEST_DEEPSEEK_V41_MTP_WEIGHTS") or os.environ.get(
+            "XTUNER_TEST_DEEPSEEK_V41_WEIGHTS"
+        )
         if not weights_dir or not Path(weights_dir).is_dir():
-            pytest.skip("XTUNER_TEST_DEEPSEEK_V41_WEIGHTS is not set")
-        ref = load_automodel_deepseek_v41()
+            pytest.skip("XTUNER_TEST_DEEPSEEK_V41_MTP_WEIGHTS / XTUNER_TEST_DEEPSEEK_V41_WEIGHTS is not set")
         root = Path(weights_dir)  # type: ignore[arg-type]
         weight_map = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
         sample_keys = (
@@ -1616,6 +1617,12 @@ class TestAutoModelDSparkParity:
             "mtp.0.ffn.experts.0.w1.weight",
             "mtp.2.ffn.experts.127.w2.weight",
         )
+        missing_keys = [
+            k for key in sample_keys for k in (key, key.removesuffix(".weight") + ".scale") if k not in weight_map
+        ]
+        if missing_keys:
+            pytest.skip(f"{weights_dir} does not contain MTP weights (missing {missing_keys[0]})")
+        ref = load_automodel_deepseek_v41()
         for key in sample_keys:
             scale_key = key.removesuffix(".weight") + ".scale"
             with safe_open(root / weight_map[key], framework="pt", device="cpu") as f_w:

@@ -28,6 +28,12 @@
   - test_unmounted_env_fails_red_without_skip  环境变量未设置时严格门禁抛 RuntimeError 而不回退本地目录或 SkipTest
 - TestStrictF3EndToEndLocalCheckpoint
   - test_full_suite_on_real_local_safetensors_checkpoint  真实本地 safetensors 目录上跑全部 13 个严格门禁方法（0 跳过），验证独立磁盘加载、M1=0.0、M2 FP32 1e-5 与 I6 DCP
+- TestHardenedM3DistributedGuards
+  - test_m3_positive_two_rank_fsdp2_gloo  双 rank Gloo FSDP2 真实分片 + train() + 生产探针梯度非零通过 M3
+  - test_m3_negative_unsharded_and_eval_models_fail  未分片与 eval() 模型被 M3 硬断言拒绝
+- TestM3MoERouteReplayGate
+  - test_capture_hf_routed_experts_aligns_physical_layers_and_skips_dense  按物理层号对齐捕获 HF 路由索引（含前导 Dense 层）且 Dense 模型零挂钩返回 None
+  - test_m3_two_pass_free_routing_and_route_aligned_grad_gate  双阶段 M3 验证无回放自由路由前向与回放对齐反向梯度，任一阶段超锁定容差即失败
 """
 
 from __future__ import annotations
@@ -81,6 +87,7 @@ from xtuner._testing.model_conformance import (
     _assert_m1_source_parity,
     _assert_m3_model_state,
     _m2_twin_default_check,
+    _m3_default_worker,
     _m3_twin_default_check,
     assert_nonzero_media_grad,
     verify_hf_checkpoint_dir,
@@ -89,6 +96,8 @@ from xtuner._testing.op_conformance import OpConformanceSpec
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model.qwen2 import Qwen2DenseConfig
+from xtuner.v1.module.decoder_layer import MoEFFN, MoEFFNConfig
+from xtuner.v1.ops.base import OpBackendConfig
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -1017,3 +1026,231 @@ class TestHardenedM3DistributedGuards:
             sock.bind(("127.0.0.1", 0))
             port = int(sock.getsockname()[1])
         mp.spawn(_m3_negative_worker, args=(port,), nprocs=2, join=True)
+
+
+class _ScaleGradFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, scale: float) -> torch.Tensor:
+        ctx.scale = scale
+        return x.clone()
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return grad_output * ctx.scale, None
+
+
+class _TwoPassRouteModel(nn.Module):
+    """最小 2-rank FSDP2 MoE 替身模型：区分无回放自由路由与 rollout_routed_experts 回放路径。"""
+
+    def __init__(self, *, free_logit_bias: float = 0.0, replay_grad_scale: float = 1.0) -> None:
+        super().__init__()
+        self.proj = nn.Linear(8, 16, bias=False)
+        self.free_logit_bias = free_logit_bias
+        self.replay_grad_scale = replay_grad_scale
+        self.calls: list[tuple[str, bool, torch.Tensor | None]] = []
+
+    def fully_shard(self, fsdp_cfg: FSDPConfig) -> _TwoPassRouteModel:
+        from torch.distributed.fsdp import fully_shard
+
+        del fsdp_cfg
+        fully_shard(self)
+        return self
+
+    def forward(self, seq_ctx: SequenceContext, target: torch.Tensor) -> dict[str, torch.Tensor]:
+        assert seq_ctx.inputs_embeds is not None
+        routed = seq_ctx.rollout_routed_experts
+        if routed is None:
+            self.calls.append(("free", torch.is_grad_enabled(), None))
+            logits = self.proj(seq_ctx.inputs_embeds) + self.free_logit_bias
+        else:
+            self.calls.append(("replay", torch.is_grad_enabled(), routed.detach().cpu().clone()))
+            # 按回放专家索引确定性调制输出，确保测试真正消费了注入的 rollout_routed_experts
+            route_factor = 1.0 + 0.05 * routed[:, 1, :].float().mean(dim=-1).view(1, -1, 1)
+            logits = self.proj(seq_ctx.inputs_embeds) * route_factor
+            if self.replay_grad_scale != 1.0:
+                logits = cast(torch.Tensor, _ScaleGradFn.apply(logits, self.replay_grad_scale))
+        loss = F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), target.reshape(-1))
+        return {"logits": logits, "loss": loss}
+
+
+def _m3_route_replay_worker(rank: int, port: int, ckpt_dir: str) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["XTUNER_HF_IMPL"] = "false"
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=2, init_method=f"tcp://127.0.0.1:{port}", timeout=timedelta(seconds=120)
+    )
+    try:
+        torch.manual_seed(77)
+        base_weight = torch.randn(16, 8) * 0.4
+
+        def _run_case(*, free_logit_bias: float, replay_grad_scale: float) -> _TwoPassRouteModel:
+            hf_proj = nn.Linear(8, 16, bias=False)
+            xt_model = _TwoPassRouteModel(free_logit_bias=free_logit_bias, replay_grad_scale=replay_grad_scale)
+            with torch.no_grad():
+                hf_proj.weight.copy_(base_weight)
+                xt_model.proj.weight.copy_(base_weight)
+
+            def make_samples() -> list[tuple[SequenceContext, torch.Tensor]]:
+                samples: list[tuple[SequenceContext, torch.Tensor]] = []
+                for seed, length in ((11, 6), (22, 5)):
+                    gen = torch.Generator().manual_seed(seed)
+                    ids = torch.randint(1, 12, (1, length), generator=gen)
+                    emb = torch.randn(1, length, 8, generator=gen) * 0.5
+                    labels = torch.randint(0, 16, (1, length), generator=gen)
+                    ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, ids),), device="cpu")
+                    ctx.inputs_embeds = cast(torch.FloatTensor, emb)
+                    routed = torch.zeros((length, 2, 2), dtype=torch.long)
+                    routed[:, 1, :] = torch.randint(0, 4, (length, 2), generator=gen)
+                    setattr(ctx, "_expected_routed", routed)
+                    samples.append((ctx, labels))
+                return samples
+
+            def hf_runner(sample_in: SequenceContext, target: torch.Tensor) -> dict[str, Any]:
+                hf_proj.zero_grad(set_to_none=True)
+                assert sample_in.inputs_embeds is not None
+                routed = getattr(sample_in, "_expected_routed")
+                route_factor = 1.0 + 0.05 * routed[:, 1, :].float().mean(dim=-1).view(1, -1, 1)
+                logits = hf_proj(sample_in.inputs_embeds) * route_factor
+                loss = F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), target.reshape(-1))
+                loss.backward()
+                return {
+                    "logits": logits.detach(),
+                    "loss": loss.detach(),
+                    "params": dict(hf_proj.named_parameters()),
+                    "routed_experts": routed,
+                }
+
+            spec = ModelConformanceSpec(
+                name="M3TwoPassRouteReplay",
+                hf_checkpoint_env_var=_ENV_NAME,
+                build_reduced_hf_twin=lambda _dir: (hf_runner, xt_model, make_samples),
+                key_grad_probe_names=(("proj.weight", "weight"),),
+                device="cpu",
+            )
+            _m3_default_worker(spec, Path(ckpt_dir))
+            return xt_model
+
+        # 1) 正例：自由路由前向在锁死容差内 + 路由对齐反向梯度在 0.10 内 -> 双阶段通过
+        ok_model = _run_case(free_logit_bias=0.0, replay_grad_scale=1.0)
+        assert [c[0] for c in ok_model.calls] == ["free", "replay", "free", "replay"]
+        assert [c[1] for c in ok_model.calls] == [False, True, False, True]
+        assert ok_model.calls[0][2] is None and ok_model.calls[1][2] is not None
+        assert ok_model.calls[1][2].shape == (6, 2, 2) and ok_model.calls[3][2] is not None
+        assert ok_model.calls[3][2].shape == (5, 2, 2)
+
+        # 2) 反例 A：自由路由 Pass 1 logits 超出 M3_LOGITS_REL_L2_TOL 即使 Pass 2 精确匹配也必须失败
+        try:
+            _run_case(free_logit_bias=2.0, replay_grad_scale=1.0)
+        except AssertionError as exc:
+            assert "free-routing" in str(exc), str(exc)
+        else:
+            raise AssertionError("free-routing logits mismatch must fail M3 two-pass gate")
+
+        # 3) 反例 B：Pass 1 通过但 Pass 2 路由对齐梯度超出 M3_GRAD_REL_L2_TOL 必须失败
+        try:
+            _run_case(free_logit_bias=0.0, replay_grad_scale=1.35)
+        except AssertionError as exc:
+            assert "probe grad" in str(exc), str(exc)
+        else:
+            raise AssertionError("route-aligned grad mismatch must fail M3 two-pass gate")
+    finally:
+        dist.destroy_process_group()
+
+
+class TestM3MoERouteReplayGate:
+    """M3 MoE 通用 HF 路由索引捕获与双阶段自由路由/路由对齐梯度门禁测试。"""
+
+    def test_capture_hf_routed_experts_aligns_physical_layers_and_skips_dense(self) -> None:
+        # _capture_hf_routed_experts 按物理 layer_idx 对齐多 MoE 层（含前导 Dense 层 L0），Dense 模型零挂钩返回 None
+        # 示例:
+        #   XT: L0 Dense, L1/L2 MoEFFN -> 捕获 shape=(T, 3, top_k), [:, 0, :]==0, [:, 1/2, :] 等于 HF L1/L2 索引
+        #   XT: 全 Dense 模型          -> 上下文 yield None 且 HF 侧零 forward hook
+        from tests.model._mounted_conformance import _capture_hf_routed_experts
+
+        class _FakeLeafRouter(nn.Module):
+            def __init__(self, top_k: int, indices: torch.Tensor) -> None:
+                super().__init__()
+                self.top_k = top_k
+                self._indices = indices
+
+            def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                return x, torch.ones_like(self._indices, dtype=x.dtype), self._indices
+
+        class _FakeMoeBlock(nn.Module):
+            def __init__(self, top_k: int, indices: torch.Tensor) -> None:
+                super().__init__()
+                # 父容器同样声明 top_k，验证只挂接最底层路由模块而不重复捕获
+                self.top_k = top_k
+                self.gate = _FakeLeafRouter(top_k, indices)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                _, _, _ = self.gate(x)
+                return x
+
+        class _FakeHFModel(nn.Module):
+            def __init__(self, idx_l1: torch.Tensor, idx_l2: torch.Tensor) -> None:
+                super().__init__()
+                self.model = nn.Module()
+                layer0 = nn.Module()
+                layer0.mlp = nn.Linear(8, 8)
+                layer1 = nn.Module()
+                layer1.mlp = _FakeMoeBlock(top_k=2, indices=idx_l1)
+                layer2 = nn.Module()
+                layer2.mlp = _FakeMoeBlock(top_k=2, indices=idx_l2)
+                self.model.layers = nn.ModuleList([layer0, layer1, layer2])
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                h = self.model.layers[0].mlp(x)
+                h = self.model.layers[1].mlp(h)
+                return self.model.layers[2].mlp(h)
+
+        idx_l1 = torch.tensor([[0, 2], [1, 3], [2, 0], [3, 1]], dtype=torch.int64)
+        idx_l2 = torch.tensor([[3, 1], [0, 2], [1, 0], [2, 3]], dtype=torch.int32)
+        hf_model = _FakeHFModel(idx_l1, idx_l2)
+
+        cpu_op_cfg = OpBackendConfig(moe_permute="torch", group_gemm="torch")
+        moe_cfg = MoEFFNConfig(hidden_size=8, moe_intermediate_size=8, n_routed_experts=4, num_experts_per_tok=2)
+        xt_moe = nn.Module()
+        xt_moe.layers = nn.ModuleList(
+            [
+                nn.Linear(8, 8),
+                MoEFFN(config=moe_cfg, layer_idx=1, op_cfg=cpu_op_cfg),
+                MoEFFN(config=moe_cfg, layer_idx=2, op_cfg=cpu_op_cfg),
+            ]
+        )
+
+        x = torch.randn(4, 8)
+        with _capture_hf_routed_experts(hf_model, cast(Any, xt_moe)) as get_routed:
+            assert get_routed is not None
+            assert len(hf_model.model.layers[1].mlp.gate._forward_hooks) == 1
+            assert len(hf_model.model.layers[1].mlp._forward_hooks) == 0
+            hf_model(x)
+            routed = get_routed()
+
+        # 退出上下文后所有 hook 已清理干净
+        assert len(hf_model.model.layers[1].mlp.gate._forward_hooks) == 0
+        assert len(hf_model.model.layers[2].mlp.gate._forward_hooks) == 0
+        assert routed is not None and routed.shape == (4, 3, 2) and routed.dtype == torch.long
+        assert routed.device.type == "cpu"
+        assert torch.equal(routed[:, 0, :], torch.zeros((4, 2), dtype=torch.long))
+        assert torch.equal(routed[:, 1, :], idx_l1.long())
+        assert torch.equal(routed[:, 2, :], idx_l2.long())
+
+        # Dense 模型无 MoEFFN 子模块：直接 yield None 且零 hook
+        xt_dense = _TinyDenseModel()
+        with _capture_hf_routed_experts(hf_model, cast(Any, xt_dense)) as dense_routed:
+            assert dense_routed is None
+            assert len(hf_model.model.layers[1].mlp.gate._forward_hooks) == 0
+
+    def test_m3_two_pass_free_routing_and_route_aligned_grad_gate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 2-rank Gloo FSDP2 验证 M3 双阶段契约：Pass 1 无回放自由路由校 loss/logits，Pass 2 注入 HF 路由校梯度，任一超阈即报错
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+        save_file({"w": torch.ones(2)}, str(tmp_path / "model.safetensors"))
+        (tmp_path / "config.json").write_text("{}")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        mp.spawn(_m3_route_replay_worker, args=(port, str(tmp_path)), nprocs=2, join=True)

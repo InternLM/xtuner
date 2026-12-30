@@ -346,8 +346,9 @@ class TestEngramV2ACBypassAndPrefetch:
             _six_layer_config(bypass_lookup_on_recompute=True, prefetch_across_layers=True, with_dspark=False),
             with_ac=True,
         )
-        lcs_ref = ref_dom.build_loss_ctx_batch(batch, sp_mesh=None)
-        lcs_ac = ac_dom.build_loss_ctx_batch(batch, sp_mesh=None)
+        with patch("xtuner.v1.loss.ce_loss.DEVICE", "cpu"):
+            lcs_ref = ref_dom.build_loss_ctx_batch(batch, sp_mesh=None)
+            lcs_ac = ac_dom.build_loss_ctx_batch(batch, sp_mesh=None)
 
         seen_engram_emb: dict[int, list[bool]] = {i: [] for i in range(6)}
         handles = []
@@ -402,8 +403,9 @@ class TestEngramV2ACBypassAndPrefetch:
             _six_layer_config(bypass_lookup_on_recompute=True, prefetch_across_layers=True, with_dspark=True),
             with_ac=True,
         )
-        lc_ref_ds = ref_ds.build_loss_ctx_batch([batch[0]], sp_mesh=None)[0]
-        lc_ac_ds = ac_ds.build_loss_ctx_batch([batch[0]], sp_mesh=None)[0]
+        with patch("xtuner.v1.loss.ce_loss.DEVICE", "cpu"):
+            lc_ref_ds = ref_ds.build_loss_ctx_batch([batch[0]], sp_mesh=None)[0]
+            lc_ac_ds = ac_ds.build_loss_ctx_batch([batch[0]], sp_mesh=None)[0]
         with torch_moe_path():
             out_ref_ds = ref_ds(s0, lc_ref_ds)
             (out_ref_ds.loss + out_ref_ds.mtp_loss).backward()

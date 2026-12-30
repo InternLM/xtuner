@@ -152,7 +152,7 @@ def _make_save_trainer(
     trainer._finalize_dcp_save = lambda **_: None
     monkeypatch.setattr("xtuner.v1.train.trainer.get_rank", lambda: 0)
     monkeypatch.setattr("xtuner.v1.train.trainer.dist.barrier", lambda: None)
-    monkeypatch.setattr("xtuner.v1.train.trainer.DEVICE_MODULE.empty_cache", lambda: None)
+    monkeypatch.setattr("xtuner.v1.train.trainer.DEVICE_MODULE.empty_cache", lambda: None, raising=False)
     return trainer
 
 

@@ -27,7 +27,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +45,7 @@ from xtuner._testing.model_conformance import verify_hf_checkpoint_dir
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model.core.base import BaseModel
 from xtuner.v1.model.core.fsdp import materialize_meta_preserving_ties
+from xtuner.v1.module.decoder_layer import MoEFFN
 from xtuner.v1.ops.base import OpBackendConfig
 from xtuner.v1.utils import IGNORE_INDEX
 
@@ -475,6 +476,86 @@ def _filter_call_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[
     return {k: v for k, v in kwargs.items() if k in params}
 
 
+@contextlib.contextmanager
+def _capture_hf_routed_experts(
+    hf_model: nn.Module, xt_model: BaseModel
+) -> Iterator[Callable[[], torch.Tensor | None] | None]:
+    """Capture per-layer HF MoE top-k router indices aligned by physical ``layer_idx``.
+
+    Yields ``None`` without registering any hooks when ``xt_model`` has no ``MoEFFN`` layers
+    (Dense models) or ``hf_model`` exposes no matching ``.layers.<idx>.`` router submodules.
+    Otherwise yields a zero-arg callable assembling a CPU ``int64`` tensor of shape
+    ``[T, max_moe_layer_idx + 1, top_k]`` once HF forward completes.
+    """
+    xt_moe_layers = {
+        int(m.layer_idx)
+        for m in xt_model.modules()
+        if isinstance(m, MoEFFN) and getattr(m, "layer_idx", None) is not None
+    }
+    if not xt_moe_layers:
+        yield None
+        return
+
+    def _has_int_top_k(mod: nn.Module) -> bool:
+        tk = getattr(mod, "top_k", None)
+        return isinstance(tk, int) and not isinstance(tk, bool) and tk > 0
+
+    candidates: list[tuple[int, int, nn.Module]] = []
+    for name, mod in hf_model.named_modules():
+        if not _has_int_top_k(mod):
+            continue
+        match = _LAYER_RE.search(name)
+        if match is None:
+            continue
+        if any(_has_int_top_k(child) for child in mod.modules() if child is not mod):
+            continue
+        candidates.append((int(match.group(1)), int(getattr(mod, "top_k")), mod))
+
+    if not candidates:
+        yield None
+        return
+
+    captured: dict[int, torch.Tensor] = {}
+    handles = []
+
+    def _make_hook(layer_idx: int, expected_k: int) -> Callable[..., None]:
+        def _hook(_mod: nn.Module, _args: Any, output: Any) -> None:
+            if not isinstance(output, tuple):
+                return
+            for item in output:
+                if (
+                    isinstance(item, torch.Tensor)
+                    and item.ndim == 2
+                    and item.dtype in (torch.int64, torch.int32)
+                    and item.shape[-1] == expected_k
+                ):
+                    captured[layer_idx] = item.detach()
+                    break
+
+        return _hook
+
+    for layer_idx, top_k, mod in candidates:
+        handles.append(mod.register_forward_hook(_make_hook(layer_idx, top_k)))
+
+    def _assemble() -> torch.Tensor | None:
+        if not xt_moe_layers.issubset(captured.keys()):
+            return None
+        shapes = {tuple(captured[idx].shape) for idx in xt_moe_layers}
+        if len(shapes) != 1:
+            return None
+        num_tokens, top_k = next(iter(shapes))
+        routed = torch.zeros((num_tokens, max(xt_moe_layers) + 1, top_k), dtype=torch.long, device="cpu")
+        for idx in xt_moe_layers:
+            routed[:, idx, :] = captured[idx].to(device="cpu", dtype=torch.long)
+        return routed
+
+    try:
+        yield _assemble
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
 def move_loss_ctx_to_device(lc: Any, device: torch.device) -> Any:
     if isinstance(lc, dict):
         for v in lc.values():
@@ -676,8 +757,14 @@ def make_text_twin_builders(
                     "use_cache": False,
                 },
             )
-            with cpu_kernel_shims():
-                out = hf_model(**kwargs)
+            if use_m3:
+                with cpu_kernel_shims(), _capture_hf_routed_experts(hf_model, xt_model) as get_routed:
+                    out = hf_model(**kwargs)
+                routed_experts = get_routed() if get_routed is not None else None
+            else:
+                with cpu_kernel_shims():
+                    out = hf_model(**kwargs)
+                routed_experts = None
             logits = out.logits
             loss = F.cross_entropy(
                 logits.float().reshape(-1, logits.shape[-1]),
@@ -685,12 +772,15 @@ def make_text_twin_builders(
                 ignore_index=IGNORE_INDEX,
             )
             loss.backward()
-            return {
+            res: dict[str, Any] = {
                 "logits": logits.detach(),
                 "loss": loss.detach(),
                 "inputs_embeds": emb,
                 "params": dict(hf_model.named_parameters()),
             }
+            if use_m3 and routed_experts is not None:
+                res["routed_experts"] = routed_experts
+            return res
 
         return hf_runner, xt_model, make_samples_for(xt_model, hidden_size, vocab_size, cur_dev, cur_dtype)
 
@@ -1043,8 +1133,14 @@ def make_vlm_twin_builders(
             kwargs["pixel_values"] = hf_pv
             kwargs["use_cache"] = False
             kwargs = _filter_call_kwargs(hf_model.forward, kwargs)
-            with cpu_kernel_shims():
-                out = hf_model(**kwargs)
+            if use_m3:
+                with cpu_kernel_shims(), _capture_hf_routed_experts(hf_model, xt_model) as get_routed:
+                    out = hf_model(**kwargs)
+                routed_experts = get_routed() if get_routed is not None else None
+            else:
+                with cpu_kernel_shims():
+                    out = hf_model(**kwargs)
+                routed_experts = None
             logits = out.logits
             labels = getattr(sample_in, "_f3_labels")
             loss = F.cross_entropy(
@@ -1053,12 +1149,15 @@ def make_vlm_twin_builders(
                 ignore_index=IGNORE_INDEX,
             )
             loss.backward()
-            return {
+            res: dict[str, Any] = {
                 "logits": logits.detach(),
                 "loss": loss.detach(),
                 "pixel_values": hf_pv,
                 "params": dict(hf_model.named_parameters()),
             }
+            if use_m3 and routed_experts is not None:
+                res["routed_experts"] = routed_experts
+            return res
 
         return hf_runner, xt_model, make_samples
 
