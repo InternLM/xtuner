@@ -29,7 +29,7 @@ contract from another model in the family.
 3. Run the bundled inventory against the same revision:
 
    ```bash
-   python .claude/skills/add-chat-template/scripts/audit_hf_chat_template.py \
+   python .agents/skills/add-chat-template/scripts/audit_hf_chat_template.py \
      <official-hf-model-or-local-dir> --trust-remote-code
    ```
 

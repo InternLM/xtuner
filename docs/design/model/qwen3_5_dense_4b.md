@@ -113,7 +113,7 @@ So the only thing needed for bitwise parity is forcing the eager attention path.
 That is what the **`XTUNER_HF_IMPL`** switch does (§5.1).
 
 Discovered + fixed along the way: `Dense.build_layers` did not forward
-`rms_norm_type` to `DenseDecoderLayer` (MoE did), so a `zero_centered` dense model
+`rms_norm_type` to `StandardDecoderLayer` (MoE did), so a `zero_centered` dense model
 would silently use the default RMSNorm. Fixed generally (no-op for existing
 `"default"` dense models).
 

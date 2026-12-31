@@ -193,7 +193,7 @@ WARNING: input_ids length 4188 exceeds model_max_length 4096. truncated!
     (lm_head): FSDPLMHead(in_features=1024, out_features=300, bias=False)
     (layers): ModuleDict(
       (0): FSDPCheckpointWrapper(
-        (_checkpoint_wrapped_module): DenseDecoderLayer(
+        (_checkpoint_wrapped_module): StandardDecoderLayer(
           (self_attn): MultiHeadAttention(
             (q_proj): _Linear(in_features=1024, out_features=4096, bias=False)
             (k_proj): _Linear(in_features=1024, out_features=1024, bias=False)
@@ -213,7 +213,7 @@ WARNING: input_ids length 4188 exceeds model_max_length 4096. truncated!
         )
       )
       (1): FSDPCheckpointWrapper(
-        (_checkpoint_wrapped_module): DenseDecoderLayer(
+        (_checkpoint_wrapped_module): StandardDecoderLayer(
           (self_attn): MultiHeadAttention(
             (q_proj): _Linear(in_features=1024, out_features=4096, bias=False)
             (k_proj): _Linear(in_features=1024, out_features=1024, bias=False)

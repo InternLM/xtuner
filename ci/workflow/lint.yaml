@@ -3,9 +3,33 @@ lint:
     - aliyun_x
   stage: lint
   allow_failure: false
+  variables:
+    GIT_DEPTH: "0"
   script:
     - export PATH=$CI_ENV:$PATH
     - export PRE_COMMIT_HOME=$HOME/.xtuner_cache
-    - pre-commit run --files ./xtuner/v1/**/*
+    - >-
+      pre-commit run --files
+      $(find xtuner/v1 xtuner/_testing plugins/mini_agent tests/plugins/mini_agent tests/rl
+      tests/ops tests/module tests/model -type f)
+      .dev_scripts/check_agent_boundaries.py
+      .dev_scripts/check_model_boundaries.py
+      .dev_scripts/_model_boundary_*.py
+    - python .dev_scripts/check_model_boundaries.py
+    - |
+      if [ -n "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" ]; then
+        case ",${CI_MERGE_REQUEST_LABELS:-}," in
+          *,core-zone-approved,*)
+            echo "core-zone-approved label present; core-zone diff acknowledged"
+            ;;
+          *)
+            git fetch --no-tags origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" || true
+            if ! python .dev_scripts/check_model_boundaries.py --check-new-model-diff "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"; then
+              echo "[ERROR] Read-only core-zone modifications detected against origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}; requires explicit human D* approval (label 'core-zone-approved')."
+              exit 1
+            fi
+            ;;
+        esac
+      fi
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && ($CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main" || $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "refactor")

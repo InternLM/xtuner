@@ -96,6 +96,13 @@ all = [
   "flash-linear-attention==0.5.2"
 ]
 
+[tool.pytest.ini_options]
+pythonpath = [".", "tests"]
+markers = [
+    "mounted_conformance: strict F3 mounted-disk model conformance gates (require GPU and mounted checkpoint env vars)",
+    "gpu: tests that require CUDA GPU(s)",
+]
+
 [tool.mypy]
 ignore_missing_imports = true
 

@@ -62,21 +62,18 @@ RL 训练与 OPD 硬不变量：
 默认按 token 归约。`loss_reduction="sample"` 以 rollout IS 前每条 Trial 的监督 token 总数归一化。同一 Trial 的分段允许跨 pack 和 rank，必须落在同一 optimizer step。修改时运行 [CPU 权重和梯度对照](tests/loss/test_grpo_sample_mean.py)。
 
 ## 模型架构与分布式训练防踩坑
-
-修改 `xtuner/v1/model/`、`xtuner/v1/module/`、`xtuner/v1/data_proto/`、`xtuner/v1/float8/` 或 `xtuner/v1/loss/` 前，先读 [模型维护与踩坑清单](xtuner/v1/model/README.md) 与 [共享模块契约与踩坑清单](xtuner/v1/module/README.md)（架构术语与演进设计见 [CONTEXT.md](CONTEXT.md)）：
-
-- **DeepSeek-V4.1 Engram**：文本和图文 SFT 示例只通过 `V41_ENGRAM_LOOKUP_INNER_GROUP_SIZE` 设置 `engram.lookup_inner_group_size`，默认直接查表。
-- **FSDP / SP / 广播**：`SequenceContext` 严禁 `@dataclass`（防 FSDP2 `dataclasses.replace`）且须保留普通 `__dict__`（SP 广播恢复统一走 `SequenceContext.from_broadcast_dict`，严禁外部裸 `SequenceContext.__new__`）；`pixel_values*` 在 `.to()` 刻意留 CPU，新增自定义类型字段必须同步支持 `sp_batch_broadcast.py`；VLM 空图回退必须跑 `dummy_visual * 0.0` 防 FSDP 死锁。
-- **Offload / AC / Compile**：`_saved_tensors_offload_ctx` 只传稠密 0-based 单调 `block_idx`（严禁物理 `layer_idx`），且因原地 `storage().resize_(0)`，跨层张量仅允许在末消费者层 offload；Stage 1 `moe.py` 的 `seq_ctx.inputs_embeds.clone()` 必须保留；`reuse_during_recompute` 必须留在 `fullgraph=True` 之外并传稳定 callable；`PostDispatchResult` 禁 optional-key `TypedDict`；新触及代码解包/清理 AC 前缀统一用 `model/utils/checkpointing.py` 的 `unwrap_checkpoint` / `clean_checkpoint_fqn`。
-- **精度 / FP8 / Dispatcher**：`PrecisionPolicy.pin_unit` 只保计算 FP32、落盘仍为 BF16（需 FP32 落盘走 `fp32_param_names`）；`TileWiseFloat8Linear` 要求 `in_features % 128 == 0` 且 3D `[1, seq, din]` BF16 输入；`AGRS` 现网对 `topk_weights` 用不可微 `all_to_all_single`（若做激活内加权必补可微反向）；`xtuner/v1/module/` 与 `xtuner/v1/ops/` 模块顶层禁止反向 import `xtuner/v1/model/`。
-- **`MoEFFN` 线性前向与 Stage 1 `StackHooks` 契约**：单批直接内联 `self.mlp(ffn_in, seq_ctx, ...)`，微批走 `forward_domino_moe_layer` + `pre_dispatch`/`DispatchTicket`/`forward_domino` + `PreMLPStep`（纯 `__slots__` 非 dataclass、禁 `getattr`）；禁恢复 `MoEFFN.execute`/`PreMoEOutput`/`run_domino`。同步 `_run_tickets` 必须先 `combine_postprocess` + `del combined` 再 `shared_experts_forward`，合并输出走可 `fullgraph=True` 编译的 `_combine_epilogue`（无共享且 `hidden_factor == 1.0` 零分配直通），EP/ETP（`ep_size > 1 or expert_tp_size > 1`）进 `MoEBlock` 前对 `hidden_states`/`permuted_weights` 标 `mark_dynamic(..., 0)`，`seq_ctx=None` 跳过路由回放；无 ETP `NaiveDispatcher` 在 `forward_domino_moe_layer` 内走同步回退且不吞其他 dispatcher 的 `NotImplementedError`。`LayerForwardOutput`/`DispatchTicket` 用 `NamedTuple`；跨层入参走 `StackHooks.build_layer_ctx`（默认 `None`），`MoE` 默认路径仅非 `None` 传 `layer_ctx=`、覆写 `_call_decoder_layer` 的存量模型按原 6 参调用并透传原始 `previous_layer_results`；过渡适配 `normalize_stage1_*` 必须映射全专家 `router_weights`（`[N,E]`，非 `topk_weights`）；Stage 1 `glm52.py`/`glm53.py`/`qwen3vl_text.py` 保持与 `stack8/base-main` 0 差异。
-- **Stage 1 边界与外部 Gold 门禁**：`SequenceContext` 顶层禁加 `token_types`/`raw_token_types` 等单模型字段，私有负载走 `extras`（`ContextExtra` 可选 `fill_missing` / `is_visual` 钩子）；`xtuner/v1/ops/` 禁新增单模型命名文件。`ModelConformanceSuite` 在保留既有 10 个 `test_*` 方法签名不变前提下提供 `M1` FP32 落盘校验、`M2`/`M3` HF Twin 门禁与 `I6` DCP 钩子（契约见 `xtuner/_testing/model_conformance.py` 与两份 README）；Stage 1 边界回归见 `tests/model/test_stage1_architecture_boundaries.py`。
-
+- 架构术语与设计决策：[CONTEXT.md](CONTEXT.md)、[docs/adr/](docs/adr/)
+- [ops](xtuner/v1/ops/README.md)（Rank 1–2：`base.py`/`comm/`/`tensor_parallel/` + L1 算子族）
+- [module](xtuner/v1/module/README.md)（Rank 3–4：核心原语 + 横向组件）
+- [model/core](xtuner/v1/model/core/README.md)（Rank 5 零 HF 执行域）/[model/hf](xtuner/v1/model/hf/README.md)（Rank 6 共享 HF ACL）
+- [model](xtuner/v1/model/README.md)（Rank 7 写区）：`model/registry.py`；跑 `check_model_boundaries.py` 与 M1/M2/M3 挂载门禁。
 ## 构建、文档与测试约定
 
 - **配置与构建分离（`XXX = XXXConfig.build(...)`）**：模块实例统一由对应 `XXXConfig.build(...)` 创建——静态配置项声明在 `XXXConfig` 字段中，运行期动态参数或来自上层模块的共享配置通过 `build(...)` 入参传入，便于用户在实验 `config.py` 中声明式配置。
 - **文档与约定同步**：新增功能或调整项目约定、接口契约时，同步更新本 `AGENTS.md` 及对应层级目录的 `README.md`，保持代码与文档一致。
+- **模型导入与纯域棘轮**：具体家族配置一律从 `xtuner.v1.model.<family>` 导入（`xtuner/v1`、`xtuner/_testing` 与全部 `tests/` 禁用顶层 `from xtuner.v1.model import <FamilyConfig>` 垫片，`R15` 强制；`tests/{ops/core,module/core,model/core}/` 零 Rank-7 家族导入，`R15` 强制）；`R11` 零 HF 导入覆盖 Rank 1–5 与 `float8`，`R9` 模型名分支检查覆盖 Rank 1–6 与 `float8`（均含 `TYPE_CHECKING`）。
 - **单测规范（Good Tests）**：
   - **测公开行为，不测内部细节**：只通过公开 API 走真实代码路径；项目内模块尽量不 mock，仅对项目外依赖（网络、沙盒平台、第三方服务）做 mock。
+  - **禁用伪实例与内部优化器 mock**：不得用 `object.__new__(Trainer/TrainEngine)` 绕过 `__init__` 伪造私有字段，也不得 `patch` 项目内优化器类取参数组；优化器分组直接走真实 `MuonConfig(use_triton=False).build(model).param_groups`，续训配置校验/落盘与逻辑行收集共享公开入口（`validate_resume_model_config`、`write_resume_config_files`、`collect_dcp_logical_rows`）；梯度比较前先断言参考梯度范数 `> 0`。
   - **两级结构与中文注释**：按测试类别分 `Test*` 类，类 docstring 说明测试类别；文件顶部 docstring 按两级（一级 `TestClass`、二级 `test_*`）列出覆盖的行为测试；每个 `test_*` 开头加一行中文注释说明所测行为。
   - **精简用例与耗时控制**：只保留核心行为单测，面向内部实现的临时调试用例用完即删、不要提交；统计并打印各项单测耗时（如 `pytest --durations=0`），排查慢测瓶颈并及时优化。

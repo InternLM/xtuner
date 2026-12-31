@@ -87,10 +87,10 @@ def _training_indices(
         attn.indexer_backend = "lmdeploy_bf16"
         attn.indexer_kpool_fp32_prep = True
     else:
-        from xtuner.v1.ops.sparse_mla.kpool import _lmdeploy_kpool_is_available
+        from xtuner.v1.model.glm53.ops import resolve_kpool_op
 
         attn.indexer_backend = "tilelang"
-        if not _lmdeploy_kpool_is_available(hidden.device, bf16=True):
+        if not resolve_kpool_op("lmdeploy_bf16").is_available(str(hidden.device)):
             raise RuntimeError("Preview requires XTUNER_GLM53_KPOOL_BF16=1 and LMDeploy BF16 compression")
 
     with torch.device("meta"):
