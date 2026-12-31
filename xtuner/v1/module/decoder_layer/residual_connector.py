@@ -45,7 +45,8 @@ class HCMix(NamedTuple):
 
 
 class _SinglePassHCState(NamedTuple):
-    """Tensor-only single-pass residual payload passed from ``pre`` to ``post``."""
+    """Tensor-only single-pass residual payload passed from ``pre`` to
+    ``post``."""
 
     streams: torch.Tensor
     post: torch.Tensor
@@ -116,8 +117,7 @@ def hc_coefficients(
 ) -> HCMix:
     """Predict one site's residual-mixing coefficients in FP32.
 
-    DeepSeek-V4.1 单遍系数算术顺序：先投影再做 RMS 缩放，随后 addcmul，最后对 comb 做 Sinkhorn，
-    与参考实现逐位对齐。
+    DeepSeek-V4.1 单遍系数算术顺序：先投影再做 RMS 缩放，随后 addcmul，最后对 comb 做 Sinkhorn， 与参考实现逐位对齐。
     """
     flat = streams.flatten(2).float()
     projected = fp32_linear(flat, fn.float(), block_size=projection_block_size)
@@ -131,7 +131,8 @@ def hc_coefficients(
 
 
 def hc_collapse(streams: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
-    """Collapse ``[..., hc_mult, hidden]`` streams with FP32 weights ``pre`` into one stream."""
+    """Collapse ``[..., hc_mult, hidden]`` streams with FP32 weights ``pre``
+    into one stream."""
     return (pre.unsqueeze(-1) * streams.float()).sum(2).to(streams.dtype)
 
 

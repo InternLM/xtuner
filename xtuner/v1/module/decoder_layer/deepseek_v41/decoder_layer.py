@@ -68,7 +68,8 @@ class DeepseekV41LayerCtx(NamedTuple):
 
 
 class DeepseekV41LayerExtra(NamedTuple):
-    """PyTree-native cross-layer dynamic outputs stored in ``LayerForwardOutput.layer_extra``."""
+    """PyTree-native cross-layer dynamic outputs stored in
+    ``LayerForwardOutput.layer_extra``."""
 
     pre_mix: torch.Tensor  # FP32 [batch, sequence, hc_mult]: the next site collapses with it
     csa2_state: CSA2State  # main KV, index keys and selection the following layers consume
@@ -253,7 +254,8 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     @property
     def gate(self) -> nn.Module:
-        """Router gate mounted inside ``self.mlp`` (alias for ``MoE`` helpers and callers)."""
+        """Router gate mounted inside ``self.mlp`` (alias for ``MoE`` helpers
+        and callers)."""
         return self.mlp.gate
 
     @property
@@ -325,7 +327,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         pos_emb: tuple[torch.Tensor, torch.Tensor],
         layer_ctx: DeepseekV41LayerCtx | None = None,
     ) -> PreMLPStep[_V41LayerState]:
-        """Engram → attention site → FFN HC ``pre`` + norm，返回 ``PreMLPStep`` 交由 ``self.mlp`` 路由与分发。"""
+        """Engram → attention site → FFN HC ``pre`` + norm，返回 ``PreMLPStep`` 交由
+        ``self.mlp`` 路由与分发。"""
         l_ctx = layer_ctx if layer_ctx is not None else DeepseekV41LayerCtx()
         csa2_in = l_ctx.csa2_state
         streams = streams_in
