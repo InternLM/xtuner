@@ -198,11 +198,13 @@ def parse_integer(text: str | None) -> int | None:
         return int(norm)
     if re.fullmatch(r"[+-]?\d+\.0*", norm):
         return int(norm.split(".")[0])
-    match = re.fullmatch(r"\(([+-]?\d+)\)/\(([+-]?\d+)\)", norm)
+    # ``-\frac{a}{b}`` normalizes to ``-(a)/(b)``: keep the sign outside the fraction.
+    match = re.fullmatch(r"([+-]?)\(([+-]?\d+)\)/\(([+-]?\d+)\)", norm)
     if match:
-        numerator, denominator = int(match.group(1)), int(match.group(2))
+        numerator, denominator = int(match.group(2)), int(match.group(3))
         if denominator != 0 and numerator % denominator == 0:
-            return numerator // denominator
+            value = numerator // denominator
+            return -value if match.group(1) == "-" else value
     return None
 
 
@@ -234,12 +236,13 @@ def _to_fraction(text: str) -> Fraction | None:
         return Fraction(norm)
     except (ValueError, ZeroDivisionError):
         pass
-    match = re.fullmatch(r"\(([^()]+)\)/\(([^()]+)\)", norm)
+    match = re.fullmatch(r"([+-]?)\(([^()]+)\)/\(([^()]+)\)", norm)
     if match:
         try:
-            return Fraction(match.group(1)) / Fraction(match.group(2))
+            value = Fraction(match.group(2)) / Fraction(match.group(3))
         except (ValueError, ZeroDivisionError):
             return None
+        return -value if match.group(1) == "-" else value
     try:
         return Fraction(float(norm))
     except (ValueError, OverflowError, ZeroDivisionError):
