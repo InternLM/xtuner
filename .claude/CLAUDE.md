@@ -1,3 +1,5 @@
+@../AGENTS.md
+
 # XTuner Programming Standards
 
 ## Python
