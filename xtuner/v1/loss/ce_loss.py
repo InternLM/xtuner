@@ -270,9 +270,44 @@ class LMHeadLossContext(BaseLossContext):
         if self.loss_cfg.mode == "chunk":
             assert self.loss_cfg.chunk_size is not None, "chunk_size must be set in chunk mode"
 
-            chunks = loss_kwargs.chunk(self.loss_cfg.chunk_size)
+            chunk_size = self.loss_cfg.chunk_size
+            compact_hidden_states = hidden_states
+            compact_kwargs = loss_kwargs
+            # Skip compaction when step-0 old-logprob capture needs full-sequence outputs.
+            if not getattr(self, "capture_start_logprobs", False):
+                shifted_labels = loss_kwargs.shifted_labels
+                # Long-context packs leave most positions unsupervised (`ignore_idx`: prompt/tool
+                # spans and, under sequence parallel, whole early ranks). Drop them before the
+                # LM-head GEMMs so fully masked chunks never execute. A rank with zero supervised
+                # tokens keeps two masked chunks in the graph instead: `head_weight` stays in the
+                # autograd graph on every rank (FSDP2 post-backward hooks for a sharded lm_head
+                # must fire uniformly), and running two chunks keeps ChunkLoss's per-chunk
+                # head-grad block pool warm so a later partially supervised micro-batch does not
+                # split cached blocks under tight HBM headroom.
+                supervised_positions = shifted_labels.ne(self.loss_cfg.ignore_idx).any(dim=0)
+                valid_indices = torch.nonzero(supervised_positions, as_tuple=False).squeeze(-1)
+                num_valid = valid_indices.numel()
+                num_positions = shifted_labels.size(1)
+                if num_valid == 0 and num_positions > 0:
+                    dummy_slice = slice(0, min(2 * chunk_size, num_positions))
+                    compact_hidden_states = hidden_states[:, dummy_slice]
+                    compact_kwargs = loss_kwargs.select_tokens(dummy_slice)
+                elif num_valid < num_positions:
+                    start = int(valid_indices[0].item())
+                    end = int(valid_indices[-1].item()) + 1
+                    if end - start == num_valid:
+                        keep_slice = slice(start, end)
+                        compact_hidden_states = hidden_states[:, keep_slice]
+                        compact_kwargs = loss_kwargs.select_tokens(keep_slice)
+                    elif (num_valid + chunk_size - 1) // chunk_size < (num_positions + chunk_size - 1) // chunk_size:
+                        # Only allocate a gathered copy for discontiguous spans when compaction
+                        # drops at least one chunk (near-full packed pretraining skips the copy).
+                        compact_hidden_states = hidden_states.index_select(1, valid_indices)
+                        compact_kwargs = loss_kwargs.select_tokens(valid_indices)
+
+            chunks = compact_kwargs.chunk(chunk_size)
             loss, extra_info = ChunkLoss.apply(
-                hidden_states, head_weight, head_bias, self.loss_fn, chunks, self.loss_cfg.chunk_size
+                compact_hidden_states, head_weight, head_bias, self.loss_fn, chunks, chunk_size
             )
             return loss, (None, extra_info)
         else:

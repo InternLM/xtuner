@@ -471,6 +471,13 @@ class MoEDecoderLayer(nn.Module):
             state=ForwardState.TRAINING,
             attention_kwargs=attention_kwargs,
         )
+        # Base `_build_output` ignores `attn_outputs`; release it before the MoE tail unless a
+        # subclass overrides `_build_output` (e.g. GLM-5.2 threading shared DSA top-k ids).
+        keep_attn_outputs = (
+            type(self)._build_output is not MoEDecoderLayer._build_output or "_build_output" in self.__dict__
+        )
+        saved_attn_outputs = attn_outputs if keep_attn_outputs else None
+        del attn_outputs
 
         origin_shape = hidden_states.shape
 
@@ -560,7 +567,7 @@ class MoEDecoderLayer(nn.Module):
         return self._build_output(
             hidden_states=hidden_states,
             router_results=router_results,
-            attn_outputs=attn_outputs,
+            attn_outputs=cast(AttnOutputs, saved_attn_outputs),
         )
 
     def _build_output(
@@ -593,6 +600,10 @@ class MoEDecoderLayer(nn.Module):
         residual_list: list[torch.Tensor] = []
         router_results_list: list[RouterResults] = []
         attn_outputs_list: list[AttnOutputs] = []
+        keep_attn_outputs = (
+            type(self)._build_micro_batch_output is not MoEDecoderLayer._build_micro_batch_output
+            or "_build_micro_batch_output" in self.__dict__
+        )
         if attention_kwargs_list is None:
             attention_kwargs_list = [{} for _ in hidden_states_list]
         assert len(attention_kwargs_list) == intra_layer_micro_batch
@@ -631,7 +642,9 @@ class MoEDecoderLayer(nn.Module):
             pre_dispatched_list.append(pre_dispatched)
             residual_list.append(residual)
             router_results_list.append(router_results)
-            attn_outputs_list.append(attn_outputs)
+            if keep_attn_outputs:
+                attn_outputs_list.append(attn_outputs)
+            del attn_outputs
 
         post_dispatched_list: list[PostDispatchResult] = []
         experts_out_list: list[torch.Tensor] = []
