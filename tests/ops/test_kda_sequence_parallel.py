@@ -1,13 +1,16 @@
 """Direct sequence-SP operator parity, including document and rank boundaries."""
 
+import pytest
 import torch
 import torch.nn.functional as F
+import triton
 from fla.ops.kda import chunk_kda as fla_chunk_kda
 from torch.testing._internal.common_distributed import DistributedTestBase
 
 from xtuner.v1.ops.fla_compat import fla_state_layout_kwargs
 from xtuner.v1.ops.kda.causal_conv1d import causal_conv1d
 from xtuner.v1.ops.kda.sequence_parallel import sequence_causal_conv1d, sequence_chunk_kda
+from xtuner.v1.ops.kda.sequence_parallel_bwd import pre_process_bwd_kernel_merged
 from xtuner.v1.utils.test_utils import init_data_mesh
 
 
@@ -183,3 +186,151 @@ class TestKDASequenceOps4(TestKDASequenceOps):
     @property
     def world_size(self) -> int:
         return 4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+class TestKDASequenceParallelBwdPadding:
+    """Verify OOB block-pointer loads in KDA SP backward preprocess zero-pad cleanly."""
+
+    @pytest.mark.parametrize(
+        ("seq_len", "key_dim", "value_dim", "use_g", "use_gk"),
+        [
+            (37, 48, 48, False, True),
+            (100, 96, 64, False, True),
+            (100, 256, 64, True, False),
+        ],
+    )
+    def test_bwd_preprocess_tail_oob_zero_padded_and_matches_aligned_reference(
+        self,
+        seq_len: int,
+        key_dim: int,
+        value_dim: int,
+        use_g: bool,
+        use_gk: bool,
+    ) -> None:
+        # 验证非 64 对齐长度与头维下，反向预处理内核所有越界块加载均零填充且与对齐参考一致
+        torch.manual_seed(42)
+        device = torch.device("cuda")
+        num_heads, block_t = 2, 64
+        padded_len = ((seq_len + block_t - 1) // block_t) * block_t
+        padded_k = max(64, triton.next_power_of_2(key_dim))
+        padded_v = max(64, triton.next_power_of_2(value_dim))
+        block_size = 32 if key_dim <= 64 else 64
+        padded_block_size = 32 if padded_k <= 64 else 64
+
+        q = torch.randn((1, padded_len, num_heads, key_dim), device=device, dtype=torch.bfloat16) * 0.2
+        k = torch.randn((1, padded_len, num_heads, key_dim), device=device, dtype=torch.bfloat16) * 0.2
+        w = torch.randn((1, padded_len, num_heads, key_dim), device=device, dtype=torch.bfloat16) * 0.2
+        do = torch.randn((1, padded_len, num_heads, value_dim), device=device, dtype=torch.bfloat16) * 0.2
+        dv = torch.randn((1, padded_len, num_heads, value_dim), device=device, dtype=torch.bfloat16) * 0.2
+        g = -0.02 * torch.rand((1, padded_len, num_heads), device=device, dtype=torch.float32) if use_g else None
+        gk = (
+            -0.02 * torch.rand((1, padded_len, num_heads, key_dim), device=device, dtype=torch.float32)
+            if use_gk
+            else None
+        )
+
+        # Populate out-of-bounds tail slots beyond seq_len with NaN to catch OOB leaks.
+        for tensor in (q, k, w, do, dv):
+            tensor[:, seq_len:] = float("nan")
+        if g is not None:
+            g[:, seq_len:] = float("nan")
+        if gk is not None:
+            gk[:, seq_len:] = float("nan")
+
+        jit_fn = pre_process_bwd_kernel_merged.fn.fn
+        dhm = torch.zeros(num_heads, key_dim, value_dim + key_dim, device=device, dtype=torch.float32)
+        grid = (triton.cdiv(value_dim, block_size) + triton.cdiv(key_dim, block_size), num_heads)
+        compiled = jit_fn[grid](
+            q=q,
+            k=k,
+            w=w,
+            g=g,
+            gk=gk,
+            do=do,
+            dhm=dhm,
+            dv=dv,
+            cu_seqlens=torch.tensor([0, seq_len], device=device, dtype=torch.int64),
+            scale=key_dim**-0.5,
+            T=padded_len,
+            H=num_heads,
+            K=key_dim,
+            V=value_dim,
+            BT=block_t,
+            BLOCK_SIZE=block_size,
+            BK1=triton.next_power_of_2(key_dim),
+            USE_G=use_g,
+            USE_GK=use_gk,
+            USE_EXP2=True,
+            IS_VARLEN=True,
+            num_warps=4,
+            num_stages=1,
+        )
+
+        ttir = compiled.asm["ttir"]
+        for line in ttir.splitlines():
+            if "tt.load" not in line:
+                continue
+            if "boundaryCheck" in line:
+                assert "padding = 1" in line or "padding = zero" in line, line
+            elif ", %" in line:
+                assert line.count(", %") >= 2, line
+
+        q_pad = torch.zeros((1, padded_len, num_heads, padded_k), device=device, dtype=torch.bfloat16)
+        k_pad = torch.zeros((1, padded_len, num_heads, padded_k), device=device, dtype=torch.bfloat16)
+        w_pad = torch.zeros((1, padded_len, num_heads, padded_k), device=device, dtype=torch.bfloat16)
+        do_pad = torch.zeros((1, padded_len, num_heads, padded_v), device=device, dtype=torch.bfloat16)
+        dv_pad = torch.zeros((1, padded_len, num_heads, padded_v), device=device, dtype=torch.bfloat16)
+        q_pad[:, :seq_len, :, :key_dim] = q[:, :seq_len]
+        k_pad[:, :seq_len, :, :key_dim] = k[:, :seq_len]
+        w_pad[:, :seq_len, :, :key_dim] = w[:, :seq_len]
+        do_pad[:, :seq_len, :, :value_dim] = do[:, :seq_len]
+        dv_pad[:, :seq_len, :, :value_dim] = dv[:, :seq_len]
+        g_pad = None
+        if g is not None:
+            g_pad = torch.zeros((1, padded_len, num_heads), device=device, dtype=torch.float32)
+            g_pad[:, :seq_len] = g[:, :seq_len]
+            g_pad[:, seq_len:] = g[:, seq_len - 1 : seq_len]
+        gk_pad = None
+        if gk is not None:
+            gk_pad = torch.zeros((1, padded_len, num_heads, padded_k), device=device, dtype=torch.float32)
+            gk_pad[:, :seq_len, :, :key_dim] = gk[:, :seq_len]
+            gk_pad[:, seq_len:, :, :key_dim] = gk[:, seq_len - 1 : seq_len]
+
+        dhm_ref = torch.zeros(num_heads, padded_k, padded_v + padded_k, device=device, dtype=torch.float32)
+        ref_grid = (triton.cdiv(padded_v, padded_block_size) + triton.cdiv(padded_k, padded_block_size), num_heads)
+        jit_fn[ref_grid](
+            q=q_pad,
+            k=k_pad,
+            w=w_pad,
+            g=g_pad,
+            gk=gk_pad,
+            do=do_pad,
+            dhm=dhm_ref,
+            dv=dv_pad,
+            cu_seqlens=torch.tensor([0, padded_len], device=device, dtype=torch.int64),
+            scale=key_dim**-0.5,
+            T=padded_len,
+            H=num_heads,
+            K=padded_k,
+            V=padded_v,
+            BT=block_t,
+            BLOCK_SIZE=padded_block_size,
+            BK1=padded_k,
+            USE_G=use_g,
+            USE_GK=use_gk,
+            USE_EXP2=True,
+            IS_VARLEN=True,
+            num_warps=4,
+            num_stages=1,
+        )
+        torch.cuda.synchronize()
+
+        assert not torch.isnan(dhm).any()
+        torch.testing.assert_close(dhm[:, :, :value_dim], dhm_ref[:, :key_dim, :value_dim], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(
+            dhm[:, :, value_dim:],
+            dhm_ref[:, :key_dim, padded_v : padded_v + key_dim],
+            atol=1e-4,
+            rtol=1e-4,
+        )

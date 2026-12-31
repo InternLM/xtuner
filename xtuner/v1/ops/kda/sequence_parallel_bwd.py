@@ -121,16 +121,16 @@ def pre_process_bwd_kernel_merged(
                 bg_last = tl.load(g + (bos + last_idx) * H + i_h).to(tl.float32)
                 bg_last_exp = exp(bg_last)
                 p_g = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
-                b_g = tl.load(p_g, boundary_check=(0,)).to(tl.float32)
+                b_g = tl.load(p_g, boundary_check=(0,), padding_option="zero").to(tl.float32)
                 b_g_exp = exp(b_g)
 
             p_dv = tl.make_block_ptr(dv, (T, V), (stride_v, 1), (i_t * BT, i_v * BLOCK_SIZE), (BT, BLOCK_SIZE), (1, 0))
             p_do = tl.make_block_ptr(do, (T, V), (stride_v, 1), (i_t * BT, i_v * BLOCK_SIZE), (BT, BLOCK_SIZE), (1, 0))
-            b_do = tl.load(p_do, boundary_check=(0, 1))
+            b_do = tl.load(p_do, boundary_check=(0, 1), padding_option="zero")
 
             # Update dv
             p_k = tl.make_block_ptr(k, (T, K), (stride_k, 1), (i_t * BT, 0), (BT, 64), (1, 0))
-            b_k = tl.load(p_k, boundary_check=(0, 1))
+            b_k = tl.load(p_k, boundary_check=(0, 1), padding_option="zero")
             if USE_GK:
                 o_k1 = tl.arange(0, 64)
                 if USE_EXP2:
@@ -145,7 +145,7 @@ def pre_process_bwd_kernel_merged(
 
             if K > 64:
                 p_k = tl.make_block_ptr(k, (T, K), (stride_k, 1), (i_t * BT, 64), (BT, 64), (1, 0))
-                b_k = tl.load(p_k, boundary_check=(0, 1))
+                b_k = tl.load(p_k, boundary_check=(0, 1), padding_option="zero")
                 if USE_GK:
                     o_k2 = 64 + o_k1
                     if USE_EXP2:
@@ -160,7 +160,7 @@ def pre_process_bwd_kernel_merged(
 
             if K > 128:
                 p_k = tl.make_block_ptr(k, (T, K), (stride_k, 1), (i_t * BT, 128), (BT, 64), (1, 0))
-                b_k = tl.load(p_k, boundary_check=(0, 1))
+                b_k = tl.load(p_k, boundary_check=(0, 1), padding_option="zero")
                 if USE_GK:
                     o_k3 = 128 + o_k1
                     if USE_EXP2:
@@ -175,7 +175,7 @@ def pre_process_bwd_kernel_merged(
 
             if K > 192:
                 p_k = tl.make_block_ptr(k, (T, K), (stride_k, 1), (i_t * BT, 192), (BT, 64), (1, 0))
-                b_k = tl.load(p_k, boundary_check=(0, 1))
+                b_k = tl.load(p_k, boundary_check=(0, 1), padding_option="zero")
                 if USE_GK:
                     o_k4 = 192 + o_k1
                     if USE_EXP2:
@@ -192,13 +192,13 @@ def pre_process_bwd_kernel_merged(
                 m_t = (i_t * BT + tl.arange(0, BT)) < T
                 # Note: pre_process_bwd_kernel_stage1 always uses exp for USE_G
                 b_dv *= tl.where(m_t, exp(bg_last - b_g), 0)[:, None]
-            b_dv += tl.load(p_dv, boundary_check=(0, 1))
+            b_dv += tl.load(p_dv, boundary_check=(0, 1), padding_option="zero")
 
             # Update dh
             p_w = tl.make_block_ptr(w, (K, T), (1, stride_k), (0, i_t * BT), (64, BT), (0, 1))
             p_q = tl.make_block_ptr(q, (K, T), (1, stride_k), (0, i_t * BT), (64, BT), (0, 1))
-            b_w = tl.load(p_w, boundary_check=(0, 1))
-            b_q = tl.load(p_q, boundary_check=(0, 1))
+            b_w = tl.load(p_w, boundary_check=(0, 1), padding_option="zero")
+            b_q = tl.load(p_q, boundary_check=(0, 1), padding_option="zero")
             if USE_G:
                 b_dh1 *= bg_last_exp
                 b_q = b_q * b_g_exp[None, :]
@@ -212,8 +212,8 @@ def pre_process_bwd_kernel_merged(
             if K > 64:
                 p_q = tl.make_block_ptr(q, (K, T), (1, stride_k), (64, i_t * BT), (64, BT), (0, 1))
                 p_w = tl.make_block_ptr(w, (K, T), (1, stride_k), (64, i_t * BT), (64, BT), (0, 1))
-                b_q = tl.load(p_q, boundary_check=(0, 1))
-                b_w = tl.load(p_w, boundary_check=(0, 1))
+                b_q = tl.load(p_q, boundary_check=(0, 1), padding_option="zero")
+                b_w = tl.load(p_w, boundary_check=(0, 1), padding_option="zero")
                 if USE_G:
                     b_dh2 *= bg_last_exp
                     b_q = b_q * b_g_exp[None, :]
@@ -227,8 +227,8 @@ def pre_process_bwd_kernel_merged(
             if K > 128:
                 p_q = tl.make_block_ptr(q, (K, T), (1, stride_k), (128, i_t * BT), (64, BT), (0, 1))
                 p_w = tl.make_block_ptr(w, (K, T), (1, stride_k), (128, i_t * BT), (64, BT), (0, 1))
-                b_q = tl.load(p_q, boundary_check=(0, 1))
-                b_w = tl.load(p_w, boundary_check=(0, 1))
+                b_q = tl.load(p_q, boundary_check=(0, 1), padding_option="zero")
+                b_w = tl.load(p_w, boundary_check=(0, 1), padding_option="zero")
                 if USE_G:
                     b_dh3 *= bg_last_exp
                     b_q = b_q * b_g_exp[None, :]
@@ -242,8 +242,8 @@ def pre_process_bwd_kernel_merged(
             if K > 192:
                 p_q = tl.make_block_ptr(q, (K, T), (1, stride_k), (192, i_t * BT), (64, BT), (0, 1))
                 p_w = tl.make_block_ptr(w, (K, T), (1, stride_k), (192, i_t * BT), (64, BT), (0, 1))
-                b_q = tl.load(p_q, boundary_check=(0, 1))
-                b_w = tl.load(p_w, boundary_check=(0, 1))
+                b_q = tl.load(p_q, boundary_check=(0, 1), padding_option="zero")
+                b_w = tl.load(p_w, boundary_check=(0, 1), padding_option="zero")
                 if USE_G:
                     b_dh4 *= bg_last_exp
                     b_q = b_q * b_g_exp[None, :]
@@ -286,9 +286,9 @@ def pre_process_bwd_kernel_merged(
 
             # Load k and w with full BK1 rows
             p_k = tl.make_block_ptr(k, (T, K), (stride_k, 1), (i_t * BT, 0), (BT, BK1), (1, 0))
-            b_k = tl.load(p_k, boundary_check=(0, 1))
+            b_k = tl.load(p_k, boundary_check=(0, 1), padding_option="zero")
             p_w = tl.make_block_ptr(w, (T, K), (stride_k, 1), (i_t * BT, 0), (BT, BK1), (1, 0))
-            b_w = tl.load(p_w, boundary_check=(0, 1))
+            b_w = tl.load(p_w, boundary_check=(0, 1), padding_option="zero")
 
             last_idx = min((i_t + 1) * BT, T) - 1
 
@@ -296,7 +296,7 @@ def pre_process_bwd_kernel_merged(
                 m_t = (i_t * BT + tl.arange(0, BT)) < T
                 b_g_last = tl.load(g + bos * H + last_idx * H + i_h).to(tl.float32)
                 p_g = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
-                b_g = tl.load(p_g, boundary_check=(0,)).to(tl.float32)
+                b_g = tl.load(p_g, boundary_check=(0,), padding_option="zero").to(tl.float32)
                 if USE_EXP2:
                     b_k = b_k * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
                     b_g_last = exp2(b_g_last)
