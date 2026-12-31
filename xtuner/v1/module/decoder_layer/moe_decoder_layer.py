@@ -108,7 +108,8 @@ class MoEActFnConfig(BaseModel):
 
     @property
     def takes_router_weights(self) -> bool:
-        """Whether the activation multiplies the per-row routing weight in float32."""
+        """Whether the activation multiplies the per-row routing weight in
+        float32."""
         return self.act_type == "clamped_swiglu_fp32"
 
     @model_validator(mode="after")
@@ -583,7 +584,8 @@ class MoEDecoderLayer(nn.Module):
         )
 
     def _routed_experts(self, hidden_states: torch.Tensor, router_results: RouterResults) -> torch.Tensor:
-        """Run routed expert dispatch, experts and combine on ``hidden_states``."""
+        """Run routed expert dispatch, experts and combine on
+        ``hidden_states``."""
         origin_shape = hidden_states.shape
 
         # reshape hidden_states to (batch_size * seq_len, hidden_size)
