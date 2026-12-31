@@ -82,7 +82,8 @@ def merged_tokens(grids: Sequence[tuple[int, int]], ratio: int) -> list[int]:
 
 
 def empty_image_patch(vision_tower: "DeepseekV41VisionModel") -> tuple[torch.Tensor, torch.Tensor]:
-    """One zero patch and its ``[[1, 1, 1]]`` host grid for FSDP-symmetric dummy forwards.
+    """One zero patch and its ``[[1, 1, 1]]`` host grid for FSDP-symmetric
+    dummy forwards.
 
     Args:
         vision_tower (DeepseekV41VisionModel): Tower whose device and dtype the patch follows.
@@ -107,7 +108,8 @@ def encode_aligned_images(
     *,
     sp_mesh: DeviceMesh | None = None,
 ) -> "AlignedImages":
-    """Encode images and merge them with the aligner, sharing whole images across ``sp_mesh``.
+    """Encode images and merge them with the aligner, sharing whole images
+    across ``sp_mesh``.
 
     Each rank runs the tower and aligner once (on its assigned whole images, or on one zero patch
     when it gets none), so FSDP all-gathers are rank-symmetric. Features come back in global image

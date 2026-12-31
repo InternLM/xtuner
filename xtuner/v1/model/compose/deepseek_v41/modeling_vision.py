@@ -236,7 +236,8 @@ class DeepseekV41VisionModel(BaseModel):
         self._init_load_spec()
 
     def iter_fsdp_blocks(self) -> nn.ModuleList:
-        """The registered transformer block sequence for FSDP sharding and cross-tower prefetch."""
+        """The registered transformer block sequence for FSDP sharding and
+        cross-tower prefetch."""
         return self.blocks
 
     @property
