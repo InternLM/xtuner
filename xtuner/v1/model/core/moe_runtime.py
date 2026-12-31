@@ -36,6 +36,7 @@ from xtuner.v1.module.decoder_layer.draft_head import DraftHead
 from xtuner.v1.module.decoder_layer.moe_components import MoEGate
 from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN
 from xtuner.v1.module.grouped_linear import MoEBlock
+from xtuner.v1.utils.dist_utils import get_cpu_world_group
 
 
 def iter_moe_blocks(root: nn.Module) -> list[tuple[str, MoEBlock]]:
@@ -413,9 +414,11 @@ class MoERuntime:
                             step_entries[i]["mtp"].append(mtp_ctx)
         return step_entries, aux_accum
 
-    def _ep_load_info(self, root: nn.Module, *, ep_mesh: DeviceMesh | None, device: torch.device) -> dict[str, float]:
+    def _ep_load_info(self, root: nn.Module, *, ep_mesh: DeviceMesh | None) -> dict[str, float]:
         # EP load imbalance, measured on what each rank actually computes: the grouped-GEMM rows (routed token
         # copies, padding included) that land on its local experts after every dispatch.
+        # Gather the small int64 payload strictly on CPU via Gloo so reporting never touches the full-world GPU
+        # NCCL communicator (avoiding lazy ncclTransportRingConnect memory spikes under default NCCL_RUNTIME_CONNECT).
         recv_tokens = self._ep_recv_tokens
         if recv_tokens is None:
             return {}
@@ -424,11 +427,16 @@ class MoERuntime:
         assert ep_mesh is not None
         ep_size = ep_mesh.size()
 
-        ep_group_id = min(dist.get_process_group_ranks(ep_mesh.get_group()))
-        local = torch.tensor([ep_group_id, *recv_tokens], dtype=torch.int64, device=device)
-        gathered = local.new_empty(dist.get_world_size(), local.numel())
-        dist.all_gather_into_tensor(gathered, local)
-        gathered = gathered.cpu()
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            gathered = torch.tensor([[0, *recv_tokens]], dtype=torch.int64, device="cpu")
+            rank = 0
+        else:
+            ep_group_id = min(dist.get_process_group_ranks(ep_mesh.get_group()))
+            local = torch.tensor([ep_group_id, *recv_tokens], dtype=torch.int64, device="cpu")
+            gathered = local.new_empty(dist.get_world_size(), local.numel())
+            # 使用 CPU gloo 组 + list-view all_gather，规避 Gloo 对 1D->2D all_gather_into_tensor 的形状校验差异
+            dist.all_gather(list(gathered.unbind(0)), local, group=get_cpu_world_group())
+            rank = dist.get_rank()
 
         _, group_idx = gathered[:, 0].unique(return_inverse=True)  # [world]
         recv = gathered[:, 1:].double()  # [world, n_dispatch]
@@ -440,7 +448,6 @@ class MoERuntime:
         load_ratio = recv.sum(dim=1) / fair_share.sum(dim=1)[group_idx]
         peak_ratio = (recv / fair_share[group_idx]).amax(dim=1)
         straggler_ratio = group_max.sum(dim=1) / fair_share.sum(dim=1)
-        rank = dist.get_rank()
         return {
             "ep_load_ratio": load_ratio[rank].item(),
             "ep_load_ratio_max": load_ratio.max().item(),
@@ -465,8 +472,9 @@ class MoERuntime:
         aux_loss: AuxLossContext | None = None,
         mtp_training_enabled: bool = False,
     ) -> MoEBatchForwardInfo:
+        del device
         logs_info = base_info["logs_info"]
-        logs_info.update(self._ep_load_info(root, ep_mesh=ep_mesh, device=device))
+        logs_info.update(self._ep_load_info(root, ep_mesh=ep_mesh))
 
         tpe_list = [
             tpe for output in batch_outputs if (tpe := getattr(output, "tokens_per_expert_global", None)) is not None

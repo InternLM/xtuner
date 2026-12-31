@@ -14,9 +14,12 @@ from xtuner.v1.utils.device import get_torch_device_module
 
 _LOCK = Lock()
 _DEVICE_MESH_LOCK = Lock()
+_CPU_WORLD_GROUP_LOCK = Lock()
 _LOCAL_PROCESS_GROUP: dist.ProcessGroup | None = None
 _DEVICE_MESH_CACHE_WORLD: dist.ProcessGroup | None = None
 _DEVICE_MESH_CACHE: dict[tuple[str, tuple[int, ...], tuple[str, ...] | None], DeviceMesh] = {}
+_CPU_WORLD_GROUP_WORLD: dist.ProcessGroup | None = None
+_CPU_WORLD_GROUP: dist.ProcessGroup | None = None
 
 
 def get_local_world_size() -> int:
@@ -143,3 +146,39 @@ def get_device_mesh(
             mesh = init_device_mesh(normalized_device_type, normalized_shape, mesh_dim_names=normalized_names)
             _DEVICE_MESH_CACHE[key] = mesh
         return mesh
+
+
+def get_cpu_world_group() -> dist.ProcessGroup:
+    """Return a cached world-spanning process group supporting CPU (Gloo) collectives.
+
+    When ``dist.group.WORLD`` already registers a CPU backend (e.g.
+    ``backend="cpu:gloo,cuda:nccl"`` or ``backend="gloo"``), ``WORLD`` is reused
+    directly so CPU collectives dispatch to its existing Gloo backend without
+    creating a second mesh or touching GPU NCCL communicators. When ``WORLD`` has
+    no CPU backend (e.g. pure ``"nccl"``), a dedicated world Gloo group is lazily
+    created once per ``WORLD`` lifetime and cached.
+
+    The cache resets automatically when ``dist.group.WORLD`` is re-initialized.
+    Returned process groups are owned by this cache and must not be destroyed by
+    callers.
+
+    Returns:
+        dist.ProcessGroup: World process group usable for CPU tensor collectives.
+    """
+    global _CPU_WORLD_GROUP_WORLD, _CPU_WORLD_GROUP
+    with _CPU_WORLD_GROUP_LOCK:
+        if not dist.is_available() or not dist.is_initialized():
+            raise RuntimeError("torch.distributed is not initialized.")
+        world = dist.group.WORLD
+        assert world is not None
+        # 当分布式默认通信组重建（如单测重新 init_process_group）时自动失效旧缓存。
+        if world is not _CPU_WORLD_GROUP_WORLD:
+            _CPU_WORLD_GROUP = None
+            _CPU_WORLD_GROUP_WORLD = world
+        if _CPU_WORLD_GROUP is None:
+            backend_map = dist.BackendConfig(dist.get_backend_config(world)).device_backend_map
+            if "cpu" in backend_map:
+                _CPU_WORLD_GROUP = world
+            else:
+                _CPU_WORLD_GROUP = dist.new_group(backend="gloo", timeout=datetime.timedelta(seconds=1800))
+        return _CPU_WORLD_GROUP
