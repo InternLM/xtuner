@@ -1,0 +1,36 @@
+# policy.yaml — Explicit training-side policy divergences from official inference (Statechart yellow nodes)
+# Rule: render_statechart.py --policy policy.yaml ONLY accepts `policy_approved` nodes whose `policy_id`
+# appears below with `status: approved`. Any unapproved or unlisted divergence is escalated to RED violation.
+
+model: "<TBD: model-name>"
+
+policies:
+  - id: "collator_warn_and_drop"
+    status: "approved"
+    owner: "xtuner-team"
+    date: "2026-12-25"
+    official: "raise on malformed media"
+    xtuner: "warn and drop single dirty sample in shared collator without interrupting SFT"
+
+  - id: "require_image_wh_in_cache"
+    status: "approved"
+    owner: "xtuner-team"
+    date: "2026-12-25"
+    official: "read image from disk/URI to infer size"
+    xtuner: "require pre-populated image_wh in cache phase; missing image_wh returns num_tokens=0 (no cache I/O)"
+
+  - id: "reject_non_standard_jinja_aliases"
+    status: "approved"
+    owner: "xtuner-team"
+    date: "2026-12-25"
+    official: "chat_template.jinja accepts thinking/enable_thinking/minimal/medium/xhigh/msg.thinking"
+    xtuner: "explicitly raise ValueError to match encoding.py and avoid silent effort-tier ambiguity"
+
+  # Model-specific overrides start as `status: pending` (yellow-pending; still fail CI until human approves):
+  # - id: "default_reasoning_effort_override"
+  #   status: "pending"
+  #   owner: "<TBD>"
+  #   date: "<YYYY-MM-DD>"
+  #   official: "high (75)"
+  #   xtuner: "max (100)"
+  #   reason: "<TBD>"

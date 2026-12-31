@@ -13,6 +13,7 @@
 - **cache 零解码**：`Glm53VLCodec.inspect()` 只按 `image_wh` / 视频元数据做几何预测。
 - **hash 不变**：`hash()` 与抽取 codec 之前逐字节一致（RL 为 `rl_glm53_vl_v1_` + SFT 等价 hash），避免线上数据集缓存整体失效。
 - **受损图像**：完整捕获 `(FileNotFoundError, UnidentifiedImageError, ValueError)`，交由 `failed_image.py` 按本样本路径精准判定后再丢弃或重抛。
+- **Teacher `<think>` 前缀注入（`teacher_prefix`）**：默认 `None` 关闭且与既有路径逐 token 一致；`cache` 阶段绝不注入，仅在 `runtime` 对以 `<think>` 结尾的模板按字面安全编码注入截断后的 `extra_info["teacher_think"]`，严守 `max_length` 与 UTF-8 字符边界并同步对齐 `train_prompt_ids` / 补 `0` 的 `mm_token_type_ids`；同组 `prompt_repeat_k` 共享同一前缀；开启态会在处理后从 `extra_fields` 剥离源 `teacher_think`（不改原入参），`teacher_prefix_ratio` 记录采样档位而非实际字符占比，非字符串 `teacher_think` 立即抛 `TypeError`。
 
 ## Agent RL 轻量元数据
 
@@ -33,4 +34,4 @@ flowchart LR
 
 ## 验证入口
 
-`pytest tests/datasets/test_rl_glm53_vl_tokenize_fn.py tests/datasets/test_rl_failed_image.py tests/datasets/test_task_metadata_tokenize_fn.py`
+`pytest tests/datasets/test_rl_glm53_vl_tokenize_fn.py tests/datasets/test_rl_failed_image.py tests/datasets/test_task_metadata_tokenize_fn.py tests/datasets/test_rl_teacher_prefix_injection.py`

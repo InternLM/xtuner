@@ -36,6 +36,7 @@ from xtuner.v1.datasets.utils import CachableTokenizeFunction
 from xtuner.v1.utils import get_logger, trim_memory
 
 from .failed_image import failed_image_rollout
+from .prefix_injection import TeacherPrefixConfig, build_teacher_prefix_injector
 
 
 logger = get_logger()
@@ -75,6 +76,7 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
         oss_loader_cfg: OSSLoaderConfig | None = None,
         ignore_multimodal_info: bool = False,
         data_judger_mapping: dict | None = None,
+        teacher_prefix: TeacherPrefixConfig | None = None,
     ) -> None:
         super().__init__(tokenizer, llm_pack_weight=llm_pack_weight, visual_pack_weight=visual_pack_weight)
         self.max_length = max_length
@@ -82,6 +84,7 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
         # 与 Qwen3VL RL tokenizer 保持相同的两项专属选项：媒体元信息开关、数据源到评分器权重的映射。
         self.ignore_multimodal_info = ignore_multimodal_info
         self.data_judger_mapping = data_judger_mapping
+        self._teacher_prefix = build_teacher_prefix_injector(teacher_prefix, tokenizer)
         self._tokenizer_hash = tokenizer_hash
         self._hash_override = hash
         self._hash: str | None = None
@@ -264,7 +267,21 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
         extra = copy.deepcopy(raw_extra) if raw_extra is not None else {}
         if not isinstance(extra, dict):
             raise TypeError(f"RLGlm53VLTokenizeFunction expects dict extra_info, got {type(raw_extra).__name__}")
-        extra.update(raw_prompt=raw_prompt, train_prompt_ids=sample.input_ids)
+        train_prompt_ids = sample.input_ids
+        mm_token_type_ids = sample.mm_token_type_ids
+        if (
+            injected := self._teacher_prefix.apply_extra(
+                raw_prompt,
+                extra,
+                current_num_tokens=len(train_prompt_ids),
+                max_length=self.max_length,
+            )
+        ) is not None:
+            raw_prompt += injected.text
+            prompt_ids = list(prompt_ids) + injected.token_ids
+            train_prompt_ids = list(train_prompt_ids) + injected.token_ids
+            mm_token_type_ids = list(mm_token_type_ids) + [0] * len(injected.token_ids)
+        extra.update(raw_prompt=raw_prompt, train_prompt_ids=train_prompt_ids)
         # 5. 补齐相对路径供 rollout 加载，图片 data URI 保持原样。
         if media.image_paths:
             # 导出实际生效的 HF 图片预算（含默认值）；GLM 的旧配置名 pixels 实际以视觉 token 为单位。
@@ -293,11 +310,11 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
             message=messages,
             tools=tools,
             prompt_ids=prompt_ids,
-            num_tokens=len(sample.input_ids),
-            proxy_attn_flops=float(len(sample.input_ids)),
+            num_tokens=len(train_prompt_ids),
+            proxy_attn_flops=float(len(train_prompt_ids)),
             data_source=mapped_source,
             reward_model=copy.deepcopy(item.get("reward_model") or {}),
-            mm_info=None if self.ignore_multimodal_info else self._multimodal_info(sample),
+            mm_info=None if self.ignore_multimodal_info else self._multimodal_info(sample, mm_token_type_ids),
             extra_fields=extra,
         )
 
@@ -307,7 +324,7 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
         return CacheItem(num_tokens=0, proxy_attn_flops=0.0)
 
     @staticmethod
-    def _multimodal_info(sample: Glm53VLRenderedSample) -> MultimodalInfo:
+    def _multimodal_info(sample: Glm53VLRenderedSample, mm_token_type_ids: list[int] | None = None) -> MultimodalInfo:
         # 与 Qwen3VL 在 __call__ 内逐字段组装 mm_info 的目的相同：向训练链路传递 CPU numpy 媒体数据。
         # 这里集中到静态方法统一转换，并额外传递视频像素、视频 grid 和 GLM 依赖的逐 token 模态标记。
         info: dict[str, Any] = {"num_img_tokens": sample.num_img_tokens}
@@ -319,7 +336,9 @@ class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
         ):
             if value is not None:
                 info[name] = value.detach().cpu().numpy()
-        info["mm_token_type_ids"] = torch.tensor(sample.mm_token_type_ids, dtype=torch.long).unsqueeze(0).numpy()
+        # 若注入了 teacher prefix，则通过参数覆盖为补 0 后的模态标记，避免原地修改 sample 并保持与 train_prompt_ids 等长。
+        effective_mm_token_type_ids = sample.mm_token_type_ids if mm_token_type_ids is None else mm_token_type_ids
+        info["mm_token_type_ids"] = torch.tensor(effective_mm_token_type_ids, dtype=torch.long).unsqueeze(0).numpy()
         return cast(MultimodalInfo, info)
 
 
@@ -328,6 +347,7 @@ class RLGlm53VLTokenizeFnConfig(Glm53VLTokenizeFnConfig):
     add_generation_prompt: bool = True
     ignore_multimodal_info: bool = False
     data_judger_mapping: dict | None = None
+    teacher_prefix: TeacherPrefixConfig | None = None
 
     # RL 与 SFT 是平级的 codec 组合者，返回值不是 SFT 类的子类：这是刻意为之的覆盖。
     def build(  # type: ignore[override]
