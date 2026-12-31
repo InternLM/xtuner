@@ -159,7 +159,7 @@ if __name__ == "__main__":
     out, scale = per_tile_quant(x, 128, torch.float8_e4m3fn)
     out_ref, scale_ref = per_tile_quant_torch(x)
 
-    for _ in range(4):
+    for _ in range(4):  # type: ignore[assignment]
         out, scale = per_tile_quant(x, 128, torch.float8_e4m3fn)
         out_ref, scale_ref = per_tile_quant_torch(x)
 
@@ -169,9 +169,9 @@ if __name__ == "__main__":
         activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
         record_shapes=True,
     ) as prof:
-        for _ in range(2):
+        for _ in range(2):  # type: ignore[assignment]
             out, scale = per_tile_quant(x, 128, torch.float8_e4m3fn)
-        for _ in range(2):
+        for _ in range(2):  # type: ignore[assignment]
             out_ref, scale_ref = per_tile_quant_torch(x)
 
     prof.export_chrome_trace("per_tile_quant_triton_vs_compile.json")

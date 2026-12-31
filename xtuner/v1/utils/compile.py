@@ -1,3 +1,4 @@
+import weakref
 from types import FunctionType
 from typing import Callable, Generic, cast
 
@@ -48,11 +49,27 @@ class MaybeCompile(Generic[P, T]):
         """Enable torch.compile with the given arguments."""
         if not is_compiled_function(self.func):
             self.func = torch.compile(self.origin_func, **compile_options)
+        _ENABLED_MAYBE_COMPILE.add(self)
 
     def disable_compile(self) -> None:
         """Disable torch.compile, reverting to the original function."""
         log_rank0.info(f"Disabling torch.compile for function {self.origin_func.__name__}")
         self.func = self.origin_func
+        _ENABLED_MAYBE_COMPILE.discard(self)
+
+    def reset(self) -> None:
+        """Silently restore the original function without logging (for bulk cache reset)."""
+        self.func = self.origin_func
+
+
+_ENABLED_MAYBE_COMPILE: weakref.WeakSet[MaybeCompile] = weakref.WeakSet()
+
+
+def reset_all_maybe_compile() -> None:
+    """Restore every ``MaybeCompile`` instance that had ``enable_compile`` called and clear tracking."""
+    for instance in list(_ENABLED_MAYBE_COMPILE):
+        instance.reset()
+    _ENABLED_MAYBE_COMPILE.clear()
 
 
 def is_compiled_function(func: Callable) -> bool:
@@ -62,3 +79,5 @@ def is_compiled_function(func: Callable) -> bool:
 
 # Create a singleton instance
 maybe_compile = MaybeCompile
+
+__all__ = ["MaybeCompile", "is_compiled_function", "maybe_compile", "reset_all_maybe_compile"]

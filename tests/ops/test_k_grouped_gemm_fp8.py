@@ -215,7 +215,7 @@ def _scaled_grouped_mm_ref(
     implementation: str,
 ) -> torch.Tensor:
     if implementation == "torch":
-        return torch._scaled_grouped_mm(
+        return torch._scaled_grouped_mm(  # type: ignore[attr-defined]
             lhs,
             rhs_t,
             lhs_scale.contiguous().view(-1),
@@ -304,9 +304,7 @@ def _k_grouped_gemm_scaled_grouped_mm_ref(
         return ref
 
     if scaled_grouped_mm_implementation != "fp32":
-        raise ValueError(
-            f"Unknown scaled grouped mm ref implementation: {scaled_grouped_mm_implementation}"
-        )
+        raise ValueError(f"Unknown scaled grouped mm ref implementation: {scaled_grouped_mm_implementation}")
 
     local_group_ends = torch.tensor([block_k], device=lhs.device, dtype=torch.int32)
     block_start = 0

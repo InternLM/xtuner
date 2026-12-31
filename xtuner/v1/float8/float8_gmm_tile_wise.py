@@ -1,6 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+import importlib.util
 import math
+import sys
 from typing import Literal, Optional, Tuple
 
 import torch
@@ -13,28 +15,27 @@ from xtuner.v1.float8.distributed_utils import tensor_already_casted_to_fp8
 from xtuner.v1.float8.float8_tensor import Float8Tensor, ScalingGranularity
 from xtuner.v1.float8.float8_utils import EPS, to_fp8_saturated
 from xtuner.v1.float8.fsdp_utils import WeightWithDynamicTilewiseFloat8CastTensor
-from xtuner.v1.float8.triton_kernels import (
-    per_tile_quant,
-    trans_per_block_quant_expand_128x,
-    trans_per_tile_quant_expand_128x,
+from xtuner.v1.float8.triton_kernels import warmup_triton_kernels
+from xtuner.v1.ops.base import GroupGemmBackendName, use_hf_oracle
+from xtuner.v1.ops.moe import (
+    Float8GroupGemmOp,
+    resolve_fp8_group_gemm_op,
 )
+from xtuner.v1.ops.moe.fp8_group_gemm import _AdaptiveGemmFP8GroupGemmFn
 from xtuner.v1.utils.interleaved_shard import InterleavedShard
 
 
-# from xtuner.v1.module.grouped_linear.moe_group_linear import GroupedLinear
+def _has_adaptive_gemm_spec() -> bool:
+    if "adaptive_gemm" in sys.modules:
+        return sys.modules["adaptive_gemm"] is not None
+    try:
+        return importlib.util.find_spec("adaptive_gemm") is not None
+    except (ImportError, ValueError):
+        return False
 
 
-ADAPTIVEGEMM_INSTALLED = False
-
-try:
-    from adaptive_gemm import (
-        k_grouped_gemm_dw_fp8_fp8_bf16_tn_contiguous,
-        m_grouped_varlen_gemm_fp8_fp8_bf16_nt_contiguous,
-    )
-
-    ADAPTIVEGEMM_INSTALLED = True
-except ImportError:
-    adaptive_gemm = None
+# 兼容既有单测的只读安装标志（不触发顶层裸 import adaptive_gemm）；运行时解析统一走 ADAPTIVE_GEMM_DEP
+ADAPTIVEGEMM_INSTALLED: bool = _has_adaptive_gemm_spec()
 
 
 # Use torch._dynamo.allow_in_graph to allow the fwd out is a Float8Tensor but the
@@ -85,72 +86,15 @@ class weight_to_per_block_float8_dynamic(torch.autograd.Function):
 
 
 class fp8_gmm_weight_per_block_act_per_tile(torch.autograd.Function):
+    """Backward-compatible autograd alias delegating directly to `_AdaptiveGemmFP8GroupGemmFn`."""
+
     @staticmethod
     def forward(ctx, x, w_fp8, tokens_per_expert):
-        seq, din = x.shape
-        ne, dout, din = w_fp8.shape
-        ctx.zero_token_dispatch = seq == 0
-        ctx.input_shape = x.shape
-        ctx.weight_shape = w_fp8.shape
-
-        if ctx.zero_token_dispatch:
-            return x.new_empty((seq, dout))
-
-        x_fp8, x_scale = per_tile_quant(x)
-        (
-            x_trans_quant_fp8,
-            x_trans_quant_scale,
-            _,
-        ) = trans_per_block_quant_expand_128x(x, tokens_per_expert, group_size=128, dtype=torch.float8_e4m3fn)
-
-        out = m_grouped_varlen_gemm_fp8_fp8_bf16_nt_contiguous(
-            (x_fp8, x_scale), (w_fp8._data, w_fp8._scale), tokens_per_expert
-        )
-
-        ctx.save_for_backward(x_trans_quant_fp8, x_trans_quant_scale, w_fp8, tokens_per_expert)
-        return out
+        return _AdaptiveGemmFP8GroupGemmFn.forward(ctx, x, w_fp8, tokens_per_expert, 128, None)
 
     @staticmethod
     def backward(ctx, grad_output_hp):
-        if ctx.zero_token_dispatch:
-            dx = grad_output_hp.new_empty(ctx.input_shape)
-            dw = grad_output_hp.new_zeros(ctx.weight_shape)
-            return dx, dw, None
-
-        (
-            x_trans_quant_fp8,
-            x_trans_quant_scale,
-            w_fp8,
-            tokens_per_expert,
-        ) = ctx.saved_tensors
-
-        ne, dout, din = w_fp8.shape
-        seq, dout = grad_output_hp.shape
-        grad_out_fp8, grad_out_scale = per_tile_quant(grad_output_hp)
-        dx = m_grouped_varlen_gemm_fp8_fp8_bf16_nt_contiguous(
-            (grad_out_fp8, grad_out_scale),
-            (
-                w_fp8._data.transpose(1, 2).contiguous(),
-                w_fp8._scale.transpose(1, 2).contiguous(),
-            ),
-            tokens_per_expert,
-        )
-
-        (
-            grad_out_trans_fp8,
-            grad_out_trans_scale,
-            tokens_per_expert_expand,
-        ) = trans_per_tile_quant_expand_128x(grad_output_hp, tokens_per_expert)
-        dw = grad_output_hp.new_empty((ne, dout, din))
-        k_grouped_gemm_dw_fp8_fp8_bf16_tn_contiguous(
-            grad_out_trans_fp8,
-            grad_out_trans_scale,
-            x_trans_quant_fp8,
-            x_trans_quant_scale,
-            dw,
-            tokens_per_expert_expand.int(),
-        )
-
+        dx, dw, _, _, _ = _AdaptiveGemmFP8GroupGemmFn.backward(ctx, grad_output_hp)
         return dx, dw, None
 
 
@@ -225,16 +169,18 @@ class TileWiseFloat8GroupedLinear(torch.nn.Module):
         parallel_style: Literal["column", "row"] | None = None,
         ep_tp_mesh: DeviceMesh | None = None,
         num_fused_projections: int = 1,
+        group_gemm_backend: GroupGemmBackendName | Float8GroupGemmOp = "auto",
     ) -> None:
         super().__init__()
 
         assert moe_bias is False, "TileWiseFloat8GroupedLinear only supports moe_bias=False for now."
 
-        assert ADAPTIVEGEMM_INSTALLED, (
-            "Please install adaptive_gemm:"
-            "1. git clone --recursive git@github.com:InternLM/AdaptiveGEMM.git\n"
-            "2. python setup.py develop"
+        self.fp8_group_gemm_op: Float8GroupGemmOp = resolve_fp8_group_gemm_op(
+            group_gemm_backend,
+            respect_hf_oracle=False,
         )
+        if self.fp8_group_gemm_op.name == "adaptive_gemm" and not torch.compiler.is_compiling():
+            warmup_triton_kernels()
 
         self.in_features = in_features
         self.out_features = out_features
@@ -364,7 +310,8 @@ class TileWiseFloat8GroupedLinear(torch.nn.Module):
         orig_shape = input.shape
         num_tokens = input.numel() // input.shape[-1]
         input = input.view(num_tokens, input.shape[-1])
-        out = fp8_gmm_weight_per_block_act_per_tile.apply(input, weight_fp8, tokens_per_expert)
+        active_op = self.fp8_group_gemm_op.oracle_op() if use_hf_oracle() else self.fp8_group_gemm_op
+        out = active_op(input, weight_fp8, tokens_per_expert)
         out = out.view(*orig_shape[:-1], self.local_out_features)
         return out
 

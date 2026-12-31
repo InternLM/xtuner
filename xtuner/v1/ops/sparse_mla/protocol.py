@@ -1,9 +1,13 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import Literal, NamedTuple, Protocol
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import ClassVar, Literal, NamedTuple, Protocol
 
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.ops.base import OpBackend
 
 
 SparseMLABackend = Literal["torch", "tilelang", "cudnn_dsa", "flash_mla", "flash_mla_cudnn"]
@@ -11,11 +15,6 @@ SparseMLABackend = Literal["torch", "tilelang", "cudnn_dsa", "flash_mla", "flash
 # ``tilelang_deepselect`` keeps TileLang scoring and replaces ``torch.topk`` with DeepSelect.
 DSAIndexerBackend = Literal[
     "torch", "tilelang", "cudnn_dsa", "flash_mla", "deep_gemm_fp8", "cute_dsl", "tilelang_deepselect"
-]
-
-# Both DeepSelect variants keep KPool's TileLang-compatible output contract.
-KPoolIndexerBackend = Literal[
-    "torch", "tilelang", "tilelang_deepselect", "tilelang_cooperative", "lmdeploy_fp8", "lmdeploy_bf16"
 ]
 
 
@@ -71,34 +70,54 @@ class DSATopKIndicesProtocol(Protocol):
     ) -> torch.Tensor: ...
 
 
-class KPoolTopKIndicesProtocol(Protocol):
-    """Computes GLM-5.3-Flash's KPool DSA sparse source indices (design doc
-    F5.a).
+class SparseMLAOp(OpBackend, ABC):
+    """L1 SparseMLA backend contract (``OpBackend`` + callable sparse attention)."""
 
-    Pools ``index_kpool`` consecutive tokens before scoring/top-k, then expands the selected
-    pools back to token ids and appends the current incomplete trailing pool. See
-    :mod:`xtuner.v1.ops.sparse_mla.kpool` for the pooling math.
+    supports_attn_sink: ClassVar[bool] = False
 
-    Returns:
-        ``torch.int32`` tensor shaped ``(seq_len, 1, kpool_output_width(...))``. Invalid slots
-        are padded with ``-1``.
-    """
+    @abstractmethod
+    def oracle_op(self) -> SparseMLAOp: ...
 
+    def is_available(self, device: str = "cuda", *, attn_sink: bool = False) -> bool:
+        if attn_sink and not self.supports_attn_sink:
+            return False
+        return super().is_available(device)
+
+    def require_available(self, device: str = "cuda", *, attn_sink: bool = False) -> None:
+        if attn_sink and not self.supports_attn_sink:
+            raise RuntimeError(
+                f"{type(self).__name__} ({self.name!r}) does not support attn_sink; use 'flash_mla_cudnn' or 'torch'."
+            )
+        super().require_available(device)
+
+    @abstractmethod
+    def __call__(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        scaling: float | None,
+        value_dim: int | None = None,
+        *,
+        attn_sink: torch.Tensor | None = None,
+    ) -> SparseMLAOutputs: ...
+
+
+class DSAIndexerOp(OpBackend, ABC):
+    """L1 per-token DSA top-k indexer contract (``OpBackend`` + callable indexer)."""
+
+    @abstractmethod
+    def oracle_op(self) -> DSAIndexerOp: ...
+
+    @abstractmethod
     def __call__(
         self,
         q: torch.Tensor,
         k: torch.Tensor,
-        gate_scores: torch.Tensor,
         weights: torch.Tensor,
-        kpool_ape: torch.Tensor,
         seq_ctx: SequenceContext,
         *,
         index_head_dim: int,
         index_topk: int,
-        index_kpool: int = 4,
-        always_select_tail: bool = True,
-        alignment: int = 512,
         query_chunk_size: int | None = None,
-        balance_sp: bool = False,
-        sp_full_pool_work_ratio: float = 0.5,
     ) -> torch.Tensor: ...

@@ -1,12 +1,13 @@
-from threading import local
-from torch.testing._internal.common_distributed import DistributedTestBase
-import torch
-import torch.distributed as dist
 import os
+import time
+from threading import local
 
 import parametrize
+import torch
+import torch.distributed as dist
+from torch.testing._internal.common_distributed import DistributedTestBase
+
 from xtuner.v1.ops.comm.foreach_allgather import foreach_all_gather
-import time
 
 
 class TestMoETorchAll2AllDispatcher(DistributedTestBase):
@@ -41,7 +42,7 @@ class TestMoETorchAll2AllDispatcher(DistributedTestBase):
             ("cuda", (1,)),
             ("cuda", (1, 2)),
             ("cuda", (1, 2, 3)),
-        ]
+        ],
     )
     def test_foreach_all_gather_efficiency(self, device, shape):
         self.create_pg(device)
@@ -61,7 +62,9 @@ class TestMoETorchAll2AllDispatcher(DistributedTestBase):
         results = sum(foreach_all_gather(local_data_list, dist.group.WORLD), [])
         pos3 = time.time()
 
-        self.assertTrue(pos3 - pos2 < pos2 - pos1, "foreach_all_gather should be more efficient than manual all_gather")
+        self.assertTrue(
+            pos3 - pos2 < pos2 - pos1, "foreach_all_gather should be more efficient than manual all_gather"
+        )
 
         for res, exp in zip(results, expceted_results):
             self.assertTrue(torch.equal(res, exp), "The gathered tensors should match the expected tensors")

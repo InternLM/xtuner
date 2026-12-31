@@ -11,7 +11,7 @@ import torch
 from fla.modules.conv import causal_conv1d as fla_causal_conv1d
 from torch.nn import functional as F
 
-from xtuner.v1.ops.kda.causal_conv1d import causal_conv1d
+from xtuner.v1.ops.causal_conv1d.fla_triton import causal_conv1d
 
 
 @pytest.mark.gpu
