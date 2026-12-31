@@ -45,8 +45,12 @@
 ## 5. Loss、AuxLoss 与权重同步
 
 - **`ChunkLoss` 梯度范围与 8 个 Loss 类一致性**：`loss/chunk_loss.py:48-52` 只对 `(hidden_states_chunk, head_weight)` 调 `autograd.grad`，额外可训练 logits 后处理参数会静默丢梯度；SFT/MTP/GRPO/OPD/LogProb 等 8 个 Loss 类各自调用 `F.linear`，新增 logits 变换须统一透传，且 `mode="liger"`（`loss/ce_loss.py:272-287`）不支持自定义变换须显式拦截。
+
 - **MoE `AuxLoss` 与 Domino 等价性**：`loss/aux_loss.py:203` 与 `loss/moe_loss.py:149` 的 `torch.stack` 假定每层专家数一致（异构专家需按 shape 分组）；Domino 多微批下须先合并非 pad token 池再算 `AuxLoss`，避免 `intra_layer_micro_batch` 改变数值。
+
 - **权重键与 RL 权重同步**：修改 `state_dict` 键名、`_model_hf_keys` 或 `LoadSpec` 后，须同时验证 HF round-trip 与 RL `WeightIterator`（HF bucket），并在 `__init__` 末尾调用 `_init_load_spec()`。
+
+- **DeepSeek-V4.1 VL 与 DSpark 契约**：`DeepseekV41ForConditionalGeneration`（`compose/deepseek_v41/modeling_deepseek_v41.py`）直接委托 `vision_utils.encode_aligned_images` 做视觉编码与 `ImageFrameSharder` 切分，从 `extras["v41_image_markers"]`（`V41ImageMarkersExtra` 的 `.markers` / `.unsharded_markers`）读取 HF 原生 `-1..3` 标记（`TEXT=-1` 表示文本与 padding，`IMAGE_START..IMAGE_END=0..3`），`mm_token_type_ids` 保持 `ModalityId`（文本与 padding 为 `0`，全图像 span 为 `1`）；图像路由偏置经 `text_config.router.vision_bias=True` 开启。DSpark（`mtp.*`）特征捕获走 `DeepseekV41StackHooks.build_layer_ctx`（在 `DeepseekV41LayerCtx` 设置 `capture_dspark_feature`/`detach_dspark_feature`）与 `after_layer`（从 `LayerForwardOutput.layer_extra` 即 `DeepseekV41LayerExtra.dspark_feature` 读取并按 `plan.restore` 还原布局）配合 `DeepseekV41DecoderLayer` 内建捕获，不覆写 `_decoder_stack`/`_call_decoder_layer`。含图像 token 的行必须同时携带 `mm_token_type_ids`（`ModalityId`），开启 `router.vision_bias` 的主干拒绝 `inputs_embeds=None` 却含非文本（`> ModalityId.TEXT`）span 的行；DSpark Loss 在缺 `mm_token_type_ids` 但存在 `pixel_values`、`image_grid_thw` 或 `v41_image_markers != TEXT`（`-1`，不是 `0`）时 fail fast，并在 `num_padding > 0` 时将 `text_positions` 与 `doc_ids >= 0` 取交后再屏蔽 `token_loss_mask` 并过滤显式 `anchor_positions` 的 `block_keep_mask`（对齐 `#2553`，动态与显式两侧均排除图像 span 与尾部 padding）。DSpark 捕获的目标特征当次前向取出后即清空 hooks 缓存，`finally` 兜底不跨步保留 autograd 图。外部 Gold 门禁 `M2`（`XTUNER_HF_IMPL=true` + `reference_numerics=True` 对 AutoModel VLM Twin 的全词表 logits / 文本 CE loss / `dL/d(pixel_values)`）与 `M3`（2-GPU FSDP2 生产内核多样本 token 加权 loss / 监督 logits / 6 子系统探针梯度 vs AutoModel Twin）接在 `TestDeepseekV41ComposeConformance`（`tests/model/test_deepseek_v41_conformance.py`）。
 
 ## 6. `ModelConformanceSuite` 外部 Gold 门禁（`M1~M3` 与 `I6`）
 

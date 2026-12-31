@@ -195,7 +195,8 @@ def _run_on_cpu(rank, world_size, store, output):
         ids = torch.randint(3, 9, (1, 20), generator=generator)
         # Four documents, three of them of odd length: the second starts off a compression boundary,
         # and the cuts of the row fall inside the third.
-        for lengths, padding in (((5, 3, 7, 4), 1), ((5, 3, 7, 4), 0), ((9, 1, 4, 2), 4)):
+        # 单文档跨越所有分片，后续 rank 的首个 token 需要完整的跨分片 N-gram 前缀。
+        for lengths, padding in (((5, 3, 7, 4), 1), ((5, 3, 7, 4), 0), ((9, 1, 4, 2), 4), ((20,), 0)):
             data = _data(ids, lengths, padding)
             with torch_moe_path():
                 baseline_loss_ctx = baseline_model.build_loss_ctx_batch([data], sp_mesh=None)[0]
@@ -298,7 +299,11 @@ def _run_vision_sp_on_cpu(rank, world_size, store, output):
         # lookback of image tokens on this rank or the other.
         mm_token_type_ids = torch.zeros(1, 18, dtype=torch.long)
         mm_token_type_ids[0, [2, 7, 8, 9, 10]] = 1
-        context = packed_row(ids, (7, 9), padding=2).copy(mm_token_type_ids=mm_token_type_ids)
+        # 图像 span 行进入文本主干须带 inputs_embeds（与 VL 外层写入图像特征后的契约一致），input_ids 供 Engram 哈希。
+        inputs_embeds = baseline_model.embed_tokens(ids).detach()
+        context = packed_row(ids, (7, 9), padding=2).copy(
+            mm_token_type_ids=mm_token_type_ids, inputs_embeds=inputs_embeds
+        )
         real = context.mask[0]
         labels = torch.where(real[1:] & real[:-1], context.input_ids[0, 1:], -100)
         labels = torch.cat((labels, torch.full((1,), -100, dtype=torch.long))).view(1, -1)

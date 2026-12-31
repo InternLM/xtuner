@@ -7,6 +7,7 @@ TestNaiveCPUAndGPUActivationWeights:
   - test_naive_gpu_moeffn_forward_and_gate_grad_parity: GPU 上真实 MoEBlock + MoEFFN 前向与 gate.weight.grad 等价
   - test_moe_block_weight_in_activation_fullgraph_compile: MoEBlock.forward 在 fullgraph=True 与动态形状下兼容 permuted_weights
   - test_zero_token_permuted_weights_autograd_edge: 0-token 时 permuted_weights 仍保留 autograd 连接且梯度可回传
+  - test_permute_topk_weights_dropped_slots_zero_bit_and_nosync: _permute_topk_weights 含 -1 丢弃/无丢弃/全 -1/空张量在 BF16/FP32 下前反向 0-bit 对齐且无 aten::nonzero 同步
 TestDistributedRouterWeightInActivation:
   - test_naive_etp_sync_and_domino_parity: 2-GPU Naive+ETP 同步单批与 Domino 异步微批前向及 gate 梯度等价
   - test_agrs_sync_and_domino_router_grad_nonzero_and_parity: 2-GPU AGRS 同步与 Domino 的 router 梯度非零且 True/False 等价
@@ -47,6 +48,7 @@ from xtuner.v1.module.dispatcher import (
     PostDispatchResult,
     build_dispatcher,
 )
+from xtuner.v1.module.dispatcher import base as dispatcher_base
 from xtuner.v1.module.dispatcher.agrs import (
     MoEAGRSCombineResult,
     MoEAGRSDispatcher,
@@ -55,7 +57,7 @@ from xtuner.v1.module.dispatcher.agrs import (
     MoEAGRSPreCombineResult,
     MoEAGRSPreDispatchResult,
 )
-from xtuner.v1.module.dispatcher.base import NaiveDispatcher, NaivePostDispatchResult
+from xtuner.v1.module.dispatcher.base import NaiveDispatcher, NaivePostDispatchResult, _permute_topk_weights
 from xtuner.v1.module.dispatcher.deepep import DeepEPPostDispatchResult
 from xtuner.v1.module.dispatcher.torch_all2all import (
     TorchAll2AllDispatcher,
@@ -294,6 +296,97 @@ class TestNaiveCPUAndGPUActivationWeights:
         assert pw.grad_fn is not None
         pw.sum().backward()
         assert w0.grad is not None and w0.grad.shape == w0.shape
+
+    def test_permute_topk_weights_dropped_slots_zero_bit_and_nosync(self):
+        # 覆盖 cuda_token_permute 的 k-major 映射：含 -1 丢弃槽位、无丢弃槽位、全 -1、空张量与 1D 权重，
+        # 验证 BF16/FP32 前反向与旧布尔掩码参考 0-bit 一致、NaN/Inf 丢弃槽不泄漏，且不触发 aten::nonzero 同步。
+        def cuda_token_permute(*args, **kwargs):
+            raise AssertionError("should not be called")
+
+        def _ref_permute_topk_weights(
+            topk_weights: torch.Tensor, row_ids_map: torch.Tensor, num_out_tokens: int
+        ) -> torch.Tensor:
+            w_km = topk_weights.t().reshape(-1) if topk_weights.dim() == 2 else topk_weights.reshape(-1)
+            if row_ids_map.numel() != num_out_tokens:
+                valid = row_ids_map >= 0
+                row_ids_map = row_ids_map[valid]
+                w_km = w_km[valid]
+            return torch.index_copy(w_km.new_zeros(num_out_tokens), 0, row_ids_map.to(torch.int64), w_km)
+
+        with mock.patch.object(dispatcher_base, "permute", cuda_token_permute):
+            torch.manual_seed(7)
+            for dtype in (torch.float32, torch.bfloat16):
+                # 1) 含 -1 丢弃槽位（k-major [topk=3, tokens=4] -> 7 有效行 + 5 个 -1）
+                row_ids_map = torch.tensor([0, -1, 2, 5, -1, 1, -1, 4, 3, -1, 6, -1], dtype=torch.int32)
+                w_base = torch.randn(4, 3, dtype=dtype)
+                w_ref = w_base.clone().requires_grad_(True)
+                w_got = w_base.clone().requires_grad_(True)
+                out_ref = _ref_permute_topk_weights(w_ref, row_ids_map, 7)
+                out_got = _permute_topk_weights(w_got, row_ids_map, 7)
+                assert torch.equal(out_got, out_ref)
+                grad_out = torch.randn_like(out_ref)
+                out_ref.backward(grad_out)
+                out_got.backward(grad_out)
+                assert w_ref.grad is not None and w_got.grad is not None
+                assert torch.equal(w_got.grad, w_ref.grad)
+
+                # 2) 无丢弃槽位（row_ids_map.numel() == num_out_tokens）
+                full_map = torch.randperm(12, dtype=torch.int32)
+                w_full_ref = w_base.clone().requires_grad_(True)
+                w_full_got = w_base.clone().requires_grad_(True)
+                out_full_ref = _ref_permute_topk_weights(w_full_ref, full_map, 12)
+                out_full_got = _permute_topk_weights(w_full_got, full_map, 12)
+                assert torch.equal(out_full_got, out_full_ref)
+                g_full = torch.randn_like(out_full_ref)
+                out_full_ref.backward(g_full)
+                out_full_got.backward(g_full)
+                assert w_full_ref.grad is not None and w_full_got.grad is not None
+                assert torch.equal(w_full_got.grad, w_full_ref.grad)
+
+                # 3) 全 -1（num_out_tokens == 0）与空张量 / row_ids_map=None 均保持 autograd 连接
+                w_all_drop = w_base.clone().requires_grad_(True)
+                out_all_drop = _permute_topk_weights(w_all_drop, torch.full((12,), -1, dtype=torch.int32), 0)
+                assert out_all_drop.shape == (0,) and out_all_drop.dtype == dtype and out_all_drop.grad_fn is not None
+                out_all_drop.sum().backward()
+                assert w_all_drop.grad is not None and torch.equal(w_all_drop.grad, torch.zeros_like(w_all_drop))
+
+                w_empty = torch.empty(0, 3, dtype=dtype, requires_grad=True)
+                out_empty = _permute_topk_weights(w_empty, torch.empty(0, dtype=torch.int32), 0)
+                assert out_empty.shape == (0,) and out_empty.dtype == dtype and out_empty.grad_fn is not None
+                out_empty.sum().backward()
+                assert w_empty.grad is not None and w_empty.grad.shape == w_empty.shape
+
+                w_none = w_base.clone().requires_grad_(True)
+                out_none = _permute_topk_weights(w_none, None, 7)
+                assert out_none.shape == (0,) and out_none.grad_fn is not None
+                out_none.sum().backward()
+                assert w_none.grad is not None and torch.equal(w_none.grad, torch.zeros_like(w_none))
+
+                # 4) 1D topk_weights 与丢弃槽含 NaN/Inf 不泄漏到有效输出或梯度
+                w_bad = torch.tensor([1.5, float("nan"), float("inf"), -2.0], dtype=dtype, requires_grad=True)
+                bad_map = torch.tensor([1, -1, -1, 0], dtype=torch.int32)
+                out_bad = _permute_topk_weights(w_bad, bad_map, 2)
+                assert torch.equal(out_bad, torch.tensor([-2.0, 1.5], dtype=dtype))
+                out_bad.backward(torch.tensor([3.0, -4.0], dtype=dtype))
+                assert w_bad.grad is not None
+                assert torch.equal(w_bad.grad, torch.tensor([-4.0, 0.0, 0.0, 3.0], dtype=dtype))
+
+            # 5) Profiler 确认前反向均不触发 aten::nonzero 或 IndexBackward0，且兼容 fullgraph=True
+            w_prof = torch.randn(4, 3, dtype=torch.bfloat16, requires_grad=True)
+            drop_map = torch.tensor([0, -1, 2, 5, -1, 1, -1, 4, 3, -1, 6, -1], dtype=torch.int32)
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+                out_prof = _permute_topk_weights(w_prof, drop_map, 7)
+                out_prof.backward(torch.randn_like(out_prof))
+            op_names = {evt.key for evt in prof.key_averages()}
+            assert "aten::nonzero" not in op_names
+            assert "IndexBackward0" not in op_names
+
+            compiled = torch.compile(_permute_topk_weights, fullgraph=True)
+            w_c = torch.randn(4, 3, dtype=torch.bfloat16, requires_grad=True)
+            out_c = compiled(w_c, drop_map, 7)
+            assert torch.equal(out_c, _permute_topk_weights(w_c.detach(), drop_map, 7))
+            out_c.backward(torch.ones_like(out_c))
+            assert w_c.grad is not None
 
 
 class _GroupAlignedGate(nn.Module):

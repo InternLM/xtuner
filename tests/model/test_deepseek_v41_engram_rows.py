@@ -7,15 +7,17 @@ answers the lookups of every rank through all-to-all.
 TestHFExportConfig:
     test_match_saved_keys_without_modifying_source: Quantization and draft metadata follow the export.
     test_orphan_scale_and_incomplete_draft: Ignore orphan scales and reject gaps in draft stages.
+TestTwoHopLookup:
+    test_two_hop_lookup: Four Gloo ranks check routing, empty requests and model gradients.
 TestEngramSave:
     test_header_covers_the_entire_released_table: Byte offsets for a full-size BF16 table.
     test_writes_partial_rows_and_noncontiguous_sources: Load streamed strided rows with safetensors.
 
 * CPU, one process: the checkpoint loader reads a range of rows.
 * CPU, three fresh interpreters over gloo: a split table and a model with split tables give the
-  outputs and the gradients of whole ones. A released table loads by row. Text models export
-  their tables through both HF save paths and load the results strictly, and FSDP DCP resume is
-  checked after an optimizer step. gloo has
+  outputs and the gradients of whole ones. A released table loads by row. Text and VL models
+  export their tables through both HF save paths and load the results strictly, and FSDP DCP
+  resume is checked after an optimizer step. gloo has
   ``all_to_all_single`` as well, so the code is the one the GPUs run and only the backend differs.
 * GPU, ``XTUNER_TEST_WORLD_SIZE`` processes (``gpu`` mark): the tables under FSDP and NCCL,
   without and with expert parallelism.
@@ -51,6 +53,11 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
 from xtuner.v1.model.base import DEVICE_MODULE
+from xtuner.v1.model.compose.deepseek_v41 import (
+    DeepseekV41AlignerConfig,
+    DeepseekV41BaseConfig,
+    DeepseekV41VisionConfig,
+)
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.module.decoder_layer.deepseek_v41 import dequantize_released_weight, engram, engram_save
 from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
@@ -82,7 +89,7 @@ def _tiny_engram_config(**overrides):
     return EngramConfig(**values)
 
 
-def _tiny_config(shard_rows=True):
+def _tiny_config(shard_rows=True, lookup_inner_group_size=None):
     return DeepseekV41Config(
         vocab_size=64,
         max_position_embeddings=64,
@@ -119,7 +126,7 @@ def _tiny_config(shard_rows=True):
         n_routed_experts=8,
         n_shared_experts=1,
         num_experts_per_tok=2,
-        engram=_tiny_engram_config(shard_rows=shard_rows),
+        engram=_tiny_engram_config(shard_rows=shard_rows, lookup_inner_group_size=lookup_inner_group_size),
     )
 
 
@@ -349,7 +356,7 @@ def _check_split_table(mesh: DeviceMesh):
     assert not frozen(rows).requires_grad
 
 
-def _check_model_with_split_tables(mesh: DeviceMesh):
+def _check_model_with_split_tables(mesh: DeviceMesh, lookup_inner_group_size=None):
     """Inside a model, a split table gives the loss and the table gradient of a
     whole one."""
     rank, world_size = mesh.get_local_rank(), mesh.size()
@@ -357,8 +364,13 @@ def _check_model_with_split_tables(mesh: DeviceMesh):
     torch.manual_seed(0)
     whole = _build(_tiny_config())
     torch.manual_seed(0)
-    split = _split_model(_tiny_config(), mesh)
+    split = _split_model(_tiny_config(lookup_inner_group_size=lookup_inner_group_size), mesh)
     table = split.layers["1"].engram.embed
+    assert table.weight.device_mesh.ndim == 1
+    if lookup_inner_group_size is None:
+        assert table.lookup_mesh is None
+    else:
+        assert table.lookup_mesh.shape == (world_size // lookup_inner_group_size, lookup_inner_group_size)
     start, end = shard_row_range(rank, table.num_embeddings, world_size)
     with torch.no_grad():
         for name, parameter in whole.named_parameters():
@@ -555,6 +567,75 @@ def _check_hf_save_by_rows(mesh: DeviceMesh, source: Path) -> None:
             assert torch.equal(file.get_tensor(TABLE_KEY), expected.bfloat16())
 
 
+def _check_composed_hf_save(source: Path) -> None:
+    # Two frozen tables on the language side must coexist with the tower and the projector.
+    text = _tiny_config()
+    text.engram = _tiny_engram_config(layer_ids=[1, 4], num_embeddings=[113, 265])
+    text.freeze_engram_tables = True
+    config = DeepseekV41BaseConfig(
+        text_config=text,
+        vision_config=DeepseekV41VisionConfig(
+            num_hidden_layers=1,
+            hidden_size=16,
+            num_attention_heads=2,
+            intermediate_size=32,
+            patch_size=7,
+            attn_impl="eager_attention",
+            fully_shard=False,
+            compile_cfg=False,
+        ),
+        projector_config=DeepseekV41AlignerConfig(
+            vision_hidden_size=16, out_hidden_size=text.hidden_size, fully_shard=False
+        ),
+    )
+    torch.manual_seed(3)
+    with patch("torch.cuda.Stream"):
+        model = config.build()
+    language = model.language_model
+    language.fsdp_config = FSDPConfig(param_dtype=torch.bfloat16)
+    language._shard_engram_tables("cpu")
+    model.to_empty(device="cpu")
+    model.init_weights()
+    for part in (model, language, model.vision_tower, model.multi_modal_projector):
+        part.set_hf(source)
+    tables = {name: param for name, param in language.named_parameters() if name.endswith(".engram.embed.weight")}
+    assert len(tables) == 2
+    for i, table in enumerate(tables.values()):
+        assert not table.requires_grad and table.dtype == torch.bfloat16
+        cast(DTensor, table).to_local().fill_(10 * i + dist.get_rank() + 1)
+    with (
+        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch.object(DEVICE_MODULE, "empty_cache", create=True),
+        patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
+    ):
+        for asynchronous in (False, True):
+            target = source.parent / ("vl_async" if asynchronous else "vl")
+            if asynchronous:
+                try:
+                    assert model.async_save_hf(target).result(timeout=60) == target
+                finally:
+                    model.destroy_async_hf_resources()
+            else:
+                model.save_hf(target)
+            index = json.loads((target / "model.safetensors.index.json").read_text())["weight_map"]
+            raw = json.loads((target / "config.json").read_text())
+            assert "quantization_config" not in raw
+            assert raw["text_config"] == {"num_nextn_predict_layers": 0}
+            assert raw["vision_config"] == {"hidden_size": 16}
+            assert index["vision.patch_embed.proj.weight"].startswith("model-vision-")
+            assert index["aligner.w1.weight"].startswith("model-projector-")
+            assert len({index[key] for key in tables}) == 2
+            for key, table in tables.items():
+                assert index[key].startswith("model-language-")
+                start, end = shard_row_range(dist.get_rank(), table.shape[0], dist.get_world_size())
+                with safe_open(target / index[key], framework="pt") as file:
+                    assert torch.equal(file.get_slice(key)[start:end], cast(DTensor, table).to_local())
+            whole = _build(config)
+            whole.from_hf(target, strict=True)
+            for key, table in tables.items():
+                assert torch.equal(whole.language_model.get_parameter(key), table.full_tensor())
+
+
 def _check_fsdp_resume(source: Path) -> None:
     # Exercise the training engine after FSDP wrapping. A deterministic gradient avoids the
     # CUDA-only expert dispatcher and makes the first update after DCP reload reproducible.
@@ -603,22 +684,68 @@ def _check_fsdp_resume(source: Path) -> None:
         assert torch.equal(table.to_local(), before.bfloat16())
 
 
+def _check_two_hop(mesh: DeviceMesh):
+    """Exercise uneven shards, including a rank with no local requests that owns requested rows."""
+    with pytest.raises(ValueError, match="lookup_inner_group_size"):
+        _split_model(_tiny_config(lookup_inner_group_size=3), mesh)
+    with pytest.raises(ValueError, match="lookup_inner_group_size"):
+        _split_model(_tiny_config(shard_rows=False, lookup_inner_group_size=2), mesh)
+    _check_model_with_split_tables(mesh, lookup_inner_group_size=2)
+    model = _split_model(_tiny_config(lookup_inner_group_size=2), mesh)
+    table = model.layers["1"].engram.embed
+    whole = table.weight.full_tensor().detach()
+    rank = mesh.get_local_rank()
+    last = whole.size(0) - 1
+    for ids in ([last, 0, last, 30, 60] if rank == 0 else [], [last, rank, 0] * (rank + 1), []):
+        rows = torch.tensor(ids, dtype=torch.long)
+        table.weight.grad = None
+        values = table(rows, dtype=torch.bfloat16)
+        assert values.dtype == torch.bfloat16 and torch.equal(values, whole[rows].bfloat16())
+        # 同一行大、小梯度相加，若在 BF16 中累加会丢掉小项。
+        upstream = torch.arange(values.numel()).reshape_as(values).bfloat16() + rank
+        if rows.numel():
+            upstream[0] = 4096
+        with patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as exchange:
+            values.backward(upstream)
+        assert [call.args[1].dtype for call in exchange.call_args_list] == [torch.bfloat16, torch.bfloat16]
+        expected = torch.zeros_like(whole).index_add_(0, rows, upstream.to(whole.dtype))
+        dist.all_reduce(expected)
+        assert torch.equal(table.weight.grad.full_tensor(), expected / mesh.size())
+
+    # 重复命中同一行时先以 FP32 累加，未收到请求的 owner 也必须正常返回零梯度。
+    config = _tiny_config(lookup_inner_group_size=2)
+    config.engram.fp32_row_accumulation = True
+    table = _split_model(config, mesh).layers["1"].engram.embed
+    table.bfloat16()
+    rows = torch.zeros(513, dtype=torch.long)
+    values = table(rows)
+    assert values.dtype == torch.bfloat16
+    values.sum().backward()
+    expected = torch.zeros_like(whole, dtype=torch.bfloat16)
+    expected[0] = 513
+    assert torch.equal(table.weight.grad.full_tensor(), expected)
+
+
 def _run_on_cpu(rank, world_size, store, released, output):
-    """One process of three."""
+    """Run the row-sharding or two-hop checks in a fresh process."""
     # A rank that fails leaves the others waiting in a collective: they give up after the timeout.
     dist.init_process_group(
         "gloo", init_method=f"file://{store}", rank=rank, world_size=world_size, timeout=timedelta(seconds=180)
     )
     try:
         mesh = init_device_mesh("cpu", (world_size,))
-        _check_a_table_split_by_something_else_is_refused(mesh)
-        _check_split_table(mesh)
-        _check_a_table_initialized_after_its_split(mesh)
-        _check_model_with_split_tables(mesh)
-        _check_released_table_is_loaded_by_rows(mesh, Path(released))
-        _check_a_failed_split_is_retried(mesh)
-        _check_hf_save_by_rows(mesh, Path(released))
-        _check_fsdp_resume(Path(released))
+        if world_size == 4:
+            _check_two_hop(mesh)
+        else:
+            _check_a_table_split_by_something_else_is_refused(mesh)
+            _check_split_table(mesh)
+            _check_a_table_initialized_after_its_split(mesh)
+            _check_model_with_split_tables(mesh)
+            _check_released_table_is_loaded_by_rows(mesh, Path(released))
+            _check_a_failed_split_is_retried(mesh)
+            _check_hf_save_by_rows(mesh, Path(released))
+            _check_composed_hf_save(Path(released))
+            _check_fsdp_resume(Path(released))
         dist.barrier()
         if rank == 0:
             Path(output).write_text("ok")
@@ -641,6 +768,18 @@ def test_split_tables_match_whole_tables_in_three_processes(tmp_path):
         "vision_config": {"hidden_size": 16},
     }
     (released / "config.json").write_text(json.dumps(config))
+    _run_processes(tmp_path, released, world_size)
+
+
+class TestTwoHopLookup:
+    """Check lookup routing independently of parameter sharding."""
+
+    def test_two_hop_lookup(self, tmp_path):
+        # 两组各两个进程，覆盖组内中转、跨组查表和反向梯度归并。
+        _run_processes(tmp_path, tmp_path, world_size=4)
+
+
+def _run_processes(tmp_path, released, world_size):
     store, output = tmp_path / "store", tmp_path / "output"
     # Each process is a fresh interpreter: a process forked after earlier tests already used torch's
     # threads can be left waiting on one of their locks.

@@ -65,6 +65,7 @@ RL 训练与 OPD 硬不变量：
 
 修改 `xtuner/v1/model/`、`xtuner/v1/module/`、`xtuner/v1/data_proto/`、`xtuner/v1/float8/` 或 `xtuner/v1/loss/` 前，先读 [模型维护与踩坑清单](xtuner/v1/model/README.md) 与 [共享模块契约与踩坑清单](xtuner/v1/module/README.md)（架构术语与演进设计见 [CONTEXT.md](CONTEXT.md)）：
 
+- **DeepSeek-V4.1 Engram**：文本和图文 SFT 示例只通过 `V41_ENGRAM_LOOKUP_INNER_GROUP_SIZE` 设置 `engram.lookup_inner_group_size`，默认直接查表。
 - **FSDP / SP / 广播**：`SequenceContext` 严禁 `@dataclass`（防 FSDP2 `dataclasses.replace`）且须保留普通 `__dict__`（SP 广播恢复统一走 `SequenceContext.from_broadcast_dict`，严禁外部裸 `SequenceContext.__new__`）；`pixel_values*` 在 `.to()` 刻意留 CPU，新增自定义类型字段必须同步支持 `sp_batch_broadcast.py`；VLM 空图回退必须跑 `dummy_visual * 0.0` 防 FSDP 死锁。
 - **Offload / AC / Compile**：`_saved_tensors_offload_ctx` 只传稠密 0-based 单调 `block_idx`（严禁物理 `layer_idx`），且因原地 `storage().resize_(0)`，跨层张量仅允许在末消费者层 offload；Stage 1 `moe.py` 的 `seq_ctx.inputs_embeds.clone()` 必须保留；`reuse_during_recompute` 必须留在 `fullgraph=True` 之外并传稳定 callable；`PostDispatchResult` 禁 optional-key `TypedDict`；新触及代码解包/清理 AC 前缀统一用 `model/utils/checkpointing.py` 的 `unwrap_checkpoint` / `clean_checkpoint_fqn`。
 - **精度 / FP8 / Dispatcher**：`PrecisionPolicy.pin_unit` 只保计算 FP32、落盘仍为 BF16（需 FP32 落盘走 `fp32_param_names`）；`TileWiseFloat8Linear` 要求 `in_features % 128 == 0` 且 3D `[1, seq, din]` BF16 输入；`AGRS` 现网对 `topk_weights` 用不可微 `all_to_all_single`（若做激活内加权必补可微反向）；`xtuner/v1/module/` 与 `xtuner/v1/ops/` 模块顶层禁止反向 import `xtuner/v1/model/`。

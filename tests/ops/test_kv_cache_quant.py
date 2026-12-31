@@ -3,11 +3,16 @@
 written rounding."""
 
 import math
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import torch
 
-from xtuner.v1.ops.kv_cache_quant import quantize_cache
+import xtuner
+from xtuner.v1.ops.kv_cache_quant import _CacheQuantization, quantize_cache
 
 
 FP4_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -133,3 +138,193 @@ class TestOverflowAndNaN:
         quantized = quantize_cache(values, format=fmt, block_size=block_size)
         assert torch.isnan(quantized[1]).all()
         assert torch.isfinite(quantized[0]).all()
+
+
+def _bitwise_equal_or_both_nan(left: torch.Tensor, right: torch.Tensor) -> bool:
+    both_nan = torch.isnan(left) & torch.isnan(right)
+    int_dtype = torch.int16 if left.element_size() == 2 else torch.int32
+    same_bits = left.view(int_dtype) == right.view(int_dtype)
+    return bool((both_nan | same_bits).all().item())
+
+
+def _special_inputs(device: str, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    gen = torch.Generator(device="cpu").manual_seed(20261228)
+    base = (torch.randn((16, 320), generator=gen, dtype=torch.float32) * 3.5).to(dtype)
+    specials = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            0.25,
+            -0.25,
+            0.75,
+            -0.75,
+            1.25,
+            -1.25,
+            1.75,
+            -1.75,
+            2.5,
+            -2.5,
+            3.5,
+            -3.5,
+            5.0,
+            -5.0,
+            6.0,
+            -6.0,
+            448.0,
+            -448.0,
+            1e-8,
+            -1e-8,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ],
+        dtype=torch.float32,
+    ).to(dtype)
+    base[0, : specials.numel()] = specials  # NaN + Inf block
+    base[1, :22] = specials[:22]  # finite specials: +/-0.0, midpoints, +/-448, tiny magnitudes
+    # Inf-only blocks without NaN (distinct from the NaN+Inf block above).
+    base[2, :32] = 1.0
+    base[2, 0] = float("inf")
+    base[2, 1] = float("-inf")
+    base[2, 32:64] = -1.0
+    base[2, 32] = float("-inf")
+    # All-subnormal block (< 2^-126) covering mxfp4 FTZ sensitivity.
+    subnormals = torch.tensor([5.8774718e-39, -5.8774718e-39] + [1e-39 * (i + 1) for i in range(30)], dtype=torch.float32)
+    base[3, :32] = subnormals.to(dtype)
+    base = base.to(device)
+    return base, base[:4, :100]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_quantize_cache_cuda_zero_bit_and_ste_grad(dtype: torch.dtype):
+    base, odd = _special_inputs("cuda", dtype)
+    int_dtype = torch.int16 if dtype == torch.bfloat16 else torch.int32
+    for tensor, fmt, block_size in (
+        (base, "fp8", 32),
+        (base, "mxfp4", 32),
+        (base, "nvfp4", 16),
+        (odd, "fp8", 32),
+        (odd, "mxfp4", 32),
+        (odd, "nvfp4", 16),
+    ):
+        ref = _CacheQuantization.apply(tensor.detach().clone(), block_size, fmt)
+        inp = tensor.detach().clone().requires_grad_(True)
+        got = quantize_cache(inp, format=fmt, block_size=block_size)
+        assert _bitwise_equal_or_both_nan(ref, got), (fmt, block_size, dtype)
+        upstream = torch.randn_like(got)
+        got.backward(upstream)
+        assert inp.grad is not None and torch.equal(inp.grad.view(int_dtype), upstream.view(int_dtype))
+
+
+def test_quantize_cache_triton_kernel_zero_bit_on_cpu_interpreter():
+    """Run the CUDA-path Triton kernel through Triton's CPU interpreter."""
+    import triton  # noqa: F401
+
+    from xtuner.v1.ops import kv_cache_quant
+
+    if not getattr(kv_cache_quant, "_HAS_TRITON", False) or not hasattr(kv_cache_quant, "_quantize_cache_launch"):
+        pytest.skip("triton quantize kernel is unavailable")
+    repo_root = Path(xtuner.__file__).resolve().parent.parent
+    script = """
+import torch
+from xtuner.v1.ops.kv_cache_quant import _CacheQuantization, _quantize_cache_launch
+
+specials = torch.tensor([0.0, -0.0, 0.25, -0.25, 0.75, -0.75, 1.25, -1.25, 1.75, -1.75, 2.5, -2.5,
+                         3.5, -3.5, 5.0, -5.0, 6.0, -6.0, 448.0, -448.0, 1e-8, -1e-8,
+                         float("nan"), float("inf"), float("-inf")], dtype=torch.float32).to(torch.bfloat16)
+gen = torch.Generator().manual_seed(7)
+base = (torch.randn((3, 64), generator=gen) * 3.5).to(torch.bfloat16)
+base[0, :specials.numel()] = specials
+base[1, :22] = specials[:22]
+base[2, :32] = 1.0
+base[2, 0] = float("inf")
+base[2, 1] = float("-inf")
+odd = base[:3, :20]
+for tensor, fmt_id, fmt, block in (
+    (base, 0, "fp8", 32),
+    (base, 1, "mxfp4", 32),
+    (base, 2, "nvfp4", 16),
+    (odd, 0, "fp8", 32),
+    (odd, 1, "mxfp4", 32),
+    (odd, 2, "nvfp4", 16),
+):
+    ref_out = _CacheQuantization.apply(tensor.clone(), block, fmt)
+    got = _quantize_cache_launch(tensor.clone(), block, fmt_id)
+    both_nan = torch.isnan(ref_out) & torch.isnan(got)
+    same = (ref_out.view(torch.int16) == got.view(torch.int16)) | both_nan
+    assert bool(same.all()), (fmt, block)
+# Subnormal mxfp4 block (< 2^-126): test in fp32 because Triton 3.5's CPU interpreter flushes
+# bf16 subnormals on store (CUDA hardware cvt.rn.bf16.f32 preserves them; covered by the CUDA test).
+subnormals = torch.tensor(
+    [[5.8774718e-39, -5.8774718e-39] + [1e-39 * (i + 1) for i in range(30)]], dtype=torch.float32
+)
+ref_sub = _CacheQuantization.apply(subnormals.clone(), 32, "mxfp4")
+got_sub = _quantize_cache_launch(subnormals.clone(), 32, 1)
+assert torch.equal(ref_sub.view(torch.int32), got_sub.view(torch.int32))
+print("OK")
+"""
+    env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_quantize_cache_cuda_torch_compile_fullgraph():
+    """Compiled fullgraph forward and STE backward work through the custom_op."""
+    compiled = torch.compile(lambda x: quantize_cache(x, format="mxfp4", block_size=32), fullgraph=True)
+    x = torch.randn((4, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    out = compiled(x)
+    ref = _CacheQuantization.apply(x.detach(), 32, "mxfp4")
+    assert _bitwise_equal_or_both_nan(ref, out)
+    upstream = torch.randn_like(out)
+    out.backward(upstream)
+    assert x.grad is not None and torch.equal(x.grad.view(torch.int16), upstream.view(torch.int16))
+
+
+@pytest.mark.parametrize("shape", [(1, 0, 32), (2, 0), (0, 0)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("fmt, block_size", [("fp8", 32), ("mxfp4", 32), ("nvfp4", 16)])
+def test_empty_tensors_preserve_shape_dtype_and_ste_gradient(shape, dtype, fmt, block_size):
+    """Zero-element inputs (0 tokens or 0 channels) early-return without
+    RuntimeError and keep STE autograd."""
+    from xtuner.v1.ops import kv_cache_quant
+
+    values = torch.empty(shape, dtype=dtype, requires_grad=True)
+    out = quantize_cache(values, format=fmt, block_size=block_size)
+    assert out.shape == shape and out.dtype == dtype and out.is_contiguous()
+    assert out.grad_fn is not None
+    upstream = torch.empty_like(out)
+    out.backward(upstream)
+    assert values.grad is not None and values.grad.shape == shape and values.grad.dtype == dtype
+
+    if getattr(kv_cache_quant, "_HAS_TRITON", False) and hasattr(kv_cache_quant, "_quantize_cache_launch"):
+        launched = kv_cache_quant._quantize_cache_launch(values.detach(), block_size, kv_cache_quant._FORMAT_IDS[fmt])
+        assert launched.shape == shape and launched.dtype == dtype and launched.is_contiguous()
+
+
+def test_quantize_cache_cuda_fake_returns_contiguous_strides():
+    """register_fake matches _quantize_cache_launch by always reporting
+    contiguous strides."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from xtuner.v1.ops import kv_cache_quant
+
+    if not getattr(kv_cache_quant, "_HAS_TRITON", False) or not hasattr(kv_cache_quant, "_quantize_cache_cuda"):
+        pytest.skip("triton quantize custom_op is unavailable")
+
+    with FakeTensorMode():
+        non_contig = torch.empty((4, 32), dtype=torch.bfloat16, device="cuda").transpose(0, 1)
+        assert not non_contig.is_contiguous()
+        fake_out = kv_cache_quant._quantize_cache_cuda(non_contig, 32, 0)
+        assert fake_out.shape == non_contig.shape
+        assert fake_out.dtype == non_contig.dtype
+        assert fake_out.is_contiguous()
+        assert fake_out.stride() == (4, 1)
+
+        empty_non_contig = torch.empty((0, 4, 16), dtype=torch.bfloat16, device="cuda").transpose(1, 2)
+        fake_empty = kv_cache_quant._quantize_cache_cuda(empty_non_contig, 16, 2)
+        assert fake_empty.shape == empty_non_contig.shape
+        assert fake_empty.is_contiguous()

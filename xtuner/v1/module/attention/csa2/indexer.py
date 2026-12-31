@@ -15,6 +15,7 @@ from xtuner.v1.module.attention.csa2.rope import apply_tail_rope
 from xtuner.v1.module.attention.csa2.state import CSA2State
 from xtuner.v1.module.linear import build_linear
 from xtuner.v1.module.rms_norm import RMSNorm
+from xtuner.v1.ops.csa2_indexer_triton import can_use_triton_mqa_logits, fused_bf16_mqa_logits
 from xtuner.v1.ops.kv_cache_quant import quantize_cache
 
 
@@ -144,6 +145,7 @@ class CSA2Indexer(nn.Module):
             self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.requires_grad_(False)
 
+    @torch.compiler.disable
     @torch.no_grad()
     def forward(
         self,
@@ -231,6 +233,7 @@ class CSA2Indexer(nn.Module):
         row_valid = state.row_token_valid if state.row_token_valid is not None else state.token_valid
         real_prefix = torch.cat((row_valid.new_zeros(1, dtype=torch.long), row_valid[0].cumsum(0)))
         real_before = [int(count) for count in real_prefix.tolist()]
+        use_triton = can_use_triton_mqa_logits(queries, keys, weights, match_fused_indexer=match_fused_indexer)
         for begin, end in zip(offsets[:-1], offsets[1:]):
             end = begin + real_before[end] - real_before[begin]
             key_begin, key_end = begin // ratio, end // ratio
@@ -251,21 +254,40 @@ class CSA2Indexer(nn.Module):
                 document_valid = state.compressed_valid[:, key_begin:key_end]
             # Keep the whole document key width: top-k tie-breaking depends on it. Only the query
             # axis is tiled, bounding the score storage on long documents.
-            tile = max(128, 1024 * 1024 // key_ids.numel())
+            if use_triton:
+                # Fused Triton never materializes [tile, H, K] in HBM; [tile, K] BF16 is 32x smaller.
+                tile = max(256, min(1024, 32 * 1024 * 1024 // key_ids.numel()))
+            else:
+                tile = max(128, 1024 * 1024 // key_ids.numel())
             for query_begin in range(first, last, tile):
                 query_end = min(query_begin + tile, last)
                 local = slice(query_begin - query_start, query_end - query_start)
                 visible = (positions[local] + 1) // ratio
-                allowed = key_ids.unsqueeze(0) < visible.unsqueeze(1)
-                if document_valid is not None:
-                    allowed = allowed & document_valid.unsqueeze(1)
-                scores = indexer_scores(
-                    queries[:, local],
-                    document_keys,
-                    weights[:, local],
-                    allowed,
-                    match_fused_indexer=match_fused_indexer,
-                )
+                if use_triton:
+                    cand_slice = None
+                    if self.uses_candidates:
+                        assert candidates is not None, "checked above for a consumer of the candidate pool"
+                        cand_slice = candidates[0, local]
+                    scores = fused_bf16_mqa_logits(
+                        queries[:, local],
+                        document_keys,
+                        weights[:, local],
+                        visible - key_begin,
+                        doc_valid=document_valid,
+                        candidates=cand_slice,
+                        candidate_block_size=self.candidate_block_size,
+                    )
+                else:
+                    allowed = key_ids.unsqueeze(0) < visible.unsqueeze(1)
+                    if document_valid is not None:
+                        allowed = allowed & document_valid.unsqueeze(1)
+                    scores = indexer_scores(
+                        queries[:, local],
+                        document_keys,
+                        weights[:, local],
+                        allowed,
+                        match_fused_indexer=match_fused_indexer,
+                    )
                 if self.is_candidate_source:
                     assert candidates is not None, "allocated above for the candidate source"
                     block_visible = torch.isfinite(scores).sum(-1, keepdim=True)
@@ -276,7 +298,7 @@ class CSA2Indexer(nn.Module):
                         block_size=self.candidate_block_size,
                     )
                     candidates[0, local, : keep.shape[-1]] = keep[0]
-                elif self.uses_candidates:
+                elif self.uses_candidates and not use_triton:
                     assert candidates is not None, "checked above for a consumer of the candidate pool"
                     block_ids = torch.arange(key_ids.numel(), device=hidden_states.device)
                     block_ids = block_ids // self.candidate_block_size

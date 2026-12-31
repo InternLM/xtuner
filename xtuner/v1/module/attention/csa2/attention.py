@@ -244,8 +244,14 @@ class CSA2Attention(nn.Module):
             elif csa2_state.compressed_kv is None or csa2_state.compression_ratio != self.compress_ratio:
                 raise ValueError("A CSA2 consumer requires a preceding Full layer with the same compression ratio")
             if self.indexer is not None:
-                csa2_state = self.indexer(
+                from xtuner.v1.model.utils.checkpointing import reuse_during_recompute
+
+                indexer_state: list[CSA2State] = []
+                topk_indices = reuse_during_recompute(
+                    _run_indexer_topk,
+                    self.indexer,
                     hidden_states,
+                    state_out=indexer_state,
                     query_latent=query_latent,
                     latent=latent,
                     angles=angles,
@@ -257,6 +263,7 @@ class CSA2Attention(nn.Module):
                     projection_rows=projection_rows,
                     match_fused_indexer=reference_numerics and self.config.sparse_attn_backend == "flash_mla_cudnn",
                 )
+                csa2_state = indexer_state[0] if indexer_state else replace(csa2_state, topk_indices=topk_indices)
             if csa2_state.compressed_kv is None or csa2_state.topk_indices is None:
                 raise ValueError("A Reuse CSA2 layer requires the main KV and a selection from a preceding layer")
             kv = torch.cat((window_kv, csa2_state.compressed_kv), dim=1)
@@ -297,6 +304,48 @@ class CSA2Attention(nn.Module):
             "softmax_lse": log_sum.detach(),
             "csa2_state": csa2_state,
         }
+
+
+def _run_indexer_topk(
+    indexer: CSA2Indexer,
+    hidden_states: torch.Tensor,
+    *,
+    state_out: list[CSA2State],
+    query_latent: torch.Tensor,
+    latent: torch.Tensor | None,
+    angles: torch.Tensor,
+    compressed_angles: torch.Tensor,
+    state: CSA2State,
+    positions: torch.Tensor,
+    offsets: tuple[int, ...],
+    query_start: int,
+    projection_rows: int | None,
+    match_fused_indexer: bool,
+) -> torch.Tensor:
+    """Run ``CSA2Indexer`` once in forward and cache only ``topk_indices`` for
+    checkpoint replay.
+
+    Forward publishes the full ``CSA2State`` (including ``index_keys`` and
+    ``candidates`` for downstream Reindex layers) via ``state_out``, while
+    keeping only the integer ``topk_indices`` in the checkpoint frame so large
+    ``index_keys`` / ``candidates`` tensors are never pinned across backward.
+    """
+    next_state = indexer(
+        hidden_states,
+        query_latent=query_latent,
+        latent=latent,
+        angles=angles,
+        compressed_angles=compressed_angles,
+        state=state,
+        positions=positions,
+        offsets=offsets,
+        query_start=query_start,
+        projection_rows=projection_rows,
+        match_fused_indexer=match_fused_indexer,
+    )
+    assert next_state.topk_indices is not None
+    state_out.append(next_state)
+    return next_state.topk_indices
 
 
 def _row_fields(state: CSA2State) -> dict[str, Any]:

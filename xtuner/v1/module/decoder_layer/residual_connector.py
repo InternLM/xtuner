@@ -130,13 +130,14 @@ def hc_coefficients(
     return HCMix(pre, post, comb)
 
 
+@maybe_compile
 def hc_collapse(streams: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
     """Collapse ``[..., hc_mult, hidden]`` streams with FP32 weights ``pre``
     into one stream."""
     return (pre.unsqueeze(-1) * streams.float()).sum(2).to(streams.dtype)
 
 
-@maybe_compile
+@torch.compiler.disable
 def _single_pass_hc_pre(
     streams: torch.Tensor,
     fn: torch.Tensor,
