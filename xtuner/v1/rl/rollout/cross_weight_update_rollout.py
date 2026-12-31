@@ -16,15 +16,21 @@ RequestBarrierPhase = Literal["sealing", "paused", "offloading", "offloaded", "w
 class CrossWeightUpdateRolloutConfig:
     """Keep live Agent rollouts running across model weight updates.
 
-    Admitted LLM requests settle before switching weights; later requests may use
-    the new version. Live Agent/tool state is not serialized in checkpoints.
+    In ``drain`` mode, admitted LLM requests settle before switching weights; in
+    ``suspend`` mode, in-flight requests stay open across an engine sleep and
+    resume under the new weights. Live Agent/tool state is not serialized in
+    checkpoints.
 
     Args:
         wait_timeout (float): Maximum time an LLM request may wait for admission to reopen.
         freeze_timeout (float): Budget for freezing topology and for the install/resume/reopen control batch.
         drain_timeout (float): Maximum time to wait for already admitted requests to settle.
         partial_rollout_mode (str): How live generations cross a weight update. ``drain`` settles complete turns;
-            ``suspend`` keeps request frames alive across an engine sleep.
+            ``suspend`` keeps request frames alive across an engine sleep. ``suspend`` currently requires colocated
+            deployment with the LMDeploy PyTorch backend (without ``weight_version`` KV cache retention / Mooncake
+            Store reuse across weight updates), ``sync_weights_interval == 1``, and all tasks routed through
+            ``SessionServer`` via ``TrialAgentLoopConfig`` in train mode (``SingleTurnAgentLoop``, legacy
+            non-settling loops, and mixed tasks are not supported).
     """
 
     wait_timeout: float = 7200

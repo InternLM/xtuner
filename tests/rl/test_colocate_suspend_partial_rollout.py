@@ -88,8 +88,11 @@ def _prepared_turn():
         delta_token_ids=(1, 2), session_has_nodes=False)
 
 
-def _task_config(proxy):
-    loop = SimpleNamespace(requires_rollout_proxy=proxy, require_turn_provenance=True)
+def _task_config(proxy=True, *, cls_name="TrialAgentLoopConfig", mode="train"):
+    loop = type(cls_name, (), {})()
+    loop.requires_rollout_proxy = proxy
+    loop.require_turn_provenance = True
+    loop.mode = mode
     return SimpleNamespace(
         agent_loop_config=loop, produce_strategy_config=SimpleNamespace(enable_partial_rollout=False))
 
@@ -450,6 +453,72 @@ class TestSessionServerCancelSettlement(unittest.IsolatedAsyncioTestCase):
             release_upstream.set()
             await upstream_server.close()
 
+    async def test_cancel_after_headers_respects_defer_and_retired_gate(self):
+        upstream_entered, release_upstream = asyncio.Event(), asyncio.Event()
+
+        async def upstream_handler(request):
+            await request.read()
+            upstream_entered.set()
+            await release_upstream.wait()
+            return web.json_response({"ok": True})
+
+        upstream_app = web.Application()
+        upstream_app.router.add_route("*", "/{path:.*}", upstream_handler)
+        upstream_server = TestServer(upstream_app)
+        await upstream_server.start_server()
+        try:
+            async def run_case(*, mode: str, defer: bool, retire: bool):
+                upstream_entered.clear()
+                gate = _RecordingGate(wait_timeout=2)
+                server = _session_server(
+                    str(upstream_server.make_url("")).rstrip("/"),
+                    gate=gate,
+                    store=_AsyncStoreProxy(RolloutTraceStore.__ray_metadata__.modified_class()),
+                    defer=defer,
+                )
+                server.partial_rollout_mode = mode
+                payload = json.dumps({
+                    "model": "test-model", "session_id": "s",
+                    "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}).encode()
+                protocol = SimpleNamespace(resume_reading=lambda **k: None, pause_reading=lambda: None)
+                reader = StreamReader(protocol, limit=2**20, loop=asyncio.get_running_loop())
+                reader.feed_data(payload)
+                reader.feed_eof()
+                request = make_mocked_request(
+                    "POST", "/v1/chat/completions", payload=reader,
+                    headers={"Content-Type": "application/json"})
+                task = asyncio.create_task(server._handle_request(request))
+                await asyncio.wait_for(upstream_entered.wait(), timeout=2)
+                if retire:
+                    finish_task = asyncio.create_task(gate.finish_agent_session("s", timeout=2))
+                    await asyncio.sleep(0.02)
+                    await gate.seal(1, allow_suspended=True)
+                    with pytest.raises(PendingBackendError):
+                        await asyncio.wait_for(finish_task, timeout=1)
+                else:
+                    task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                return gate.leases[0], gate.snapshot()
+
+            # drain + defer=False stays fail-closed (poisons failures).
+            lease, snap = await run_case(mode="drain", defer=False, retire=False)
+            assert lease.headers_sent and lease.settlement is None
+            assert snap["failures"] and snap["pending_backend"] == {}
+
+            # suspend + defer=False + unretired cancel stays fail-closed.
+            lease, snap = await run_case(mode="suspend", defer=False, retire=False)
+            assert lease.headers_sent and lease.settlement is None
+            assert snap["failures"] and snap["pending_backend"] == {}
+
+            # suspend + defer=False + retired session (multi-engine without session_affinity) settles to pending_backend.
+            lease, snap = await run_case(mode="suspend", defer=False, retire=True)
+            assert lease.headers_sent and lease.settlement == SettlementReceipt(False, FORWARD_TIMEOUT)
+            assert snap["failures"] == {} and set(snap["pending_backend"]) == {"s"}
+        finally:
+            release_upstream.set()
+            await upstream_server.close()
+
 
 # ---------------------------------------------------------------------------
 # SessionServer pending-backend retry + suspend timeout flow.
@@ -623,6 +692,19 @@ class TestSessionServerSpansAndR3(unittest.IsolatedAsyncioTestCase):
                 lease=RequestLease("chatcmpl-r", "s1", 1, 3), prepared=_prepared_turn())
         assert committed == []
 
+        # Cold-start step=0 response finishing before offload legally lacks spans even if
+        # on_response runs after RequestGate installed step=1 (must not false-positive fail).
+        server, committed, _ = _commit_server()
+        gate = RequestGate(wait_timeout=2)
+        await gate.seal(1, allow_suspended=True)
+        await gate.install_version(1, 1)
+        server.request_gate = gate
+        await server.on_response(
+            _worker_resp(output_ids=[21, 22]), FMT_OPENAI, body,
+            lease=RequestLease("chatcmpl-r", "s1", 0, 0), prepared=_prepared_turn())
+        [(_, node)] = committed
+        assert (node.model_step, node.completion_step_spans) == (0, ((0, 2),))
+
         # BUG-5: cold-resume spans below lease.model_step fail closed and reclaim keys.
         server, committed, discarded = _commit_server()
         with pytest.raises(ValueError, match="precedes lease.model_step"):
@@ -664,9 +746,15 @@ def test_on_response_invalid_spans_discards_keys(spans, output_ids, error):
 # ---------------------------------------------------------------------------
 
 def test_suspend_config_validation():
-    with pytest.raises(ValueError, match="requires_rollout_proxy=True"):
-        trainer_module._validate_cross_weight_update_rollout_config(
-            _trainer_cfg([_task_config(True), _task_config(False)]))
+    for bad_task in (
+        _task_config(False, cls_name="SingleTurnAgentLoopConfig"),
+        _task_config(True, cls_name="AgentInSandboxLoopConfig"),
+        _task_config(True, cls_name="AgentInLocalhostLoopConfig"),
+        _task_config(True, cls_name="TrialAgentLoopConfig", mode="eval"),
+    ):
+        with pytest.raises(ValueError, match="TrialAgentLoopConfig"):
+            trainer_module._validate_cross_weight_update_rollout_config(
+                _trainer_cfg([_task_config(True), bad_task]))
     trainer_module._validate_cross_weight_update_rollout_config(_trainer_cfg([_task_config(True)]))
     from xtuner.v1.rl.agent_loop_manager import DisaggAgentLoopManagerConfig
     from xtuner.v1.train.rl_trainer import RLDisaggregatedTrainerConfig

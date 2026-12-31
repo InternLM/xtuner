@@ -242,6 +242,9 @@ class RequestGate:
                 raise
             raise SessionSettlementTimeoutError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
 
+    def is_session_retired(self, session_id: str) -> bool:
+        return session_id in self._retired_sessions
+
     async def seal(self, epoch: int, *, allow_suspended: bool = False) -> dict[str, Any]:
         async with self._condition:
             if self._closed:

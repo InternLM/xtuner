@@ -349,10 +349,15 @@ def _validate_cross_weight_update_rollout_config(cfg: "BaseRLTrainerConfig") -> 
         if getattr(cfg, "sync_weights_interval", 1) > 1:
             raise ValueError("partial_rollout_mode='suspend' requires sync_weights_interval == 1")
         for task in _iter_manager_tasks(cfg.agent_loop_manager_cfg):
-            if not getattr(task.agent_loop_config, "requires_rollout_proxy", False):
+            loop = task.agent_loop_config
+            if not (
+                getattr(loop, "requires_rollout_proxy", False)
+                and any(cls.__name__ == "TrialAgentLoopConfig" for cls in type(loop).__mro__)
+                and getattr(loop, "mode", "train") == "train"
+            ):
                 raise ValueError(
-                    "partial_rollout_mode='suspend' requires all tasks to use SessionServer "
-                    "(requires_rollout_proxy=True)"
+                    "partial_rollout_mode='suspend' requires all tasks to use TrialAgentLoopConfig "
+                    f"in train mode (SessionServer + finish_agent_session); got {type(loop).__name__}"
                 )
         timeout = getattr(cfg.rollout_config, "session_server_timeout", None)
         if timeout is not None and timeout < 1800:

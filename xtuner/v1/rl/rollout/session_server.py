@@ -1107,11 +1107,14 @@ class SessionServer:
                         response = await self._forward_request(request, path=path, bound_body=body, lease=lease)
                     except asyncio.CancelledError:
                         if lease.settlement is None:
-                            lease.settlement = (
-                                SettlementReceipt(False, FORWARD_TIMEOUT)
-                                if lease.headers_sent
-                                else SettlementReceipt(True, "not_started_cancelled")
-                            )
+                            if not lease.headers_sent:
+                                lease.settlement = SettlementReceipt(True, "not_started_cancelled")
+                            elif self.defer_forward_timeouts or (
+                                self.partial_rollout_mode == "suspend"
+                                and self.request_gate is not None
+                                and self.request_gate.is_session_retired(lease.session_id)
+                            ):
+                                lease.settlement = SettlementReceipt(False, FORWARD_TIMEOUT)
                         raise
                     if metrics is not None:
                         metrics.data["http_status"] = response.status
