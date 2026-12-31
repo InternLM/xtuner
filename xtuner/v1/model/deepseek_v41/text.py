@@ -344,13 +344,13 @@ class DeepseekV41StackHooks(StackHooks[DeepseekV41StaticMeta, V41LayerCarry, _V4
 
 # Safe layered compile regions: numerically sensitive or collective regions (Sinkhorn/hc_pre,
 # router, CSA2 indexer, row-sharded Engram lookup) are guarded with ``@torch.compiler.disable``
-# while these six inner primitives compile with ``fullgraph=True`` without graph breaks or
-# routing drift.
+# while these six inner primitives compile with ``fullgraph=True, dynamic=True`` without graph
+# breaks, routing drift, or shape-driven recompilation on varying token/sequence counts.
 DEEPSEEK_V41_COMPILE_CFG: dict[str, TorchCompileOption] = ModuleCompiler.normalize_compile_cfg(
     {
-        MoEBlock.forward: TorchCompileOption(fullgraph=True),
-        MoEMLP.forward: TorchCompileOption(fullgraph=True),
-        MoEFFN._combine_epilogue: TorchCompileOption(fullgraph=True),
+        MoEBlock.forward: TorchCompileOption(fullgraph=True, dynamic=True),
+        MoEMLP.forward: TorchCompileOption(fullgraph=True, dynamic=True),
+        MoEFFN._combine_epilogue: TorchCompileOption(fullgraph=True, dynamic=True),
         hc_collapse: TorchCompileOption(fullgraph=True, dynamic=True),
         _engram_gate: TorchCompileOption(fullgraph=True, dynamic=True),
         CSA2Compressor.pool: TorchCompileOption(fullgraph=True, dynamic=True),

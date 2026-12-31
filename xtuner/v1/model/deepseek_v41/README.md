@@ -26,7 +26,7 @@ Rank 7 自包含家族包：文本 MoE + 视觉 Compose、CSA² + `SinglePassHC`
 ## 4. Engram、量化与 HF 保存（F2 / D16）
 
 - Engram v2（`engram*.py`）：N-gram 哈希残差记忆查表，按 `routing_policy`（`auto` 以 2 GiB 分流 `intra_group_fsdp` / `hierarchical_all2all`）+ 跳前去重 + AC 零重算查表 + 跨层预取 + SP halo 运行；`HasLogicalRows` 支持跨拓扑 DCP，`save_custom_param` 流式写单键 safetensors。
-- 量化清理与草稿配置对齐在写 `config.json` 前内存执行（`patch_hf_config_for_export`）；默认 6 区域编译见 `DEEPSEEK_V41_COMPILE_CFG`。
+- 量化清理与草稿配置对齐在写 `config.json` 前内存执行（`patch_hf_config_for_export`）；默认 6 区域编译见 `DEEPSEEK_V41_COMPILE_CFG`（6 区均开 `dynamic=True`）。
 - L2 私有算子 `ops/`：`kv_cache_quant` 默认走 Triton（`KV_CACHE_QUANT` 为纯 Torch oracle）；`csa2_indexer` 接 `op_cfg.sparse_indexer`（`auto`/`triton`/`torch`）。
 
 ## 5. 外部只读 `dsv41-alignment-handoff` 兼容（D15）

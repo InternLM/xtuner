@@ -1267,11 +1267,7 @@ def test_deepseek_v41_default_compile_cfg_and_dynamic_marks(monkeypatch):
     assert set(model.default_compile_cfg) == expected
     assert set(captured) == expected
     assert all(option.get("fullgraph") is True for option in DEEPSEEK_V41_COMPILE_CFG.values())
-    for dynamic_key in (
-        "xtuner.v1.module.residual.hyper_connection.hc_collapse",
-        "xtuner.v1.model.deepseek_v41.engram._engram_gate",
-        "xtuner.v1.model.deepseek_v41.csa2.compressor.CSA2Compressor.pool",
-    ):
+    for dynamic_key in expected:
         assert DEEPSEEK_V41_COMPILE_CFG[dynamic_key].get("dynamic") is True
 
     # SinglePassHC 默认编译目标已将 _single_pass_hc_pre 替换为 hc_collapse
