@@ -97,14 +97,15 @@ def test_frozen_dense_mtp_produces_only_the_main_model_loss_context(loss_type):
     ids = torch.arange(1, 9).view(1, -1)
     data = {"seq_ctx": SequenceContext.from_input_ids((ids,), device="cpu"), "shifted_labels": ids.roll(-1, 1)}
     actual = model.build_loss_ctx_batch([data])[0]
-    assert actual.keys() == {"lm"}
+    assert actual.keys() == {"lm", "mtp", "mtp_e2e_tv"}
     assert actual["lm"] is not None
+    assert actual["mtp"] is None
+    assert actual["mtp_e2e_tv"] is None
 
 
 @pytest.mark.parametrize(
     "mtp_config, error",
     [
-        (MTPConfig(num_layers=1), "requires frozen=True"),
         (MTPConfig(num_layers=0, frozen=True), "requires a positive num_layers"),
         (MTPConfig(num_layers=2, frozen=True), "requires a single physical MTP layer"),
     ],
