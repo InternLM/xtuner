@@ -1,4 +1,8 @@
-"""Real-process norm regressions; also runnable with torchrun for NCCL checks."""
+"""真实进程下的梯度归约与裁剪，可通过 torchrun 补充 NCCL 检查。
+
+TestCalTotalNormDistributed
+    test_real_gloo_norm_clipping_and_adam 检查分片范数、副本均值、裁剪和 Adam 更新。
+"""
 
 from __future__ import annotations
 
@@ -21,12 +25,15 @@ from xtuner.v1.utils.grad_norm import cal_grad_norm
 
 
 class TestCalTotalNormDistributed:
+    """分布式梯度与未分片参考值的对比。"""
+
     def test_real_gloo_norm_clipping_and_adam(self, tmp_path: Path) -> None:
         """Compare distributed clipping and Adam against a dense reference.
 
         Args:
             tmp_path (Path): Directory for the temporary Gloo rendezvous.
         """
+        # 在真实 Gloo 进程上检查分片和副本，确保精度选择能传到裁剪之前。
         context = mp.spawn(_worker, args=(4, f"file://{tmp_path / 'store'}", "cpu", 2), nprocs=4, join=False)
         deadline = time.monotonic() + 180
         try:
@@ -77,6 +84,9 @@ def _check_norms(device_type: str, ep_size: int) -> None:
     grads = [_wrap(full, local, mesh, strided)]
     torch.testing.assert_close(grads[0].full_tensor(), full)
     torch.testing.assert_close(cal_total_norm(grads, dtype=torch.float64), full.double().norm())
+    # 显式请求的高精度范数应保留到计算裁剪系数时。
+    precise, _ = cal_grad_norm(grads, dtype=torch.float64)
+    torch.testing.assert_close(precise, full.double().norm(), rtol=1e-13, atol=0)
     torch.testing.assert_close(
         cal_total_norm([_wrap(full, torch.zeros_like(local), mesh, strided)]), full.new_zeros(())
     )
@@ -90,6 +100,18 @@ def _check_norms(device_type: str, ep_size: int) -> None:
     # unsupported uneven strided layouts. All ranks still join the reduction.
     flat_mesh = init_device_mesh(device_type, (2 * ep_size,))
     rank = dist.get_rank()
+    from xtuner.v1.model.base import reduce_replicated_grads
+
+    # 正负大数互相抵消，验证以 FP64 聚合后仍将结果写回原 FP32 梯度。
+    replicas = full.new_ones((flat_mesh.size(), 2))
+    replicas[0, 0], replicas[-1, 0] = 2**26, -(2**26)
+    replica = torch.nn.Parameter(_wrap(replicas[rank], replicas[rank], flat_mesh, (Replicate(),)))
+    replica.grad = _wrap(replicas[rank], replicas[rank], flat_mesh, (Replicate(),))
+    original = replica.grad
+    reduce_replicated_grads([("replica", replica)], accumulation_dtype=torch.float64)
+    assert replica.grad is original
+    torch.testing.assert_close(original.to_local(), replicas.double().mean(0).float(), rtol=0, atol=0)
+
     for rows in (2 * ep_size + 1, 1):
         reference = torch.arange(rows * 3, dtype=torch.float32, device=device).reshape(rows, 3) + 1
         width = (rows + flat_mesh.size() - 1) // flat_mesh.size()

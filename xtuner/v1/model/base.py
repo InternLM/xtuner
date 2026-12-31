@@ -653,7 +653,9 @@ class _HFSaveBucketItem(NamedTuple):
     reconstruction_bytes: int
 
 
-def reduce_replicated_grads(params: Iterable[tuple[str, torch.Tensor]]) -> None:
+def reduce_replicated_grads(
+    params: Iterable[tuple[str, torch.Tensor]], *, accumulation_dtype: torch.dtype | None = None
+) -> None:
     """Mean-reduce the gradients that FSDP leaves unreduced.
 
     Parameters kept outside FSDP's param groups exist as one full copy per rank, so PyTorch never
@@ -663,7 +665,10 @@ def reduce_replicated_grads(params: Iterable[tuple[str, torch.Tensor]]) -> None:
     Args:
         params (Iterable[tuple[str, torch.Tensor]]): Runtime names and the parameters to reduce; entries
             whose ``grad`` is ``None`` are ignored.
+        accumulation_dtype: Optional higher precision for the collective. The result
+            is stored in the original gradient dtype.
     """
+    restore: list[tuple[torch.Tensor, torch.Tensor]] = []
     grads_by_group: dict[dist.ProcessGroup, list[torch.Tensor]] = {}
     for _, param in params:
         if param.grad is None or not isinstance(param, DTensor):
@@ -687,6 +692,10 @@ def reduce_replicated_grads(params: Iterable[tuple[str, torch.Tensor]]) -> None:
             group, replica_size = flat_mesh.get_group(), flat_mesh.size()
 
         grad = param.grad.to_local() if isinstance(param.grad, DTensor) else param.grad
+        if accumulation_dtype is not None and grad.dtype != accumulation_dtype:
+            work = grad.to(accumulation_dtype)
+            restore.append((grad, work))
+            grad = work
         # Pre-scale locally so the SUM all_reduce below yields the mean across replicas.
         grad.div_(replica_size)
         grads_by_group.setdefault(group, []).append(grad)
@@ -695,6 +704,8 @@ def reduce_replicated_grads(params: Iterable[tuple[str, torch.Tensor]]) -> None:
         with dist._coalescing_manager(group=group):
             for grad in grads:
                 dist.all_reduce(grad, dist.ReduceOp.SUM, group=group)
+    for original, work in restore:
+        original.copy_(work)
 
 
 class PrecisionPolicy:
