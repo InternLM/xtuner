@@ -9,11 +9,14 @@ TestFlashMlaCudnnSparseMLASink
     test_forward_and_backward_with_a_sink_match_torch_reference   带 sink 的前反向与 torch 参考一致（含空行）
     test_a_sink_of_minus_inf_is_the_path_without_a_sink            sink 为 -inf 时与不带 sink 的路径逐位相同
     test_rows_without_a_valid_slot_get_zero_gradients               全部为空行时梯度为零且不卡死
+    test_replay_sink_gradients_repeat                            重复反向的 dQ、dKV 和 dSink 逐位相同
     test_deterministic_mode_rejects_a_sink                          确定性模式下的反向不支持 sink，明确报错
     test_rejects_a_sink_of_the_wrong_shape                          sink 的形状或类型不对时报错
 TestFlashMlaCudnnSinkContract
     test_fake_tensors_trace_with_and_without_a_sink          不带 sink 的调用在 FakeTensorMode 里也追得进去
     test_the_kernel_takes_the_sink_only_when_there_is_one     没有 sink 时不给 flash_mla 传 attn_sink
+    test_replay_requires_frontend_support                    旧版 cuDNN 不支持指定参数时提前报错
+    test_replay_options                                         确定性反向和长 KV 阈值
     test_the_runtime_check_asks_for_a_kernel_with_the_sink    要 sink 时装的 flash_mla 不认 attn_sink 就报错
 TestDeterministicSparseMLABackward
     test_deterministic_mode_backward_bitwise_repeatable   确定性模式下反向逐位可重复
@@ -184,6 +187,29 @@ class TestFlashMlaCudnnSparseMLASink:
         from xtuner.v1.ops.sparse_mla import cudnn_dsa
 
         monkeypatch.setattr(cudnn_dsa, "XTUNER_DETERMINISTIC", False)
+        monkeypatch.delenv("DCP_DETERMINISTIC_SINK", raising=False)
+        monkeypatch.delenv("DCP_LONG_KV", raising=False)
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not _flash_mla_cudnn_available(), reason="requires FlashMLA + cuDNN DSA runtimes")
+    def test_replay_sink_gradients_repeat(self, monkeypatch):
+        # 同一前向重复反传，检查带空查询的三个梯度。
+        import inspect
+
+        from cudnn.deepseek_sparse_attention.sparse_attention_backward import sparse_attention_backward_wrapper
+
+        if "deterministic" not in inspect.signature(sparse_attention_backward_wrapper).parameters:
+            pytest.skip("cuDNN frontend lacks deterministic sink backward")
+        monkeypatch.setenv("DCP_DETERMINISTIC_SINK", "1")
+        q, kv, indices, sink = _window_inputs()
+        inputs = tuple(t.requires_grad_() for t in (q, kv, sink))
+        out = flash_mla_cudnn_sparse_mla(q, kv, indices, scaling=512**-0.5, value_dim=512, attn_sink=sink)
+        grad = torch.randn_like(out.raw_output)
+        first = torch.autograd.grad(out.raw_output, inputs, grad, retain_graph=True)
+        second = torch.autograd.grad(out.raw_output, inputs, grad)
+        for a, b in zip(first, second, strict=True):
+            assert torch.isfinite(a).all() and torch.equal(a, b)
+        assert not first[0][:3].count_nonzero()
 
     @pytest.mark.gpu
     @pytest.mark.skipif(not _flash_mla_cudnn_available(), reason="requires FlashMLA + cuDNN DSA runtimes")
@@ -345,6 +371,38 @@ class TestFlashMlaCudnnSinkContract:
         _flash_mla_cudnn_forward(q, kv, indices, 0.044, 512)
         _flash_mla_cudnn_forward(q, kv, indices, 0.044, 512, torch.zeros(64, device="cuda"))
         assert [sorted(call) for call in calls] == [["d_v"], ["attn_sink", "d_v"]]
+
+    def test_replay_options(self, monkeypatch):
+        # 短 KV 和默认路径保留前端默认值，长 KV 按实际行数启用 relay 64。
+        from xtuner.v1.ops.sparse_mla.cudnn_dsa import _sink_backward_options
+
+        monkeypatch.delenv("DCP_DETERMINISTIC_SINK", raising=False)
+        monkeypatch.delenv("DCP_LONG_KV", raising=False)
+        assert _sink_backward_options(524288) == {}
+        monkeypatch.setenv("DCP_LONG_KV", "1")
+        with pytest.raises(ValueError, match="DCP_DETERMINISTIC_SINK"):
+            _sink_backward_options(524288)
+        monkeypatch.setenv("DCP_DETERMINISTIC_SINK", "1")
+        assert _sink_backward_options(524287) == {"deterministic": True}
+        assert _sink_backward_options(524288) == {"deterministic": True, "deterministic_relay_cluster_size": 64}
+        monkeypatch.setenv("DCP_LONG_KV", "0")
+        assert _sink_backward_options(1048576) == {"deterministic": True}
+
+    def test_replay_requires_frontend_support(self, monkeypatch):
+        # 只要求带 sink 的路径检查 cuDNN 参数，默认路径和短序列配置仍兼容。
+        monkeypatch.setitem(
+            sys.modules, "flash_mla", types.SimpleNamespace(flash_mla_sparse_fwd=lambda attn_sink: None)
+        )
+        monkeypatch.setitem(sys.modules, "cudnn", types.ModuleType("cudnn"))
+        frontend = types.SimpleNamespace(sparse_attention_backward_wrapper=lambda deterministic: None)
+        monkeypatch.setitem(sys.modules, "cudnn.deepseek_sparse_attention.sparse_attention_backward", frontend)
+        monkeypatch.setenv("DCP_DETERMINISTIC_SINK", "1")
+        monkeypatch.setenv("DCP_LONG_KV", "0")
+        ensure_flash_mla_cudnn_runtime_available(attn_sink=True)
+        monkeypatch.setenv("DCP_LONG_KV", "1")
+        ensure_flash_mla_cudnn_runtime_available(attn_sink=False)
+        with pytest.raises(RuntimeError, match="deterministic_relay_cluster_size"):
+            ensure_flash_mla_cudnn_runtime_available(attn_sink=True)
 
     def test_the_runtime_check_asks_for_a_kernel_with_the_sink(self, monkeypatch):
         # 要 sink 时，装的 flash_mla 不认 attn_sink 就在建配置时报错，不是训到第一步才炸。

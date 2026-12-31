@@ -31,6 +31,7 @@ from torch import Tensor
 from .cudnn_dsa import (
     _cudnn_dsa_sparse_mla_backward_op,
     _cudnn_dsa_sparse_mla_backward_with_sink_op,
+    _sink_backward_options,
     ensure_cudnn_dsa_runtime_available,
 )
 from .flash_mla import _FLASH_MLA_HEAD_ALIGNMENT, ensure_flash_mla_runtime_available
@@ -181,6 +182,17 @@ def ensure_flash_mla_cudnn_runtime_available(attn_sink: bool = False) -> None:
     ensure_cudnn_dsa_runtime_available()
     if attn_sink:
         from flash_mla import flash_mla_sparse_fwd
+
+        # Validate the long-KV path before the first large backward allocates its workspace.
+        options = _sink_backward_options()
+        if options:
+            from cudnn.deepseek_sparse_attention.sparse_attention_backward import sparse_attention_backward_wrapper
+
+            missing = options.keys() - inspect.signature(sparse_attention_backward_wrapper).parameters.keys()
+            if missing:
+                raise RuntimeError(
+                    f"Deterministic attention sink requires cuDNN backward support for {sorted(missing)}."
+                )
 
         try:
             takes_the_sink = "attn_sink" in inspect.signature(flash_mla_sparse_fwd).parameters

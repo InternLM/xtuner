@@ -774,8 +774,10 @@ def test_split_tables_match_whole_tables_in_three_processes(tmp_path):
 class TestTwoHopLookup:
     """Check lookup routing independently of parameter sharding."""
 
-    def test_two_hop_lookup(self, tmp_path):
+    @pytest.mark.parametrize("deterministic_rows", ["0", "1"])
+    def test_two_hop_lookup(self, tmp_path, monkeypatch, deterministic_rows):
         # 两组各两个进程，覆盖组内中转、跨组查表和反向梯度归并。
+        monkeypatch.setenv("DCP_DETERMINISTIC_ROWS", deterministic_rows)
         _run_processes(tmp_path, tmp_path, world_size=4)
 
 

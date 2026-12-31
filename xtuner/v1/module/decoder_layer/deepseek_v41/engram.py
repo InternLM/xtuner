@@ -3,6 +3,7 @@
 memory lookup."""
 
 import math
+import os
 from typing import Any, NamedTuple, cast
 
 import numpy as np
@@ -367,6 +368,15 @@ def _return_rows(values: torch.Tensor, order: torch.Tensor, route: _RowRoute) ->
     return result
 
 
+def _sum_owner_rows(values: torch.Tensor, ids: torch.Tensor, num_rows: int) -> torch.Tensor:
+    """Accumulate hits on the owner before averaging over the global row
+    shards."""
+    if os.getenv("DCP_DETERMINISTIC_ROWS") == "1":
+        # Group duplicate IDs in embedding backward instead of racing index_add_ atomics.
+        return torch.ops.aten.embedding_dense_backward.default(values, ids, num_rows, -1, False)
+    return values.new_zeros((num_rows, values.size(1))).index_add_(0, ids, values)
+
+
 class _OwnerShardedEmbedding(torch.autograd.Function):
     """Exchange requests, return embeddings on the inverse route and replay
     requests for gradients.
@@ -429,15 +439,13 @@ class _OwnerShardedEmbedding(torch.autograd.Function):
             owned = route.exchange(owned.index_select(0, order))
         owned = owned.to(ctx.weight_dtype)
         local_ids = incoming_rows - ctx.local_rows
-        weight_gradient = owned.new_zeros(ctx.weight_shape)
-        # Average once over the global row owners for either lookup route.
         if ctx.fp32_row_accumulation:
             rows, inverse = torch.unique(local_ids, return_inverse=True)
-            sums = owned.new_zeros((rows.numel(), owned.size(1)), dtype=torch.float32)
-            sums.index_add_(0, inverse, owned.float())
+            sums = _sum_owner_rows(owned.float(), inverse, rows.numel())
+            weight_gradient = owned.new_zeros(ctx.weight_shape)
             weight_gradient.index_copy_(0, rows, sums.div_(ctx.world_size).to(ctx.weight_dtype))
         else:
-            weight_gradient.index_add_(0, local_ids, owned).div_(ctx.world_size)
+            weight_gradient = _sum_owner_rows(owned, local_ids, ctx.weight_shape[0]).div_(ctx.world_size)
         return weight_gradient, None, None, None, None, None
 
 
