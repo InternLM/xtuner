@@ -32,6 +32,12 @@ flowchart LR
 
 混合 VLM batch 中的纯文本样本没有像素，非视觉 consumer 只清理冗余模态元数据并重建 `(1, T)` 位置。视觉 consumer 在 NCCL/Gloo 下仅 SP rank 0 拉取像素并广播，异常同步给全组。
 
+## Loss 声明的 pack 字段与 score centering
+
+- `BaseRLLossConfig.required_loss_keys`（默认空）声明 loss 额外读取的 pack 字段；`ActorWorker._stage_loss_keys()` 把当前 loss 的声明并入 Stage 1/2/4 的 `PackSpec.loss_keys`，`TrainBatch(required_loss_keys=...)` 在构建样本时一次性加载、位移并校验这些字段，缺失立即报错。
+- `sampler_topk_ids` / `sampler_topk_logprobs` 与 `rollout_logprobs` 同样位移到 `[1, T-1, k]`；同一 batch 内宽度必须一致，padding 与空调度 pack 补 `-1` / `-inf`，SP 在 CPU 上按 dim=1 切分并以同样缺省值补齐；`BaseRLLossKwargs` 携带两者经过 `build(..., like=...)` 的 CPU 切分与 `to(device)`。
+- `ScoreCenteringLossConfig` 声明这三个字段；`skip_unused_old_logprobs=True` 且无 KL 时 `requires_old_logprobs=False`，全程不读旧策略 logprobs，loss 自行通过 `rollout_is.record_ratio` 记录训练/采样比（step 0 通过捕获的起始 logprobs 走旧策略指标路径记录一次），并输出 `sc_train_logp` / `sc_rollout_logp` / `sc_rollout_kl`。
+
 ## 紧凑 Teacher 目标
 
 Rollout Teacher 与 Train Teacher 都写入 `TrainSample.teacher_targets: CompactTeacherTargets | None`：
@@ -62,5 +68,5 @@ Rollout Teacher 与 Train Teacher 都写入 `TrainSample.teacher_targets: Compac
 ```bash
 pytest tests/rl/test_train_batch_contract.py tests/rl/test_glm53_multimodal_inputs.py \
   tests/rl/test_routed_experts_dtype.py tests/rl/test_mopd_old_forward_skip.py \
-  tests/loss/test_distillation_old_logprobs_optional.py --durations=0
+  tests/loss/test_distillation_old_logprobs_optional.py tests/loss/test_score_centering_loss.py --durations=0
 ```

@@ -14,7 +14,7 @@ import ray
 import torch
 import torch.distributed as dist
 
-from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
+from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState, SamplerTopK
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.base import TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
@@ -55,7 +55,10 @@ _BATCH_GATED_LOSS_KEYS: Final = frozenset(
 )
 # Critic target rows exist only when the batch collects them or a consumer asks for them.
 _CRITIC_TARGET_LOSS_KEYS: Final = frozenset({"returns", "old_values"})
-_VALID_LOSS_KEYS: Final = frozenset((*_ALWAYS_PRESENT_LOSS_KEYS, *_BATCH_GATED_LOSS_KEYS, "trial_grad_tokens"))
+_SAMPLER_TOPK_KEYS: Final = ("sampler_topk_ids", "sampler_topk_logprobs")
+_VALID_LOSS_KEYS: Final = frozenset(
+    (*_ALWAYS_PRESENT_LOSS_KEYS, *_BATCH_GATED_LOSS_KEYS, "trial_grad_tokens", *_SAMPLER_TOPK_KEYS)
+)
 
 
 @dataclass(frozen=True)
@@ -178,6 +181,7 @@ class TrainBatch:
         model_cfg: TransformerConfig | BaseComposeConfig,
         teacher_loss_keys: list[str],
         distillation_config: DistillationConfig | None,
+        required_loss_keys: Sequence[str] = (),
     ) -> None:
         self.plan = rank_plan
         self.attrs = attrs
@@ -185,12 +189,15 @@ class TrainBatch:
         self.model_cfg = model_cfg
         self.teacher_loss_keys = teacher_loss_keys
         self.distillation_config = distillation_config
+        self.required_loss_keys = list(required_loss_keys)
+        self._load_sampler_topk = any(key in self.required_loss_keys for key in _SAMPLER_TOPK_KEYS)
         loss_config = None if distillation_config is None else distillation_config.loss_config
         self._teacher_ignore_idx = -100 if loss_config is None else loss_config.ignore_idx
         self._teacher_top_k = None if loss_config is None else loss_config.top_k
         self._samples: list[TrainSample] = [
             self._build_sample(state, attrs["use_3d_position_ids"], teacher_adapter) for state in states
         ]
+        self._sampler_topk_width = self._check_sampler_topk_width()
 
         if "trial_supervised_tokens" in attrs:
             totals = attrs["trial_supervised_tokens"]
@@ -293,6 +300,15 @@ class TrainBatch:
                     if not all(value is not None for value in values):
                         raise ValueError(f"Required pack field {key} must be present on every sample: {key}")
                     fields[key] = torch.cat([cast(torch.Tensor, value) for value in values], dim=1)
+            if self._load_sampler_topk:
+                topk_keys = [key for key in _SAMPLER_TOPK_KEYS if _wanted(key)]
+                if topk_keys:
+                    # Presence and width were checked once when the samples were built.
+                    topk = [cast(tuple[torch.Tensor, torch.Tensor], sample.sampler_topk) for sample in samples]
+                    if "sampler_topk_ids" in topk_keys:
+                        fields["sampler_topk_ids"] = torch.cat([ids for ids, _ in topk], dim=1).long()
+                    if "sampler_topk_logprobs" in topk_keys:
+                        fields["sampler_topk_logprobs"] = torch.cat([logprobs for _, logprobs in topk], dim=1)
         else:
             # Scheduling-only padding slot: the whole pack materializes as padding.
             fields = self._empty_loss_fields(padding_len, requested_keys=requested_keys)
@@ -612,10 +628,19 @@ class TrainBatch:
 
     def _loss_keys(self) -> list[str]:
         keys = list(self.attrs["pack_loss_keys"])
-        for key in self.teacher_loss_keys:
+        for key in (*self.teacher_loss_keys, *self.required_loss_keys):
             if key not in keys:
                 keys.append(key)
         return keys
+
+    def _check_sampler_topk_width(self) -> int:
+        # A rank without samples only materializes padding packs; their width never meets real rows.
+        if not self._load_sampler_topk:
+            return 0
+        widths = {sample.sampler_topk[0].shape[-1] for sample in self._samples if sample.sampler_topk is not None}
+        if len(widths) > 1:
+            raise ValueError(f"Sampler top-k width must be equal across a batch, got {sorted(widths)}")
+        return widths.pop() if widths else 1
 
     def _expand_rows(self, payload: list[float] | TokenBatchProto) -> list[torch.Tensor]:
         if isinstance(payload, TokenBatchProto):
@@ -818,6 +843,18 @@ class TrainBatch:
         if state.logprobs is not None:
             rollout_logprobs = torch.tensor(state.logprobs[1:], dtype=torch.float32).unsqueeze(0)
 
+        sampler_topk: tuple[torch.Tensor, torch.Tensor] | None = None
+        if self._load_sampler_topk:
+            if state.sampler_topk is None:
+                raise ValueError(
+                    f"The policy loss requires sampler_topk on every sample: rollout_id={state.rollout_id}"
+                )
+            sampler_topk = _shifted_sampler_topk(
+                state.sampler_topk,
+                shifted_labels=shifted_labels,
+                vocab_size=_language_cfg(self.model_cfg).vocab_size,
+            )
+
         position_ids = state.position_ids
         if use_3d_position_ids and (position_ids is None or position_ids.ndim != 3):
             seq_len = input_ids_t.size(-1)
@@ -862,6 +899,7 @@ class TrainBatch:
             teacher_index=teacher_index,
             teacher_targets=compact_targets,
             tool_protocol=tool_protocol,
+            sampler_topk=sampler_topk,
             reward_score=float(state.reward["score"])
             if state.reward is not None and "score" in state.reward
             else None,
@@ -898,6 +936,10 @@ class TrainBatch:
             return torch.zeros((1, padding_len), dtype=torch.int32)
         if key == "tool_protocol":
             return torch.full((1, padding_len, 2), -1, dtype=torch.int32)
+        if key == "sampler_topk_ids":
+            return torch.full((1, padding_len, self._sampler_topk_width), -1, dtype=torch.long)
+        if key == "sampler_topk_logprobs":
+            return torch.full((1, padding_len, self._sampler_topk_width), float("-inf"), dtype=torch.float32)
         if key == "teacher_indices":
             return torch.full((1, padding_len), -1, dtype=torch.long)
         if key in ("teacher_logprobs", "target_token_ids"):
@@ -921,6 +963,39 @@ class TrainBatch:
             # 显式哨兵只携带行数；SP 切分后按全局位置确定性填充，且不分配假路由张量。
             pad_seq_ctx.rollout_routed_experts = _RoutedExpertsPadding(padding_len)  # type: ignore[assignment]
         return pad_seq_ctx
+
+
+def _shifted_sampler_topk(
+    sampler_topk: SamplerTopK, *, shifted_labels: list[int], vocab_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate the trained rows of a sampler top-k record and return them shifted to ``[1, T - 1, k]``."""
+    num_rows = len(shifted_labels) + 1
+    if sampler_topk.token_ids.shape[0] != num_rows:
+        raise ValueError(f"sampler_topk rows {sampler_topk.token_ids.shape[0]} do not match input_ids {num_rows}")
+    # Row t produced input_ids[t]; the loss position t predicts input_ids[t + 1], like rollout_logprobs.
+    ids = sampler_topk.token_ids[1:]
+    logprobs = sampler_topk.logprobs[1:]
+    present = ids >= 0
+    if ((ids < -1) | (ids >= vocab_size)).any():
+        raise ValueError(f"Sampler top-k token ids must be -1 or in [0, {vocab_size})")
+    if not np.where(present, np.isfinite(logprobs) & (logprobs <= 0), np.isneginf(logprobs)).all():
+        raise ValueError("Sampler top-k logprobs must be finite and <= 0 for recorded ids and -inf for id -1")
+    sorted_ids = np.sort(ids, axis=-1)
+    if ((sorted_ids[:, 1:] == sorted_ids[:, :-1]) & (sorted_ids[:, 1:] >= 0)).any():
+        raise ValueError("Sampler top-k token ids must be distinct within a row")
+    # A producer that records the sampler distribution records it for every generated token.
+    missing = (np.asarray(shifted_labels) != -100) & ~present.any(axis=-1)
+    if missing.any():
+        raise ValueError(
+            f"Sampler top-k must record a head for every supervised token; missing at shifted positions "
+            f"{np.flatnonzero(missing).tolist()}"
+        )
+    # Copy: arrays deserialized by Ray are read-only views of the object store.
+    return torch.tensor(ids).unsqueeze(0), torch.tensor(logprobs).unsqueeze(0)
+
+
+def _language_cfg(model_cfg: TransformerConfig | BaseComposeConfig):
+    return model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
 
 
 def _get_sp_process_group(sp_mesh: DeviceMesh | None) -> dist.ProcessGroup | None:
