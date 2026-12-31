@@ -43,6 +43,18 @@ def _content_tokenizer(backend, base_vocab_size, added_len):
     return content
 
 
+def encode_literal_text(tokenizer, text: str) -> list[int]:
+    """Encode ``text`` strictly as literal content without matching
+    added/special control tokens."""
+    if not text:
+        return []
+    raw_backend = getattr(tokenizer, "backend_tokenizer", None)
+    if raw_backend is None:
+        raise ValueError("Special-token literals require a fast tokenizer with a tokenizers backend.")
+    backend = _content_tokenizer(*_backend_version(raw_backend))
+    return list(backend.encode(text, add_special_tokens=False).ids)
+
+
 def encode_with_literal_spans(
     tokenizer,
     text: str,
