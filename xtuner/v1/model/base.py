@@ -1134,7 +1134,8 @@ class BaseModel(nn.Module):
         )
 
     def _fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
-        """Parameters inside ``module`` that ``fully_shard`` leaves to the model.
+        """Parameters inside ``module`` that ``fully_shard`` leaves to the
+        model.
 
         The FP32 parameters pinned by the precision policy are excluded by the caller. This hook
         is for a model that shards a parameter on a mesh of its own and reads the local shard

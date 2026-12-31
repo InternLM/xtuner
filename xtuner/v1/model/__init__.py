@@ -54,7 +54,8 @@ def get_model_config(model_alias: str):
 
 
 def _checkpoint_model_type(model_path: Path) -> str | None:
-    """Return ``model_type`` from a checkpoint's ``config.json`` without ``AutoConfig``."""
+    """Return ``model_type`` from a checkpoint's ``config.json`` without
+    ``AutoConfig``."""
     config_file = Path(model_path) / "config.json"
     if not config_file.is_file():
         return None
