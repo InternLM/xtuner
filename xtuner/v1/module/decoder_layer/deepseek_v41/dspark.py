@@ -746,7 +746,8 @@ class DeepseekV41DSparkAttention(CSA2Attention):
 
 
 def _attach_normal_init(module: nn.Module, initializer_range: float) -> None:
-    """Attach a leaf ``init_weights`` so ``default_init_weights`` initializes ``weight`` once with ``std``."""
+    """Attach a leaf ``init_weights`` so ``default_init_weights`` initializes
+    ``weight`` once with ``std``."""
 
     def init_weights() -> None:
         init_params(module.get_parameter("weight"), partial(nn.init.normal_, mean=0.0, std=initializer_range))
@@ -791,7 +792,8 @@ class DeepseekV41ConfidenceHead(nn.Module):
 
 
 class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
-    """One native DeepSeek-V4.1 DSpark stage (``mtp.{stage_idx}``) on Layer 4's composed decoder layer.
+    """One native DeepSeek-V4.1 DSpark stage (``mtp.{stage_idx}``) on Layer 4's
+    composed decoder layer.
 
     Reuses ``DeepseekV41DecoderLayer``'s ``SinglePassHC`` sites, ``DeepseekV41Gate`` and ``MoEFFN`` so
     routed experts, shared experts, EP/ExpertTP dispatchers and ``torch_moe_path`` behave identically

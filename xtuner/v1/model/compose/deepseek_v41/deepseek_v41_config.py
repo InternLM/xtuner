@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Configs of the DeepSeek-V4.1 vision tower, aligner and vision-language model.
+"""Configs of the DeepSeek-V4.1 vision tower, aligner and vision-language
+model.
 
 The release has no transformers implementation, so the fields are read from the checkpoint's
 ``config.json`` directly and keep the names of its ``vision_config``. The sizing fields of the same
@@ -158,7 +159,8 @@ class DeepseekV41AlignerConfig(XTunerBaseModelConfig):
 
 
 def _with_vision_router(text_config: DeepseekV41Config) -> DeepseekV41Config:
-    """Return ``text_config`` with the image-token router bias enabled (``router.vision_bias=True``)."""
+    """Return ``text_config`` with the image-token router bias enabled
+    (``router.vision_bias=True``)."""
     return text_config.model_copy(update={"router": text_config.router.model_copy(update={"vision_bias": True})})
 
 
