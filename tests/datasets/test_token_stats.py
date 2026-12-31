@@ -249,7 +249,7 @@ class TestTokenStatsCache:
             fn = OpenaiTokenizeFunction(tokenizer, template, max_length=limit, tokenizer_hash="test")
             return JsonlDataset(
                 path,
-                cache_dir=tmp_path / ("cache" if record else f"training_{limit}"),
+                cache_dir=tmp_path / "cache",
                 name="subset",
                 tokenize_fn=TokenStatsTokenizeFunction(fn) if record else fn,
             )
@@ -287,7 +287,7 @@ class TestTokenStatsCache:
             fn = FtdpTokenizeFunction(_tokenizer(), chat_template="qwen", max_length=limit, tokenizer_hash="test")
             return JsonlDataset(
                 path,
-                cache_dir=tmp_path / ("cache" if record else f"training_{limit}"),
+                cache_dir=tmp_path / "cache",
                 name="subset",
                 tokenize_fn=TokenStatsTokenizeFunction(fn) if record else fn,
             )

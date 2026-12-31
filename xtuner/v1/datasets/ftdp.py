@@ -742,7 +742,7 @@ class FtdpTokenizeFunction(CachableTokenizeFunction):
                 + hashlib.sha256(inspect.getsource(self.__class__.__init__).encode()).hexdigest()[:16]
             )
 
-            self._hash = f"{_tokenizer_hash}_{_template_hash}_{_source_hash}"
+            self._hash = f"{_tokenizer_hash}_{_template_hash}_{self.max_length}_{_source_hash}"
         else:
             assert isinstance(self._hash, str), (
                 "hash is not a valid string, it means `FtdpTokenizeFunction._hash` is modified by user."
