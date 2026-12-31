@@ -58,13 +58,14 @@ from xtuner.v1.module.attention.kda import KDAConfig
 # everything around the one break instead of falling back to eager for the whole method
 # (design doc F6's compile row).
 #
-# Compile hc_pre to fuse its FP32 rms-norm intermediates. _hc_post_eager's stream loop no longer
-# materializes an H-by-H-by-D tensor, but compilation still fuses its elementwise operations.
-# Register both independently because the EP table drops _pre_moe_forward/_post_moe_forward
-# and would otherwise leave 42 of 45 layers running these primitives eagerly.
+# mHC's hc_pre is deliberately not compiled: its 20-iteration Sinkhorn softmax perturbs the
+# residual stream enough to blow the 45-layer train/rollout mismatch_kl_rev from 0.325 to
+# 631,728. It is decorated with @torch.compiler.disable so Dynamo cannot inline it into the
+# enclosing MoE-layer or dense-layer compile regions either. Keeping the enclosing
+# _pre_moe_forward / _post_moe_forward boundaries under EP lets the layer-internal
+# Norm/Gate/SharedExpert and MoEBlock clamped_swiglu fuse there too (so _hc_post_eager no
+# longer needs an independent entry).
 GLM53_MOE_NON_EP_COMPILE_CFG: dict[str, TorchCompileOption] = {
-    "xtuner.v1.module.decoder_layer.mhc.hc_pre": TorchCompileOption(fullgraph=True),
-    "xtuner.v1.module.decoder_layer.mhc._hc_post_eager": TorchCompileOption(fullgraph=True),
     "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEBlock.forward": TorchCompileOption(fullgraph=True),
     "xtuner.v1.model.moe.glm53.decoder_layer.Glm53MoEDecoderLayer._pre_moe_forward": TorchCompileOption(
         fullgraph=False
@@ -81,11 +82,8 @@ GLM53_MOE_NON_EP_COMPILE_CFG: dict[str, TorchCompileOption] = {
     **DEFAULT_FLOAT8_CFG,
 }
 
-# Under EP, drop the whole MoE-layer compile boundary (all2all dispatch doesn't trace safely),
-# matching GLM-5.2's convention.
+# Keep the same per-layer boundaries for EP as for non-EP.
 GLM53_MOE_EP_COMPILE_CFG = GLM53_MOE_NON_EP_COMPILE_CFG.copy()
-GLM53_MOE_EP_COMPILE_CFG.pop("xtuner.v1.model.moe.glm53.decoder_layer.Glm53MoEDecoderLayer._pre_moe_forward")
-GLM53_MOE_EP_COMPILE_CFG.pop("xtuner.v1.model.moe.glm53.decoder_layer.Glm53MoEDecoderLayer._post_moe_forward")
 
 
 class Glm53TextMoE(MoE):

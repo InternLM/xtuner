@@ -549,7 +549,7 @@ class MoEDecoderLayer(nn.Module):
             # MoEBlock is fullgraph-compiled and shared by all decoder layers. Only the routed-token
             # dimension varies, so make it dynamic before entering the compile boundary to keep one
             # AOT Autograd save plan across the original forward and checkpoint replay.
-            torch._dynamo.mark_dynamic(post_dispatched["hidden_states"], 0)
+            torch._dynamo.maybe_mark_dynamic(post_dispatched["hidden_states"], 0)
         experts_out = self.experts(
             post_dispatched["hidden_states"],
             post_dispatched["tokens_per_expert"],
@@ -702,7 +702,7 @@ class MoEDecoderLayer(nn.Module):
                 self.recv_tokens_hook(post_dispatched["hidden_states"].shape[0])
             if self.ep_mesh is not None:
                 # Preserve the same dynamic-token compile contract for every in-layer micro-batch.
-                torch._dynamo.mark_dynamic(post_dispatched["hidden_states"], 0)
+                torch._dynamo.maybe_mark_dynamic(post_dispatched["hidden_states"], 0)
             experts_out = self.experts(
                 post_dispatched["hidden_states"],
                 post_dispatched["tokens_per_expert"],

@@ -227,9 +227,11 @@ class TestHCPostFP32Precision:
 
         values = [t.detach().requires_grad_(True) for t in inputs]
         refs = [t.detach().clone().requires_grad_(True) for t in inputs]
-        fn = torch.compile(forward, fullgraph=True) if compiled else forward
+        # hc_pre is @torch.compiler.disable (Sinkhorn softmax compile explodes kl_rev), so the
+        # surrounding ops compile while hc_pre itself stays a graph break.
+        fn = torch.compile(forward, fullgraph=False) if compiled else forward
         actual = fn(*values)
-        reference_fn = torch.compile(reference, fullgraph=True) if compiled else reference
+        reference_fn = torch.compile(reference, fullgraph=False) if compiled else reference
         expected = reference_fn(*refs)
         torch.testing.assert_close(actual, expected, atol=2e-5, rtol=8e-3)
         grad = torch.randn_like(actual)

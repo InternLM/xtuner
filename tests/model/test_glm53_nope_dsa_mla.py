@@ -435,3 +435,32 @@ class TestNoPEDSAMLAConfigRMSNormEps:
             hf_attn = Glm5NextTextAttention(config, layer_idx=0)
         assert hf_attn.q_a_layernorm.variance_epsilon == 1e-5
         assert hf_attn.kv_a_layernorm.variance_epsilon == 1e-5
+
+
+class TestNoPEDSAMLAFrozenIndexerCheckpointReuse:
+    def test_frozen_indexer_output_is_reused_during_checkpoint_replay(self):
+        """A checkpointed DSA layer must not rerun the frozen indexer on the backward replay.
+
+        Wrapping the no-grad indexer call in ``reuse_during_recompute`` reuses the cached top-k
+        indices so the 131K quadratic KPool scoring runs once per forward instead of twice.
+        """
+        from xtuner.v1.model.utils import apply_activation_checkpointing
+
+        torch.manual_seed(1)
+        module = _xtuner_module()
+        indexer_calls: list[int] = []
+        hook = module.indexer.register_forward_hook(lambda *_: indexer_calls.append(1))
+        wrapped = apply_activation_checkpointing(module, preserve_rng_state=False)
+
+        seq_len = 11
+        hidden_states = torch.randn(1, seq_len, HIDDEN, requires_grad=True)
+        seq_ctx = SequenceContext.from_input_ids((torch.zeros(1, seq_len, dtype=torch.long),), device="cpu")
+        try:
+            out = wrapped(hidden_states, position_embeddings=None, seq_ctx=seq_ctx)
+            assert len(indexer_calls) == 1
+            out["projected_output"].float().sum().backward()
+        finally:
+            hook.remove()
+
+        assert len(indexer_calls) == 1, "checkpoint replay must reuse the cached top-k ids"
+        assert hidden_states.grad is not None and torch.isfinite(hidden_states.grad).all()

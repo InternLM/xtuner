@@ -279,3 +279,17 @@ class TestGlm53DecoderLayerCompile:
 
         assert out.shape == streams.shape
         assert torch.isfinite(out).all()
+
+
+class TestGlm53DynamicShapeGuards:
+    def test_mark_dynamic_uses_weak_marks_for_single_document_offsets(self):
+        """Single-document packs have cu_seq_lens size 2; hard mark_dynamic trips Dynamo's
+        ConstraintViolationError, so offsets must be weak-marked instead."""
+        from xtuner.v1.model.base import BaseModel
+
+        seq_ctx = _seq_ctx(9, "cpu")
+        BaseModel._mark_dynamic(None, seq_ctx)
+        assert seq_ctx.cu_seq_lens_q_cpu is seq_ctx.cu_seq_lens_q
+        for tensor in (seq_ctx.cu_seq_lens_q, seq_ctx.cu_seq_lens_k):
+            assert getattr(tensor, "_dynamo_weak_dynamic_indices", set()) == {0}
+            assert not hasattr(tensor, "_dynamo_dynamic_indices")
