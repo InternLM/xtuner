@@ -653,7 +653,8 @@ def _deepseek_v41_span_tokens(data: Mapping[str, Any], downsample_ratio: int) ->
 
 
 def _v41_item_markers(item: Mapping[str, Any]) -> torch.Tensor:
-    """Per-item native ``token_types`` (-1..3) as a ``(1, L)`` tensor; missing types mean all text."""
+    """Per-item native ``token_types`` (-1..3) as a ``(1, L)`` tensor; missing
+    types mean all text."""
     types = item.get("token_types")
     if types is None:
         return torch.full((1, len(item["input_ids"])), TEXT, dtype=torch.long)
@@ -776,7 +777,8 @@ def deepseek_v41_vl_sft_collator(
     pad_chunk_size: int = 256,
     media_dtype: torch.dtype = torch.bfloat16,
 ) -> list[ColateItem]:
-    """Collate DeepSeek-V4.1 packs via ``pack_vl_instances`` and attach image patches and markers.
+    """Collate DeepSeek-V4.1 packs via ``pack_vl_instances`` and attach image
+    patches and markers.
 
     Args:
         instances (list[list[DeepseekV41VLDataItem] | DeepseekV41VLDataItem]): Tokenized items, one
