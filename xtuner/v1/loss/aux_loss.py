@@ -1,10 +1,12 @@
+from typing import Any
+
 import torch
 import torch.nn as nn
 from pydantic import BaseModel, ConfigDict
 from torch import distributed as dist
 from torch.distributed._functional_collectives import all_reduce
 
-from xtuner.v1.loss.moe_loss import BalancingLossContext, ZLossContext
+from xtuner.v1.loss.moe_loss import BalancingLossContext, ZLossContext, all_reduce_autograd
 
 
 class AuxLossScaler(torch.autograd.Function):
@@ -80,6 +82,8 @@ class AuxLossContext(nn.Module):
         self.n_routed_experts: int = n_routed_experts
         self.num_experts_per_tok: int = num_experts_per_tok
         self._local_load_logits_list: list[torch.Tensor] = []
+        self._spec_per_call: list[tuple[int, int]] = []
+        self.tokens_per_expert_by_spec: dict[tuple[int, int], torch.Tensor] = {}
 
     def accumulate(
         self,
@@ -93,6 +97,8 @@ class AuxLossContext(nn.Module):
         num_tokens_local: int = 0,
         num_tokens_global: torch.Tensor | None = None,
         world_size: int = 1,
+        n_routed_experts: int | None = None,
+        num_experts_per_tok: int | None = None,
     ) -> torch.Tensor:
         """Accumulate routing statistics for one layer and inject z-loss into
         the main graph.
@@ -128,13 +134,16 @@ class AuxLossContext(nn.Module):
         # Keep the fixed output range explicit. CUDA bincount determines its
         # output size with a host-visible max and synchronizes the training
         # stream, which breaks compute/communication overlap.
+        n_exp = n_routed_experts if n_routed_experts is not None else self.n_routed_experts
+        top_k = num_experts_per_tok if num_experts_per_tok is not None else self.num_experts_per_tok
         tokens_per_expert_l = torch.histc(
             selected_experts.float(),
-            bins=self.n_routed_experts,
+            bins=n_exp,
             min=0,
-            max=self.n_routed_experts,
+            max=n_exp,
         ).to(torch.long)
         self._local_load_logits_list.append(tokens_per_expert_l)
+        self._spec_per_call.append((n_exp, top_k))
 
         for ctx in _as_list(balancing_ctx):
             ctx.accumulate(router_weights=selected_router_weights)
@@ -159,22 +168,70 @@ class AuxLossContext(nn.Module):
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
         """Finalize split auxiliary losses and expert counts from runtime
         state."""
-        tokens_per_expert_local, tokens_per_expert_global = self._cal_tokens_per_expert()
+        balancing_list = _as_list(balancing_ctx)
+        spec_list, self._spec_per_call = self._spec_per_call, []
+        buckets: dict[tuple[int, int], list[int]] = {}
+        for idx, spec in enumerate(spec_list):
+            buckets.setdefault(spec, []).append(idx)
 
         balancing_loss: torch.Tensor | None = None
-        balancing_list = _as_list(balancing_ctx)
-        if balancing_list:
-            partials = [
-                ctx.finalize(
-                    tokens_per_expert_local=tokens_per_expert_local,
-                    tokens_per_expert_global=tokens_per_expert_global,
-                    n_routed_experts=self.n_routed_experts,
-                    num_experts_per_tok=self.num_experts_per_tok,
-                    non_pad_token=non_pad_token,
+        if len(buckets) <= 1:
+            # Homogeneous fast path: identical to legacy [L, E] stacking and balancing finalize.
+            tokens_per_expert_local, tokens_per_expert_global = self._cal_tokens_per_expert()
+            if buckets:
+                spec = next(iter(buckets))
+                self.tokens_per_expert_by_spec = {spec: tokens_per_expert_global}
+            if balancing_list:
+                bucket_n_exp, bucket_top_k = (
+                    next(iter(buckets)) if buckets else (self.n_routed_experts, self.num_experts_per_tok)
                 )
-                for ctx in balancing_list
-            ]
-            balancing_loss = partials[0] if len(partials) == 1 else torch.stack(partials).sum(dim=0)
+                partials = [
+                    ctx.finalize(
+                        tokens_per_expert_local=tokens_per_expert_local,
+                        tokens_per_expert_global=tokens_per_expert_global,
+                        n_routed_experts=bucket_n_exp,
+                        num_experts_per_tok=bucket_top_k,
+                        non_pad_token=non_pad_token,
+                    )
+                    for ctx in balancing_list
+                ]
+                balancing_loss = partials[0] if len(partials) == 1 else torch.stack(partials).sum(dim=0)
+        else:
+            local_list, self._local_load_logits_list = self._local_load_logits_list, []
+            tpe_local_by_spec: dict[tuple[int, int], torch.Tensor] = {}
+            tpe_global_by_spec: dict[tuple[int, int], torch.Tensor] = {}
+            for spec, indices in buckets.items():
+                local_tpe = torch.stack([local_list[i] for i in indices], dim=0)
+                tpe_local_by_spec[spec] = local_tpe
+                if dist.is_initialized():
+                    group = dist.group.WORLD
+                    assert group is not None
+                    tpe_global_by_spec[spec] = all_reduce(local_tpe, "sum", group)
+                else:
+                    tpe_global_by_spec[spec] = local_tpe
+
+            self.tokens_per_expert_by_spec = tpe_global_by_spec
+            primary_spec = next(iter(tpe_global_by_spec))
+            tokens_per_expert_global = tpe_global_by_spec[primary_spec]
+
+            if balancing_list:
+                # Finalize each (E, k) bucket separately so heterogeneous expert widths never stack together.
+                per_bucket_losses: list[torch.Tensor] = []
+                for ctx in balancing_list:
+                    sums_list, ctx.routing_weights_sum_list = ctx.routing_weights_sum_list, []
+                    for (n_exp, top_k), indices in buckets.items():
+                        per_bucket_losses.append(
+                            _finalize_balancing_bucket(
+                                ctx,
+                                ([] if not sums_list else [sums_list[i] for i in indices]),
+                                tpe_local_by_spec[(n_exp, top_k)],
+                                tpe_global_by_spec[(n_exp, top_k)],
+                                n_routed_experts=n_exp,
+                                num_experts_per_tok=top_k,
+                                non_pad_token=non_pad_token,
+                            )
+                        )
+                balancing_loss = torch.stack(per_bucket_losses).sum(dim=0) if per_bucket_losses else None
 
         z_loss: torch.Tensor | None = None
         z_list = _as_list(z_ctx)
@@ -186,11 +243,7 @@ class AuxLossContext(nn.Module):
 
     def _cal_tokens_per_expert(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Stack per-layer expert counts and produce both local and globally
-        reduced views.
-
-        The local view is needed by BalancingLossContext's non-global-average branch (per-rank scaling); the global
-        view is what the consumer (logging / bias update) wants.
-        """
+        reduced views."""
         local_load_logits = self._local_load_logits_list
         self._local_load_logits_list = []
 
@@ -208,6 +261,81 @@ class AuxLossContext(nn.Module):
         else:
             tokens_per_expert_global = tokens_per_expert_local
         return tokens_per_expert_local, tokens_per_expert_global
+
+
+def _finalize_balancing_bucket(
+    ctx: BalancingLossContext,
+    routing_sums: list[torch.Tensor],
+    tokens_local: torch.Tensor,
+    tokens_global: torch.Tensor,
+    *,
+    n_routed_experts: int,
+    num_experts_per_tok: int,
+    non_pad_token: int,
+) -> torch.Tensor:
+    alpha = ctx.loss_cfg.balancing_loss_alpha
+    if alpha == 0 or not routing_sums:
+        return torch.tensor(0.0, device=tokens_local.device, dtype=torch.float32)
+    local_gating_sum = torch.stack(routing_sums, dim=0)
+    scale: torch.Tensor | float
+    if ctx.loss_cfg.balancing_loss_global_average and dist.is_initialized():
+        group = dist.group.WORLD
+        assert group is not None
+        tokens_global_sum = tokens_global.sum(-1)
+        seqlen_global = tokens_global_sum // num_experts_per_tok
+        routing_sum_global = all_reduce_autograd(local_gating_sum, "sum", group)
+        routing_mean_global = routing_sum_global / seqlen_global.unsqueeze(-1)
+        scale = n_routed_experts / tokens_global_sum
+        tpe_for_loss = tokens_global
+    else:
+        valid_tokens = max(non_pad_token, 1)
+        scale = n_routed_experts / (valid_tokens * num_experts_per_tok)
+        routing_mean_global = local_gating_sum / valid_tokens
+        tpe_for_loss = tokens_local
+    loss = scale * (tpe_for_loss * routing_mean_global).sum(-1)
+    return loss.sum() * alpha / ctx.batch_size
+
+
+def extract_aux_loss_ctx(
+    loss_ctx: Any,
+) -> tuple[list[BalancingLossContext] | BalancingLossContext | None, list[ZLossContext] | ZLossContext | None]:
+    """Extract balancing and z-loss contexts from a single mapping or list of
+    micro-batch mappings."""
+    if loss_ctx is None:
+        return None, None
+    if isinstance(loss_ctx, list):
+        balancing_ctx: list[BalancingLossContext] = []
+        z_ctx: list[ZLossContext] = []
+        for ctx in loss_ctx:
+            if ctx is None:
+                continue
+            ctx_bal = ctx.get("balancing")
+            if ctx_bal is not None:
+                balancing_ctx.append(ctx_bal)
+            ctx_z = ctx.get("z_loss")
+            if ctx_z is not None:
+                z_ctx.append(ctx_z)
+        return (balancing_ctx or None), (z_ctx or None)
+    return loss_ctx.get("balancing"), loss_ctx.get("z_loss")
+
+
+def z_loss_dist_token_count(
+    z_ctx: list[ZLossContext] | ZLossContext | None,
+    num_tokens_local: int,
+    device: torch.device | str | int,
+) -> tuple[torch.Tensor | None, int]:
+    """Compute globally all-reduced non-pad token count when z-loss global
+    averaging is enabled."""
+    if z_ctx is None:
+        return None, 1
+    first = z_ctx[0] if isinstance(z_ctx, list) else z_ctx
+    if not first.loss_cfg.z_loss_global_average or not dist.is_initialized():
+        return None, 1
+    n = torch.tensor(num_tokens_local, device=device, dtype=torch.int64)
+    group = dist.group.WORLD
+    assert group is not None
+    n_global = all_reduce(n, "sum", group)
+    return n_global, dist.get_world_size()
 
 
 def _as_list(

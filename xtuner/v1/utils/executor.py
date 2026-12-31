@@ -105,7 +105,7 @@ class SharedPoolExecutor:
                 # wrap it with np.ndarray — no copy is made per worker, so
                 # memory usage stays constant regardless of the worker count.
                 shm = SharedMemory(create=True, size=val.nbytes)
-                shm_arr = np.ndarray(val.shape, dtype=val.dtype, buffer=shm.buf)
+                shm_arr = np.ndarray(val.shape, dtype=val.dtype, buffer=shm.buf)  # type: ignore[var-annotated]
                 np.copyto(shm_arr, val)
                 self._shm_handles.append(shm)
                 shm_refs[key] = _ShmRef(name=shm.name, shape=val.shape, dtype=val.dtype)

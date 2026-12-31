@@ -13,7 +13,8 @@ from pydantic import BaseModel, ConfigDict
 from transformers import PreTrainedTokenizer
 from xtuner.v1.data_proto.messages import ChatMessages
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP, HybridChatTemplate
-from xtuner.v1.model import InternS1BaseConfig, InternVLBaseConfig
+from xtuner.v1.model.intern_s1 import InternS1BaseConfig
+from xtuner.v1.model.internvl import InternVLBaseConfig
 from xtuner.v1.utils import get_logger, log_rank0
 
 from ..data_item import CacheItem, InternS1DataItem

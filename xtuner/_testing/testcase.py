@@ -1,18 +1,26 @@
-from torch.testing._internal.common_distributed import DistributedTestBase, MultiProcessTestCase, logger, TEST_SKIPS, c10d
-import torch
-import torch.distributed as dist
-import threading
-import sys
-import os
-import re
 import contextlib
 import inspect
-import unittest
+import os
+import re
+import sys
+import threading
 import traceback
-from .utils import enable_full_determinism
-from xtuner.v1.utils.misc import monkey_patch_hf_modules_cache
-import torch.nn.functional as F
+import unittest
 
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch.testing._internal.common_distributed import (
+    TEST_SKIPS,
+    DistributedTestBase,
+    MultiProcessTestCase,
+    c10d,
+    logger,
+)
+
+from xtuner.v1.utils.misc import monkey_patch_hf_modules_cache
+
+from .utils import enable_full_determinism
 
 
 class DeterministicDDPTestCase(DistributedTestBase):
@@ -46,15 +54,14 @@ class DeterministicDDPTestCase(DistributedTestBase):
         try:
             self.run_func(test_name)
         except unittest.SkipTest as se:
-            logger.info(
-                "Process %s skipping test %s for following reason: %s", self.rank, test_name, str(se)
-            )
+            logger.info("Process %s skipping test %s for following reason: %s", self.rank, test_name, str(se))
             sys.exit(TEST_SKIPS["generic"].exit_code)
         except Exception:
             logger.error(
-                "Caught exception: \n%s exiting "
-                "process %s with exit code: %s",
-                traceback.format_exc(), self.rank, MultiProcessTestCase.TEST_ERROR_EXIT_CODE
+                "Caught exception: \n%s exiting process %s with exit code: %s",
+                traceback.format_exc(),
+                self.rank,
+                MultiProcessTestCase.TEST_ERROR_EXIT_CODE,
             )
             # Send error to parent process.
             parent_pipe.send(traceback.format_exc())
@@ -81,21 +88,22 @@ class DeterministicDDPTestCase(DistributedTestBase):
         losses: torch.Tensor,
         losses_ref: torch.Tensor,
         sim_tol: float = 0.01,
-        rtol: float=0.01,
+        rtol: float = 0.01,
     ):
-
         loss1_norm = F.normalize(losses, dim=0)
         loss2_norm = F.normalize(losses_ref, dim=0)
 
         similarity = torch.cosine_similarity(loss1_norm, loss2_norm, dim=0)
         if similarity <= 1 - sim_tol:
             raise AssertionError(
-                f"Failed to check the similarity of loss! expected: {losses_ref}, got {losses}, Similarity: {similarity}")
+                f"Failed to check the similarity of loss! expected: {losses_ref}, got {losses}, Similarity: {similarity}"
+            )
 
         avg_relative_diff = ((losses - losses_ref) / losses_ref).abs().mean()
         if avg_relative_diff >= rtol:
             raise AssertionError(
-                f"Failed to check relative error of loss, expected: {losses_ref}, got {losses}, Mean diff: {avg_relative_diff}")
+                f"Failed to check relative error of loss, expected: {losses_ref}, got {losses}, Mean diff: {avg_relative_diff}"
+            )
 
     def create_pg(self, device):
         ret = super().create_pg(device)
@@ -107,9 +115,11 @@ class DeterministicDDPTestCase(DistributedTestBase):
     # ------------------------------------------------------------------ #
     @contextlib.contextmanager
     def hf_impl(self):
-        """Force XTuner ops onto the HF-exact eager path (``XTUNER_HF_IMPL``) for the duration of the
-        block, restoring the previous value on exit. Build models *inside* the block so their
-        attention modules pick the eager op at construction time."""
+        """Force XTuner ops onto the HF-exact eager path (``XTUNER_HF_IMPL``)
+        for the duration of the block, restoring the previous value on exit.
+
+        Build models *inside* the block so their attention modules pick the eager op at construction time.
+        """
         prev = os.environ.get("XTUNER_HF_IMPL")
         os.environ["XTUNER_HF_IMPL"] = "true"
         try:
@@ -126,24 +136,34 @@ class DeterministicDDPTestCase(DistributedTestBase):
 
         ``key_for`` selects each parameter's checkpoint key:
 
-        * ``None`` (default): ``module`` must expose ``to_hf_key_list`` (any XTuner ``BaseModel``);
-          ``module.to_hf_key_list(name)[0]`` is used. Lets a standalone XTuner tower load itself
-          without the caller re-passing ``module`` in a lambda.
+        * ``None`` (default): ``module`` must bind a ``checkpoint_io`` service (any HF-aware XTuner
+          ``BaseModel``); ``module.checkpoint_io.to_hf_key_list(name)[0]`` is used. Lets a standalone
+          XTuner tower load itself without the caller re-passing ``module`` in a lambda.
         * ``str``: treated as a prefix; ``key = key_for + name``. Convenient for an HF module
           whose checkpoint keys are ``"<prefix><param>"``.
         * ``Callable[[str], str]``: arbitrary mapping (used internally to apply ``hf_key_mapping``).
 
         ``loader`` (``HFCheckpointLoader``) reads only the safetensors shard holding each key, so a
-        single layer can be loaded without materializing the full model."""
+        single layer can be loaded without materializing the full model.
+        """
         if key_for is None:
-            if not hasattr(module, "to_hf_key_list"):
+            cio = getattr(module, "checkpoint_io", None)
+            if cio is None:
                 raise ValueError(
-                    f"module of type {type(module).__name__} has no `to_hf_key_list`; pass `key_for=`."
+                    f"module of type {type(module).__name__} has no bound `checkpoint_io`; pass `key_for=`."
                 )
-            get_key = lambda n: module.to_hf_key_list(n)[0]
+
+            def model_key(n: str) -> str:
+                return cio.to_hf_key_list(n)[0]
+
+            get_key = model_key
         elif isinstance(key_for, str):
             prefix = key_for
-            get_key = lambda n: prefix + n
+
+            def prefixed_key(n: str) -> str:
+                return prefix + n
+
+            get_key = prefixed_key
         else:
             get_key = key_for
         for name, p in module.named_parameters():
@@ -154,17 +174,18 @@ class DeterministicDDPTestCase(DistributedTestBase):
 
     @staticmethod
     def xtuner_ckpt_key(model, param_name: str) -> str:
-        """Resolve the HF checkpoint key for an XTuner parameter: ``to_hf_key_list`` plus the config's
-        ``hf_key_mapping`` (the remap normally applied inside ``_init_load_spec``)."""
-        key = model.to_hf_key_list(param_name)[0]
+        """Resolve the HF checkpoint key for an XTuner parameter: ``checkpoint_io.to_hf_key_list`` plus the config's
+        ``hf_key_mapping`` (the remap normally applied inside ``checkpoint_io.init_load_spec``)."""
+        key = model.checkpoint_io.to_hf_key_list(param_name)[0]
         for pattern, repl in (model.config.hf_key_mapping or {}).items():
             if re.search(pattern, key):
                 return re.sub(pattern, repl, key)
         return key
 
     def materialize_submodule(self, model, submodule, loader, dtype=torch.bfloat16) -> None:
-        """Materialize a single submodule of a meta-built model on CUDA and load its weights from
-        the checkpoint. Works uniformly for XTuner ``BaseModel`` and HF ``PreTrainedModel``:
+        """Materialize a single submodule of a meta-built model on CUDA and
+        load its weights from the checkpoint. Works uniformly for XTuner
+        ``BaseModel`` and HF ``PreTrainedModel``:
 
         * The submodule's path inside ``model`` is recovered by identity match against
           ``model.named_modules()``.
@@ -175,7 +196,8 @@ class DeterministicDDPTestCase(DistributedTestBase):
 
         Lets a single-layer test scale to any model size on both sides: build the parent model
         under ``torch.device("meta")``, then materialize only the submodules you actually touch
-        (the tested layer, ``norm``, ``lm_head``)."""
+        (the tested layer, ``norm``, ``lm_head``).
+        """
         path = next((name for name, mod in model.named_modules() if mod is submodule), None)
         if path is None:
             raise ValueError(f"submodule of type {type(submodule).__name__} not found in model")
@@ -197,6 +219,8 @@ class DeterministicDDPTestCase(DistributedTestBase):
                 if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                     init_args = None
                     break
+                if init_args is None:
+                    break
                 if hasattr(mod, pname):
                     init_args.append(getattr(mod, pname))
                 elif param.default is not inspect.Parameter.empty:
@@ -212,7 +236,7 @@ class DeterministicDDPTestCase(DistributedTestBase):
             mod.inv_freq.data = fresh.inv_freq.data.to(device=mod.inv_freq.device, dtype=mod.inv_freq.dtype)
 
         tied = getattr(model, "_tied_weights_keys", None) or {}
-        is_xtuner = hasattr(model, "to_hf_key_list")
+        is_xtuner = getattr(model, "checkpoint_io", None) is not None
 
         def key_for_param(param_name: str) -> str:
             full = prefix + param_name
@@ -220,15 +244,15 @@ class DeterministicDDPTestCase(DistributedTestBase):
             # is the one present in the checkpoint.
             if full in tied:
                 return tied[full]
-            # XTuner BaseModel sub-tower with its own `_hf_prefix` / `to_hf_key_list` (e.g.
+            # XTuner BaseModel sub-tower with its own bound CheckpointService (e.g.
             # `vision_tower`, `multi_modal_projector`): use that directly — the deployment prefix is
             # already baked in by the sub-tower, so no compose-level mapping is needed here.
-            if hasattr(submodule, "to_hf_key_list"):
-                return submodule.to_hf_key_list(param_name)[0]
+            sub_cio = getattr(submodule, "checkpoint_io", None)
+            if sub_cio is not None:
+                return sub_cio.to_hf_key_list(param_name)[0]
             if is_xtuner:
                 return self.xtuner_ckpt_key(model, full)
             # HF: state_dict key is exactly the named_parameters path.
             return full
 
         self.load_params_from_hf(submodule, loader, key_for=key_for_param)
-

@@ -122,9 +122,9 @@ def check_hf_config_save(
         source_config = json.load(file)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        tmpdir = Path(tmpdir)
-        transformers_dir = tmpdir / "transformers"
-        exported_dir = tmpdir / "exported"
+        tmpdir_path = Path(tmpdir)
+        transformers_dir = tmpdir_path / "transformers"
+        exported_dir = tmpdir_path / "exported"
 
         hf_config = AutoConfig.from_pretrained(source_hf_dir, trust_remote_code=trust_remote_code)
         hf_config.save_pretrained(transformers_dir)

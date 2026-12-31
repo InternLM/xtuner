@@ -3,6 +3,7 @@
 - TestRollSequenceContextUnit
   - test_non_sp_dual_field_rolls_embeds_and_preserves_input_ids
   - test_text_only_roll_sequence_context_unchanged
+  - test_roll_packed_tensor_vectorized_edge_cases_and_zero_item_sync
 - TestRollSequenceContextSP
   - test_sp_dual_field_cpu_gloo_skips_id_gather_and_matches_reference
   - test_sp_dual_field_nccl_vlm_mtp_visual_gradient
@@ -24,6 +25,7 @@ from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.module.decoder_layer import LayerForwardOutput
 from xtuner.v1.module.mtp import MTPBlock, MTPConfig, MTPLayer, roll_packed_tensor, roll_sequence_context
 
 
@@ -40,9 +42,9 @@ class _PerTokenMTPDecoder(nn.Module):
         *,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         seq_ctx: SequenceContext,
-    ) -> dict[str, Any]:
+    ) -> LayerForwardOutput:
         out = torch.tanh(self.lin(hidden_states)) * seq_ctx.mask.unsqueeze(-1)
-        return {"hidden_states": out, "router_logits": None, "router_weights": None, "router_topk_ids": None}
+        return LayerForwardOutput(hidden_states=out)
 
 
 def _build_mtp_block(hidden_size: int, num_layers: int = 2) -> MTPBlock:
@@ -96,6 +98,64 @@ class TestRollSequenceContextUnit:
         rolled = roll_sequence_context(ctx, shifts=-1)
         assert rolled.input_ids is not None and rolled.input_ids.tolist() == [[2, 3, 0, 5, 6, 7, 0]]
         assert rolled.inputs_embeds is None
+
+    def test_roll_packed_tensor_vectorized_edge_cases_and_zero_item_sync(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 验证 F10.1：向量化 roll_packed_tensor 在多 pack、空 pack、shifts=0/-1/-2/-5、尾部未覆盖位置及 3D 反向梯度下与逐包参考完全一致，且全程零 .item() 调用。
+        def _ref_roll(
+            tensor: torch.Tensor, cu: torch.Tensor, shifts: int, dim: int, fill_value: float | int
+        ) -> torch.Tensor:
+            d = dim % tensor.dim()
+            out = tensor.clone()
+            for i in range(len(cu) - 1):
+                s, e = int(cu[i]), int(cu[i + 1])
+                if e == s:
+                    continue
+                seg = torch.roll(tensor.narrow(d, s, e - s), shifts=shifts, dims=d)
+                fill_len = min(-shifts, e - s)
+                if fill_len > 0:
+                    seg.narrow(d, e - s - fill_len, fill_len).fill_(fill_value)
+                out.narrow(d, s, e - s).copy_(seg)
+            return out
+
+        cu_cases = [
+            torch.tensor([0, 3, 6], dtype=torch.int32),
+            torch.tensor([0, 0, 3, 3, 6], dtype=torch.int32),
+            torch.tensor([0, 2, 5], dtype=torch.int32),  # trailing uncovered position 5
+        ]
+        # 2D int tokens across shifts=0/-1/-2/-5 and custom fill_value=-100
+        tok = torch.tensor([[10, 11, 12, 20, 21, 22]], dtype=torch.long)
+        for cu in cu_cases:
+            for shifts in (0, -1, -2, -5):
+                got = roll_packed_tensor(tok, cast(torch.IntTensor, cu), shifts=shifts, dim=-1, fill_value=-100)
+                exp = _ref_roll(tok, cu, shifts=shifts, dim=-1, fill_value=-100)
+                assert torch.equal(got, exp), f"mismatch for cu={cu.tolist()}, shifts={shifts}"
+
+        # 3D float embeddings with autograd and zero .item() sync calls
+        emb_ref = torch.randn(1, 6, 4, requires_grad=True)
+        emb_vec = emb_ref.detach().clone().requires_grad_(True)
+        cu_grad = torch.tensor([0, 0, 3, 6], dtype=torch.int32)
+        weights = torch.randn(1, 6, 4)
+
+        ref_out = _ref_roll(emb_ref, cu_grad, shifts=-2, dim=-2, fill_value=0.0)
+        (ref_out * weights).sum().backward()
+
+        orig_item = torch.Tensor.item
+
+        def _forbid_item(self_t: torch.Tensor):
+            raise AssertionError("roll_packed_tensor must not call .item() host sync")
+
+        monkeypatch.setattr(torch.Tensor, "item", _forbid_item)
+        try:
+            vec_out = roll_packed_tensor(emb_vec, cast(torch.IntTensor, cu_grad), shifts=-2, dim=-2, fill_value=0.0)
+        finally:
+            monkeypatch.setattr(torch.Tensor, "item", orig_item)
+
+        torch.testing.assert_close(vec_out, ref_out, rtol=0, atol=0)
+        (vec_out * weights).sum().backward()
+        assert emb_vec.grad is not None and emb_ref.grad is not None
+        torch.testing.assert_close(emb_vec.grad, emb_ref.grad, rtol=0, atol=0)
 
 
 def _sp_dual_field_worker(rank: int, world_size: int, store_path: str, backend: str) -> None:

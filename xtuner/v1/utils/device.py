@@ -18,7 +18,7 @@ def get_device() -> str:
     if _DEVICE is None:
         try:
             if torch.accelerator.is_available():
-                device = torch.accelerator.current_accelerator().type
+                device = torch.accelerator.current_accelerator().type  # type: ignore[union-attr]
                 if device == "npu":
                     from torch_npu.contrib import transfer_to_npu  # noqa
             else:

@@ -28,7 +28,7 @@ class ChunkLoss(torch.autograd.Function):
         grad_inputs_chunks = torch.split(grad_inputs, chunk_size, dim=1)
         hidden_states_chunks = torch.split(hidden_states, chunk_size, dim=1)
 
-        from xtuner.v1.model.utils import ModelForwardExtraLogInfo
+        from xtuner.v1.utils.log_info import ModelForwardExtraLogInfo
 
         chunked_extra_info = ModelForwardExtraLogInfo()
         for i in range(len(hidden_states_chunks)):

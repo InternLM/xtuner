@@ -1,11 +1,9 @@
-import os
-import traceback
+from __future__ import annotations
+
 from functools import lru_cache
-from typing import TypedDict
+from typing import Any
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 from torch.nn.attention.flex_attention import (
     BlockMask,
 )
@@ -16,24 +14,11 @@ from torch.nn.attention.flex_attention import (
     flex_attention as torch_flex_attention,
 )
 
-from transformers.models.llama.modeling_llama import repeat_kv
+from xtuner.v1.ops.base import use_hf_oracle
 
-
-try:
-    from .flash_attn import flash_attn_varlen_func
-
-    flash_attn_exception = None
-except (ImportError, ModuleNotFoundError) as e:
-    flash_attn_varlen_func = None  # type: ignore[assignment]
-    flash_attn_exception = e
-
-try:
-    from .flash_attn.flash_sink_varlen_attn_gpt_oss import flash_sink_attn_varlen_func
-
-    flash_sink_attn_exception = None
-except (ImportError, ModuleNotFoundError) as e:
-    flash_sink_attn_varlen_func = None  # type: ignore[assignment]
-    flash_sink_attn_exception = e
+from .attn.protocol import AttnOpOutputs, _doc_ids_from_cu_seqlens
+from .attn.torch_eager import TORCH_EAGER_ATTN, repeat_kv
+from .flash_attn import flash_attn_varlen_func
 
 
 def get_flex_attention_compiled():
@@ -44,17 +29,6 @@ def get_flex_attention_compiled():
 flex_attention_compiled = None
 
 
-class AttnOpOutputs(TypedDict, total=False):
-    raw_output: torch.Tensor
-    softmax_lse: torch.Tensor | None
-    attn_logits: torch.Tensor | None
-
-
-# Refer to TorchTune
-# We cannot do nested compile, but flex attention only has perf benefits
-# when compiled. To insulate it from the compiler, we wrap it with
-# compiler.disable so that it can be used regardless of whether the model
-# is compiled or not, and flex attention always remains compiled.
 @torch.compiler.disable(recursive=False)
 def compile_friendly_flex_attention(
     q: torch.Tensor,
@@ -74,145 +48,138 @@ def compile_friendly_flex_attention(
     )
 
 
-def _get_document_ids_from_seq_lens(
-    cu_seq_lens: torch.Tensor,
-) -> torch.Tensor:
-    seq_lens = cu_seq_lens[1:] - cu_seq_lens[:-1]
-    document_ids = []
-    for i, seq_len in enumerate(seq_lens):
-        document_id = torch.full((seq_len,), i, dtype=torch.long, device=seq_lens.device)
-        document_ids.append(document_id)
-    document_ids = torch.cat(document_ids, dim=0)  # type: ignore
-    return document_ids[None]  # type: ignore
+def _get_document_ids_from_seq_lens(cu_seq_lens: torch.Tensor) -> torch.Tensor:
+    total = int(cu_seq_lens[-1].item())
+    return _doc_ids_from_cu_seqlens(cu_seq_lens, total).unsqueeze(0)
 
 
-def _create_grouped_causal_mask(document_ids):
+def _create_grouped_causal_mask(document_ids: torch.Tensor) -> torch.Tensor:
     _, seq_len = document_ids.shape
-
     doc_matrix = document_ids.unsqueeze(2) == document_ids.unsqueeze(1)
-
     causal_mask = torch.tril(torch.ones(seq_len, seq_len, device=document_ids.device)).bool()
-
     final_mask = doc_matrix & causal_mask
-
     return torch.where(final_mask, 0.0, float("-inf"))
 
 
-def _create_grouped_full_mask(document_ids):
-    # Non-causal block-diagonal mask: every position attends to all positions in the same
-    # document/image (no causal triangle). Used by bidirectional attention (e.g. vision towers).
+def _create_grouped_full_mask(document_ids: torch.Tensor) -> torch.Tensor:
     doc_matrix = document_ids.unsqueeze(2) == document_ids.unsqueeze(1)
-
     return torch.where(doc_matrix, 0.0, float("-inf"))
 
 
-def _create_windowed_grouped_causal_mask(document_ids, window_size):
+def _create_windowed_grouped_causal_mask(document_ids: torch.Tensor, window_size: int) -> torch.Tensor:
     _, seq_len = document_ids.shape
-
     positions = torch.arange(seq_len, device=document_ids.device)
-    rel_pos = positions.unsqueeze(1) - positions.unsqueeze(0)  # (seq_len, seq_len)
+    rel_pos = positions.unsqueeze(1) - positions.unsqueeze(0)
     window_mask = (rel_pos >= 0) & (rel_pos < window_size)
     doc_mask = document_ids.unsqueeze(2) == document_ids.unsqueeze(1)
-
-    final_mask = doc_mask & window_mask
-
-    return torch.where(final_mask, 0.0, float("-inf"))
+    return torch.where(doc_mask & window_mask, 0.0, float("-inf"))
 
 
-@lru_cache
-def create_packing_block_causal_mask(seq_lens: torch.Tensor, window_size=(-1, -1), causal=True) -> BlockMask:
-    document_ids = _get_document_ids_from_seq_lens(seq_lens)
-    _, max_seq_len = document_ids.shape
+@lru_cache(maxsize=64)
+def _create_packing_block_causal_mask_cached(
+    cu_offsets: tuple[int, ...],
+    window_size: tuple[int, int] = (-1, -1),
+    causal: bool = True,
+    device_str: str = "cuda",
+) -> BlockMask:
+    if not cu_offsets:
+        raise ValueError("cu_offsets must be non-empty")
+    max_seq_len = cu_offsets[-1]
+    cu_tensor = torch.tensor(cu_offsets, dtype=torch.int64, device=device_str)
+    document_ids = _doc_ids_from_cu_seqlens(cu_tensor, max_seq_len).unsqueeze(0)
 
     def mask_mod(b, h, q_idx, kv_idx):
         causal_mask = q_idx >= kv_idx
         document_mask = document_ids[b, q_idx] == document_ids[b, kv_idx]
-
         if causal:
             document_causal_mask = causal_mask & document_mask
         else:
             document_causal_mask = document_mask
-
         if window_size != (-1, -1):
             window_mask = q_idx - kv_idx < window_size[0]
             document_causal_mask = document_causal_mask & window_mask
         return document_causal_mask
 
-    return create_block_causal_mask_flex(mask_mod, None, None, max_seq_len, max_seq_len)
+    return create_block_causal_mask_flex(mask_mod, None, None, max_seq_len, max_seq_len, device=device_str)
+
+
+def create_packing_block_causal_mask(
+    seq_lens: torch.Tensor | tuple[int, ...],
+    window_size: tuple[int, int] = (-1, -1),
+    causal: bool = True,
+    *,
+    cu_seqlens_q_cpu: torch.Tensor | None = None,
+    device: str | torch.device | None = None,
+) -> BlockMask:
+    """Build or fetch a bounded cached BlockMask keyed by pure-Python
+    `(cu_offsets, window_size, causal, device)`."""
+    if isinstance(seq_lens, torch.Tensor):
+        target_device = str(device if device is not None else seq_lens.device)
+        host_source = cu_seqlens_q_cpu if cu_seqlens_q_cpu is not None else seq_lens
+        cu_offsets = tuple(int(v) for v in host_source.detach().cpu().tolist())
+    else:
+        target_device = str(device if device is not None else "cuda")
+        cu_offsets = tuple(int(v) for v in seq_lens)
+    win = (int(window_size[0]), int(window_size[1]))
+    return _create_packing_block_causal_mask_cached(cu_offsets, win, bool(causal), target_device)
 
 
 def eager_attention(
-    q, k, v, cu_seqlens_q, softmax_scale, window_size=(-1, -1), dropout_p=0.0, s_aux=None, causal=True, **kwargs
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    softmax_scale: float | None = None,
+    window_size: tuple[int, int] = (-1, -1),
+    dropout_p: float = 0.0,
+    s_aux: torch.Tensor | None = None,
+    causal: bool = True,
+    **kwargs: Any,
 ) -> AttnOpOutputs:
-    # TODO(HHA): Currently, the mask is recalculated each time, which is quite time-consuming.
-    # It should be refactored to be calculated only once.
-
-    # q, k, v: [b, n_head, seq, head_dim]
-    num_kv_heads = k.size(1)
-    num_q_heads = q.size(1)
-    if num_kv_heads != num_q_heads:
-        k = repeat_kv(k, num_q_heads // num_kv_heads)
-        v = repeat_kv(v, num_q_heads // num_kv_heads)
-
-    attn_weights = torch.matmul(q, k.transpose(2, 3)) * softmax_scale  # type: ignore
-
-    batch_document_ids = _get_document_ids_from_seq_lens(cu_seqlens_q)
-    if window_size != (-1, -1):
-        attention_mask = _create_windowed_grouped_causal_mask(batch_document_ids, window_size[0])  # type: ignore
-    elif causal:
-        # Causal block-diagonal mask: attend within the document, lower triangle only.
-        attention_mask = _create_grouped_causal_mask(batch_document_ids)
-    else:
-        # Non-causal block-diagonal mask (e.g. bidirectional vision attention).
-        attention_mask = _create_grouped_full_mask(batch_document_ids)
-
-    attention_mask = attention_mask[None].to(attn_weights.dtype)  # 1,1,seq,seq
-    causal_mask = attention_mask[:, :, :, : k.shape[-2]]
-    attn_weights = attn_weights + causal_mask
-
-    attn_logits = None
-    if s_aux is not None:
-        # This was not in the original implementation and slightly affect results; it prevents overflow in BF16/FP16
-        # when training with bsz>1 we clamp max values.
-        sinks = s_aux
-        sinks = sinks.reshape(1, -1, 1, 1).expand(q.shape[0], -1, q.shape[-2], -1)  # type: ignore
-        combined_logits = torch.cat([attn_weights, sinks], dim=-1)
-        combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values
-        probs = F.softmax(combined_logits, dim=-1, dtype=combined_logits.dtype)
-        scores = probs[..., :-1]  # we drop the sink here
-        attn_logits = combined_logits.detach()
-    else:
-        # Upcast softmax to fp32 (matching HF's eager_attention_forward). Even when the forward
-        # values round identically in bf16, the fp32 softmax is what makes the *backward* bitwise.
-        scores = torch.softmax(attn_weights, dim=-1, dtype=torch.float32).to(attn_weights.dtype)
-        attn_logits = attn_weights.detach()
-
-    attn_scores = nn.functional.dropout(scores, p=dropout_p, training=True)
-    raw_output = torch.matmul(attn_scores, v).transpose(1, 2).contiguous()
-    attn_outputs: AttnOpOutputs = {
-        "raw_output": raw_output,
-        "attn_logits": attn_logits,
-    }
-    return attn_outputs
+    """Legacy eager entry backed by `TorchEagerAttnOp` (exact HF BF16 matmul +
+    FP32 softmax)."""
+    return TORCH_EAGER_ATTN(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=kwargs.get("cu_seqlens_k", cu_seqlens_q),
+        max_seqlen_q=kwargs.get("max_seqlen_q", q.size(2)),
+        max_seqlen_k=kwargs.get("max_seqlen_k", k.size(2)),
+        softmax_scale=softmax_scale,
+        window_size=window_size,
+        dropout_p=dropout_p,
+        causal=causal,
+        deterministic=kwargs.get("deterministic", False),
+        s_aux=s_aux,
+    )
 
 
 def flex_attention(
-    q, k, v, cu_seqlens_q, softmax_scale=None, window_size=(-1, -1), dropout_p=0.0, s_aux=None, causal=True, **kwargs
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    softmax_scale: float | None = None,
+    window_size: tuple[int, int] = (-1, -1),
+    dropout_p: float = 0.0,
+    s_aux: torch.Tensor | None = None,
+    causal: bool = True,
+    cu_seqlens_q_cpu: torch.Tensor | None = None,
+    **kwargs: Any,
 ) -> AttnOpOutputs:
-    # q, k, v: [b, n_head, seq, head_dim]
     assert dropout_p == 0.0, "Dropout is not supported in flex attention"
+    score_mod_fn = None
+    if s_aux is not None:
+        raise NotImplementedError("s_aux is not supported in flex attention yet")
 
-    def score_mod(score, batch_idx, head_idx, q_idx, kv_idx):
-        if s_aux is not None:
-            raise NotImplementedError("s_aux is not supported in flex attention yet")
-        return score
-
-    if s_aux is None:
-        score_mod_fn = None
-    else:
-        score_mod_fn = score_mod
-
-    mask = create_packing_block_causal_mask(cu_seqlens_q, window_size=window_size, causal=causal)
+    mask = create_packing_block_causal_mask(
+        cu_seqlens_q,
+        window_size=window_size,
+        causal=causal,
+        cu_seqlens_q_cpu=cu_seqlens_q_cpu,
+        device=q.device,
+    )
     enable_gqa = k.size(1) != q.size(1)
 
     raw_output, softmax_lse = compile_friendly_flex_attention(
@@ -226,45 +193,44 @@ def flex_attention(
         return_lse=True,
     )
     raw_output = raw_output.transpose(1, 2).contiguous()
-    attn_outputs: AttnOpOutputs = {
+    return {
         "raw_output": raw_output,
         "softmax_lse": softmax_lse.detach(),
+        "attn_logits": None,
     }
-    return attn_outputs
 
 
-def flash_attention(q, k, v, window_size=(-1, -1), s_aux=None, **kwargs) -> AttnOpOutputs:
-    # q, k, v: [b, n_head, seq , head_dim]
+def flash_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    window_size: tuple[int, int] = (-1, -1),
+    s_aux: torch.Tensor | None = None,
+    **kwargs: Any,
+) -> AttnOpOutputs:
     assert q.size(0) == 1, "Only support batch size 1 for flash attention"
-    q = q.transpose(1, 2).squeeze(0)  # [seq, head, dim]
-    k = k.transpose(1, 2).squeeze(0)
-    v = v.transpose(1, 2).squeeze(0)
+    q3 = q.transpose(1, 2).squeeze(0)
+    k3 = k.transpose(1, 2).squeeze(0)
+    v3 = v.transpose(1, 2).squeeze(0)
 
-    raw_output: torch.Tensor | None = None
-    softmax_lse: torch.Tensor | None = None
-    if s_aux is None:
-        if flash_attn_exception is not None:
-            traceback.print_exception(flash_attn_exception)
-            raise flash_attn_exception
-        fla_outputs = flash_attn_varlen_func(q, k, v, return_attn_probs=True, **kwargs)  # type: ignore
-        if isinstance(fla_outputs, tuple):
-            raw_output = fla_outputs[0]
-            softmax_lse = fla_outputs[1].detach()
-        else:  # npu fused attn doesn't support softmax_lse
-            raw_output = fla_outputs
-    else:
-        if flash_sink_attn_exception is not None:
-            traceback.print_exception(flash_sink_attn_exception)
-            raise flash_sink_attn_exception
-        cu_seqlens_q = kwargs["cu_seqlens_q"]
-        fla_outputs = flash_sink_attn_varlen_func(q, k, v, s_aux, cu_seqlens_q, window_size[0])
+    if s_aux is not None:
+        raise NotImplementedError(
+            "s_aux is not supported by standard FlashAttention; pass a sink-capable AttnOp via "
+            "attn_op_override or use TorchEagerAttnOp / eager_attention instead."
+        )
+    fla_outputs = flash_attn_varlen_func(q3, k3, v3, window_size=window_size, return_attn_probs=True, **kwargs)
+    if isinstance(fla_outputs, tuple):
         raw_output = fla_outputs[0]
-        softmax_lse = fla_outputs[1].detach()
-    attn_outputs: AttnOpOutputs = {
-        "raw_output": raw_output[None],
+        softmax_lse = fla_outputs[1].detach() if fla_outputs[1] is not None else None
+    else:
+        raw_output = fla_outputs
+        softmax_lse = None
+
+    return {
+        "raw_output": raw_output if raw_output.dim() == 4 else raw_output[None],
         "softmax_lse": softmax_lse,
+        "attn_logits": None,
     }
-    return attn_outputs
 
 
 attn_impl_mapping = {
@@ -275,22 +241,21 @@ attn_impl_mapping = {
 
 
 def get_attn_impl_fn(attn_impl: str):
-    """Resolve the attention op implementation for a configured ``attn_impl``.
-
-    When ``XTUNER_HF_IMPL`` is set, the eager implementation is forced regardless
-    of the configured backend. XTuner's ``eager_attention`` matches HuggingFace's
-    ``eager_attention_forward`` bitwise (same fp32 softmax and dense causal mask),
-    which is what allows decoder layers to be aligned against transformers; the
-    fused flash/flex kernels are numerically close but not bitwise equal.
-
-    Args:
-        attn_impl (str): The configured backend key in ``attn_impl_mapping``.
-
-    Returns:
-        Callable[..., AttnOpOutputs]: The selected attention op.
-    """
-    # Read the env var live (rather than a cached constant) so tests can toggle the
-    # HF-parity path per model instance within a single process.
-    if os.getenv("XTUNER_HF_IMPL") == "true":
+    """Resolve legacy `attn_impl` callable; live `XTUNER_HF_IMPL` forces HF-
+    bitwise eager path."""
+    if use_hf_oracle():
         return eager_attention
     return attn_impl_mapping[attn_impl]
+
+
+__all__ = [
+    "AttnOpOutputs",
+    "eager_attention",
+    "flash_attention",
+    "flex_attention",
+    "attn_impl_mapping",
+    "get_attn_impl_fn",
+    "create_packing_block_causal_mask",
+    "compile_friendly_flex_attention",
+    "repeat_kv",
+]

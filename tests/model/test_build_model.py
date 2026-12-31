@@ -1,25 +1,20 @@
 from unittest import TestCase
 
+from xtuner.v1.model.qwen3 import Qwen3MoE
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router import GreedyRouterConfig
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE
 
 
 class TestBuildModel(TestCase):
     def test_build_moe(self):
-        from xtuner.v1.model import Qwen3MoEConfig
+        from xtuner.v1.model.qwen3 import Qwen3MoEConfig
 
         router_config = GreedyRouterConfig(
             scoring_func="sigmoid",
             norm_topk_prob=True,
             router_scaling_factor=1.0,
         )
-        attention_config = MHAConfig(
-            num_attention_heads=32,
-            num_key_value_heads=4,
-            head_dim=128,
-            qk_norm=True
-        )
+        attention_config = MHAConfig(num_attention_heads=32, num_key_value_heads=4, head_dim=128, qk_norm=True)
         config = Qwen3MoEConfig(
             vocab_size=151936,
             max_position_embeddings=4096,

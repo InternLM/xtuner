@@ -6,8 +6,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from xtuner.v1.model.compose.qwen3_vl import Qwen3VLDense4BConfig
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense0P6BConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense0P6BConfig
+from xtuner.v1.model.qwen3_vl import Qwen3VLDense4BConfig
 from xtuner.v1.rl.distillation import DistillationTrainerAdapter
 from xtuner.v1.rl.trainer.critic_worker import CriticWorker
 from xtuner.v1.rl.trainer.pack import RankPlan

@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING, Any
+
 from .aux_loss import AuxLossConfig, AuxLossContext
 from .base_loss_ctx import BaseLossConfig, BaseLossContext, BaseLossKwargs
 from .ce_loss import CELossConfig, CELossContext, LMHeadLossContext
@@ -13,6 +15,10 @@ from .moe_loss import (
 )
 from .mtp_loss import MTPE2ETVLossContext, MTPLossContext
 from .rl_loss import LogProbConfig, LogProbContext, TopKLogProbConfig, TopKLogProbContext
+
+
+if TYPE_CHECKING:
+    from .liger_with_weights import LigerFusedLinearCrossEntropyLossWithWeights
 
 
 __all__ = [
@@ -40,14 +46,18 @@ __all__ = [
     "LogProbContext",
     "TopKLogProbConfig",
     "TopKLogProbContext",
+    "LigerFusedLinearCrossEntropyLossWithWeights",
 ]
 
-import torch
 
-from xtuner.v1.utils import get_device
+def __getattr__(name: str) -> Any:
+    if name == "LigerFusedLinearCrossEntropyLossWithWeights":
+        from xtuner.v1.utils import get_device
 
+        if get_device() == "cuda":
+            # 延迟导入 liger_with_weights，避免 GPU 节点冷启动 model.core 时经 liger_kernel -> peft 拉入 transformers/safetensors
+            from .liger_with_weights import LigerFusedLinearCrossEntropyLossWithWeights
 
-if get_device() == "cuda":
-    from .liger_with_weights import LigerFusedLinearCrossEntropyLossWithWeights
-
-    __all__.append("LigerFusedLinearCrossEntropyLossWithWeights")
+            globals()[name] = LigerFusedLinearCrossEntropyLossWithWeights
+            return LigerFusedLinearCrossEntropyLossWithWeights
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

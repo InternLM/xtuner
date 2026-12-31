@@ -1,9 +1,7 @@
 """GPU tests for XTuner's DeepGEMM-backed FP8 Indexer path.
 
-The public XTuner adapter test uses the contiguous DeepGEMM MQA API used
-by the training/prefill path.  Quantization and top-k selector tests
-exercise the surrounding contracts without invoking a Triton score
-fallback.
+The public XTuner adapter test uses the contiguous DeepGEMM MQA API used by the training/prefill path.  Quantization
+and top-k selector tests exercise the surrounding contracts without invoking a Triton score fallback.
 """
 
 from __future__ import annotations
@@ -105,7 +103,7 @@ def _packed_metadata(seq_lens: list[int], device: torch.device) -> tuple[torch.T
 
 @pytest.mark.skipif(not _fp8_index_available(), reason="requires SM90 CUDA and Triton")
 def test_indexer_fp8_quant_matches_ue8m0_reference():
-    from xtuner.v1.ops.sparse_mla.indexer_fp8_quant import indexer_fp8_quant
+    from xtuner.v1.ops.sparse_mla._indexer_fp8_quant import indexer_fp8_quant
 
     device = torch.device("cuda")
     torch.manual_seed(20260907)
@@ -120,7 +118,7 @@ def test_indexer_fp8_quant_matches_ue8m0_reference():
 
 @pytest.mark.skipif(not _deepgemm_mqa_available(), reason="requires SM90 CUDA and contiguous DeepGEMM MQA")
 def test_lmdeploy_adapter_preserves_packed_global_topk_ids():
-    from xtuner.v1.ops.sparse_mla.lmdeploy_fp8_index import lmdeploy_fp8_indexer_topk
+    from xtuner.v1.ops.sparse_mla._lmdeploy_fp8_index import lmdeploy_fp8_indexer_topk
 
     device = torch.device("cuda")
     torch.manual_seed(20260908)
@@ -172,7 +170,7 @@ def test_lmdeploy_adapter_preserves_packed_global_topk_ids():
 
 @pytest.mark.skipif(not _deepgemm_mqa_available(), reason="requires SM90 CUDA and contiguous DeepGEMM MQA")
 def test_lmdeploy_adapter_uses_sequence_context_sp_ranges():
-    from xtuner.v1.ops.sparse_mla.lmdeploy_fp8_index import lmdeploy_fp8_dsa_topk_indices
+    from xtuner.v1.ops.sparse_mla._lmdeploy_fp8_index import lmdeploy_fp8_dsa_topk_indices
 
     device = torch.device("cuda")
     torch.manual_seed(20260911)
@@ -203,7 +201,7 @@ def test_lmdeploy_adapter_uses_sequence_context_sp_ranges():
 
 @pytest.mark.skipif(not _lmdeploy_topk_available(), reason="requires SM90 CUDA and TileLang")
 def test_lmdeploy_sparse_topk_selector_matches_reference_sets():
-    from xtuner.v1.ops.sparse_mla.lmdeploy_sparse_index_topk import sparse_index_topk
+    from xtuner.v1.ops.sparse_mla._lmdeploy_sparse_index_topk import sparse_index_topk
 
     device = torch.device("cuda")
     torch.manual_seed(20260909)
@@ -229,7 +227,7 @@ def test_lmdeploy_sparse_topk_selector_matches_reference_sets():
 
 @pytest.mark.skipif(not _deepgemm_mqa_available(), reason="requires SM90 CUDA and contiguous DeepGEMM MQA")
 def test_lmdeploy_adapter_supports_single_token_k():
-    from xtuner.v1.ops.sparse_mla.lmdeploy_fp8_index import lmdeploy_fp8_indexer_topk
+    from xtuner.v1.ops.sparse_mla._lmdeploy_fp8_index import lmdeploy_fp8_indexer_topk
 
     device = torch.device("cuda")
     torch.manual_seed(20260910)

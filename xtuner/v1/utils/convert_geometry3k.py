@@ -22,7 +22,7 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    dataset = datasets.load_dataset(args.input_dir)
+    dataset = datasets.load_dataset(args.input_dir)  # type: ignore[attr-defined]
 
     train_dataset = dataset["train"]
     test_dataset = dataset["test"]

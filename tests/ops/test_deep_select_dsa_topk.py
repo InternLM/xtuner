@@ -38,8 +38,8 @@ class TestDeepSelectDSATopK:
         weights = torch.randn(1, query_len, 32, device="cuda", dtype=torch.float32)
 
         kwargs = {"index_head_dim": 128, "index_topk": index_topk, "query_chunk_size": query_chunk_size}
-        expected = dsa_topk_indices(q, k, weights, seq_ctx, backend="tilelang", **kwargs)
-        actual = dsa_topk_indices(q, k, weights, seq_ctx, backend="tilelang_deepselect", **kwargs)
+        expected = dsa_topk_indices(q, k, weights, seq_ctx, backend="tilelang", **kwargs)  # type: ignore[arg-type]
+        actual = dsa_topk_indices(q, k, weights, seq_ctx, backend="tilelang_deepselect", **kwargs)  # type: ignore[arg-type]
 
         assert actual.shape == expected.shape == (query_len, 1, index_topk)
         assert actual.dtype == torch.int32

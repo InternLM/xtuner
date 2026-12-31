@@ -29,11 +29,11 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
 from xtuner.v1.datasets import DeepseekV41VLTokenizeFnConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetCombine, DatasetConfig
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41Config, DeepseekV41MTPConfig
-from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.module.decoder_layer.deepseek_v41.engram import EngramConfig
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
-from xtuner.v1.module.decoder_layer.residual_connector import SinglePassHCConfig
+from xtuner.v1.model.deepseek_v41 import DeepseekV41Config, DeepseekV41MTPConfig
+from xtuner.v1.model.deepseek_v41.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.model.deepseek_v41.engram import EngramConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
+from xtuner.v1.module.residual import SinglePassHCConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
 from xtuner.v1.train import TrainerConfig

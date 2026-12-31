@@ -6,6 +6,182 @@ import torch
 import torch.distributed as dist
 
 
+class ExpertTP:
+    """Token-sliced Expert TP collectives shared by dispatcher routing
+    paths."""
+
+    def __init__(self, tp_group: dist.ProcessGroup) -> None:
+        self._tp_group = tp_group
+        self._tp_size = tp_group.size()
+
+    @property
+    def size(self) -> int:
+        return self._tp_size
+
+    def gather_tp_rank_row_counts(self, tensor: torch.Tensor, stream: torch.cuda.Stream | None = None) -> list[int]:
+        if self._tp_size == 1:
+            return [tensor.shape[0]]
+
+        if stream is None:
+            local_size = tensor.new_tensor([tensor.shape[0]], dtype=torch.long)
+            tp_rank_row_counts_t = tensor.new_empty([self._tp_size], dtype=torch.long)
+            dist.all_gather_into_tensor(tp_rank_row_counts_t, local_size, group=self._tp_group)
+        else:
+            # 中文注释：行数要转成 Python list；单独 stream 避免同步
+            # dispatcher comm stream 上的大 tensor 通信。
+            with torch.cuda.stream(stream):
+                local_size = tensor.new_tensor([tensor.shape[0]], dtype=torch.long)
+                tp_rank_row_counts_t = tensor.new_empty([self._tp_size], dtype=torch.long)
+                dist.all_gather_into_tensor(tp_rank_row_counts_t, local_size, group=self._tp_group)
+                _record_stream((local_size, tp_rank_row_counts_t), stream)
+            stream.synchronize()
+        return [int(size) for size in tp_rank_row_counts_t.tolist()]
+
+    def all_gather_rows(
+        self,
+        tensor: torch.Tensor,
+        tp_rank_row_counts: list[int] | None = None,
+    ) -> tuple[torch.Tensor, list[int]]:
+        if self._tp_size == 1:
+            return tensor, [tensor.shape[0]]
+
+        if tp_rank_row_counts is None:
+            tp_rank_row_counts = self.gather_tp_rank_row_counts(tensor)
+
+        tp_rank = dist.get_rank(group=self._tp_group)
+        gathered = _TPAllGatherRows.apply(tensor, tp_rank_row_counts, self._tp_group, self._tp_size, tp_rank)
+        return gathered, tp_rank_row_counts
+
+    def all_gather_row_metadata(self, tensor: torch.Tensor, tp_rank_row_counts: list[int]) -> torch.Tensor:
+        # 中文注释：topk_ids/topk_weights 和 hidden 使用同一份
+        # tp_rank_row_counts，保证 source token 对齐。
+        gathered, _ = self.all_gather_rows(tensor, tp_rank_row_counts)
+        return gathered
+
+    def all_gather_per_rank_metadata(self, tensor: torch.Tensor) -> torch.Tensor:
+        # 中文注释：tokens_per_expert_group 这类固定形状 meta
+        # 不沿 token 维变长，使用独立 gather。
+        if self._tp_size == 1:
+            return tensor.unsqueeze(0)
+
+        gathered = tensor.new_empty((self._tp_size, *tensor.shape))
+        dist.all_gather_into_tensor(gathered, tensor.contiguous(), group=self._tp_group)
+        return gathered
+
+    def async_all_gather_rows(
+        self,
+        tensor: torch.Tensor,
+        tp_rank_row_counts: list[int],
+        forward_previous_event: torch.cuda.Event | None,
+        forward_finished_event: torch.cuda.Event | None,
+        backward_previous_event: torch.cuda.Event,
+        backward_finished_event: torch.cuda.Event,
+        comm_stream: torch.cuda.Stream,
+    ) -> torch.Tensor:
+        if self._tp_size == 1:
+            if forward_finished_event is not None:
+                forward_finished_event.record()
+            return tensor
+
+        tp_rank = dist.get_rank(group=self._tp_group)
+        return _AsyncTPAllGatherRows.apply(
+            tensor,
+            tp_rank_row_counts,
+            self._tp_group,
+            self._tp_size,
+            tp_rank,
+            forward_previous_event,
+            forward_finished_event,
+            backward_previous_event,
+            backward_finished_event,
+            comm_stream,
+        )
+
+    def async_all_gather_row_metadata(
+        self,
+        tensor: torch.Tensor,
+        tp_rank_row_counts: list[int],
+        forward_previous_event: torch.cuda.Event | None,
+        forward_finished_event: torch.cuda.Event | None,
+        comm_stream: torch.cuda.Stream,
+    ) -> torch.Tensor:
+        if self._tp_size == 1:
+            if forward_finished_event is not None:
+                forward_finished_event.record()
+            return tensor
+
+        with torch.cuda.stream(comm_stream):
+            if forward_previous_event is not None:
+                comm_stream.wait_event(forward_previous_event)
+            gathered, tensor_for_comm, chunks = _tp_all_gather_rows_forward_impl(
+                tensor,
+                tp_rank_row_counts,
+                self._tp_group,
+            )
+            _record_stream((tensor_for_comm, chunks, gathered), comm_stream)
+            if forward_finished_event is not None:
+                forward_finished_event.record(comm_stream)
+        return gathered
+
+    def async_all_gather_per_rank_metadata(
+        self,
+        tensor: torch.Tensor,
+        forward_previous_event: torch.cuda.Event | None,
+        forward_finished_event: torch.cuda.Event | None,
+        comm_stream: torch.cuda.Stream,
+    ) -> torch.Tensor:
+        if self._tp_size == 1:
+            if forward_finished_event is not None:
+                forward_finished_event.record()
+            return tensor.unsqueeze(0)
+
+        gathered = tensor.new_empty((self._tp_size, *tensor.shape))
+        with torch.cuda.stream(comm_stream):
+            if forward_previous_event is not None:
+                comm_stream.wait_event(forward_previous_event)
+            tensor_for_comm = tensor.contiguous()
+            dist.all_gather_into_tensor(gathered, tensor_for_comm, group=self._tp_group)
+            _record_stream((tensor_for_comm, gathered), comm_stream)
+            if forward_finished_event is not None:
+                forward_finished_event.record(comm_stream)
+        return gathered
+
+    def reduce_scatter_rows_sum(self, tensor: torch.Tensor, tp_rank_row_counts: list[int]) -> torch.Tensor:
+        if self._tp_size == 1:
+            return tensor
+
+        tp_rank = dist.get_rank(group=self._tp_group)
+        return _TPReduceScatterRowsSum.apply(tensor, tp_rank_row_counts, self._tp_group, self._tp_size, tp_rank)
+
+    def async_reduce_scatter_rows_sum(
+        self,
+        tensor: torch.Tensor,
+        tp_rank_row_counts: list[int],
+        forward_previous_event: torch.cuda.Event,
+        forward_finished_event: torch.cuda.Event,
+        backward_previous_event: torch.cuda.Event,
+        backward_finished_event: torch.cuda.Event,
+        comm_stream: torch.cuda.Stream,
+    ) -> torch.Tensor:
+        if self._tp_size == 1:
+            forward_finished_event.record()
+            return tensor
+
+        tp_rank = dist.get_rank(group=self._tp_group)
+        return _AsyncTPReduceScatterRowsSum.apply(
+            tensor,
+            tp_rank_row_counts,
+            self._tp_group,
+            self._tp_size,
+            tp_rank,
+            forward_previous_event,
+            forward_finished_event,
+            backward_previous_event,
+            backward_finished_event,
+            comm_stream,
+        )
+
+
 def _record_stream(value: Any, stream: torch.cuda.Stream) -> None:
     if isinstance(value, torch.Tensor):
         value.record_stream(stream)
@@ -227,179 +403,3 @@ class _AsyncTPReduceScatterRowsSum(torch.autograd.Function):
             ctx.backward_finished_event.record(ctx.comm_stream)
 
         return full_grad, None, None, None, None, None, None, None, None, None
-
-
-class ExpertTP:
-    """Token-sliced Expert TP collectives shared by dispatcher routing
-    paths."""
-
-    def __init__(self, tp_group: dist.ProcessGroup) -> None:
-        self._tp_group = tp_group
-        self._tp_size = tp_group.size()
-
-    @property
-    def size(self) -> int:
-        return self._tp_size
-
-    def gather_tp_rank_row_counts(self, tensor: torch.Tensor, stream: torch.cuda.Stream | None = None) -> list[int]:
-        if self._tp_size == 1:
-            return [tensor.shape[0]]
-
-        if stream is None:
-            local_size = tensor.new_tensor([tensor.shape[0]], dtype=torch.long)
-            tp_rank_row_counts_t = tensor.new_empty([self._tp_size], dtype=torch.long)
-            dist.all_gather_into_tensor(tp_rank_row_counts_t, local_size, group=self._tp_group)
-        else:
-            # 中文注释：行数要转成 Python list；单独 stream 避免同步
-            # dispatcher comm stream 上的大 tensor 通信。
-            with torch.cuda.stream(stream):
-                local_size = tensor.new_tensor([tensor.shape[0]], dtype=torch.long)
-                tp_rank_row_counts_t = tensor.new_empty([self._tp_size], dtype=torch.long)
-                dist.all_gather_into_tensor(tp_rank_row_counts_t, local_size, group=self._tp_group)
-                _record_stream((local_size, tp_rank_row_counts_t), stream)
-            stream.synchronize()
-        return [int(size) for size in tp_rank_row_counts_t.tolist()]
-
-    def all_gather_rows(
-        self,
-        tensor: torch.Tensor,
-        tp_rank_row_counts: list[int] | None = None,
-    ) -> tuple[torch.Tensor, list[int]]:
-        if self._tp_size == 1:
-            return tensor, [tensor.shape[0]]
-
-        if tp_rank_row_counts is None:
-            tp_rank_row_counts = self.gather_tp_rank_row_counts(tensor)
-
-        tp_rank = dist.get_rank(group=self._tp_group)
-        gathered = _TPAllGatherRows.apply(tensor, tp_rank_row_counts, self._tp_group, self._tp_size, tp_rank)
-        return gathered, tp_rank_row_counts
-
-    def all_gather_row_metadata(self, tensor: torch.Tensor, tp_rank_row_counts: list[int]) -> torch.Tensor:
-        # 中文注释：topk_ids/topk_weights 和 hidden 使用同一份
-        # tp_rank_row_counts，保证 source token 对齐。
-        gathered, _ = self.all_gather_rows(tensor, tp_rank_row_counts)
-        return gathered
-
-    def all_gather_per_rank_metadata(self, tensor: torch.Tensor) -> torch.Tensor:
-        # 中文注释：tokens_per_expert_group 这类固定形状 meta
-        # 不沿 token 维变长，使用独立 gather。
-        if self._tp_size == 1:
-            return tensor.unsqueeze(0)
-
-        gathered = tensor.new_empty((self._tp_size, *tensor.shape))
-        dist.all_gather_into_tensor(gathered, tensor.contiguous(), group=self._tp_group)
-        return gathered
-
-    def async_all_gather_rows(
-        self,
-        tensor: torch.Tensor,
-        tp_rank_row_counts: list[int],
-        forward_previous_event: torch.cuda.Event | None,
-        forward_finished_event: torch.cuda.Event | None,
-        backward_previous_event: torch.cuda.Event,
-        backward_finished_event: torch.cuda.Event,
-        comm_stream: torch.cuda.Stream,
-    ) -> torch.Tensor:
-        if self._tp_size == 1:
-            if forward_finished_event is not None:
-                forward_finished_event.record()
-            return tensor
-
-        tp_rank = dist.get_rank(group=self._tp_group)
-        return _AsyncTPAllGatherRows.apply(
-            tensor,
-            tp_rank_row_counts,
-            self._tp_group,
-            self._tp_size,
-            tp_rank,
-            forward_previous_event,
-            forward_finished_event,
-            backward_previous_event,
-            backward_finished_event,
-            comm_stream,
-        )
-
-    def async_all_gather_row_metadata(
-        self,
-        tensor: torch.Tensor,
-        tp_rank_row_counts: list[int],
-        forward_previous_event: torch.cuda.Event | None,
-        forward_finished_event: torch.cuda.Event | None,
-        comm_stream: torch.cuda.Stream,
-    ) -> torch.Tensor:
-        if self._tp_size == 1:
-            if forward_finished_event is not None:
-                forward_finished_event.record()
-            return tensor
-
-        with torch.cuda.stream(comm_stream):
-            if forward_previous_event is not None:
-                comm_stream.wait_event(forward_previous_event)
-            gathered, tensor_for_comm, chunks = _tp_all_gather_rows_forward_impl(
-                tensor,
-                tp_rank_row_counts,
-                self._tp_group,
-            )
-            _record_stream((tensor_for_comm, chunks, gathered), comm_stream)
-            if forward_finished_event is not None:
-                forward_finished_event.record(comm_stream)
-        return gathered
-
-    def async_all_gather_per_rank_metadata(
-        self,
-        tensor: torch.Tensor,
-        forward_previous_event: torch.cuda.Event | None,
-        forward_finished_event: torch.cuda.Event | None,
-        comm_stream: torch.cuda.Stream,
-    ) -> torch.Tensor:
-        if self._tp_size == 1:
-            if forward_finished_event is not None:
-                forward_finished_event.record()
-            return tensor.unsqueeze(0)
-
-        gathered = tensor.new_empty((self._tp_size, *tensor.shape))
-        with torch.cuda.stream(comm_stream):
-            if forward_previous_event is not None:
-                comm_stream.wait_event(forward_previous_event)
-            tensor_for_comm = tensor.contiguous()
-            dist.all_gather_into_tensor(gathered, tensor_for_comm, group=self._tp_group)
-            _record_stream((tensor_for_comm, gathered), comm_stream)
-            if forward_finished_event is not None:
-                forward_finished_event.record(comm_stream)
-        return gathered
-
-    def reduce_scatter_rows_sum(self, tensor: torch.Tensor, tp_rank_row_counts: list[int]) -> torch.Tensor:
-        if self._tp_size == 1:
-            return tensor
-
-        tp_rank = dist.get_rank(group=self._tp_group)
-        return _TPReduceScatterRowsSum.apply(tensor, tp_rank_row_counts, self._tp_group, self._tp_size, tp_rank)
-
-    def async_reduce_scatter_rows_sum(
-        self,
-        tensor: torch.Tensor,
-        tp_rank_row_counts: list[int],
-        forward_previous_event: torch.cuda.Event,
-        forward_finished_event: torch.cuda.Event,
-        backward_previous_event: torch.cuda.Event,
-        backward_finished_event: torch.cuda.Event,
-        comm_stream: torch.cuda.Stream,
-    ) -> torch.Tensor:
-        if self._tp_size == 1:
-            forward_finished_event.record()
-            return tensor
-
-        tp_rank = dist.get_rank(group=self._tp_group)
-        return _AsyncTPReduceScatterRowsSum.apply(
-            tensor,
-            tp_rank_row_counts,
-            self._tp_group,
-            self._tp_size,
-            tp_rank,
-            forward_previous_event,
-            forward_finished_event,
-            backward_previous_event,
-            backward_finished_event,
-            comm_stream,
-        )

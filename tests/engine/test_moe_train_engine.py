@@ -1,32 +1,30 @@
 import os
-from pathlib import Path
-import tempfile
 import shutil
+import tempfile
 import time
+from collections import defaultdict
+from pathlib import Path
 from unittest.mock import patch
 
-from torch.distributed.device_mesh import init_device_mesh
 import parametrize
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
-from xtuner._testing import DeterministicDDPTestCase
-from transformers import AutoTokenizer
-from collections import defaultdict
-
-from xtuner.v1.model.moe.moe import SequenceContext
-from xtuner.v1.model.base import HFSaveCfg, ModelItem
-from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE30BA3Config, Qwen3MoEConfig
-from xtuner.v1.config import FSDPConfig, LRConfig, AdamWConfig
-from xtuner.v1.model.moe.moe import BalancingLossConfig, ZLossConfig
-from xtuner.v1.engine.train_engine import TrainEngine
 from torch.optim.lr_scheduler import LambdaLR
+
+from transformers import AutoTokenizer
+from xtuner._testing import DeterministicDDPTestCase
+from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
+from xtuner.v1.engine.train_engine import TrainEngine
+from xtuner.v1.loss.ce_loss import CELossConfig
+from xtuner.v1.model import get_model_config_from_hf
+from xtuner.v1.model.core.backbone import BalancingLossConfig, SequenceContext, ZLossConfig
+from xtuner.v1.model.core.base import HFSaveCfg, ModelItem
+from xtuner.v1.model.qwen3 import Qwen3MoE30BA3Config, Qwen3MoEConfig
+from xtuner.v1.module.decoder_layer import MoEFFN
 from xtuner.v1.utils import pad_to_max_length
 from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.test_utils import init_data_mesh
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEDecoderLayer
-from xtuner.v1.model import get_model_config_from_hf
 
 
 # Qwen3 30B A3
@@ -67,9 +65,7 @@ class TestMoEEngine(DeterministicDDPTestCase):
             ep_size=ep_size,
             # hsdp_sharding_size=hsdp_sharding_size,
         )
-        engine = TrainEngine(
-            model_cfg=moe_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg
-        )
+        engine = TrainEngine(model_cfg=moe_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg)
         engine.from_hf(hf_path=QWEN3_MOE_PATH)
 
         loss_cfg = CELossConfig()
@@ -93,9 +89,8 @@ class TestMoEEngine(DeterministicDDPTestCase):
         labels = pad_to_max_length(labels, -100, max_length=8192)
         losses = []
 
-        data_mesh = None
         if sp_size > 1:
-            data_mesh = init_data_mesh(str(DEVICE), sp_size)
+            init_data_mesh(str(DEVICE), sp_size)
 
         for _ in range(10):
             seq_ctx = SequenceContext.from_input_ids((input_ids,), device=DEVICE)
@@ -127,14 +122,14 @@ class TestMoEEngine(DeterministicDDPTestCase):
                 # 16-rank/default-4-GiB batch size from the production OOM.
                 # Safetensors writing is external to the CUDA reconstruction
                 # under test and would otherwise write roughly 60 GB.
-                with patch("xtuner.v1.model.base.save_file"):
+                with patch("xtuner.v1.model.hf.checkpoint_io.save_file"):
                     engine.save_hf(save_dir[0])
                 dist.barrier()
 
         torch.cuda.empty_cache()
         try:
             dist.destroy_process_group(pg)
-        except:
+        except Exception:
             pass
 
     @parametrize.parametrize(
@@ -160,9 +155,7 @@ class TestMoEEngine(DeterministicDDPTestCase):
             ep_size=ep_size,
             # hsdp_sharding_size=hsdp_sharding_size,
         )
-        engine = TrainEngine(
-            model_cfg=moe_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg
-        )
+        engine = TrainEngine(model_cfg=moe_cfg, optim_cfg=optim_cfg, fsdp_cfg=fsdp_cfg)
         engine.from_hf(hf_path=QWEN3_MOE_PATH)
 
         loss_cfg = CELossConfig()
@@ -186,19 +179,18 @@ class TestMoEEngine(DeterministicDDPTestCase):
         labels = pad_to_max_length(labels, -100, max_length=8192)
         losses = []
 
-        data_mesh = None
         if sp_size > 1:
-            data_mesh = init_data_mesh(str(DEVICE), sp_size)
+            init_data_mesh(str(DEVICE), sp_size)
 
         # check the gradient and parameters of the routers
         gate_means = defaultdict(list)
         gate_stds = defaultdict(list)
         for name, layer in engine.model.layers.items():
-            if isinstance(layer, MoEDecoderLayer):
-                self.assertFalse(layer.gate.weight.requires_grad)
-                self.assertTrue(layer.gate.weight.is_leaf)
-                gate_means[name].append(layer.gate.weight.full_tensor().mean())
-                gate_stds[name].append(layer.gate.weight.full_tensor().std())
+            if isinstance(getattr(layer, "mlp", None), MoEFFN):
+                self.assertFalse(layer.mlp.gate.weight.requires_grad)
+                self.assertTrue(layer.mlp.gate.weight.is_leaf)
+                gate_means[name].append(layer.mlp.gate.weight.full_tensor().mean())
+                gate_stds[name].append(layer.mlp.gate.weight.full_tensor().std())
 
         for _ in range(4):
             seq_ctx = SequenceContext.from_input_ids((input_ids,), device=DEVICE)
@@ -218,20 +210,20 @@ class TestMoEEngine(DeterministicDDPTestCase):
             lr_scheduler.step()
             losses.append(loss_log["reduced_llm_loss"])
             for name, layer in engine.model.layers.items():
-                if isinstance(layer, MoEDecoderLayer):
-                    assert torch.equal(layer.gate.weight.full_tensor().mean(), gate_means[name][-1]), (
-                        f"Mismatch in gate mean in layer {name}, {layer.gate.weight.full_tensor().mean()} and {gate_means[name][-1]}"
+                if isinstance(getattr(layer, "mlp", None), MoEFFN):
+                    assert torch.equal(layer.mlp.gate.weight.full_tensor().mean(), gate_means[name][-1]), (
+                        f"Mismatch in gate mean in layer {name}, {layer.mlp.gate.weight.full_tensor().mean()} and {gate_means[name][-1]}"
                     )
-                    assert torch.equal(layer.gate.weight.full_tensor().std(), gate_stds[name][-1]), (
-                        f"Mismatch in gate std in layer {name}, {layer.gate.weight.full_tensor().std()} and {gate_stds[name][-1]}"
+                    assert torch.equal(layer.mlp.gate.weight.full_tensor().std(), gate_stds[name][-1]), (
+                        f"Mismatch in gate std in layer {name}, {layer.mlp.gate.weight.full_tensor().std()} and {gate_stds[name][-1]}"
                     )
-                    gate_means[name].append(layer.gate.weight.full_tensor().mean())
-                    gate_stds[name].append(layer.gate.weight.full_tensor().std())
+                    gate_means[name].append(layer.mlp.gate.weight.full_tensor().mean())
+                    gate_stds[name].append(layer.mlp.gate.weight.full_tensor().std())
 
         torch.cuda.empty_cache()
         try:
             dist.destroy_process_group(pg)
-        except:
+        except Exception:
             pass
 
     @parametrize.parametrize(
@@ -291,8 +283,10 @@ class TestMoEEngine(DeterministicDDPTestCase):
             val2 = state_dict2[key]
             val = val.full_tensor().bfloat16()
             val2 = val2.full_tensor().bfloat16()
-            self.assertTrue(torch.equal(val, val2[:val.shape[0]]),
-                            f"Mismatch in {key} between bf16 and fp8, {val} and {val2[:val.shape[0]]}")
+            self.assertTrue(
+                torch.equal(val, val2[: val.shape[0]]),
+                f"Mismatch in {key} between bf16 and fp8, {val} and {val2[: val.shape[0]]}",
+            )
 
         if dist.get_rank() == 0:
             shutil.rmtree(temp_dir)
@@ -300,9 +294,9 @@ class TestMoEEngine(DeterministicDDPTestCase):
         torch.cuda.empty_cache()
         try:
             dist.destroy_process_group(pg)
-        except:
+        except Exception:
             pass
-    
+
     @parametrize.parametrize(
         "device,dispatcher,ep_size,load_from_type",
         [
@@ -349,18 +343,19 @@ class TestMoEEngine(DeterministicDDPTestCase):
             assert len(state_dict) == len(state_dict2)
 
             if load_from_type == "qwen3_fope":
-                assert 'rotary_emb.sin_coef' in state_dict 
-                assert 'rotary_emb.cos_coef' in state_dict
-            
+                assert "rotary_emb.sin_coef" in state_dict
+                assert "rotary_emb.cos_coef" in state_dict
+
             for key, val in state_dict.items():
                 val2 = state_dict2[key]
                 val = val._local_tensor if isinstance(val, DTensor) else val
                 val2 = val2._local_tensor if isinstance(val2, DTensor) else val2
-                self.assertTrue(torch.equal(val, val2),
-                                f"Mismatch in {key}, val shape {val.shape} and val2 shape {val2.shape}")
+                self.assertTrue(
+                    torch.equal(val, val2), f"Mismatch in {key}, val shape {val.shape} and val2 shape {val2.shape}"
+                )
             # check the optimizer state
-            opt_state = engine.optimizer.state_dict()['state']
-            opt_state2 = engine2.optimizer.state_dict()['state']
+            opt_state = engine.optimizer.state_dict()["state"]
+            opt_state2 = engine2.optimizer.state_dict()["state"]
             # state_dict['state'] = {
             #         0: {'momentum_buffer': tensor(...), ...},
             #         1: {'momentum_buffer': tensor(...), ...},
@@ -377,14 +372,16 @@ class TestMoEEngine(DeterministicDDPTestCase):
                     val2 = cur_state_dict2[state_key]
                     val = val._local_tensor if isinstance(val, DTensor) else val
                     val2 = val2._local_tensor if isinstance(val2, DTensor) else val2
-                    self.assertTrue(torch.equal(val, val2), f"Mismatch in {key}, val shape {val.shape} and val2 shape {val2.shape}")
+                    self.assertTrue(
+                        torch.equal(val, val2), f"Mismatch in {key}, val shape {val.shape} and val2 shape {val2.shape}"
+                    )
 
         torch.cuda.empty_cache()
         try:
             dist.destroy_process_group(pg)
-        except:
+        except Exception:
             pass
-    
+
     @parametrize.parametrize(
         "device",
         [
@@ -431,8 +428,8 @@ class TestMoEEngine(DeterministicDDPTestCase):
         assert len(engine.optimizer.state) == len(engine2.optimizer.state)
         assert len(engine.optimizer.state) != 0
         for param_group in engine2.optimizer.param_groups:
-            assert param_group['lr'] == lr2
-            assert param_group['eps'] == eps2
+            assert param_group["lr"] == lr2
+            assert param_group["eps"] == eps2
 
         lr3 = 1e-1
         eps3 = 1e-3
@@ -445,13 +442,13 @@ class TestMoEEngine(DeterministicDDPTestCase):
         engine3.load_dcp(weights_dir=weights_dir, load_states=False)
         assert len(engine3.optimizer.state) == 0
         for param_group in engine3.optimizer.param_groups:
-            assert param_group['lr'] == lr1
-            assert param_group['eps'] == eps1
+            assert param_group["lr"] == lr1
+            assert param_group["eps"] == eps1
 
         torch.cuda.empty_cache()
         try:
             dist.destroy_process_group(pg)
-        except:
+        except Exception:
             pass
 
     @property
@@ -462,8 +459,9 @@ class TestMoEEngine(DeterministicDDPTestCase):
     def destroy_pg_upon_exit(self) -> bool:
         return False
 
+
 def create_engine_from_hf(load_from: Path, dispatcher: str | None, ep_size: int, tiny: bool = False):
-    moe_cfg : Qwen3MoEConfig = get_model_config_from_hf(load_from)
+    moe_cfg: Qwen3MoEConfig = get_model_config_from_hf(load_from)
     moe_cfg.dispatcher = dispatcher
     moe_cfg.ep_size = ep_size
     moe_cfg.compile_cfg = False

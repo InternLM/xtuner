@@ -1,14 +1,12 @@
-import os
-import torch
-from contextlib import contextmanager
 import io
+
 from xtuner.v1.utils.misc import set_deterministic
 
 
-
 def enable_full_determinism():
-    """
-    Helper function for reproducible behavior during distributed training. See
+    """Helper function for reproducible behavior during distributed training.
+
+    See
     - https://pytorch.org/docs/stable/notes/randomness.html for pytorch
     """
     set_deterministic()
@@ -43,7 +41,6 @@ class LogCapture:
         self._handle_id = None
         self._handle = _CaptureIO()
 
-
     def __enter__(self):
         self._handle_id = self._logger.add(self._handle)
         return self
@@ -53,7 +50,7 @@ class LogCapture:
             self._logger.remove(self._handle_id)
         except KeyboardInterrupt as e:
             raise e
-        except:
+        except Exception:
             ...
 
     def get_output(self) -> str:

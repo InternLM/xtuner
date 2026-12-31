@@ -2,18 +2,20 @@
 
 import torch
 
-from .triton_kernels import k_grouped_gemm, m_grouped_gemm
-
 
 class GroupedGemm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w, tokens_per_expert):
+        from .triton_kernels import m_grouped_gemm
+
         out = m_grouped_gemm(x, w, tokens_per_expert, trans_b=True)
         ctx.save_for_backward(x, w, tokens_per_expert)
         return out
 
     @staticmethod
     def backward(ctx, grad_output):
+        from .triton_kernels import k_grouped_gemm, m_grouped_gemm
+
         x, w, tokens_per_expert = ctx.saved_tensors
         dx = m_grouped_gemm(grad_output, w, tokens_per_expert, trans_b=False)
         dw = k_grouped_gemm(grad_output, x, tokens_per_expert)

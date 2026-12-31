@@ -56,7 +56,7 @@ import torch
 from mini_agent import Failure
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status, TeacherTargets
-from xtuner.v1.model import Qwen3Dense4BConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense4BConfig
 from xtuner.v1.rl.agent_loop.agent_loop import apply_glm_tool_protocol
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import (
     TrialAgentLoop,

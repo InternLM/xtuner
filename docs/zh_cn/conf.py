@@ -10,16 +10,14 @@
 # add these directories to sys.path here. If the directory is relative to the
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 
-from enum import auto
 import os
 import sys
 
-from sphinx.ext import autodoc
 
 sys.path.insert(0, os.path.abspath("../.."))
 
-import docs.pygments_extension
-import docs.sphinx_patch
+import docs.pygments_extension  # noqa: F401
+import docs.sphinx_patch  # noqa: F401
 
 
 # -- Project information -----------------------------------------------------
@@ -64,7 +62,7 @@ templates_path = ["_templates"]
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
 # Exclude the prompt "$" when copying code
-copybutton_prompt_text = r'>>> |\.\.\. '
+copybutton_prompt_text = r">>> |\.\.\. "
 copybutton_prompt_is_regexp = True
 
 
@@ -94,6 +92,7 @@ html_css_files = ["custom.css"]
 # Mock out external dependencies here.
 autodoc_mock_imports = [
     "pydantic",
+    "pydantic_core",
     "deepspeed",
     "ray",
     "transformers",
@@ -125,10 +124,8 @@ autodoc_mock_imports = [
     "huggingface_hub",
     "more_itertools",
     "pyarrow",
-    "fla",
     "causal_conv1d_cuda",
 ]
-
 
 
 # class MockedClassDocumenter(autodoc.ClassDocumenter):

@@ -231,7 +231,7 @@ def _(A: Tensor, B: Tensor, size_per_group: torch.Tensor) -> Tensor:
 
 if __name__ == "__main__":
     from torch.profiler import ProfilerActivity, profile, record_function
-    from utils import generate_random_list, row_max_normalization
+    from utils import generate_random_list, row_max_normalization  # type: ignore[attr-defined]
 
     def gmm_dw(a, b, batch_sizes):
         K, M = a.shape

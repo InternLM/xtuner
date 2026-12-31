@@ -126,7 +126,7 @@ def per_block_trans_quant(x, eps=1e-12, quant_dtype=torch.float8_e4m3fn):
 if __name__ == "__main__":
     x = torch.randn(32768, 10240, device="cuda", dtype=torch.bfloat16)
 
-    for _ in range(2):
+    for _ in range(2):  # type: ignore[assignment]
         out, scale = trans_per_block_quant_gemm(x, 128, torch.float8_e4m3fn)
         out_ref, scale_ref = per_block_trans_quant(x)
 
@@ -134,9 +134,9 @@ if __name__ == "__main__":
         activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
         record_shapes=True,
     ) as prof:
-        for _ in range(2):
+        for _ in range(2):  # type: ignore[assignment]
             out, scale = trans_per_block_quant_gemm(x, 128, torch.float8_e4m3fn)
-        for _ in range(2):
+        for _ in range(2):  # type: ignore[assignment]
             out_ref, scale_ref = per_block_trans_quant(x)
 
     prof.export_chrome_trace("trans_per_block_quant_triton_vs_compile.json")

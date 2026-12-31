@@ -1,29 +1,35 @@
 """Multi-Token Prediction (MTP) Block implementation."""
 
-from typing import Callable, cast
+from collections.abc import Mapping, Sequence
+from typing import Any, Callable, cast
 
 import torch
 import torch.nn as nn
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import (
-    MoEDecoderLayerMicroBatchOutput,
-    MoEDecoderLayerOutput,
+from xtuner.v1.loss import (
+    BalancingLossContext,
+    MTPE2ETVLossContext,
+    MTPLossContext,
+    ZLossContext,
 )
+from xtuner.v1.loss.aux_loss import extract_aux_loss_ctx, z_loss_dist_token_count
+from xtuner.v1.module.decoder_layer.contract import PositionEmbeddings
+from xtuner.v1.module.decoder_layer.draft_head import DraftFSDPGroupSpec, DraftHead, DraftHeadOutput
 
 from .config import MTPConfig
-from .mtp_layer import MTPLayer
+from .mtp_layer import MTPLayer, MTPMicroBatchOutput, MTPOutput
 from .utils import local_packed_future_embeddings, roll_sequence_context
 
 
-MTPDepthOutput = MoEDecoderLayerOutput
+MTPDepthOutput = MTPOutput
 """One MTP depth produces the same keyed outputs as the decoder layer it
 wraps."""
 
-MTPInternalOutput = MoEDecoderLayerOutput | MoEDecoderLayerMicroBatchOutput
+MTPInternalOutput = MTPOutput | MTPMicroBatchOutput
 
 
-class MTPBlock(nn.Module):
+class MTPBlock(DraftHead):
     """Multi-Token Prediction (MTP) block containing multiple MTP layers.
 
     This block manages D sequential MTP layers, where each layer predicts
@@ -90,17 +96,301 @@ class MTPBlock(nn.Module):
         self.mtp_config = mtp_config
         self.layers = nn.ModuleList(mtp_layers)
 
+    def iter_stages(self) -> Sequence[nn.Module]:
+        return list(self.layers)
+
+    def fsdp_block_group(
+        self,
+        *,
+        is_moe: bool,
+        num_layers: int,
+        stage_ac: frozenset[int],
+        default_reshard: bool,
+        compile_ac: bool,
+        preserve_rng: bool,
+    ) -> DraftFSDPGroupSpec | None:
+        del num_layers
+        if not is_moe:
+            return DraftFSDPGroupSpec(
+                blocks=(self,),
+                recompute_block_indices=frozenset(),
+                reshard_after_forward=default_reshard,
+                prefetch=False,
+            )
+        mtp_ac = frozenset(range(len(self.layers))) if self.mtp_config.share_weights else stage_ac
+        return DraftFSDPGroupSpec(
+            blocks=self.layers,
+            recompute_block_indices=mtp_ac,
+            reshard_after_forward=default_reshard,
+            last_block_reshard_after_forward=False,
+            prefetch=True,
+            compile_ac_fullgraph_false=compile_ac,
+            preserve_rng_state=preserve_rng,
+            layer_idx_offset=0,
+            replace_in_parent=False,
+        )
+
+    def forward_draft(
+        self,
+        *,
+        hidden_states: torch.Tensor | list[torch.Tensor],
+        seq_ctx: SequenceContext | list[SequenceContext],
+        loss_ctx: dict[str, Any] | list[dict[str, Any]] | None,
+        draft_context: Any,
+        embed_tokens: nn.Module,
+        target_norm: nn.Module,
+        lm_head: nn.Module,
+        rotary_emb: nn.Module | None,
+        position_embeddings: PositionEmbeddings | list[PositionEmbeddings] | None,
+        aux_loss: Any = None,
+        return_router_logits: bool = False,
+    ) -> DraftHeadOutput:
+        """Run the sequential MTP draft head and combine per-depth losses."""
+        del draft_context, rotary_emb
+        if self.mtp_config.frozen or not _has_mtp_loss_ctx(loss_ctx):
+            return DraftHeadOutput()
+        scale = self.mtp_config.loss_scaling_factor
+        if isinstance(seq_ctx, list):
+            return self._forward_draft_domino(
+                hidden_states=cast(list[torch.Tensor], hidden_states),
+                seq_ctx_list=seq_ctx,
+                loss_ctx_list=cast(list[dict[str, Any]], loss_ctx),
+                embed_tokens=embed_tokens,
+                target_norm=target_norm,
+                lm_head=lm_head,
+                position_embeddings=cast(list[PositionEmbeddings], position_embeddings),
+                aux_loss=aux_loss,
+                return_router_logits=return_router_logits,
+                scale=scale,
+            )
+
+        assert isinstance(hidden_states, torch.Tensor)
+        assert isinstance(position_embeddings, tuple) or position_embeddings is None
+        return self._forward_draft_single(
+            hidden_states=hidden_states,
+            seq_ctx=seq_ctx,
+            loss_ctx=cast(dict[str, Any], loss_ctx),
+            embed_tokens=embed_tokens,
+            target_norm=target_norm,
+            lm_head=lm_head,
+            position_embeddings=cast(PositionEmbeddings | None, position_embeddings),
+            aux_loss=aux_loss,
+            return_router_logits=return_router_logits,
+            scale=scale,
+        )
+
+    def _forward_draft_single(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        seq_ctx: SequenceContext,
+        loss_ctx: dict[str, Any],
+        embed_tokens: nn.Module,
+        target_norm: nn.Module,
+        lm_head: nn.Module,
+        position_embeddings: PositionEmbeddings | None,
+        aux_loss: Any,
+        return_router_logits: bool,
+        scale: float,
+    ) -> DraftHeadOutput:
+        mtp_seq_ctx = seq_ctx.copy(
+            input_ids=seq_ctx.input_ids.clone() if seq_ctx.input_ids is not None else None,
+            position_ids=seq_ctx.position_ids.clone() if seq_ctx.position_ids is not None else seq_ctx.position_ids,
+            inputs_embeds=seq_ctx.inputs_embeds.clone() if seq_ctx.inputs_embeds is not None else None,
+        )
+        balancing_ctx: BalancingLossContext | list[BalancingLossContext] | None = None
+        z_ctx: ZLossContext | list[ZLossContext] | None = None
+        num_tokens_global: torch.Tensor | None = None
+        z_world_size = 1
+        nonpad_indices: torch.Tensor | None = None
+        non_pad_token = 0
+        if aux_loss is not None:
+            balancing_ctx, z_ctx = extract_aux_loss_ctx(loss_ctx)
+            assert mtp_seq_ctx.mask is not None
+            nonpad_indices = torch.nonzero(mtp_seq_ctx.mask, as_tuple=True)[1]
+            non_pad_token = int(nonpad_indices.numel())
+            num_tokens_global, z_world_size = z_loss_dist_token_count(z_ctx, non_pad_token, mtp_seq_ctx.mask.device)
+        mtp_outputs = self(
+            hidden_states,
+            embed_tokens_fn=embed_tokens,
+            position_embeddings=position_embeddings,
+            seq_ctx=mtp_seq_ctx,
+        )
+        depth_outputs = cast(list[MTPDepthOutput], mtp_outputs)
+        mtp_loss_ctx_list = loss_ctx.get("mtp") if isinstance(loss_ctx, Mapping) else None
+        mtp_tv_loss_ctx = loss_ctx.get("mtp_e2e_tv") if isinstance(loss_ctx, Mapping) else None
+        draft_hidden_states: list[torch.Tensor] = []
+        r_logits: dict[str, torch.Tensor] = {}
+        for idx, mtp_hidden in enumerate(depth_outputs):
+            if return_router_logits and mtp_hidden["router_logits"] is not None:
+                r_logits[f"mtp_layer{idx}"] = cast(torch.Tensor, mtp_hidden["router_logits"]).detach()
+            mtp_hidden_states = cast(torch.Tensor, mtp_hidden["hidden_states"])
+            if aux_loss is not None:
+                assert nonpad_indices is not None
+                selected_router_weights = (
+                    cast(torch.Tensor, mtp_hidden["router_weights"])
+                    .index_select(0, nonpad_indices)
+                    .contiguous()
+                    .float()
+                )
+                selected_router_logits = (
+                    cast(torch.Tensor, mtp_hidden["router_logits"])
+                    .index_select(0, nonpad_indices)
+                    .contiguous()
+                    .float()
+                )
+                selected_experts = (
+                    cast(torch.Tensor, mtp_hidden["router_topk_ids"]).index_select(0, nonpad_indices).contiguous()
+                )
+                mtp_hidden_states = aux_loss.accumulate(
+                    selected_router_weights=selected_router_weights,
+                    selected_router_logits=selected_router_logits,
+                    selected_experts=selected_experts,
+                    hidden_states=mtp_hidden_states,
+                    balancing_ctx=balancing_ctx,
+                    z_ctx=z_ctx,
+                    num_tokens_local=non_pad_token,
+                    num_tokens_global=num_tokens_global,
+                    world_size=z_world_size,
+                    n_routed_experts=int(selected_router_weights.shape[-1]),
+                    num_experts_per_tok=int(selected_experts.shape[-1]),
+                )
+            draft_hidden_states.append(mtp_hidden_states)
+        mtp_loss: torch.Tensor | None = None
+        if mtp_tv_loss_ctx is not None:
+            mtp_loss, _ = lm_head(
+                (target_norm(hidden_states), draft_hidden_states), cast(MTPE2ETVLossContext, mtp_tv_loss_ctx)
+            )
+        elif mtp_loss_ctx_list:
+            mtp_loss = torch.tensor(0.0, device=hidden_states.device)
+            for h, mtp_ctx in zip(draft_hidden_states, mtp_loss_ctx_list):
+                mtp_l, _ = lm_head(h, cast(MTPLossContext, mtp_ctx))
+                mtp_loss = mtp_loss + mtp_l
+            mtp_loss = mtp_loss / len(mtp_loss_ctx_list)
+        if mtp_loss is not None:
+            mtp_loss = mtp_loss * scale
+        return DraftHeadOutput(loss=mtp_loss, router_logits=r_logits or None)
+
+    def _forward_draft_domino(
+        self,
+        *,
+        hidden_states: list[torch.Tensor],
+        seq_ctx_list: list[SequenceContext],
+        loss_ctx_list: list[dict[str, Any]],
+        embed_tokens: nn.Module,
+        target_norm: nn.Module,
+        lm_head: nn.Module,
+        position_embeddings: list[PositionEmbeddings] | None,
+        aux_loss: Any,
+        return_router_logits: bool,
+        scale: float,
+    ) -> DraftHeadOutput:
+        mtp_seq_ctx_list = [
+            seq_ctx.copy(
+                input_ids=seq_ctx.input_ids.clone() if seq_ctx.input_ids is not None else None,
+                position_ids=seq_ctx.position_ids.clone()
+                if seq_ctx.position_ids is not None
+                else seq_ctx.position_ids,
+                inputs_embeds=seq_ctx.inputs_embeds.clone() if seq_ctx.inputs_embeds is not None else None,
+            )
+            for seq_ctx in seq_ctx_list
+        ]
+        mtp_outputs_per_mb = cast(
+            list[list[MTPDepthOutput]],
+            self(
+                hidden_states,
+                embed_tokens_fn=embed_tokens,
+                position_embeddings=position_embeddings,
+                seq_ctx=mtp_seq_ctx_list,
+            ),
+        )
+        depth_count = len(mtp_outputs_per_mb[0]) if mtp_outputs_per_mb else 0
+        router_logits_by_depth: list[list[torch.Tensor]] = [[] for _ in range(depth_count)]
+        for _loss_ctx_dict, mtp_outputs in zip(loss_ctx_list, mtp_outputs_per_mb):
+            for mtp_idx, mtp_hidden in enumerate(mtp_outputs):
+                if return_router_logits and mtp_hidden["router_logits"] is not None:
+                    router_logits_by_depth[mtp_idx].append(cast(torch.Tensor, mtp_hidden["router_logits"]))
+
+        # F5.2: 在 lm_head 之前把各深度 aux_loss 挂到 mb0 必进反向图的草稿激活上，freeze_backbone 时梯度依然畅通
+        if aux_loss is not None:
+            cat_mask = torch.cat([cast(torch.Tensor, ctx.mask) for ctx in seq_ctx_list], dim=1)
+            nonpad_indices = torch.nonzero(cat_mask, as_tuple=True)[1]
+            non_pad_token = int(nonpad_indices.numel())
+            balancing_ctx, z_ctx = extract_aux_loss_ctx(loss_ctx_list)
+            num_tokens_global, z_world_size = z_loss_dist_token_count(z_ctx, non_pad_token, cat_mask.device)
+            for mtp_idx in range(depth_count):
+                cat_rw = torch.cat(
+                    [cast(torch.Tensor, mb_outputs[mtp_idx]["router_weights"]) for mb_outputs in mtp_outputs_per_mb],
+                    dim=0,
+                )
+                cat_rl = torch.cat(
+                    [cast(torch.Tensor, mb_outputs[mtp_idx]["router_logits"]) for mb_outputs in mtp_outputs_per_mb],
+                    dim=0,
+                )
+                cat_ids = torch.cat(
+                    [cast(torch.Tensor, mb_outputs[mtp_idx]["router_topk_ids"]) for mb_outputs in mtp_outputs_per_mb],
+                    dim=0,
+                )
+                mtp_outputs_per_mb[0][mtp_idx]["hidden_states"] = aux_loss.accumulate(
+                    selected_router_weights=cat_rw.index_select(0, nonpad_indices).contiguous().float(),
+                    selected_router_logits=cat_rl.index_select(0, nonpad_indices).contiguous().float(),
+                    selected_experts=cat_ids.index_select(0, nonpad_indices).contiguous(),
+                    hidden_states=cast(torch.Tensor, mtp_outputs_per_mb[0][mtp_idx]["hidden_states"]),
+                    balancing_ctx=balancing_ctx,
+                    z_ctx=z_ctx,
+                    num_tokens_local=non_pad_token,
+                    num_tokens_global=num_tokens_global,
+                    world_size=z_world_size,
+                    n_routed_experts=cat_rw.shape[-1],
+                    num_experts_per_tok=cat_ids.shape[-1],
+                )
+
+        mtp_losses = torch.tensor(0.0, device=hidden_states[0].device)
+        has_mtp_loss = False
+        for micro_batch_idx, (loss_ctx_dict, mtp_outputs) in enumerate(zip(loss_ctx_list, mtp_outputs_per_mb)):
+            mtp_loss_ctx_list = loss_ctx_dict.get("mtp") if isinstance(loss_ctx_dict, Mapping) else None
+            mtp_tv_loss_ctx = loss_ctx_dict.get("mtp_e2e_tv") if isinstance(loss_ctx_dict, Mapping) else None
+            if mtp_tv_loss_ctx is not None:
+                target_hidden_states = target_norm(hidden_states[micro_batch_idx])
+                draft_hidden_states = [cast(torch.Tensor, mtp_hidden["hidden_states"]) for mtp_hidden in mtp_outputs]
+                mtp_loss, _ = lm_head(
+                    (target_hidden_states, draft_hidden_states), cast(MTPE2ETVLossContext, mtp_tv_loss_ctx)
+                )
+                mtp_losses = mtp_losses + mtp_loss
+                has_mtp_loss = True
+            elif mtp_loss_ctx_list is not None:
+                micro_batch_mtp_losses = torch.tensor(0.0, device=hidden_states[0].device)
+                for mtp_hidden, mtp_ctx in zip(mtp_outputs, mtp_loss_ctx_list):
+                    mtp_loss, _ = lm_head(
+                        cast(torch.Tensor, mtp_hidden["hidden_states"]), cast(MTPLossContext, mtp_ctx)
+                    )
+                    micro_batch_mtp_losses = micro_batch_mtp_losses + mtp_loss
+                mtp_losses = mtp_losses + micro_batch_mtp_losses / len(mtp_loss_ctx_list)
+                has_mtp_loss = True
+
+        r_logits = {
+            f"mtp_layer{idx}": torch.stack([t.detach() for t in vals], dim=0).unsqueeze(0)
+            for idx, vals in enumerate(router_logits_by_depth)
+            if vals
+        }
+        if not has_mtp_loss:
+            return DraftHeadOutput(loss=None, router_logits=r_logits or None)
+        return DraftHeadOutput(
+            loss=mtp_losses * scale,
+            router_logits=r_logits or None,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor | list[torch.Tensor],
         *,
         embed_tokens_fn: Callable[[torch.Tensor], torch.Tensor],
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]] | None,
         seq_ctx: SequenceContext | list[SequenceContext],
     ) -> list[MTPDepthOutput] | list[list[MTPDepthOutput]]:
         """Forward pass through all MTP layers.
 
-        Mirrors :meth:`MoEDecoderLayer.forward`: with a single hidden-state tensor it runs
+        With a single hidden-state tensor it runs
         the regular per-microbatch path; with ``N`` hidden-state tensors it runs all
         micro-batches together at each MTP depth, so the inner MoE EP dispatch/combine of
         the wrapped decoder layer can be overlapped across micro-batches (domino EP).
@@ -123,9 +413,9 @@ class MTPBlock(nn.Module):
             assert isinstance(seq_ctx, SequenceContext), (
                 "seq_ctx should be a SequenceContext instance in single-microbatch mode"
             )
-            assert isinstance(position_embeddings, tuple) and len(position_embeddings) == 2, (
-                "position_embeddings should be a (cos, sin) tuple in single-microbatch mode"
-            )
+            assert position_embeddings is None or (
+                isinstance(position_embeddings, tuple) and len(position_embeddings) == 2
+            ), "position_embeddings should be a (cos, sin) tuple or None in single-microbatch mode"
             return self._forward(
                 hidden_states=hidden_states,
                 embed_tokens_fn=embed_tokens_fn,
@@ -137,9 +427,9 @@ class MTPBlock(nn.Module):
         assert isinstance(seq_ctx, list) and len(seq_ctx) == n, (
             "seq_ctx should be a list aligned with hidden_states in multi-microbatch mode"
         )
-        assert isinstance(position_embeddings, list) and len(position_embeddings) == n, (
-            "position_embeddings should be a list aligned with hidden_states in multi-microbatch mode"
-        )
+        assert position_embeddings is None or (
+            isinstance(position_embeddings, list) and len(position_embeddings) == n
+        ), "position_embeddings should be None or a list aligned with hidden_states in multi-microbatch mode"
         return self._micro_batch_forward(
             hidden_states_list=hidden_states,
             embed_tokens_fn=embed_tokens_fn,
@@ -152,7 +442,7 @@ class MTPBlock(nn.Module):
         *,
         hidden_states: torch.Tensor,
         embed_tokens_fn: Callable[[torch.Tensor], torch.Tensor],
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
         seq_ctx: SequenceContext,
     ) -> list[MTPDepthOutput]:
         """Forward pass through all MTP layers.
@@ -191,7 +481,7 @@ class MTPBlock(nn.Module):
                 future_embeddings = future_embeddings.detach()
 
             layer_results = cast(
-                MoEDecoderLayerOutput,
+                MTPOutput,
                 self._call_decoder_layer(
                     layer,
                     current_hidden_states,
@@ -204,19 +494,22 @@ class MTPBlock(nn.Module):
             previous_layer_results = layer_results
             current_hidden_states = layer_results["hidden_states"]
             mtp_outputs.append(
-                {
-                    "hidden_states": current_hidden_states,
-                    "router_logits": layer_results["router_logits"],
-                    "router_weights": layer_results["router_weights"],
-                    "router_topk_ids": layer_results["router_topk_ids"],
-                }
+                cast(
+                    MTPDepthOutput,
+                    {
+                        "hidden_states": current_hidden_states,
+                        "router_logits": layer_results.get("router_logits"),
+                        "router_weights": layer_results.get("router_weights"),
+                        "router_topk_ids": layer_results.get("router_topk_ids"),
+                    },
+                )
             )
 
         if raw_inputs_embeds is not None:
             # Each depth now owns its local future embeddings. Layer checkpoint
             # recomputation takes those explicitly and does not need the full gather.
             # Drop only the context cache; keep the embeddings' autograd edges intact.
-            seq_ctx._raw_inputs_embeds = None
+            seq_ctx.clear_raw_inputs_embeds_cache()
         return mtp_outputs
 
     def _call_decoder_layer(
@@ -226,7 +519,7 @@ class MTPBlock(nn.Module):
         *,
         previous_layer_results: MTPInternalOutput | None,
         future_embeddings: torch.Tensor | list[torch.Tensor],
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]] | None,
         seq_ctx: SequenceContext | list[SequenceContext],
     ) -> MTPInternalOutput:
         """Call one MTP decoder layer.
@@ -246,7 +539,7 @@ class MTPBlock(nn.Module):
         *,
         hidden_states_list: list[torch.Tensor],
         embed_tokens_fn: Callable[[torch.Tensor], torch.Tensor],
-        position_embeddings_list: list[tuple[torch.Tensor, torch.Tensor]],
+        position_embeddings_list: list[tuple[torch.Tensor, torch.Tensor]] | None,
         seq_ctx_list: list[SequenceContext],
     ) -> list[list[MTPDepthOutput]]:
         n = len(hidden_states_list)
@@ -270,7 +563,7 @@ class MTPBlock(nn.Module):
             future_embeddings_list = [embeds for _, embeds in future_inputs]
 
             layer_results = cast(
-                MoEDecoderLayerMicroBatchOutput,
+                MTPMicroBatchOutput,
                 self._call_decoder_layer(
                     layer,
                     current_hidden_states_list,
@@ -283,13 +576,19 @@ class MTPBlock(nn.Module):
             previous_layer_results = layer_results
 
             for mb_idx in range(n):
+                r_logits = layer_results.get("router_logits")
+                r_weights = layer_results.get("router_weights")
+                r_topk_ids = layer_results.get("router_topk_ids")
                 outputs_per_mb[mb_idx].append(
-                    {
-                        "hidden_states": layer_results["hidden_states"][mb_idx],
-                        "router_logits": layer_results["router_logits"][mb_idx],
-                        "router_weights": layer_results["router_weights"][mb_idx],
-                        "router_topk_ids": layer_results["router_topk_ids"][mb_idx],
-                    }
+                    cast(
+                        MTPDepthOutput,
+                        {
+                            "hidden_states": layer_results["hidden_states"][mb_idx],
+                            "router_logits": r_logits[mb_idx] if r_logits is not None else None,
+                            "router_weights": r_weights[mb_idx] if r_weights is not None else None,
+                            "router_topk_ids": r_topk_ids[mb_idx] if r_topk_ids is not None else None,
+                        },
+                    )
                 )
 
             current_hidden_states_list = layer_results["hidden_states"]
@@ -317,7 +616,7 @@ class MTPBlock(nn.Module):
 
         assert seq_ctx.inputs_embeds is not None
         mesh = seq_ctx.sequence_parallel_mesh
-        shard_start = seq_ctx._shard_start if mesh is not None and mesh.size() > 1 else 0
+        shard_start = seq_ctx.shard_start if mesh is not None and mesh.size() > 1 else 0
         future = local_packed_future_embeddings(
             raw_inputs_embeds,
             seq_ctx.cu_seq_lens_q,
@@ -337,3 +636,13 @@ class MTPBlock(nn.Module):
         if seq_ctx.inputs_embeds is None:
             return embed_tokens_fn(seq_ctx.input_ids)  # type: ignore[arg-type]
         return seq_ctx.inputs_embeds
+
+
+def _has_mtp_loss_ctx(loss_ctx: Any) -> bool:
+    if isinstance(loss_ctx, list):
+        return any(
+            isinstance(d, Mapping) and (d.get("mtp") is not None or d.get("mtp_e2e_tv") is not None) for d in loss_ctx
+        )
+    if isinstance(loss_ctx, Mapping):
+        return loss_ctx.get("mtp") is not None or loss_ctx.get("mtp_e2e_tv") is not None
+    return False

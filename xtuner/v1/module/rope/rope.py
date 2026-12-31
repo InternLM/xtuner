@@ -1,41 +1,40 @@
+import math
 from functools import lru_cache
-from typing import Callable, Literal, Optional, Protocol, cast
+from typing import Any, Callable, Literal, Optional, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from pydantic import BaseModel, ConfigDict
-from typing_extensions import Self, deprecated, overload
+from typing_extensions import deprecated, overload
 
-from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+from xtuner.v1.module.rope.protocol import BaseRotaryEmbedding, DefaultRoPEConfig
+from xtuner.v1.ops import RoPEOp, RoPEStyleName, resolve_rope_op
 from xtuner.v1.utils import get_logger, log_rank0
-from xtuner.v1.utils.device import get_device
 
-
-DEVICE = get_device()
 
 logger = get_logger()
 
 
 @deprecated(
     "RopeScalingConfig is deprecated and will be removed in a future version. "
-    "Use RopeParametersConfig from xtuner.v1.model.base instead.",
+    "Use RopeParametersConfig from xtuner.v1.module.rope instead.",
     category=FutureWarning,
 )
 class RopeScalingConfig(BaseModel):
-    """Deprecated: Use RopeParametersConfig from xtuner.v1.model.base instead.
+    """Deprecated: Use RopeParametersConfig from xtuner.v1.module.rope instead.
 
     This class is kept for backward compatibility. New code should use RopeParametersConfig
     which provides a unified interface for all RoPE configurations.
     """
 
     model_config = ConfigDict(extra="forbid")
-    type: Literal["default", "linear", "dynamic", "yarn", "longrope", "llama3", "qwen3_vl"] = "default"
+    type: Literal["default", "linear", "dynamic", "yarn", "longrope", "llama3", "mrope_interleaved"] = "default"
 
     max_position_embeddings: int | None = None
     original_max_position_embeddings: int | None = None
 
-    # For Qwen3VL
+    # For interleaved 3D mRoPE
     mrope_section: list[int] | None = None  # e.g. [24, 20, 20]
     partial_rotary_factor: float = 1.0
 
@@ -59,8 +58,13 @@ class RopeScalingConfig(BaseModel):
     def use_fope(self) -> bool:
         return self.fope_init_factor is not None or self.fope_sep_head is not None or self.num_inv_freq is not None
 
+    def to_rope_config(self, rope_theta: float | None = None) -> "RopeParametersConfig":
+        """Convert legacy ``RopeScalingConfig`` into the unified
+        ``RopeParametersConfig``."""
+        return RopeParametersConfig.from_legacy_cfg(rope_theta=rope_theta, rope_scaling_cfg=self)
 
-class RopeParametersConfig(BaseModel):
+
+class RopeParametersConfig(DefaultRoPEConfig):
     """Unified RoPE (Rotary Position Embedding) parameters configuration.
 
     This class consolidates all rope-related parameters and serves as the primary
@@ -75,7 +79,7 @@ class RopeParametersConfig(BaseModel):
 
     # Core rope parameters (transformers 5.2.0+ style)
     rope_theta: float = 10000.0
-    rope_type: Literal["default", "linear", "dynamic", "yarn", "longrope", "llama3", "qwen3_vl"] = "default"
+    rope_type: Literal["default", "linear", "dynamic", "yarn", "longrope", "llama3", "mrope_interleaved"] = "default"
 
     # Position embeddings
     # chenchiyu: remove max_position_embeddings since no one use it, no value fill into it,
@@ -94,7 +98,7 @@ class RopeParametersConfig(BaseModel):
     mscale_all_dim: float | None = None
     truncate: bool = False
 
-    # For Qwen3VL
+    # For interleaved 3D mRoPE
     mrope_section: list[int] | None = None  # e.g. [24, 20, 20]
     partial_rotary_factor: float = 1.0
 
@@ -172,7 +176,9 @@ class RopeParametersConfig(BaseModel):
         if self.rope_type == "default" and not self.use_fope:
             return None
 
-        result: dict = {"type": self.rope_type}
+        # HF 侧识别 mrope_section + "default"，不导出内部标识 "mrope_interleaved"
+        hf_rope_type = "default" if self.rope_type == "mrope_interleaved" else self.rope_type
+        result: dict = {"type": hf_rope_type}
 
         # Add all non-None scaling parameters dynamically
         for field_name in self.get_rope_scaling_field_names():
@@ -185,9 +191,12 @@ class RopeParametersConfig(BaseModel):
     def to_rope_parameters_dict(self) -> dict | None:
         """Convert to rope_parameters dict format for HF compatibility."""
         if not self.use_fope:
-            return self.model_dump(exclude={"fope_init_factor", "fope_sep_head", "num_inv_freq"})
+            result = self.model_dump(exclude={"fope_init_factor", "fope_sep_head", "num_inv_freq"})
         else:
-            return self.model_dump()
+            result = self.model_dump()
+        if result.get("rope_type") == "mrope_interleaved":
+            result["rope_type"] = "default"
+        return result
 
     @classmethod
     def from_hf_config(cls, hf_config, default_value_dict=None) -> Optional["RopeParametersConfig"]:
@@ -240,22 +249,17 @@ class RopeParametersConfig(BaseModel):
             # no rope related parameters found, return None
             return None
 
-
-class RotaryEmbeddingProtocol(Protocol):
-    """Protocol for attention modules."""
-
-    @torch.no_grad()
-    def forward(self, x: torch.Tensor, position_ids: torch.LongTensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass of the rope module."""
-        ...
-
-    def __call__(self, x: torch.Tensor, position_ids: torch.LongTensor) -> tuple[torch.Tensor, torch.Tensor]: ...
-
-    def to(self, device: torch.device) -> Self: ...
+    def build(self, config: Any, device: Any = None) -> BaseRotaryEmbedding:
+        if self.rope_type == "mrope_interleaved" or self.mrope_section is not None:
+            return InterleavedMRoPEEmbedding(config, device=device)
+        if self.use_fope:
+            log_rank0.info("Using FoPE rotary embedding.")
+            return FourierEmbedding(config, device=device)
+        return RotaryEmbedding(config, device=device)
 
 
 def compute_default_rope_parameters(
-    config,
+    config: Any,
     device: Optional["torch.device"] = None,
 ) -> tuple["torch.Tensor", float]:
     """Compute default RoPE parameters with compatibility for both old and new
@@ -265,19 +269,15 @@ def compute_default_rope_parameters(
     - New format: config.rope_parameters_cfg (RopeParametersConfig from base.py)
     - Old format: config.rope_theta + config.rope_scaling_cfg
     """
-    from xtuner.v1.model.base import TransformerConfig
-
-    config = cast(TransformerConfig, config)
-
     # Try new format first: rope_parameters_cfg
-    if config.rope_parameters_cfg is not None:
-        rope_parameters_cfg = config.rope_parameters_cfg
+    rope_parameters_cfg = getattr(config, "rope_parameters_cfg", None)
+    if rope_parameters_cfg is not None:
         base = getattr(rope_parameters_cfg, "rope_theta", 10000.0)
         partial_rotary_factor = getattr(rope_parameters_cfg, "partial_rotary_factor", 1.0)
     else:
         # Fall back to old format
         base = getattr(config, "rope_theta", 10000.0)
-        partial_rotary_factor = getattr(config.rope_scaling_cfg, "partial_rotary_factor", 1.0)
+        partial_rotary_factor = getattr(getattr(config, "rope_scaling_cfg", None), "partial_rotary_factor", 1.0)
 
     head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
     dim = int(head_dim * partial_rotary_factor)
@@ -290,13 +290,146 @@ def compute_default_rope_parameters(
     return inv_freq, attention_factor
 
 
-class RotaryEmbedding(nn.Module):
+def _rope_init_parameters(config: Any) -> dict[str, Any]:
+    """Read standardized ``rope_parameters`` from XTuner or HF config without
+    importing transformers."""
+    standardize = getattr(config, "standardize_rope_params", None)
+    if callable(standardize):
+        standardize()
+    params = getattr(config, "rope_parameters", None)
+    if isinstance(params, dict) and params:
+        return params
+    rope_cfg = getattr(config, "rope_parameters_cfg", None)
+    if rope_cfg is not None and callable(getattr(rope_cfg, "to_rope_parameters_dict", None)):
+        return rope_cfg.to_rope_parameters_dict()
+    return {}
+
+
+def _compute_linear_rope_parameters(
+    config: Any,
+    device: Optional["torch.device"] = None,
+    seq_len: int | None = None,
+) -> tuple["torch.Tensor", float]:
+    """Linear-scaling inverse frequencies (formula identical to HF linear
+    scaling)."""
+    params = _rope_init_parameters(config)
+    factor = params["factor"]
+    base = params.get("rope_theta", 10000.0)
+    partial_rotary_factor = params.get("partial_rotary_factor", 1.0)
+    head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    dim = int(head_dim * partial_rotary_factor)
+    inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float) / dim))
+    inv_freq /= factor
+    return inv_freq, 1.0
+
+
+def _compute_yarn_rope_parameters(
+    config: Any,
+    device: Optional["torch.device"] = None,
+    seq_len: int | None = None,
+) -> tuple["torch.Tensor", float]:
+    """YaRN inverse frequencies and attention scaling (formula identical to HF
+    YaRN)."""
+    params = _rope_init_parameters(config)
+    base = params.get("rope_theta", 10000.0)
+    partial_rotary_factor = params.get("partial_rotary_factor", 1.0)
+    head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    dim = int(head_dim * partial_rotary_factor)
+
+    factor = params.get("factor")
+    attention_factor = params.get("attention_factor")
+    mscale = params.get("mscale")
+    mscale_all_dim = params.get("mscale_all_dim")
+    original_max_position_embeddings = params.get("original_max_position_embeddings") or config.max_position_embeddings
+    if factor is None:
+        factor = config.max_position_embeddings / original_max_position_embeddings
+
+    def get_mscale(scale: float, mscale_value: float = 1.0) -> float:
+        if scale <= 1:
+            return 1.0
+        return 0.1 * mscale_value * math.log(scale) + 1.0
+
+    if attention_factor is None:
+        if mscale and mscale_all_dim:
+            attention_factor = float(get_mscale(factor, mscale) / get_mscale(factor, mscale_all_dim))
+        else:
+            attention_factor = get_mscale(factor)
+
+    beta_fast = params.get("beta_fast") or 32
+    beta_slow = params.get("beta_slow") or 1
+
+    def find_correction_dim(num_rotations: float) -> float:
+        return (dim * math.log(original_max_position_embeddings / (num_rotations * 2 * math.pi))) / (
+            2 * math.log(base)
+        )
+
+    truncate = params.get("truncate", True)
+    low = find_correction_dim(beta_fast)
+    high = find_correction_dim(beta_slow)
+    if truncate:
+        low = math.floor(low)
+        high = math.ceil(high)
+    low = max(low, 0)
+    high = min(high, dim - 1)
+
+    def linear_ramp_factor(min_v: float, max_v: float, n: int) -> torch.Tensor:
+        if min_v == max_v:
+            max_v += 0.001
+        linear_func = (torch.arange(n, dtype=torch.float32) - min_v) / (max_v - min_v)
+        return torch.clamp(linear_func, 0, 1)
+
+    pos_freqs = base ** (torch.arange(0, dim, 2).to(device=device, dtype=torch.float) / dim)
+    inv_freq_extrapolation = 1.0 / pos_freqs
+    inv_freq_interpolation = 1.0 / (factor * pos_freqs)
+    inv_freq_extrapolation_factor = 1 - linear_ramp_factor(low, high, dim // 2).to(device=device, dtype=torch.float)
+    inv_freq = inv_freq_interpolation * (1 - inv_freq_extrapolation_factor) + inv_freq_extrapolation * (
+        inv_freq_extrapolation_factor
+    )
+    return inv_freq, attention_factor
+
+
+def _compute_llama3_rope_parameters(
+    config: Any,
+    device: Optional["torch.device"] = None,
+    seq_len: int | None = None,
+) -> tuple["torch.Tensor", float]:
+    """Llama-3.1 wavelength-scaling inverse frequencies (formula identical to
+    HF llama3)."""
+    params = _rope_init_parameters(config)
+    base = params.get("rope_theta", 10000.0)
+    partial_rotary_factor = params.get("partial_rotary_factor", 1.0)
+    head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    dim = int(head_dim * partial_rotary_factor)
+    inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float) / dim))
+
+    factor = params["factor"]
+    low_freq_factor = params["low_freq_factor"]
+    high_freq_factor = params["high_freq_factor"]
+    old_context_len = params.get("original_max_position_embeddings") or config.max_position_embeddings
+
+    low_freq_wavelen = old_context_len / low_freq_factor
+    high_freq_wavelen = old_context_len / high_freq_factor
+    wavelen = 2 * math.pi / inv_freq
+    inv_freq_llama = torch.where(wavelen > low_freq_wavelen, inv_freq / factor, inv_freq)
+    smooth_factor = (old_context_len / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
+    smoothed_inv_freq = (1 - smooth_factor) * inv_freq_llama / factor + smooth_factor * inv_freq_llama
+    is_medium_freq = ~(wavelen < high_freq_wavelen) * ~(wavelen > low_freq_wavelen)
+    inv_freq_llama = torch.where(is_medium_freq, smoothed_inv_freq, inv_freq_llama)
+    return inv_freq_llama, 1.0
+
+
+_ROPE_INIT_FUNCTIONS: dict[str, Callable[..., tuple["torch.Tensor", float]]] = {
+    "default": compute_default_rope_parameters,
+    "linear": _compute_linear_rope_parameters,
+    "yarn": _compute_yarn_rope_parameters,
+    "llama3": _compute_llama3_rope_parameters,
+}
+
+
+class RotaryEmbedding(BaseRotaryEmbedding):
     inv_freq: torch.Tensor
 
     def __init__(self, config, device=None):
-        from xtuner.v1.model.base import TransformerConfig
-
-        config = cast(TransformerConfig, config)
         super().__init__()
 
         self.max_seq_len_cached = config.max_position_embeddings
@@ -305,28 +438,28 @@ class RotaryEmbedding(nn.Module):
         self.config = config
 
         # Get rope_type from rope_parameters_cfg (new format) or rope_scaling_cfg (old format)
-        if config.rope_parameters_cfg is not None:
-            self.rope_type = config.rope_parameters_cfg.rope_type
-        elif config.rope_scaling_cfg is not None:
-            self.rope_type = config.rope_scaling_cfg.type
+        rope_parameters_cfg = getattr(config, "rope_parameters_cfg", None)
+        rope_scaling_cfg = getattr(config, "rope_scaling_cfg", None)
+        if rope_parameters_cfg is not None:
+            self.rope_type = rope_parameters_cfg.rope_type
+        elif rope_scaling_cfg is not None:
+            self.rope_type = rope_scaling_cfg.type
 
         assert self.rope_type in ["default", "linear", "yarn", "llama3"], (
             f"Unsupported rope_type: {self.rope_type}. Supported types are: 'default', 'linear', 'yarn', 'llama3'."
         )
 
-        # The implementation of RoPE has been refactored in Transformers V5, and
-        # the following approach is used for compatibility.
-        self.rope_init_fn: Callable = compute_default_rope_parameters
-        if self.rope_type != "default":
-            self.rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
+        self.rope_init_fn: Callable = _ROPE_INIT_FUNCTIONS[self.rope_type]
 
         inv_freq: torch.Tensor
         inv_freq, self.attention_scaling = self.rope_init_fn(self.config, device)
 
-        self.register_buffer("inv_freq", inv_freq.to(DEVICE), persistent=False)
+        if device is not None:
+            inv_freq = inv_freq.to(device)
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.original_inv_freq = self.inv_freq
 
-    def _dynamic_frequency_update(self, position_ids: torch.LongTensor, device: torch.device):
+    def _dynamic_frequency_update(self, position_ids: torch.Tensor, device: torch.device):
         """Dynamic RoPE layers should recompute `inv_freq` in the following
         situations:
 
@@ -347,7 +480,7 @@ class RotaryEmbedding(nn.Module):
             self.max_seq_len_cached = self.original_max_seq_len
 
     @torch.no_grad()
-    def forward(self, x: torch.Tensor, position_ids: torch.LongTensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if "dynamic" in self.rope_type:
             self._dynamic_frequency_update(position_ids, device=x.device)
 
@@ -374,7 +507,7 @@ class RotaryEmbedding(nn.Module):
 
     @overload  # type: ignore
     def __call__(  # type: ignore
-        self, x: torch.Tensor, position_ids: torch.LongTensor
+        self, x: torch.Tensor, position_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
     __call__ = nn.Module.__call__
@@ -384,7 +517,7 @@ def _compute_fope_parameters(
     num_inv_freq: int | None, inv_freq: torch.Tensor, max_position_embeddings: int
 ) -> torch.Tensor:
     if inv_freq.device.type == "meta":
-        return inv_freq
+        return inv_freq[:num_inv_freq] if num_inv_freq is not None else inv_freq
 
     logger.debug(f"At inv_freq.device.type: {inv_freq.device.type}, _compute_fope_parameters ")
     assert (inv_freq[:-1] > inv_freq[1:]).all(), "Expected inv_freq to be in decreasing order"
@@ -404,12 +537,11 @@ def _compute_fope_parameters(
 
 class FourierEmbedding(RotaryEmbedding):
     def __init__(self, config, device=None):
-        from xtuner.v1.model.base import TransformerConfig
-
-        config = cast(TransformerConfig, config)
         super().__init__(config, device)
 
-        rope_scaling_cfg = config.rope_scaling_cfg
+        rope_scaling_cfg = getattr(config, "rope_scaling_cfg", None)
+        if rope_scaling_cfg is None:
+            rope_scaling_cfg = getattr(config, "rope_parameters_cfg", None)
         assert rope_scaling_cfg is not None
         self.num_inv_freq = rope_scaling_cfg.num_inv_freq
         self.fope_sep_head = rope_scaling_cfg.fope_sep_head
@@ -419,7 +551,7 @@ class FourierEmbedding(RotaryEmbedding):
         inv_freq = _compute_fope_parameters(self.num_inv_freq, self.inv_freq, config.max_position_embeddings)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
-        if self.num_inv_freq is not None:
+        if self.num_inv_freq is not None and self.inv_freq.device.type != "meta":
             assert (self.inv_freq > (2.0 * torch.pi / config.max_position_embeddings)).all() or (
                 self.inv_freq.shape[-1] == self.num_inv_freq
             ), "FoPE is wrongly initialized."
@@ -428,32 +560,33 @@ class FourierEmbedding(RotaryEmbedding):
         self.input_dim = self.inv_freq.shape[-1]
         self.output_dim = self.inv_freq.shape[-1]
 
-        if self.fope_sep_head:
-            sin_coef = torch.randn(self.config.num_key_value_heads, self.input_dim, self.output_dim).to(
-                self.inv_freq.device
-            )
-            cos_coef = torch.randn(self.config.num_key_value_heads, self.input_dim, self.output_dim).to(
-                self.inv_freq.device
-            )
+        coef_shape = (
+            (self.config.num_key_value_heads, self.input_dim, self.output_dim)
+            if self.fope_sep_head
+            else (self.input_dim, self.output_dim)
+        )
+        if self.inv_freq.device.type == "meta":
+            # meta 上下文不创建 RNG Generator 也不执行初始化算子，仅分配同形状同 dtype 的 meta buffer
+            sin_coef = torch.empty(coef_shape, dtype=torch.get_default_dtype(), device=self.inv_freq.device)
+            cos_coef = torch.empty(coef_shape, dtype=torch.get_default_dtype(), device=self.inv_freq.device)
         else:
-            sin_coef = torch.randn(self.input_dim, self.output_dim).to(self.inv_freq.device)
-            cos_coef = torch.randn(self.input_dim, self.output_dim).to(self.inv_freq.device)
+            sin_coef = torch.randn(coef_shape).to(self.inv_freq.device)
+            cos_coef = torch.randn(coef_shape).to(self.inv_freq.device)
+            # use same generator to initialize sin_coef and cos_coef, so each rank will get the same sin_coef and cos_coef
+            generator = torch.Generator(device=self.inv_freq.device)
+            generator.manual_seed(123)
+            torch.nn.init.xavier_normal_(sin_coef, gain=self.fope_init_factor, generator=generator)
+            torch.nn.init.xavier_normal_(cos_coef, gain=self.fope_init_factor, generator=generator)
 
-        # use same generator to initialize sin_coef and cos_coef, so each rank will get the same sin_coef and cos_coef
-        generator = torch.Generator(device=self.inv_freq.device)
-        generator.manual_seed(123)
-        torch.nn.init.xavier_normal_(sin_coef, gain=self.fope_init_factor, generator=generator)
-        torch.nn.init.xavier_normal_(cos_coef, gain=self.fope_init_factor, generator=generator)
+            if self.input_dim == self.output_dim:
+                sin_coef += torch.eye(self.input_dim, device=sin_coef.device)
+                cos_coef += torch.eye(self.input_dim, device=cos_coef.device)
+            else:
+                sin_coef += self.get_step_eye(sin_coef)
+                cos_coef += self.get_step_eye(cos_coef)
 
-        if self.input_dim == self.output_dim:
-            sin_coef += torch.eye(self.input_dim, device=sin_coef.device)
-            cos_coef += torch.eye(self.input_dim, device=cos_coef.device)
-        else:
-            sin_coef += self.get_step_eye(sin_coef)
-            cos_coef += self.get_step_eye(cos_coef)
-
-        self.register_buffer("sin_coef", sin_coef.to(DEVICE), persistent=True)
-        self.register_buffer("cos_coef", cos_coef.to(DEVICE), persistent=True)
+        self.register_buffer("sin_coef", sin_coef, persistent=True)
+        self.register_buffer("cos_coef", cos_coef, persistent=True)
         # Forward casts these to fp32 for the einsum; a bf16 cast beforehand cannot be undone. Read by
         # `BaseModel.precision`.
         self.fp32_buffer_names = ("sin_coef", "cos_coef")
@@ -510,13 +643,10 @@ class FourierEmbedding(RotaryEmbedding):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
-class Qwen3VLTextRotaryEmbedding(nn.Module):
+class InterleavedMRoPEEmbedding(BaseRotaryEmbedding):
     inv_freq: torch.Tensor
 
     def __init__(self, config, device=None):
-        from xtuner.v1.model.base import TransformerConfig
-
-        config = cast(TransformerConfig, config)
         super().__init__()
 
         self.max_seq_len_cached = config.max_position_embeddings
@@ -524,11 +654,7 @@ class Qwen3VLTextRotaryEmbedding(nn.Module):
         self.rope_type = "default"
         self.config = config
 
-        # The implementation of RoPE has been refactored in Transformers V5, and
-        # the following approach is used for compatibility.
         self.rope_init_fn: Callable = compute_default_rope_parameters
-        if self.rope_type != "default":
-            self.rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
 
         inv_freq: torch.Tensor
         inv_freq, self.attention_scaling = self.rope_init_fn(self.config, device)
@@ -537,13 +663,15 @@ class Qwen3VLTextRotaryEmbedding(nn.Module):
         self.original_inv_freq = self.inv_freq
 
         # Get mrope_section from rope_parameters_cfg (new format) or rope_scaling_cfg (old format)
-        if config.rope_parameters_cfg is not None:
-            self.mrope_section = config.rope_parameters_cfg.mrope_section
-        elif config.rope_scaling_cfg is not None:
-            self.mrope_section = config.rope_scaling_cfg.mrope_section
+        rope_parameters_cfg = getattr(config, "rope_parameters_cfg", None)
+        rope_scaling_cfg = getattr(config, "rope_scaling_cfg", None)
+        if rope_parameters_cfg is not None:
+            self.mrope_section = rope_parameters_cfg.mrope_section
+        elif rope_scaling_cfg is not None:
+            self.mrope_section = rope_scaling_cfg.mrope_section
         else:
             self.mrope_section = None
-        assert self.mrope_section is not None, "mrope_section is required for Qwen3VLTextRotaryEmbedding"
+        assert self.mrope_section is not None, "mrope_section is required for InterleavedMRoPEEmbedding"
 
     def apply_interleaved_mrope(self, freqs, mrope_section):
         """Apply interleaved MRoPE to 3D rotary embeddings.
@@ -564,7 +692,7 @@ class Qwen3VLTextRotaryEmbedding(nn.Module):
         return freqs_t
 
     @torch.no_grad()
-    def forward(self, x: torch.Tensor, position_ids: torch.LongTensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if position_ids.ndim == 2:
             position_ids = position_ids[None, ...].expand(3, position_ids.shape[0], -1)  # type: ignore
         inv_freq_expanded = self.inv_freq[None, None, :, None].float().expand(3, position_ids.shape[1], -1, 1)
@@ -583,25 +711,39 @@ class Qwen3VLTextRotaryEmbedding(nn.Module):
 
     @overload  # type: ignore
     def __call__(  # type: ignore
-        self, x: torch.Tensor, position_ids: torch.LongTensor
+        self, x: torch.Tensor, position_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
     __call__ = nn.Module.__call__
 
 
-def get_rope_embedding(config, device=None) -> RotaryEmbeddingProtocol:
-    from xtuner.v1.model import TransformerConfig
-    from xtuner.v1.model.compose.qwen3_vl.modeling_vision import Qwen3VLVisionConfig, Qwen3VLVisionRotaryEmbedding
+def apply_rotary_pos_emb(
+    q: torch.Tensor,
+    k: torch.Tensor | None,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    rope_style: RoPEStyleName | RoPEOp = "split_half",
+    position_ids: torch.Tensor | None = None,
+    unsqueeze_dim: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Apply rotary embeddings through the statically resolved L1
+    ``RoPEOp``."""
+    op = resolve_rope_op(rope_style)
+    return op(q, k, cos, sin, position_ids=position_ids, unsqueeze_dim=unsqueeze_dim)
 
-    if isinstance(config, Qwen3VLVisionConfig):
-        return Qwen3VLVisionRotaryEmbedding(config.hidden_size // config.num_attention_heads // 2)  # type: ignore[return-value]
 
-    config = cast(TransformerConfig, config)
-    rope_parameters_cfg = config.rope_parameters_cfg
+def get_rope_embedding(config: Any, device=None) -> BaseRotaryEmbedding:
+    rope_parameters_cfg = getattr(config, "rope_parameters_cfg", None)
 
-    if rope_parameters_cfg is not None and rope_parameters_cfg.rope_type == "qwen3_vl":
-        return Qwen3VLTextRotaryEmbedding(config, device=device)
-    elif rope_parameters_cfg is not None and rope_parameters_cfg.use_fope:
+    if isinstance(rope_parameters_cfg, RopeParametersConfig):
+        return rope_parameters_cfg.build(config, device=device)
+    elif rope_parameters_cfg is not None and (
+        getattr(rope_parameters_cfg, "rope_type", None) == "mrope_interleaved"
+        or getattr(rope_parameters_cfg, "mrope_section", None) is not None
+    ):
+        return InterleavedMRoPEEmbedding(config, device=device)
+    elif rope_parameters_cfg is not None and getattr(rope_parameters_cfg, "use_fope", False):
         log_rank0.info("Using FoPE rotary embedding.")
         return FourierEmbedding(config, device=device)
     else:

@@ -12,22 +12,54 @@ from xtuner.v1.module.dispatcher.torch_all2all import _AsyncCombine, _AsyncDispa
 
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_record_stream_does_not_wait_for_collective(wrapped: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exercise real ACT dispatch, stubbing only the CPU stream kernel and collective wait."""
+    """Exercise real ACT dispatch, stubbing only the CPU stream kernel and
+    collective wait."""
     tensor = torch.ones(4)
     output = funcol.AsyncCollectiveTensor(tensor) if wrapped else tensor
     recorded = []
     waits = []
-    monkeypatch.setattr(funcol, "wait_tensor", lambda value: waits.append(value) or value)
+    monkeypatch.setattr(funcol, "wait_tensor", lambda value: waits.append(value) or value)  # type: ignore[func-returns-value]
     library = torch.library.Library("aten", "IMPL", "CPU")
     try:
         library.impl("record_stream", lambda value, stream: recorded.append(value))
-        _record_stream(output, torch.Stream(device="cpu"))
+        _record_stream(output, torch.Stream(device="cpu"))  # type: ignore[arg-type]
     finally:
         library._destroy()
     assert not waits
     assert len(recorded) == 1 and recorded[0] is tensor
     if wrapped:
-        assert not output.completed
+        assert not output.completed  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("init_device", ["cpu", "meta", None])
+def test_torch_all2all_init_honors_device_and_defers_cuda_streams(
+    init_device: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 验证 F8.5：TorchAll2AllDispatcher 构造时遵守传入 device（cpu/meta/None）且不提前创建 CUDA 张量或 CUDA Stream。
+    from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllDispatcher
+
+    class _FakeGroup:
+        def size(self) -> int:
+            return 2
+
+    monkeypatch.setattr(TorchAll2AllDispatcher, "_comm_stream", None)
+    monkeypatch.setattr(TorchAll2AllDispatcher, "_tp_row_count_stream", None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "Stream",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("CUDA stream must not be allocated in __init__")),
+    )
+
+    disp = TorchAll2AllDispatcher(
+        n_routed_experts=8,
+        process_group=_FakeGroup(),  # type: ignore[arg-type]
+        moe_permute_backend="torch",
+        device=init_device,
+    )
+    assert disp._expert_ids_per_ep_rank.device.type == "cpu"
+    assert disp._expert_ids_per_ep_rank.tolist() == [0, 1, 2, 3, 0, 1, 2, 3]
+    assert TorchAll2AllDispatcher._comm_stream is None
+    assert TorchAll2AllDispatcher._tp_row_count_stream is None
 
 
 @pytest.mark.gpu
@@ -36,7 +68,8 @@ class TestAsyncAll2AllStreamLifetime:
     def test_backward_output_is_not_reused_before_compute_reads(
         self, backward: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Return a communication-stream output only after registering its compute-stream use."""
+        """Return a communication-stream output only after registering its
+        compute-stream use."""
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
 
@@ -97,7 +130,8 @@ class TestAsyncAll2AllStreamLifetime:
         torch.cuda.empty_cache()
 
     def test_combine_saved_activation_is_not_reused_during_backward(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Autograd releases saved forward storage before its queued GPU reads finish."""
+        """Autograd releases saved forward storage before its queued GPU reads
+        finish."""
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
 
@@ -115,7 +149,16 @@ class TestAsyncAll2AllStreamLifetime:
 
         monkeypatch.setattr(all2all, "all_to_all_single_autograd", fake_collective)
         output = _AsyncCombine.forward(
-            SimpleNamespace(), hidden_states, [], [], previous, finished, None, None, comm_stream, None
+            SimpleNamespace(),
+            hidden_states,
+            [],
+            [],
+            previous,
+            finished,
+            None,  # type: ignore[arg-type]
+            None,  # type: ignore[arg-type]
+            comm_stream,
+            None,  # type: ignore[arg-type]
         )
         assert not output.completed
         compute_stream.wait_event(finished)
@@ -153,10 +196,10 @@ class TestAsyncAll2AllStreamLifetime:
 
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-        fill = torch.utils.deterministic.fill_uninitialized_memory
+        fill = torch.utils.deterministic.fill_uninitialized_memory  # type: ignore[attr-defined]
         try:
             torch.use_deterministic_algorithms(True)
-            torch.utils.deterministic.fill_uninitialized_memory = True
+            torch.utils.deterministic.fill_uninitialized_memory = True  # type: ignore[attr-defined]
             with torch.cuda.stream(comm_stream):
                 reused = torch.empty_like(hidden_states)
             # In the regression, this allocation reuses the activation and fills it with NaN.
@@ -166,5 +209,5 @@ class TestAsyncAll2AllStreamLifetime:
             assert all(value.item() == hidden_states.numel() for value in sums)
         finally:
             torch.cuda.synchronize()
-            torch.utils.deterministic.fill_uninitialized_memory = fill
+            torch.utils.deterministic.fill_uninitialized_memory = fill  # type: ignore[attr-defined]
             torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)

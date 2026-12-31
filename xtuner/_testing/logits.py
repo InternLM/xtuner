@@ -7,9 +7,9 @@ import torch.nn.functional as F
 def check_logits(actual, expected, *, max_relative_l2=0.05, min_cosine=0.998):
     """Check each sample separately; use FP64 only for offline reductions.
 
-    Inputs are [sampled_positions, vocab], not hidden states or target-token logits.
-    Callers must select the same globally indexed, non-padding positions on both sides.
-    The 5% L2 bound is independent of the existing mean loss-curve tolerance.
+    Inputs are [sampled_positions, vocab], not hidden states or target-token logits. Callers must select the same
+    globally indexed, non-padding positions on both sides. The 5% L2 bound is independent of the existing mean loss-
+    curve tolerance.
     """
     assert actual.shape == expected.shape and actual.ndim == 2 and actual.numel() > 0
     assert torch.isfinite(actual).all() and torch.isfinite(expected).all(), "non-finite logits"

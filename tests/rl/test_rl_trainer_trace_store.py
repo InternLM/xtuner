@@ -20,7 +20,7 @@ def test_trainer_bootstraps_trace_store_only_for_online_rollouts(tmp_path, entry
 from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
 from xtuner.v1.data_proto.rl_data import SampleParams
 from xtuner.v1.datasets.config import DataloaderConfig
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense4BConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense4BConfig
 from xtuner.v1.rl.agent_loop import SingleTurnAgentLoopConfig
 from xtuner.v1.rl.agent_loop_manager import AgentLoopManagerConfig, SamplerConfig
 from xtuner.v1.rl.loss import GRPOLossConfig

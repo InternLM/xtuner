@@ -1,29 +1,23 @@
 import os
-from sys import intern
 from typing import cast
-import torch
-from torch import nn
-from torch.distributed.tensor import DTensor
-from transformers import AutoTokenizer
 
+import torch
+
+from transformers import AutoTokenizer
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model.base import ModelItem
-from xtuner.v1.model.moe.moe import SequenceContext
-from xtuner.v1.model.moe.qwen3 import Qwen3MoEConfig
+from xtuner.v1.model.core.backbone import SequenceContext
+from xtuner.v1.model.core.base import ModelItem
+from xtuner.v1.model.qwen3 import Qwen3MoEConfig
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
-from xtuner.v1.module import RMSNorm
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEGate
-from xtuner.v1.module.grouped_linear.moe_group_linear import GroupedLinear
-from xtuner.v1.float8.float8_gmm_tile_wise import TileWiseFloat8GroupedLinear
-from xtuner.v1.utils import internal_metrics
-from xtuner.v1.utils.internal_metrics import InternalMetricsConfig, InternalMetricsRecorder, internal_metrics_adapter
 from xtuner.v1.utils.device import get_device
+from xtuner.v1.utils.internal_metrics import InternalMetricsConfig, InternalMetricsRecorder, internal_metrics_adapter
 
 
 DEVICE = get_device()
 QWEN3_MOE_PATH = os.environ["QWEN3_MOE_PATH"]
+
 
 def _get_model_config() -> Qwen3MoEConfig:
     return Qwen3MoEConfig(
@@ -110,7 +104,7 @@ class TestInternalMetricsRecorder(DeterministicDDPTestCase):
         if DEVICE != "npu":
             self.assertTrue(
                 any(key in metrics for key in ["attn_max_lse", "attn_max_logits"]),
-                "Expected either `attn_max_lse` or `attn_max_logits` in metrics"
+                "Expected either `attn_max_lse` or `attn_max_logits` in metrics",
             )
 
         # Check that all values are valid floats (not NaN or Inf)
@@ -133,9 +127,9 @@ class TestInternalMetricsRecorder(DeterministicDDPTestCase):
         if DEVICE != "npu":
             for layer in range(model.config.num_hidden_layers):
                 self.assertTrue(
-                    f"layers.{layer}.self_attn" in metrics.get("attn_max_lse", {}) or  # type: ignore[attr-defined]
-                    f"layers.{layer}.self_attn" in metrics.get("attn_max_logits", {}),  # type: ignore[attr-defined]
-                    f"Expected `layers.{layer}.self_attn` in either `attn_max_lse` or `attn_max_logits`"
+                    f"layers.{layer}.self_attn" in metrics.get("attn_max_lse", {})  # type: ignore[attr-defined]
+                    or f"layers.{layer}.self_attn" in metrics.get("attn_max_logits", {}),  # type: ignore[attr-defined]
+                    f"Expected `layers.{layer}.self_attn` in either `attn_max_lse` or `attn_max_logits`",
                 )
 
         self.assertIn("total", metrics["maxvio"])  # type: ignore[attr-defined]

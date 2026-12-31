@@ -1,4 +1,5 @@
-"""FP32 expert-output combine primitives (``router_weight_in_activation`` local reduction).
+"""FP32 expert-output combine primitives (``router_weight_in_activation`` local
+reduction).
 
 TestTokenUnpermuteSumFP32:
   - test_sums_in_float32_and_rounds_once: 逐次舍入到 BF16 会丢的和在 FP32 求和一次后不丢
@@ -16,6 +17,7 @@ TestTokenUnpermuteSumFp32FromMap:
   - test_torch_fallback_matches_reference: is_cuda_permute=False 走 argsort 反演并与参考一致
   - test_compile_fullgraph: fullgraph=True 编译各分支无 graph break
   - test_triton_unpermute_kernels_zero_bit_on_cpu_interpreter: Triton CPU 解释器校验两套单遍核前后向与参考 0-bit 一致
+  - test_cuda_short_map_raises_and_oob_index_is_masked: 真 GPU 校验短 map 报错、OOB/NaN 隔离、oracle 回退与 CudaGroupedGemmPermuteOp 接线
 """
 
 import os
@@ -28,9 +30,11 @@ import pytest
 import torch
 
 import xtuner
+from xtuner.v1.ops.moe import CUDA_GROUPED_GEMM_PERMUTE
 from xtuner.v1.ops.moe.cuda import permute_unpermute as permute_ops
 from xtuner.v1.ops.moe.cuda.permute_unpermute import (
     cuda_token_permute_torch,
+    resolve_triton_unpermute_sum,
     token_unpermute_sum_fp32,
     token_unpermute_sum_fp32_from_map,
 )
@@ -103,32 +107,12 @@ class TestTokenUnpermuteSumFP32:
         out.sum().backward()
         assert input_act.grad is not None and input_act.grad.shape == (0, 4)
 
-        class _EmptyCudaLike:
-            is_cuda = True
-
-            def __init__(self, tensor: torch.Tensor) -> None:
-                self._tensor = tensor
-
-            @property
-            def shape(self):
-                return self._tensor.shape
-
-            @property
-            def dtype(self):
-                return self._tensor.dtype
-
-            def size(self, dim: int | None = None):
-                return self._tensor.size() if dim is None else self._tensor.size(dim)
-
-            def __getitem__(self, item):
-                return self._tensor[item]
-
         def _fail(*args, **kwargs):
-            raise AssertionError("empty input must not enter _unpermute_sum_cuda")
+            raise AssertionError("empty input must not dispatch to Triton")
 
-        with patch.object(permute_ops, "_HAS_TRITON", True), patch.object(permute_ops, "_unpermute_sum_cuda", _fail):
-            guarded = token_unpermute_sum_fp32(_EmptyCudaLike(input_act), row_of_slot, topk=2)  # type: ignore[arg-type]
-        assert guarded.shape == (0, 4)
+        with patch.object(permute_ops, "try_triton_unpermute_sum_fp32", _fail):
+            guarded = token_unpermute_sum_fp32(input_act, row_of_slot, topk=2)
+        assert guarded.shape == (0, 4) and guarded.grad_fn is not None
 
 
 class TestTokenUnpermuteSumFp32FromMap:
@@ -267,18 +251,20 @@ class TestTokenUnpermuteSumFp32FromMap:
         # 通过 Triton CPU 解释器直接跑前/反向四枚 Triton kernel，验证 FP32 累加、多瓦片切分、-1/NaN 隔离与反向散射。
         # 注：Triton CPU 解释器对 fp32->bf16 的默认 cast 按 RTZ 截断（CUDA 硬件为 cvt.rn.bf16.f32），
         # 故任意随机张量在 float32 核对 0-bit 精确一致，bf16 用 1/4 格精确值 + [128, 0.5*4]=130 见证校验 0-bit。
-        if not getattr(permute_ops, "_HAS_TRITON", False):
+        if not permute_ops._TRITON_DEP.is_available():
             pytest.skip("triton unpermute kernels are unavailable")
         repo_root = Path(xtuner.__file__).resolve().parent.parent
         script = """
 import torch
 import triton
-from xtuner.v1.ops.moe.cuda.permute_unpermute import (
+from xtuner.v1.ops.moe.cuda._unpermute_triton import (
     _UNPERMUTE_BLOCK_H,
     _unpermute_sum_bwd_kernel,
     _unpermute_sum_from_map_bwd_kernel,
     _unpermute_sum_from_map_fwd_kernel,
     _unpermute_sum_fwd_kernel,
+)
+from xtuner.v1.ops.moe.cuda.permute_unpermute import (
     token_unpermute_sum_fp32,
     token_unpermute_sum_fp32_from_map,
 )
@@ -365,14 +351,16 @@ print("OK")
 """
         env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
         env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
-        result = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300
-        )
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "OK" in result.stdout
 
+    @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-    def test_cuda_short_map_raises_and_oob_index_is_masked(self):
+    def test_cuda_short_map_raises_and_oob_index_is_masked(self, monkeypatch: pytest.MonkeyPatch):
+        # 真 GPU 校验短 map 报错、OOB/-1 NaN 隔离、XTUNER_HF_IMPL 实时回退以及 CudaGroupedGemmPermuteOp.unpermute 接线与 fullgraph 编译
+        monkeypatch.setenv("XTUNER_HF_IMPL", "false")
+        resolve_triton_unpermute_sum()
         inp = torch.ones((4, 8), device="cuda", dtype=torch.bfloat16, requires_grad=True)
         with pytest.raises(ValueError, match="row_ids_map.numel"):
             token_unpermute_sum_fp32_from_map(
@@ -385,3 +373,39 @@ print("OK")
         out.sum().backward()
         assert inp.grad is not None
         assert bool((inp.grad[1] == 1).all()) and bool((inp.grad[0] == 0).all()) and bool((inp.grad[2:] == 0).all())
+
+        # Stage 2 生产入口 CudaGroupedGemmPermuteOp.unpermute(probs=None, sum_fp32=True) 走 Triton 单遍核且与 oracle 一致
+        expert_out = torch.tensor(
+            [[float("nan")] * 16, [128.0] * 16, [0.5] * 16, [0.5] * 16, [0.5] * 16, [0.5] * 16],
+            device="cuda",
+            dtype=torch.bfloat16,
+            requires_grad=True,
+        )
+        row_id_map = torch.tensor([1, -1, 2, -1, 3, -1, 4, -1, 5, -1], device="cuda", dtype=torch.int32)
+        triton_out = CUDA_GROUPED_GEMM_PERMUTE.unpermute(
+            expert_out, row_id_map, num_tokens=2, topk=5, probs=None, sum_fp32=True, expert_order=False
+        )
+        assert triton_out[0, 0].item() == 130.0 and bool((triton_out[1] == 0.0).all())
+        triton_out.backward(torch.tensor([[1.0] * 16, [float("nan")] * 16], device="cuda", dtype=torch.bfloat16))
+        assert expert_out.grad is not None and bool((expert_out.grad[0] == 0.0).all())
+        assert bool((expert_out.grad[1:6] == 1.0).all())
+
+        # XTUNER_HF_IMPL=true 时 CudaGroupedGemmPermuteOp.unpermute 实时回退 _sum_rows_fp32 并给出逐位一致结果
+        with patch.dict(os.environ, {"XTUNER_HF_IMPL": "true"}):
+            oracle_out = CUDA_GROUPED_GEMM_PERMUTE.unpermute(
+                expert_out.detach(), row_id_map, num_tokens=2, topk=5, probs=None, sum_fp32=True, expert_order=False
+            )
+        assert torch.equal(triton_out.detach(), oracle_out)
+
+        # fullgraph=True 编译 CudaGroupedGemmPermuteOp.unpermute 无 graph break
+        def _run_unpermute(x: torch.Tensor, rm: torch.Tensor) -> torch.Tensor:
+            return CUDA_GROUPED_GEMM_PERMUTE.unpermute(
+                x, rm, num_tokens=2, topk=5, probs=None, sum_fp32=True, expert_order=False
+            )
+
+        compiled = torch.compile(_run_unpermute, fullgraph=True)
+        x_comp = expert_out.detach().clone().requires_grad_(True)
+        out_comp = compiled(x_comp, row_id_map)
+        assert torch.equal(out_comp.detach(), triton_out.detach())
+        out_comp.sum().backward()
+        assert x_comp.grad is not None and bool((x_comp.grad[0] == 0.0).all())

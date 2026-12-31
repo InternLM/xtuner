@@ -1,9 +1,14 @@
-# Copyright (c) OpenMMLab. All rights reserved.
-from .glm53_config import Glm53BaseConfig, Glm53ProjectorConfig, Glm53VisionConfig
-from .modeling_glm53 import Glm53ForConditionalGeneration
-from .modeling_projector import Glm53Projector
-from .modeling_vision import Glm53VisionModel
-from .vision_utils import flatten_video_grid_thw
+"""Compatibility re-exports from canonical ``xtuner.v1.model.glm53``."""
+
+from xtuner.v1.model.glm53 import (
+    Glm53BaseConfig,
+    Glm53ForConditionalGeneration,
+    Glm53Projector,
+    Glm53ProjectorConfig,
+    Glm53VisionConfig,
+    Glm53VisionModel,
+    flatten_video_grid_thw,
+)
 
 
 __all__ = [

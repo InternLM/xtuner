@@ -14,7 +14,7 @@ from typing_extensions import Self
 from .utils import gather_for_sequence_parallel, pad_to_multiple_of, split_for_sequence_parallel
 
 
-ExtraValueT = TypeVar("ExtraValueT")
+PayloadT = TypeVar("PayloadT")
 
 
 class ModalityId(IntEnum):
@@ -41,7 +41,7 @@ class ContextExtra(Protocol):
       - ``fill_missing(seq_ctx, reference)``: classmethod building a default payload for segments missing
         this extra key during ``SequenceContext.cat``; absent hook keeps mixed-key ``cat`` strict (``ValueError``).
       - ``is_visual: ClassVar[bool]`` (default ``False``): when ``True``, ``TrainTeacherManager`` strips the
-        payload for plain-text teachers while composed/VLM teachers keep it.
+        payload for plain-text teachers while composed/VLM teachers keep it (derived DeepStackExtra is always stripped).
     """
 
     def to(self, device: torch.device | str) -> Self: ...
@@ -192,7 +192,7 @@ class SequenceContext:
         _FieldSpec("position_ids", "eager", "cat_last"),
         _FieldSpec("cu_seq_lens_q", "npu_cpu", "cu"),
         _FieldSpec("cu_seq_lens_k", "npu_cpu", "cu"),
-        _FieldSpec("cu_seq_lens_q_cpu", "meta"),
+        _FieldSpec("cu_seq_lens_q_cpu", "meta", "cu"),
         _FieldSpec("max_length_q", "meta", "max"),
         _FieldSpec("max_length_k", "meta", "max"),
         _FieldSpec("num_padding", "meta", "sum"),
@@ -200,19 +200,17 @@ class SequenceContext:
         _FieldSpec("sequence_parallel_mesh", "meta"),
         _FieldSpec("block_table", "eager"),
         _FieldSpec("device", "meta"),
-        _FieldSpec("image_grid_thw", "eager", "cat0"),
-        # pixel_values / pixel_values_videos 在 Vision SP 切分前是整批大图，.to(device) 必须留 CPU 防 4-5GB H2D。
+        # image_grid_thw / video_grid_thw 与 pixel_values* 均留 CPU：
+        # 像素供 Vision SP 切分防 4-5GB H2D，网格留 CPU 避免视觉塔与特征拼接反向 D2H 同步。
+        _FieldSpec("image_grid_thw", "keep_cpu_for_sp", "cat0"),
         _FieldSpec("pixel_values", "keep_cpu_for_sp", "cat0"),
         _FieldSpec("pixel_values_videos", "keep_cpu_for_sp", "cat0"),
-        _FieldSpec("video_grid_thw", "eager", "cat0"),
+        _FieldSpec("video_grid_thw", "keep_cpu_for_sp", "cat0"),
         _FieldSpec("num_img_tokens", "meta", "extend"),
         _FieldSpec("mm_token_type_ids", "eager", "mm"),
         _FieldSpec("rollout_routed_experts", "unless_offloaded", "list"),
         _FieldSpec("offload_rollout_routed_experts", "meta", "or"),
         _FieldSpec("global_seq_len", "meta", attr="_global_seq_len"),
-        # Stage 1 过渡期保留顶层 deepstack 兼容字段；模型私有负载新契约走 extras。
-        _FieldSpec("deepstack_visual_embeds", "meta"),
-        _FieldSpec("visual_pos_masks", "meta"),
         _FieldSpec("raw_input_ids", "eager", attr="_raw_input_ids"),
         _FieldSpec("raw_inputs_embeds", "eager", attr="_raw_inputs_embeds"),
         _FieldSpec("shard_start", "meta", attr="_shard_start"),
@@ -239,8 +237,6 @@ class SequenceContext:
 
     # Qwen3VL
     image_grid_thw: torch.Tensor | None
-    deepstack_visual_embeds: list[torch.Tensor] | None
-    visual_pos_masks: torch.Tensor | None
     # mllm model
     pixel_values: torch.FloatTensor | None
     inputs_embeds: torch.FloatTensor | None
@@ -279,8 +275,6 @@ class SequenceContext:
         position_ids: torch.LongTensor | None = None,
         # Qwen3VL
         image_grid_thw: torch.Tensor | None = None,
-        deepstack_visual_embeds: list[torch.Tensor] | None = None,
-        visual_pos_masks: torch.Tensor | None = None,
         # mllm model
         pixel_values: torch.FloatTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
@@ -326,8 +320,6 @@ class SequenceContext:
         self.device = device
         self.position_ids = position_ids
         self.image_grid_thw = image_grid_thw
-        self.deepstack_visual_embeds = deepstack_visual_embeds
-        self.visual_pos_masks = visual_pos_masks
         self.pixel_values = pixel_values
         self.inputs_embeds = inputs_embeds
         self.num_img_tokens = num_img_tokens
@@ -377,6 +369,7 @@ class SequenceContext:
         # 广播恢复直接回填已广播字段，不重算 position/offset，保留张量引用共享；mesh/device 为各 rank 本地状态。
         ctx.__dict__.update(fields)
         ctx.sequence_parallel_mesh = sequence_parallel_mesh
+        ctx._sp_rank = sequence_parallel_mesh.get_local_rank() if sequence_parallel_mesh is not None else 0
         ctx.device = device
         return ctx
 
@@ -450,6 +443,25 @@ class SequenceContext:
         """
         return self._shard_start
 
+    @property
+    def shard_size(self) -> int:
+        """Local token count of this rank's SP shard (``0`` without sequence
+        parallelism)."""
+        return self._shard_size
+
+    def slice_sp_tokens(self, unsharded: torch.Tensor, *, seq_dim: int = 1) -> torch.Tensor:
+        """Slice the local rank's SP token range from an unsharded tensor along
+        ``seq_dim``."""
+        if self.sequence_parallel_mesh is None or self.sequence_parallel_mesh.size() <= 1:
+            return unsharded
+        return unsharded.narrow(seq_dim, self._shard_start, self._shard_size)
+
+    def validate_equal_contiguous_sp_shard(self, local_seq_len: int) -> None:
+        """Fail fast unless this context carries equal contiguous SP shards
+        produced by ``split()``."""
+        if self._shard_start != self.sp_rank * local_seq_len or self._shard_size != local_seq_len:
+            raise ValueError("Requires equal contiguous shards from SequenceContext.split().")
+
     def packed_causal_query_ranges(
         self,
         query_len: int,
@@ -470,10 +482,10 @@ class SequenceContext:
     @classmethod
     def from_input_ids(
         cls,
-        input_ids: tuple[torch.LongTensor, ...],
+        input_ids: tuple[torch.Tensor, ...],
         block_table: torch.Tensor | None = None,
         sp_mesh: DeviceMesh | None = None,
-        device: str = "cuda",
+        device: str | torch.device = "cuda",
     ) -> Self:
         assert isinstance(input_ids, (list, tuple))
         for ids in input_ids:
@@ -628,8 +640,6 @@ class SequenceContext:
             device=seq_tensor.device,
             mm_token_type_ids=local_mm_token_type_ids,
             rollout_routed_experts=sp_rollout_routed_experts,
-            deepstack_visual_embeds=None,
-            visual_pos_masks=None,
             raw_input_ids=pad_input_ids,
             raw_inputs_embeds=pad_inputs_embeds,
             shard_start=start,
@@ -683,11 +693,13 @@ class SequenceContext:
                             flat.append(item)
                     packed[spec.arg] = flat if flat else None
             elif spec.cat == "cu":
-                cu_offsets: list[torch.Tensor] = []
-                for ctx in sequence_context_list:
-                    cu = getattr(ctx, spec.attr_name)
-                    cu_offsets.append(cu if not cu_offsets else (cu + cu_offsets[-1][-1])[1:])
-                packed[spec.arg] = torch.cat(cu_offsets, dim=0)
+                if len(non_none) != len(values):
+                    packed[spec.arg] = None
+                else:
+                    cu_offsets: list[torch.Tensor] = []
+                    for cu in non_none:
+                        cu_offsets.append(cu if not cu_offsets else (cu + cu_offsets[-1][-1])[1:])
+                    packed[spec.arg] = torch.cat(cu_offsets, dim=0)
             elif spec.cat == "max":
                 packed[spec.arg] = max(values)
             elif spec.cat == "sum":
@@ -744,23 +756,23 @@ class SequenceContext:
         """
         return cls.cat(sequence_context_list)
 
-    def get_extra(self, key: str, expected_type: type[ExtraValueT]) -> ExtraValueT | None:
+    def get_extra(self, key: str, expected_type: type[PayloadT]) -> PayloadT | None:
         """Read a typed private payload from ``extras``, failing fast on type
         mismatch.
 
         Args:
             key (str): Extra key.
-            expected_type (type[ExtraValueT]): Expected payload class.
+            expected_type (type[PayloadT]): Expected payload class.
 
         Returns:
-            ExtraValueT | None: Stored payload, or ``None`` if absent.
+            PayloadT | None: Stored payload, or ``None`` if absent.
         """
         val = self.extras.get(key)
         if val is not None and not isinstance(val, expected_type):
             raise TypeError(
                 f"SequenceContext.extras[{key!r}] expected {expected_type.__name__}, got {type(val).__name__}"
             )
-        return cast(ExtraValueT | None, val)
+        return cast(PayloadT | None, val)
 
     def with_extra(self, key: str, value: ContextExtra) -> Self:
         """Return a shallow copy with ``extras[key] = value`` (source context
@@ -804,6 +816,12 @@ class SequenceContext:
     @property
     def seq_lens_k(self) -> torch.LongTensor:
         return self.cu_seq_lens_k[1:] - self.cu_seq_lens_k[:-1]  # type: ignore
+
+    @property
+    def local_raw_input_ids(self) -> torch.LongTensor | None:
+        """Cached full ``input_ids`` already available on this rank without
+        triggering SP communication."""
+        return self._raw_input_ids
 
     @property
     def raw_input_ids(self) -> torch.LongTensor | None:
@@ -855,6 +873,11 @@ class SequenceContext:
         self._raw_inputs_embeds = cast(torch.FloatTensor, gathered)
         return self._raw_inputs_embeds
 
+    def clear_raw_inputs_embeds_cache(self) -> None:
+        """Drop the cached SP-gathered full embeddings while preserving
+        autograd edges."""
+        self._raw_inputs_embeds = None
+
     @property
     def raw_position_ids(self) -> torch.LongTensor | None:
         """Full (un-split) position_ids across all SP ranks.
@@ -887,7 +910,7 @@ class SequenceContext:
 
         attn_meta_list: list[Self] = []
         for i in range(num_chunks):
-            if self.block_table:
+            if self.block_table is not None:
                 block_table = self.block_table[i * n_per_chunk : (i + 1) * n_per_chunk]
             else:
                 block_table = None
@@ -946,8 +969,9 @@ class SequenceContext:
         """Move tensors to ``device`` in place according to each field's
         transfer policy.
 
-        ``pixel_values`` and ``pixel_values_videos`` intentionally stay on CPU so Vision SP sharding can slice
-        full-batch media before paying H2D cost; NPU keeps ``cu_seq_lens_q/k`` on CPU with shared identity.
+        ``pixel_values``, ``pixel_values_videos``, ``image_grid_thw``, and ``video_grid_thw`` intentionally stay on
+        CPU so Vision SP sharding can slice full-batch media before paying H2D cost and vision towers/splicers can
+        read grid metadata without D2H syncs; NPU keeps ``cu_seq_lens_q/k`` on CPU with shared identity.
 
         Args:
             device (torch.device | str): The target device to move tensors to.

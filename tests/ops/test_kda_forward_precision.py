@@ -1,11 +1,12 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """KDA gate prefix 的 head 切分精度与实际前反向。
 
-TestKDAForwardPrecision
-    test_prefix_matches_reference_and_head_slices  短序列、尾块及 packed 文档的独立参考
-    test_chunk_output_is_stable_across_head_slices  2K 下完整 heads 与 SP=2/4 head 切片一致
-    test_compiled_forward_and_gradients            fullgraph 编译保持输出及全部输入梯度
+TestKDAForwardPrecision     test_prefix_matches_reference_and_head_slices  短序列、尾块及 packed 文档的独立参考
+test_chunk_output_is_stable_across_head_slices  2K 下完整 heads 与 SP=2/4 head 切片一致     test_compiled_forward_and_gradients
+fullgraph 编译保持输出及全部输入梯度
 """
+
+from typing import Any
 
 import pytest
 import torch
@@ -15,8 +16,8 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 
 from xtuner.v1.ops.fla_compat import fla_state_layout_kwargs
-from xtuner.v1.ops.kda.chunk_cumsum import chunk_cumsum
-from xtuner.v1.ops.kda.chunk_kda import chunk_kda
+from xtuner.v1.ops.kda._chunk_cumsum import chunk_cumsum
+from xtuner.v1.ops.kda._chunk_kda import chunk_kda
 
 
 @pytest.mark.gpu
@@ -54,11 +55,11 @@ class TestKDAForwardPrecision:
         # 固定 q/k/v/g/beta，模拟 Ulysses 只切 heads；覆盖 2K 和非整块文档边界。
         torch.manual_seed(180)
         shape = (1, 2048, 64, 128)
-        q, k, v = [torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+        q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3))
         gate = -5 * torch.rand(shape, device="cuda")
         beta = torch.rand(shape[:-1], device="cuda")
         cu = torch.tensor([0, 769, 2048], device="cuda", dtype=torch.int32)
-        kwargs = {"cu_seqlens": cu, "safe_gate": True, "transpose_state_layout": True}
+        kwargs: dict[str, Any] = {"cu_seqlens": cu, "safe_gate": True, "transpose_state_layout": True}
         actual = chunk_kda(q, k, v, gate, beta, **kwargs)[0]
         for split in (2, 4):
             partitioned = torch.cat(
@@ -86,7 +87,8 @@ class TestKDAForwardPrecision:
     def test_forward_and_gradients_match_recurrent_reference(
         self, dtype, batch, packed, safe_gate, transpose, scale, lower_bound
     ) -> None:
-        """Check supported options against an independent token-by-token recurrence."""
+        """Check supported options against an independent token-by-token
+        recurrence."""
         torch.manual_seed(182)
         shape = (batch, 65, 4, 16)
         # Rectangular states expose layout mistakes hidden by K == V.
@@ -97,8 +99,8 @@ class TestKDAForwardPrecision:
         reference_inputs = [v.detach().clone().requires_grad_() for v in values]
         native_inputs = [v.detach().clone().requires_grad_() for v in values]
         cu = torch.tensor([0, 37, 65], device="cuda", dtype=torch.int32) if packed else None
-        actual = chunk_kda(
-            *inputs,
+        actual = chunk_kda(  # type: ignore[misc]
+            *inputs,  # type: ignore[arg-type]
             cu_seqlens=cu,
             safe_gate=safe_gate,
             transpose_state_layout=transpose,

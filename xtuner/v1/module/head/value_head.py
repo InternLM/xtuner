@@ -1,12 +1,16 @@
-from typing import Any, TypeAlias
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import torch
 import torch.nn as nn
 from typing_extensions import overload
 
-from xtuner.v1.loss.critic_loss import CriticLossContext
-
 from .lm_head import LMHead
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.loss.critic_loss import CriticLossContext
 
 
 Loss: TypeAlias = torch.Tensor

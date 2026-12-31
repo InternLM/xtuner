@@ -1,29 +1,58 @@
-from .moe_decoder_layer import MoEActFnConfig, MoEBlock, MoEDecoderLayer
+from .contract import (
+    AttentionConfig,
+    AttentionOutput,
+    DecoderLayerContract,
+    LayerForwardOutput,
+    MoEInput,
+    PositionEmbeddings,
+    ResidualConfig,
+    Router,
+    RouterConfig,
+    RouterResults,
+    SelfAttentionConfig,
+)
+from .dense_mlp import DenseMLP, DenseMLPConfig
+from .draft_head import DraftHead, DraftHeadConfig, DraftHeadOutput
+from .moe_components import MoEActFn, MoEActFnConfig, MoEBlock, MoEGate, MoEMLP
 from .moe_ffn import (
     DispatchTicket,
-    LayerForwardOutput,
     MoEFFN,
     MoEFFNConfig,
     MoEMeshContext,
-    PreMLPStep,
-    forward_domino_moe_layer,
 )
-from .residual_connector import HyperConnection, PlainResidual, ResidualConnector, SinglePassHC
+from .residual_connector import PlainResidual, ResidualConnector
+from .standard_decoder_layer import BaseMoEDecoderLayer, StandardDecoderLayer, StandardDecoderLayerConfig
 
 
 __all__ = [
+    "AttentionConfig",
+    "SelfAttentionConfig",
+    "AttentionOutput",
+    "BaseMoEDecoderLayer",
+    "DecoderLayerContract",
+    "PositionEmbeddings",
+    "ResidualConfig",
+    "Router",
+    "RouterConfig",
+    "RouterResults",
+    "DenseMLP",
+    "DenseMLPConfig",
+    "DraftHead",
+    "DraftHeadConfig",
+    "DraftHeadOutput",
     "DispatchTicket",
     "LayerForwardOutput",
+    "MoEActFn",
     "MoEActFnConfig",
     "MoEBlock",
-    "MoEDecoderLayer",
     "MoEFFN",
     "MoEFFNConfig",
+    "MoEInput",
+    "MoEGate",
     "MoEMeshContext",
-    "PreMLPStep",
-    "forward_domino_moe_layer",
+    "MoEMLP",
+    "StandardDecoderLayer",
+    "StandardDecoderLayerConfig",
     "ResidualConnector",
     "PlainResidual",
-    "HyperConnection",
-    "SinglePassHC",
 ]

@@ -1,6 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+import importlib.util
 import math
+import sys
 from typing import Optional, Tuple
 
 import torch
@@ -11,17 +13,26 @@ from xtuner.v1.float8.distributed_utils import tensor_already_casted_to_fp8
 from xtuner.v1.float8.float8_tensor import Float8Tensor, ScalingGranularity
 from xtuner.v1.float8.float8_utils import EPS, to_fp8_saturated
 from xtuner.v1.float8.fsdp_utils import WeightWithDynamicTilewiseFloat8CastTensor
-from xtuner.v1.float8.triton_kernels import per_tile_quant, trans_per_block_quant_gemm, trans_per_tile_quant_gemm
+from xtuner.v1.float8.triton_kernels import (
+    per_tile_quant,
+    trans_per_block_quant_gemm,
+    trans_per_tile_quant_gemm,
+    warmup_triton_kernels,
+)
+from xtuner.v1.ops.moe import ADAPTIVE_GEMM_DEP
 
 
-ADAPTIVEGEMM_INSTALLED = False
+def _has_adaptive_gemm_spec() -> bool:
+    if "adaptive_gemm" in sys.modules:
+        return sys.modules["adaptive_gemm"] is not None
+    try:
+        return importlib.util.find_spec("adaptive_gemm") is not None
+    except (ImportError, ValueError):
+        return False
 
-try:
-    from adaptive_gemm import gemm_fp8_fp8_bf16_nt
 
-    ADAPTIVEGEMM_INSTALLED = True
-except ImportError:
-    adaptive_gemm = None
+# 兼容既有安装检查标志（不触发顶层裸 import adaptive_gemm）；运行时调用统一走 ADAPTIVE_GEMM_DEP
+ADAPTIVEGEMM_INSTALLED: bool = _has_adaptive_gemm_spec()
 
 
 def _get_min_alignment(size: int, alignment_value: int) -> int:
@@ -88,6 +99,7 @@ class fp8_matmul_weight_per_block_act_per_tile(torch.autograd.Function):
 
         dout = w_fp8._data.shape[0]
         out = x.new_empty((seq, dout))
+        gemm_fp8_fp8_bf16_nt = ADAPTIVE_GEMM_DEP.require().gemm_fp8_fp8_bf16_nt
         gemm_fp8_fp8_bf16_nt((x_fp8, x_scale), (w_fp8._data, w_fp8._scale), out)
 
         ctx.save_for_backward(
@@ -121,6 +133,7 @@ class fp8_matmul_weight_per_block_act_per_tile(torch.autograd.Function):
 
         grad_out_pad_fp8, grad_out_pad_scale = per_tile_quant(grad_output_hp_pad)
         dx = grad_output_hp_pad.new_empty((seq, din))
+        gemm_fp8_fp8_bf16_nt = ADAPTIVE_GEMM_DEP.require().gemm_fp8_fp8_bf16_nt
         gemm_fp8_fp8_bf16_nt((grad_out_pad_fp8, grad_out_pad_scale), (w_fp8_data, w_fp8_scale), dx)
         dx = dx.unsqueeze(0)
 
@@ -192,6 +205,10 @@ class TileWiseFloat8Linear(nn.Linear):
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
+        if not torch.compiler.is_compiling():
+            warmup_triton_kernels()
+        if self.in_features % 128 != 0:
+            raise ValueError(f"TileWiseFloat8Linear requires in_features % 128 == 0, got {self.in_features}")
 
         self.ori_shape = (self.out_features, self.in_features)
         self.pad_shape: Optional[Tuple[int, int]] = None

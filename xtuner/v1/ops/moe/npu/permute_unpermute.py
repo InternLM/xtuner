@@ -2,6 +2,8 @@ from typing import Tuple
 
 import torch
 
+from ..protocol import NPU_EXT as _NPU_EXT
+
 
 def npu_token_permute(
     input_act: torch.Tensor,
@@ -19,16 +21,14 @@ def npu_token_permute(
     if num_topK is not None:
         raise NotImplementedError
 
-    from torch_npu import npu_moe_token_permute
-
+    npu_moe_token_permute = _NPU_EXT.require().npu_moe_token_permute
     return npu_moe_token_permute(input_act, indices)
 
 
 def npu_token_unpermute(
     input_act: torch.Tensor, row_id_map: torch.Tensor, probs: torch.Tensor | None = None
 ) -> torch.Tensor:
-    from torch_npu import npu_moe_token_unpermute
-
+    npu_moe_token_unpermute = _NPU_EXT.require().npu_moe_token_unpermute
     if probs is not None:
         probs = probs.to(torch.bfloat16)
     return npu_moe_token_unpermute(input_act, row_id_map, probs=probs)

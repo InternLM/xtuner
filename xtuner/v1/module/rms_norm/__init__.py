@@ -1,5 +1,5 @@
 from .layer_norm import LayerNorm
-from .rms_norm import RMSNorm
+from .rms_norm import RMSNorm, RMSNormConfig
 
 
-__all__ = ["LayerNorm", "RMSNorm"]
+__all__ = ["LayerNorm", "RMSNorm", "RMSNormConfig"]

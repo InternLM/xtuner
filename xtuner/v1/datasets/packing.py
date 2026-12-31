@@ -14,7 +14,7 @@ from typing import Sized, cast
 import numpy as np
 import torch
 import xxhash
-from datasets import Dataset, concatenate_datasets
+from datasets import Dataset, concatenate_datasets  # type: ignore[attr-defined]
 from torch import distributed as dist
 from torch.utils.data import ConcatDataset
 from torch.utils.data import Dataset as TorchDataset

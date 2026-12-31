@@ -1,4 +1,5 @@
-"""xtuner's l2norm calls FLA's kernels behind custom ops, so torch.compile must not break at it.
+"""Xtuner's l2norm calls FLA's kernels behind custom ops, so torch.compile must
+not break at it.
 
 TestL2Norm
     test_matches_fla: forward and backward return FLA's own results, bitwise.

@@ -6,11 +6,10 @@ Support torch compile."""
 import torch
 from torch import Tensor
 
+from ..protocol import GROUPED_GEMM_BACKEND_DEP
 
-try:
-    from grouped_gemm import backend
-except ImportError:
-    backend = None
+
+_GROUPED_GEMM_BACKEND = GROUPED_GEMM_BACKEND_DEP
 
 
 @torch.library.custom_op("moe::gmm", mutates_args=())
@@ -21,7 +20,7 @@ def moe_grouped_gemm(
     trans_a: bool = False,
     trans_b: bool = True,
 ) -> Tensor:
-    return backend.gmm(a, b, batch_sizes, trans_a=trans_a, trans_b=trans_b)
+    return _GROUPED_GEMM_BACKEND.require().gmm(a, b, batch_sizes, trans_a=trans_a, trans_b=trans_b)
 
 
 @moe_grouped_gemm.register_fake

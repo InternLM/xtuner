@@ -7,7 +7,7 @@ from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.loss import CELossConfig
 from xtuner.v1.model import get_model_config_from_hf
-from xtuner.v1.model.moe.glm52.indexer_chunk import resolve_indexer_topk_query_chunk_size
+from xtuner.v1.model.glm52 import resolve_indexer_topk_query_chunk_size
 from xtuner.v1.train import TrainerConfig
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 

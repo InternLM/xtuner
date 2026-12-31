@@ -1,4 +1,6 @@
-from typing import Any, Sequence, TypeAlias
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Sequence, TypeAlias
 
 import torch
 import torch.nn as nn
@@ -6,7 +8,9 @@ import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 from typing_extensions import overload
 
-from xtuner.v1.loss.ce_loss import LMHeadLossContext
+
+if TYPE_CHECKING:
+    from xtuner.v1.loss.ce_loss import LMHeadLossContext
 
 
 Loss: TypeAlias = torch.Tensor
