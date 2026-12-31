@@ -9,6 +9,7 @@ import random
 import sys
 from collections.abc import Iterator
 from contextlib import nullcontext
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -39,6 +40,7 @@ from xtuner.v1.datasets import (
 )
 from xtuner.v1.datasets.collator import sft_llm_collator
 from xtuner.v1.datasets.token_stats import TokenStatsTokenizeFunction
+from xtuner.v1.datasets.utils import calculate_xxhash
 
 
 @pytest.fixture(autouse=True)
@@ -197,6 +199,17 @@ class TestTokenStatsRecording:
 
 
 class TestTokenStatsCache:
+    def test_cache_ignores_shared_memory_padding(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("XTUNER_TOKENIZE_WORKERS", "1")
+        path = _annotation(tmp_path / "data.jsonl", [4, 12])
+        cache = tmp_path / "cache"
+        # Some operating systems round the allocation up to a page boundary.
+        segment = SharedMemory(create=True, size=path.stat().st_size + 64)
+        with patch("xtuner.v1.datasets.jsonl.SharedMemory", return_value=segment):
+            dataset = _dataset(path, cache, record=False)
+        assert dataset.num_tokens.tolist() == [5, 8]
+        assert (cache / calculate_xxhash(path.read_bytes()) / "offsets.npy").is_file()
+
     @pytest.mark.parametrize("as_model", [False, True])
     def test_cache_projection_accepts_callables_without_metadata_callbacks(self, as_model: bool) -> None:
         class CacheModel(BaseModel):
