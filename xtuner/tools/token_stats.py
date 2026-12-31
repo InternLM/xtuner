@@ -228,7 +228,7 @@ def summarize_packing(packed_dataset: Any, dataloader_config: Any) -> tuple[Row,
         # The collator may replace fields when truncating. Do not mutate cached/user-owned items.
         ctx, shifted_labels, retained = build_text_ctx_labels(
             [dict(item) for item in items],
-            pack_max_length=dataloader_config.pack_max_length,
+            pack_max_length=getattr(items, "pack_max_length", dataloader_config.pack_max_length),
             padding_token_idx=dataloader_config.pad_token_id or 0,
             pack_to_max_length=dataloader_config.pack_to_max_length,
             pad_chunk_size=256,
@@ -509,7 +509,12 @@ def _build_packed_dataset(datasets: Sequence[Any], config: Any, seed: int) -> An
         return _LegacySoftPackDataset(datasets, **options)
     options.update(pack_workers=config.pack_workers, pack_chunk_size=config.pack_chunk_size)
     if config.pack_level == "soft":
-        return ExpandSoftPackDataset(datasets, pack_extra_buffer_size=config.pack_extra_buffer_size, **options)
+        return ExpandSoftPackDataset(
+            datasets,
+            pack_length_buckets=config.pack_length_buckets,
+            pack_extra_buffer_size=config.pack_extra_buffer_size,
+            **options,
+        )
     if config.pack_level == "hard":
         return HardPackDataset(datasets, **options)
     raise ValueError("Packing statistics support text none/soft/hard/__legacy only")

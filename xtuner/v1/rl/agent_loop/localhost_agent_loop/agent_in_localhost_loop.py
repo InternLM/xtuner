@@ -16,7 +16,6 @@ from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import (
 )
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
-from xtuner.v1.rl.rollout.chat_template import canonicalize_messages_for_chat_template
 from xtuner.v1.rl.rollout.trace_store import get_store
 from xtuner.v1.rl.tool_protocol import GLMToolDetector
 from xtuner.v1.rl.utils import await_cancellable_tasks, await_owned_operation
@@ -93,6 +92,7 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
     sample_timeout_s: float | None = None
     mode: Literal["train", "eval"] = "train"
     glm_tool_protocol_mode: GLMToolProtocolMode = "off"
+    mask_truncated_turns: bool = False
     requires_rollout_proxy: bool = True
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
@@ -113,6 +113,7 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
             sample_timeout_s=self.sample_timeout_s,
             mode=self.mode,
             glm_tool_protocol_mode=self.glm_tool_protocol_mode,
+            mask_truncated_turns=self.mask_truncated_turns,
             require_turn_provenance=self.require_turn_provenance,
             retire_route_on_completion=self.retire_route_on_completion,
         )
@@ -123,6 +124,7 @@ class AgentInLocalhostLoop(AgentLoop):
 
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
+    mask_truncated_turns: bool = False
 
     def __init__(
         self,
@@ -137,6 +139,7 @@ class AgentInLocalhostLoop(AgentLoop):
         require_turn_provenance: bool = False,
         retire_route_on_completion: bool = False,
         glm_tool_protocol_mode: GLMToolProtocolMode = "off",
+        mask_truncated_turns: bool = False,
     ):
         if hf_checkpoint is None:
             raise ValueError("hf_checkpoint must be provided for AgentInLocalhostLoop.")
@@ -153,6 +156,7 @@ class AgentInLocalhostLoop(AgentLoop):
         )
         self.require_turn_provenance = require_turn_provenance
         self.retire_route_on_completion = retire_route_on_completion
+        self.mask_truncated_turns = mask_truncated_turns
 
     async def generate_group(self, rollout_state: list[RolloutState], **kwargs) -> list[RolloutState]:
         async def generate_one(state: RolloutState) -> RolloutState:
@@ -297,19 +301,14 @@ class AgentInLocalhostLoop(AgentLoop):
                 )
             expected_request_ids = raw_request_ids
 
-        text = self.tokenizer.apply_chat_template(
-            canonicalize_messages_for_chat_template(segment["messages"]),
-            tools=segment["tools"],
-            tokenize=False,
-            add_generation_prompt=False,
-        )
-        prompt_text = text[:-1] if text.endswith("\n") else text
         data = await get_store().export_training_trace.remote(
             str(rollout_state.session_id),
-            prompt_text,
+            messages=segment["messages"],
+            tools=segment["tools"],
             expected_request_ids=expected_request_ids,
             require_routed_experts=self.require_routed_experts,
             **({"include_tool_turns": True} if self.tool_detector is not None else {}),
+            **({"mask_truncated_turns": True} if self.mask_truncated_turns else {}),
         )
 
         rollout_state.input_ids = data["input_ids"]

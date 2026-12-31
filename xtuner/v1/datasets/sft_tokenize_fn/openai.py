@@ -4,7 +4,7 @@ import inspect
 from typing import Annotated
 
 from cyclopts import Parameter
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from transformers import PreTrainedTokenizer
 from xtuner.v1.data_proto.messages import ChatMessages, Glm52ChatMessages, Glm53ChatMessages, Qwen35ChatMessages
@@ -113,6 +113,17 @@ class OpenaiTokenizeFunctionConfig(BaseModel):
     chat_template: Annotated[str, Parameter(group="tokenize_fn")]
     max_length: int | None = None
     hash: Annotated[str | None, Parameter(group="tokenize_fn")] = None
+
+    @model_validator(mode="after")
+    def _reject_removed_templates(self) -> "OpenaiTokenizeFunctionConfig":
+        if self.chat_template == "deepseek-v4.1":
+            raise ValueError(
+                "OpenaiTokenizeFunctionConfig no longer supports chat_template='deepseek-v4.1'; "
+                "use DeepseekV41VLTokenizeFnConfig(model_path=...) instead "
+                "(pair multimodal datasets with class_name='VLMJsonlDataset' and "
+                "collator='deepseek_v41_vl_sft_collator')."
+            )
+        return self
 
     def build(
         self, tokenizer, tokenizer_hash: str | None = None, anno_name: str | None = None, **kwargs

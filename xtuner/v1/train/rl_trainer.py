@@ -710,7 +710,9 @@ class BaseRLTrainer:
         self._ensure_rollout_proxy_config(cfg)
         self._init_runtime_flags(cfg)
         if not self._debug_train:
-            get_store()
+            matcher = self._rollout_config.trace_store_matcher if self._rollout_config is not None else "strict"
+            get_store(matcher=matcher)
+            self.logger.info(f"RolloutTraceStore singleton ready with matcher={matcher!r}")
         self._advantage_estimator = cfg.advantage_estimator_config.build()
         self._cpu_resource_manager: CPUResourceManager | None = None
         self._num_workers = 1.0
@@ -1058,8 +1060,9 @@ class BaseRLTrainer:
         """Release the consumed batch's trace sessions and remaining remote
         refs.
 
-        Trace-owned routed-expert refs are released with their session; everything
-        else (ordinary routed refs and pixels) is freed once, deduplicated.
+        Trace-owned routed-expert refs are released with their session; shared single-image pixel refs are detached
+        and left to Ray reference counting; everything else (ordinary routed refs and pixels) is freed once,
+        deduplicated.
 
         Args:
             train_batch (list[list[RolloutState]]): The batch that was fully consumed.
@@ -1071,6 +1074,9 @@ class BaseRLTrainer:
         refs: list[ray.ObjectRef] = []
         for group in train_batch:
             for state in group:
+                if state.mm_info_shared:
+                    state.mm_info = None
+                    state.mm_info_shared = False
                 pixels = [state.mm_info.get(name) for name in MM_PIXEL_FIELDS] if state.mm_info is not None else []
                 trace_released = state.session_id is not None and str(state.session_id) in released_sessions
                 routed = None if trace_released else state.routed_experts

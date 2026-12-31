@@ -43,25 +43,17 @@ class WeightIterator:
             return
 
         if isinstance(self.config.model_cfg, BaseComposeConfig):
-            # LMDeploy turns vision modules into parameter-free dummies under
-            # `language_model_only`; cold load skips their prefixes, but the hot-update
-            # loader rejects vision keys. Export only the language submodule and let it
-            # send the single final marker, keeping frozen language params (e.g. MTP).
+            # Compose towers declare themselves via `iter_weight_sync_towers` (3-tower VLM or
+            # 4-tower Omni, skipping `None` towers). `language_only` is set for LMDeploy
+            # `language_model_only` where vision modules are parameter-free dummies on rollout.
             extra_rollout_config = getattr(self.rollout_info.rollout_config, "extra_rollout_config", None) or {}
-            if self.rollout_info.backend == "pytorch" and extra_rollout_config.get(
-                "lmdeploy_language_model_only", False
-            ):
-                yield self.iter_hf_batches(submodule="language_model", final_update=True)
-                return
-
-            # Only the last compose submodule sends the final update marker.
-            submodules = (
-                ("language_model", False),
-                ("vision_tower", False),
-                ("multi_modal_projector", True),
+            language_only = self.rollout_info.backend == "pytorch" and bool(
+                extra_rollout_config.get("lmdeploy_language_model_only", False)
             )
-            for submodule, final_update in submodules:
-                yield self.iter_hf_batches(submodule=submodule, final_update=final_update)
+            towers = self._engine.model.iter_weight_sync_towers(language_only=language_only)
+            # Only the last exported compose submodule sends the final update marker.
+            for idx, (submodule, _) in enumerate(towers):
+                yield self.iter_hf_batches(submodule=submodule, final_update=idx == len(towers) - 1)
             return
 
         yield self.iter_hf_batches(final_update=True)

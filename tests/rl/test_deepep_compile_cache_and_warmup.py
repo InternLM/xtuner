@@ -6,6 +6,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from xtuner.v1.model.compose.qwen3_vl import Qwen3VLDense4BConfig
+from xtuner.v1.model.dense.qwen3 import Qwen3Dense0P6BConfig
 from xtuner.v1.rl.distillation import DistillationTrainerAdapter
 from xtuner.v1.rl.trainer.critic_worker import CriticWorker
 from xtuner.v1.rl.trainer.pack import RankPlan
@@ -17,7 +19,9 @@ def test_first_value_collection_warms_up_before_real_packs(monkeypatch, use_3d_p
     critic = CriticWorker.__new__(CriticWorker)
     critic.sp_mesh = SimpleNamespace(size=lambda: 1)
     critic.device = torch.device("cpu")
-    critic.config = SimpleNamespace()
+    critic.config = SimpleNamespace(
+        model_cfg=Qwen3VLDense4BConfig() if use_3d_position_ids else Qwen3Dense0P6BConfig()
+    )
     calls = []
 
     def model(*, seq_ctx, loss_ctx):
@@ -38,7 +42,7 @@ def test_first_value_collection_warms_up_before_real_packs(monkeypatch, use_3d_p
         },
         DistillationTrainerAdapter(None),
         pack_max_length=16,
-        model_cfg=SimpleNamespace(),
+        model_cfg=Qwen3VLDense4BConfig() if use_3d_position_ids else Qwen3Dense0P6BConfig(),
         teacher_loss_keys=[],
         distillation_config=None,
     )

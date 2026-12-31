@@ -18,7 +18,6 @@ from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.tool_protocol import GLMToolDetector
 from xtuner.v1.rl.utils import await_cancellable_tasks
 
-from ...rollout.chat_template import canonicalize_messages_for_chat_template
 from ...rollout.trace_store import get_store
 from ..agent_loop import (
     AgentLoop,
@@ -383,6 +382,7 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
     # Optional recipe policy; ordinary sandbox filtering keeps upstream semantics.
     min_valid_attempts: int | None = Field(default=None, ge=1)
     enable_last_assistant_rollback: bool = False
+    mask_truncated_turns: bool = False
 
     def build_local(
         self, rollout_controller: RolloutController | None = None, judger: Judger | None = None, logger=None
@@ -404,12 +404,14 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
             dispatch_mode=self.dispatch_mode,
             trial_cpus=self.trial_cpus,
             enable_last_assistant_rollback=self.enable_last_assistant_rollback,
+            mask_truncated_turns=self.mask_truncated_turns,
         )
 
 
 class AgentInSandboxLoop(AgentLoop):
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
+    mask_truncated_turns: bool = False
 
     def __init__(
         self,
@@ -429,6 +431,7 @@ class AgentInSandboxLoop(AgentLoop):
         trial_cpus: float = 1,
         enable_last_assistant_rollback: bool = False,
         glm_tool_protocol_mode: GLMToolProtocolMode = "off",
+        mask_truncated_turns: bool = False,
     ):
         if hf_checkpoint is None:
             raise ValueError("hf_checkpoint must be provided for AgentInSandboxLoop.")
@@ -449,6 +452,7 @@ class AgentInSandboxLoop(AgentLoop):
         self.min_valid_attempts = min_valid_attempts
         self._execute_trial = build_trial_executor(dispatch_mode, trial_cpus)
         self.enable_last_assistant_rollback = enable_last_assistant_rollback
+        self.mask_truncated_turns = mask_truncated_turns
 
     async def generate_group(self, rollout_state: list[RolloutState], **kwargs) -> list[RolloutState]:
         async def generate_one(state: RolloutState) -> list[RolloutState]:
@@ -567,19 +571,14 @@ class AgentInSandboxLoop(AgentLoop):
             segment_state.extra_fields["agent_trace_segment_count"] = len(segments)
             segment_state.extra_fields["agent_session_id"] = rollout_state.session_id
 
-            text = self.tokenizer.apply_chat_template(
-                canonicalize_messages_for_chat_template(messages),
-                tools=tools,
-                tokenize=False,
-                add_generation_prompt=False,
-            )
-            prompt_text = text[:-1] if text.endswith("\n") else text
             data = await trace_store.export_training_trace.remote(
                 str(rollout_state.session_id),
-                prompt_text,
+                messages=messages,
+                tools=tools,
                 expected_request_ids=record["request_ids"] if self.require_turn_provenance else None,
                 require_routed_experts=self.require_routed_experts,
                 **({"include_tool_turns": True} if self.tool_detector is not None else {}),
+                **({"mask_truncated_turns": True} if self.mask_truncated_turns else {}),
             )
             segment_state.input_ids = data["input_ids"]
             segment_state.labels = data["labels"]
@@ -632,6 +631,7 @@ class AgentInSandboxLoop(AgentLoop):
         data = await get_store().export_partial_training_trace.remote(
             str(rollout_state.session_id),
             **({"include_tool_turns": True} if self.tool_detector is not None else {}),
+            **({"mask_truncated_turns": True} if self.mask_truncated_turns else {}),
         )
         input_ids = data["input_ids"]
         labels = data["labels"]

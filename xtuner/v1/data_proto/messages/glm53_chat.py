@@ -70,9 +70,7 @@ from xtuner.v1.utils import IGNORE_INDEX
 
 from .glm52_chat import (
     _NEXT_ROLE_STOP_TOKENS,
-    _append_literal,
     _assistant_content_and_reasoning,
-    _encode_glm_text,
     _render_tools,
     _tokenize_with_loss_mask,
     _tool_to_json,
@@ -83,6 +81,8 @@ from .glm52_chat import (
 from .glm52_chat import (
     _visible_text as _visible_text_glm52,
 )
+from .literal_tokens import append_literal as _append_literal
+from .literal_tokens import encode_with_literal_spans as _encode_glm_text
 
 
 _END_OF_TEXT = "<|endoftext|>"

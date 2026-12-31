@@ -133,3 +133,51 @@ sides of the ownership boundary when relevant:
   obtains the object refs.
 - Leak after transfer: object refs that XTuner keeps alive too long through `RolloutState`, replay
   buffer, trainer batches, metrics, fake tests, or background tasks.
+
+## Distillation & SP Memory Checklist
+
+Review whether distillation targets and sequence-parallel outputs stay within their memory and
+collective contracts.
+
+Check this area when the PR changes any of these paths:
+
+- `TrainBatch.set_teacher_targets`, `CompactTeacherTargets`, `TrainBatch.pack`, `TrainBatch.iter_packs`, or
+  `_materialize_pack`.
+- `TrainTeacherManager.collect_targets`, Teacher `PackSpec` derivation, chunk LPT, or dummy packs.
+- `ActorSnapshot`, `requires_old_logprobs`, `capture_start_logprobs`, or Stage 1/3/4 flow.
+- `DistillationLossConfig` gates, top-k log-partition reuse, or teacher target loss fields.
+
+Required invariants:
+
+- **Compact storage only**: Teacher targets written back to CPU keep only `shifted_labels != ignore_idx`
+  positions and store `token_ids` as `torch.int32`. A 3D target's width must equal configured
+  `expected_top_k`; `top_k > 256` is valid, while a width mismatch fails before D2H so full-vocabulary
+  dense logits are never cached on Host CPU. Densification preserves supervised values and zero-fills
+  ignored positions.
+- **Single Teacher slot**: Online Rollout Teacher and Train Teacher targets both use
+  `CompactTeacherTargets | None` on `TrainSample.teacher_targets`. `ActorSnapshot` must not regain
+  `teacher_logprobs` or `target_token_ids`; Stage 4 reads them from `TrainBatch` loss fields.
+- **Anti-deadlock chunk alignment**: `collect_targets` computes `all_reduce(MAX)` per Teacher and
+  runs `global_chunks - local_chunks` architecture-matched `make_dummy_pack(spec)` forwards even
+  when a rank has zero hits. Skipping the model activation on a 0-hit rank deadlocks FSDP, MoE EP,
+  and SP collectives.
+- **Teacher spec from model config**: every Teacher pack derives `need_visual` and
+  `position_layout` through `PackSpec.from_model_cfg(entry.model_cfg, ...)`. A non-visual Teacher
+  receiving real pixels must fail before `ray.get`; only a pixel-free text sample from a mixed batch
+  may drop redundant modality metadata and rebuild `(1, T)` positions. Teachers never resolve
+  `rollout_routed_experts`.
+- **SP gather contract**: Teacher outputs return to the global layout only through
+  `pack.seq_ctx.gather_sequence`, which trims SP padding; do not reintroduce bare `sp_split` /
+  `sp_gather` or manual length bookkeeping in the manager.
+- **Zero-gradient fast path — opt-in (disabled by default)**: `skip_unused_old_logprobs` defaults to
+  `False`; Stage 1 may skip old-policy computation only when it is explicitly `True`.
+- **Zero-gradient fast path — blocking gates**: all three `rollout_is` thresholds must be `None`,
+  `use_policy_gradient=False`, `task_adv_weight == 0`, `use_kl_loss=False`, and `loss_type` must be
+  `vanilla` or `mask_pg`. Only then may Stage 1 skip `engine.forward_only`, device transfers and FP8
+  scale precompute and return `{}`; Stage 4 binds a snapshot only when present. Step 0 captures
+  start-policy logprobs through `consume_captured_logprobs` for entropy, mismatch and rollout-IS
+  metrics without a second full-vocabulary softmax. This capture covers only the first optimizer
+  step's packs, not later steps or a complete old-policy forward.
+- **Empty packs**: when `has_rollout_logprobs=False`, empty scheduling packs must not synthesize zero
+  `rollout_logprobs`. Teacher target tensors may be synthesized only when the batch's
+  `teacher_loss_keys` enable them.

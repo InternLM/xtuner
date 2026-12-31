@@ -1,6 +1,9 @@
+import asyncio
 import json
+import socket
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,14 +11,16 @@ from unittest.mock import AsyncMock
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from xtuner.v1.rl.rollout.session_server import (
+from xtuner.v1.rl.rollout.protocol_adapter import (
     FMT_ANTHROPIC,
     FMT_OPENAI,
-    SessionServer,
-    _detect_format,
-    _is_generation_endpoint,
-    _resolve_stop_words,
+    detect_format,
+    is_generation_endpoint,
 )
+from xtuner.v1.rl.rollout.request_gate import RequestGate
+from xtuner.v1.rl.rollout.session_routing import enable_request_tcp_keepalive
+from xtuner.v1.rl.rollout.session_server import SessionServer
+from xtuner.v1.rl.rollout.turn_codec import resolve_stop_words
 
 
 class TestEndpointClassification(unittest.TestCase):
@@ -27,7 +32,7 @@ class TestEndpointClassification(unittest.TestCase):
         ]
         for method, path in cases:
             with self.subTest(method=method, path=path):
-                self.assertTrue(_is_generation_endpoint(method, path))
+                self.assertTrue(is_generation_endpoint(method, path))
 
     def test_non_generation_paths_and_wrong_methods_are_not_classified(self):
         cases = [
@@ -43,12 +48,21 @@ class TestEndpointClassification(unittest.TestCase):
         ]
         for method, path in cases:
             with self.subTest(method=method, path=path):
-                self.assertFalse(_is_generation_endpoint(method, path))
+                self.assertFalse(is_generation_endpoint(method, path))
 
     def test_count_tokens_uses_anthropic_format(self):
-        self.assertEqual(_detect_format("v1/messages/count_tokens"), FMT_ANTHROPIC)
-        self.assertEqual(_detect_format("v1/messages/batches"), FMT_ANTHROPIC)
-        self.assertEqual(_detect_format("v1/chat/completions"), FMT_OPENAI)
+        self.assertEqual(detect_format("v1/messages/count_tokens"), FMT_ANTHROPIC)
+        self.assertEqual(detect_format("v1/messages/batches"), FMT_ANTHROPIC)
+        self.assertEqual(detect_format("v1/chat/completions"), FMT_OPENAI)
+
+    def test_enable_request_tcp_keepalive_ignores_closed_socket(self):
+        # 行为: 底层 fd 已关闭(fileno()==-1)时应提前返回而不触发 EBADF; 改前会抛出 OSError(9), 改后静默跳过。
+        closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed_sock.close()
+        self.assertEqual(closed_sock.fileno(), -1)
+        transport = SimpleNamespace(get_extra_info=lambda key: closed_sock if key == "socket" else None)
+        request = SimpleNamespace(transport=transport)
+        enable_request_tcp_keepalive(request)
 
 
 class TestSessionServerEndpointHandling(unittest.IsolatedAsyncioTestCase):
@@ -124,6 +138,67 @@ class TestSessionServerEndpointHandling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.upstream_calls[0]["query"], "beta=true")
         self.session_server.on_request.assert_not_awaited()
         self.session_server.on_response.assert_not_awaited()
+
+    async def test_accepted_request_socket_enables_tcp_keepalive(self):
+        # 行为: 生成请求在 RequestGate 门前阻塞等待期间入站 socket 即已开启 60/15/4 TCP keepalive; 改前或误放于 _forward_request 时门前 SO_KEEPALIVE==0, 改后为 (1, 60, 15, 4)。
+        if not hasattr(socket, "TCP_KEEPIDLE"):
+            self.skipTest("Linux TCP_KEEPIDLE required")
+        admitting = asyncio.Event()
+        active_requests: list[web.Request] = []
+
+        class _ObservingGate(RequestGate):
+            @asynccontextmanager
+            async def request(self, session_id: str):
+                admitting.set()
+                async with super().request(session_id) as lease:
+                    yield lease
+
+        gate = _ObservingGate(wait_timeout=5.0, initially_open=False)
+        self.session_server.request_gate = gate
+        self.upstream_body = json.dumps(
+            {
+                "id": "up-1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            }
+        ).encode()
+
+        async def inspect_handler(request: web.Request):
+            active_requests.append(request)
+            return await self.session_server._handle_request(request)
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", inspect_handler)
+        payload = {
+            "model": "test-model",
+            "session_id": "ka-gated",
+            "messages": [{"role": "user", "content": "hi"}],
+            "return_token_ids": True,
+        }
+        async with TestClient(TestServer(app)) as client:
+            post_task = asyncio.create_task(client.post("/v1/chat/completions", json=payload))
+            try:
+                await asyncio.wait_for(admitting.wait(), timeout=2.0)
+                self.assertEqual(self.upstream_calls, [])
+                sock = active_requests[0].transport.get_extra_info("socket")
+                opts_while_gated = (
+                    sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+                    sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
+                    sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
+                    sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),
+                )
+                self.assertEqual(opts_while_gated, (1, 60, 15, 4))
+                await gate.seal(1)
+                await gate.drain(timeout=1.0)
+                await gate.install_version(1, 1)
+                await gate.reopen(1)
+                response = await post_task
+                self.assertEqual(response.status, 200)
+                self.assertEqual(len(self.upstream_calls), 1)
+            finally:
+                if not post_task.done():
+                    await gate.close()
+                    post_task.cancel()
+                    await asyncio.gather(post_task, return_exceptions=True)
 
     async def test_generation_still_runs_both_hooks(self):
         self.upstream_body = json.dumps(
@@ -275,25 +350,25 @@ class TestStopWordCleanerAndCompat(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # Missing generation_config.json falls back to tokenizer.eos_token.
-            self.assertEqual(_resolve_stop_words(str(root), tok), ("<eos>",))
-            self.assertEqual(_resolve_stop_words("", tok), ("<eos>",))
+            self.assertEqual(resolve_stop_words(str(root), tok), ("<eos>",))
+            self.assertEqual(resolve_stop_words("", tok), ("<eos>",))
 
             # List eos_token_id merges, filters blank, deduplicates, sorts longest-first.
             (root / "generation_config.json").write_text(json.dumps({"eos_token_id": [1, 2, 3, 4, 2]}))
-            self.assertEqual(_resolve_stop_words(str(root), tok), ("<|observation|>", "<|user|>", "<eos>"))
+            self.assertEqual(resolve_stop_words(str(root), tok), ("<|observation|>", "<|user|>", "<eos>"))
 
             # Scalar int eos_token_id is supported.
             (root / "generation_config.json").write_text(json.dumps({"eos_token_id": 3}))
-            self.assertEqual(_resolve_stop_words(str(root), tok), ("<|observation|>", "<eos>"))
+            self.assertEqual(resolve_stop_words(str(root), tok), ("<|observation|>", "<eos>"))
 
             # Malformed JSON or null eos_token_id safely falls back without raising.
             (root / "generation_config.json").write_text("{not-json")
-            self.assertEqual(_resolve_stop_words(str(root), tok), ("<eos>",))
+            self.assertEqual(resolve_stop_words(str(root), tok), ("<eos>",))
             (root / "generation_config.json").write_text(json.dumps({"eos_token_id": None}))
-            self.assertEqual(_resolve_stop_words(str(root), tok), ("<eos>",))
+            self.assertEqual(resolve_stop_words(str(root), tok), ("<eos>",))
 
         empty_tok = SimpleNamespace(eos_token=None, decode=lambda ids, skip_special_tokens=False: "")
-        self.assertEqual(_resolve_stop_words("", empty_tok), ())
+        self.assertEqual(resolve_stop_words("", empty_tok), ())
 
     def test_new_instance_stop_words_compat(self):
         bare = SessionServer.__new__(SessionServer)

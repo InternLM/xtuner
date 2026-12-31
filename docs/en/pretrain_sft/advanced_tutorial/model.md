@@ -35,6 +35,7 @@ The following table lists the **concrete model configs** that inherit from the b
 | `Qwen3VLTextMoE30BA3Config` | `Qwen3MoEConfig` | MoE (VL backbone) | ~30B total, for multimodal |
 | `Qwen3VLTextMoE235BA22Config` | `Qwen3MoEConfig` | MoE (VL backbone) | ~235B total, for multimodal |
 | `Qwen3_5_VLTextMoE35BA3BConfig` | `Qwen3_5_VLTextMoEConfig` | MoE (VL backbone) | ~35B total / ~3B activated, for multimodal |
+| `DeepseekV41Config` | `MoEConfig` | MoE with CSA² sparse attention and Engram (text backbone) | ~748B total; in progress: the release needs more than one node |
 
 ## Compose Models
 
@@ -47,6 +48,7 @@ In addition to pure text models, XTuner also supports **multimodal compose model
 | `Qwen3VLBaseConfig` | Qwen3-VL | Image / Video + Text | VL model based on Qwen3 text backbone |
 | `InternVLBaseConfig` | InternVL | Image + Text | VL model based on InternViT + Qwen3 |
 | `InternS1BaseConfig` | InternS1 | Image + Text | Science multimodal model based on InternViT + Qwen3 |
+| `DeepseekV41BaseConfig` | DeepSeek-V4.1 | Image + Text | VL model on the DeepSeek-V4.1 text backbone (CSA² sparse attention and Engram); `from_hf` builds it straight from the released checkpoint |
 
 ### Concrete Compose Model Configs
 
@@ -81,6 +83,7 @@ XTunerBaseModelConfig
 │   │       └── Qwen3Dense0P6BConfig
 │   └── MoE Models (via MoEConfig)
 │       ├── DeepSeekV3Config
+│       ├── DeepseekV41Config
 │       ├── GptOssConfig
 │       │   ├── GptOss21BA3P6Config
 │       │   └── GptOss117BA5P8Config
@@ -104,7 +107,8 @@ XTunerBaseModelConfig
     │   ├── InternVL3P5Dense8BConfig
     │   ├── InternVL3P5MoE30BA3Config
     │   └── InternVL3P5Dense1BConfig
-    └── InternS1BaseConfig
-        ├── InternS1Config
-        └── InternS1MiniConfig
+    ├── InternS1BaseConfig
+    │   ├── InternS1Config
+    │   └── InternS1MiniConfig
+    └── DeepseekV41BaseConfig
 ```

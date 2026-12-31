@@ -35,6 +35,7 @@ XTuner v1 的 `TrainEngine` 通过不同的 `TransformerConfig` 子类支持多�
 | `Qwen3VLTextMoE30BA3Config` | `Qwen3MoEConfig` | MoE（VL 文本主干） | 约 30B 总参，用于多模态 |
 | `Qwen3VLTextMoE235BA22Config` | `Qwen3MoEConfig` | MoE（VL 文本主干） | 约 235B 总参，用于多模态 |
 | `Qwen3_5_VLTextMoE35BA3BConfig` | `Qwen3_5_VLTextMoEConfig` | MoE（VL 文本主干） | 约 35B 总参 / 约 3B 激活，用于多模态 |
+| `DeepseekV41Config` | `MoEConfig` | MoE，CSA² 稀疏注意力与 Engram（文本主干） | 约 748B 总参；进行中：完整模型需要多个节点 |
 
 ## Compose 多模态模型
 
@@ -47,6 +48,7 @@ XTuner v1 的 `TrainEngine` 通过不同的 `TransformerConfig` 子类支持多�
 | `Qwen3VLBaseConfig` | Qwen3-VL | 图像/视频 + 文本 | 基于 Qwen3 文本主干的 VL 模型 |
 | `InternVLBaseConfig` | InternVL | 图像 + 文本 | 基于 InternViT + Qwen3 的 VL 模型 |
 | `InternS1BaseConfig` | InternS1 | 图像 + 文本 | 基于 InternViT + Qwen3 的科学多模态模型 |
+| `DeepseekV41BaseConfig` | DeepSeek-V4.1 | 图像 + 文本 | 基于 DeepSeek-V4.1 文本主干（CSA² 稀疏注意力与 Engram）的 VL 模型，`from_hf` 直接从发布目录构建 |
 
 ### 具体 Compose 模型配置
 
@@ -81,6 +83,7 @@ XTunerBaseModelConfig
 │   │       └── Qwen3Dense0P6BConfig
 │   └── MoE 模型（经由 MoEConfig）
 │       ├── DeepSeekV3Config
+│       ├── DeepseekV41Config
 │       ├── GptOssConfig
 │       │   ├── GptOss21BA3P6Config
 │       │   └── GptOss117BA5P8Config
@@ -104,7 +107,8 @@ XTunerBaseModelConfig
     │   ├── InternVL3P5Dense8BConfig
     │   ├── InternVL3P5MoE30BA3Config
     │   └── InternVL3P5Dense1BConfig
-    └── InternS1BaseConfig
-        ├── InternS1Config
-        └── InternS1MiniConfig
+    ├── InternS1BaseConfig
+    │   ├── InternS1Config
+    │   └── InternS1MiniConfig
+    └── DeepseekV41BaseConfig
 ```

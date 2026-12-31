@@ -61,17 +61,43 @@ class Status(Enum):
 
 class MultimodalInfo(TypedDict):
     # 使用TypedDict给出pixel_values的类型提示
-    pixel_values: NotRequired[np.ndarray | RayObjectRef | None]
+    pixel_values: NotRequired[np.ndarray | RayObjectRef | list[RayObjectRef] | None]
     image_grid_thw: NotRequired[np.ndarray | None]
     num_img_tokens: NotRequired[list[int]]
     pixel_values_videos: NotRequired[np.ndarray | RayObjectRef | None]
     video_grid_thw: NotRequired[np.ndarray | None]
     mm_token_type_ids: NotRequired[np.ndarray | None]
+    # DeepSeek-V4.1 native token types (-1 text, 0..3 image span). Prompt-only or full training row.
+    token_types: NotRequired[np.ndarray | None]
 
 
 # Tensor payload keys that the sampler moves into the Ray object store; SequenceContext mirrors them.
 MMPixelField: TypeAlias = Literal["pixel_values", "pixel_values_videos"]
 MM_PIXEL_FIELDS: tuple[MMPixelField, ...] = ("pixel_values", "pixel_values_videos")
+
+
+def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
+    """Count visual patches from ``mm_info`` metadata without resolving pixel
+    payloads."""
+    if not mm_info:
+        return 0
+    patches = 0
+    has_grid = False
+    for key in ("image_grid_thw", "video_grid_thw"):
+        grid = mm_info.get(key)
+        if grid is None:
+            continue
+        arr = np.asarray(grid)
+        if arr.size == 0:
+            continue
+        has_grid = True
+        patches += sum(int(t) * int(h) * int(w) for t, h, w in arr.reshape(-1, 3).tolist())
+    if has_grid:
+        return max(0, patches)
+    values = mm_info.get("num_img_tokens")
+    if values is None:
+        return 0
+    return max(0, sum(int(v) for v in np.asarray(values).reshape(-1).tolist()))
 
 
 class RolloutFunctionCall(BaseModel):
@@ -174,6 +200,8 @@ class RolloutState(BaseModel):
     routed_experts: np.ndarray | RayObjectRef | list[RayObjectRef] | None = None
     # request-aware trace refs are shared with sibling segments; cleanup detaches instead of freeing them.
     routed_experts_shared: bool = False
+    # Single-image refs are shared with the process-local cache; cleanup detaches instead of freeing them.
+    mm_info_shared: bool = False
     finish_reason: str | None = None
     # response_model_steps：记录 response_ids 中每个 token 来自哪个 model_step，与 response_ids 长度相同。
     # 环境/工具等非模型生成位沿用所在 rollout cycle 的 model_step 占位（勿填 0，避免污染 min() 语义）。
@@ -206,6 +234,62 @@ class RolloutState(BaseModel):
             self.rollout_id = self.uid
         else:
             self.uid = self.rollout_id
+
+    def __setstate__(self, state: Any) -> None:
+        super().__setstate__(state)
+        # 兼容早于 mm_info_shared 字段由 torch.save/pickle 落盘的历史 replay_buffer.pth：
+        # Pydantic v2 的 __setstate__ 只恢复旧 __dict__，不会为新增字段回填默认值。
+        self.__dict__.setdefault("mm_info_shared", False)
+
+    def clone_for_attempt(
+        self,
+        *,
+        group_id: int,
+        rollout_id: int,
+        session_id: int,
+        share_mm_info: bool | None = None,
+    ) -> RolloutState:
+        """Derive one Attempt state with its own identity and mutable
+        containers.
+
+        Read-only prompt payloads (``message``, ``prompt_ids``, ``position_ids``, ``mm_info`` and
+        dataset ``extra_fields`` values such as ``task``/``train_prompt_ids``) stay shared by
+        reference, so cloning never copies large token lists or pixel arrays. Callers must not
+        mutate those shared payloads in place; rebind the whole field instead.
+
+        When ``mm_info`` is shared with the derived Attempts, the source template is marked
+        ``mm_info_shared`` as well, so dropping the template detaches its references without
+        freeing a live sibling's pixels.
+
+        Args:
+            group_id (int): Group shared by all sibling Attempts of one prompt.
+            rollout_id (int): Identity of this Attempt; also written to the deprecated ``uid``.
+            session_id (int): Inference session routed to this Attempt.
+            share_mm_info (bool | None): Whether this Attempt shares its ``mm_info`` Ray refs with
+                siblings. Defaults to ``True`` when ``mm_info`` is present.
+
+        Returns:
+            RolloutState: A new Attempt sharing read-only payloads with ``self``.
+        """
+        if self.routed_experts is not None:
+            raise ValueError("clone_for_attempt expects an unexecuted prompt RolloutState without routed_experts")
+        if share_mm_info is False and self.mm_info_shared:
+            raise ValueError("Cannot derive an unshared Attempt from a RolloutState with mm_info_shared=True")
+        is_shared_mm = self.mm_info is not None and (True if share_mm_info is None else share_mm_info)
+        if is_shared_mm:
+            self.mm_info_shared = True
+        return self.model_copy(
+            update={
+                "group_id": group_id,
+                "rollout_id": rollout_id,
+                "uid": rollout_id,
+                "session_id": session_id,
+                "mm_info_shared": is_shared_mm,
+                # 只浅拷贝顶层 dict：隔离每份运行时写入，只读的 task/train_prompt_ids 等仍共享引用。
+                "extra_fields": dict(self.extra_fields),
+                "sample_params": self.sample_params.model_copy(deep=True),
+            }
+        )
 
     def set_training_fields(self, *, input_ids: list[int], labels: list[int], logprobs: list[float] | None) -> None:
         """Validate and publish the full, unshifted training fields.
@@ -364,6 +448,10 @@ def free_rollout_state_refs(rollout_state: RolloutState) -> None:
     if rollout_state.routed_experts_shared:
         rollout_state.routed_experts = None
         rollout_state.routed_experts_shared = False
+    # Single-image refs are shared with the process-local cache and sibling segments; detach only.
+    if rollout_state.mm_info_shared:
+        rollout_state.mm_info = None
+        rollout_state.mm_info_shared = False
     refs: list[ObjectRef] = []
 
     def clear_object_refs(value: Any) -> Any:

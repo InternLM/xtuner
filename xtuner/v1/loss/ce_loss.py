@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import Annotated, Any, Literal, Sequence, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Sequence, cast
 
 import torch
 import torch.distributed as dist
@@ -14,6 +14,10 @@ from xtuner.v1.utils.device import get_device
 from .base_loss_ctx import BaseLossConfig, BaseLossContext, BaseLossKwargs
 from .chunk_loss import ChunkLoss
 from .utils import sp_split
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.data_proto.sequence_context import SequenceContext
 
 
 DEVICE = get_device()
@@ -52,6 +56,8 @@ class CELossConfig(BaseLossConfig):
         data: dict,
         sp_mesh: DeviceMesh | None = None,
         device: str | torch.device | None = None,
+        *,
+        like: "SequenceContext | None" = None,
     ) -> "CELossContext | None":
         """Build CELossContext from full, unsplit data.
 
@@ -64,6 +70,8 @@ class CELossConfig(BaseLossConfig):
                 sample/square reduction, ``seq_ctx`` with packed boundaries.
             sp_mesh (DeviceMesh | None): Sequence parallel mesh.
             device (str | torch.device): Device of the returned context.
+            like (SequenceContext | None): Already split pack context; supplies the
+                mesh and device, and packed boundaries when ``data`` has no ``seq_ctx``.
 
         Returns:
             CELossContext | None: Built loss context, or None if ``shifted_labels``
@@ -71,10 +79,9 @@ class CELossConfig(BaseLossConfig):
         """
         if "shifted_labels" not in data:
             return None
-        if device is None:
-            device = DEVICE
+        sp_mesh, device = self._resolve_build_target(sp_mesh, device, like, DEVICE)
         shifted_labels = data["shifted_labels"]
-        loss_weight = self._build_loss_weight(shifted_labels, data.get("seq_ctx"))
+        loss_weight = self._build_loss_weight(shifted_labels, data.get("seq_ctx") or like)
         loss_kwargs = CELossKwargs(shifted_labels=shifted_labels, loss_weight=loss_weight)
         if sp_mesh is not None and sp_mesh.size() > 1:
             loss_kwargs = loss_kwargs.sp_split(sp_mesh)

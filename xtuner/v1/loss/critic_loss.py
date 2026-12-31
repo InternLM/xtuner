@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
@@ -12,6 +12,10 @@ from torch.distributed.nn.functional import all_reduce
 from xtuner.v1.loss.base_loss_ctx import BaseLossConfig, BaseLossContext, BaseLossKwargs
 from xtuner.v1.loss.utils import sp_split
 from xtuner.v1.utils.device import get_device
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.data_proto.sequence_context import SequenceContext
 
 
 DEVICE = get_device()
@@ -56,6 +60,8 @@ class CriticLossConfig(BaseLossConfig):
         data: dict,
         sp_mesh: DeviceMesh | None = None,
         device: str | torch.device | None = None,
+        *,
+        like: "SequenceContext | None" = None,
     ) -> "CriticLossContext | None":
         """Build critic loss context from data dict.
 
@@ -69,6 +75,8 @@ class CriticLossConfig(BaseLossConfig):
             device (str | torch.device): Target device for shifted_labels / returns /
                 old_values. Matches the RL loss `build` protocol, where worker.py packs
                 contexts on CPU (`device="cpu"`) before moving them to the compute device.
+            like (SequenceContext | None): Already split pack context; supplies the
+                mesh and device.
 
         Returns:
             CriticLossContext | None: The built loss context, or None if required
@@ -76,8 +84,7 @@ class CriticLossConfig(BaseLossConfig):
         """
         if "shifted_labels" not in data or "returns" not in data:
             return None
-        if device is None:
-            device = DEVICE
+        sp_mesh, device = self._resolve_build_target(sp_mesh, device, like, DEVICE)
 
         shifted_labels = data["shifted_labels"]
         returns = data["returns"]
