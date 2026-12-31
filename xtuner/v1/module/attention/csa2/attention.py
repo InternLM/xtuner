@@ -15,6 +15,7 @@ from xtuner.v1.module.attention.csa2.config import CSA2Config
 from xtuner.v1.module.attention.csa2.indexer import CSA2Indexer
 from xtuner.v1.module.attention.csa2.rope import apply_tail_rope, rope_angles
 from xtuner.v1.module.attention.csa2.sequence import initial_state
+from xtuner.v1.module.attention.csa2.sequence_parallel import all_gather_stretch
 from xtuner.v1.module.attention.csa2.sparse import plan_sparse_slots, sparse_attention
 from xtuner.v1.module.attention.csa2.state import CSA2State
 from xtuner.v1.module.linear import build_linear
@@ -142,14 +143,18 @@ class CSA2Attention(nn.Module):
                 calling convention; unused, the attention rotates the tail channels itself.
             seq_ctx (SequenceContext): Sequence context of the packed row.
             csa2_state (CSA2State | None): State published by the preceding layers; ``None``
-                starts a new forward.
-            reference_numerics (bool): Reproduce fused indexer scores with the cuDNN backend and
-                compact valid sparse slots in ascending order for numerical comparisons.
+                starts a new forward. Its ``position_ids`` overrides ``seq_ctx.position_ids`` when set.
+            reference_numerics (bool): Match unsharded projection shapes, reproduce fused indexer
+                scores with the cuDNN backend, and compact the valid sparse slots into ascending
+                order for numerical comparisons.
             **kwargs (Any): Further arguments of the shared calling convention, unused.
 
         Returns:
             dict[str, Any]: ``projected_output`` of shape ``[batch, sequence, hidden_size]`` with
-            padded queries zeroed, and ``csa2_state``, the state the following layers consume.
+            padded queries zeroed, and ``csa2_state``, the state the following layers consume. Under
+            sequence parallelism ``hidden_states`` is the rank's stretch of the row, the state carries
+            the whole row's validity and the maps of the stretches, and the window K/V is gathered
+            over the ranks; the main KV is the same on every rank.
         """
         batch, sequence, _ = hidden_states.shape
         if batch != 1:
@@ -162,8 +167,12 @@ class CSA2Attention(nn.Module):
         seq_ids = csa2_state.seq_ids
         offsets = csa2_state.doc_offsets
         assert token_valid is not None and seq_ids is not None and offsets is not None
-        positions = torch.arange(sequence, device=hidden_states.device)
-        position_ids = seq_ctx.position_ids
+        # Under sequence parallelism the rank holds a stretch of the row: its queries are the tokens
+        # of the stretch, at their positions on the row, and the K/V they attend to is the row's.
+        shard = csa2_state.shard
+        parallel = shard is not None and shard.sp_mesh.size() > 1
+        positions = torch.arange(sequence, device=hidden_states.device) + csa2_state.query_start
+        position_ids = csa2_state.position_ids if csa2_state.position_ids is not None else seq_ctx.position_ids
         assert position_ids is not None, "DeepSeek-V4.1 attention requires position_ids"
         angles = rope_angles(
             position_ids, dim=self.config.qk_rope_head_dim, theta=self.rope_theta, scaling=self.rope_scaling
@@ -171,24 +180,55 @@ class CSA2Attention(nn.Module):
         query_latent = self.q_norm(self.wq_a(hidden_states))
         query = apply_tail_rope(self.wq_b(query_latent).unflatten(-1, (self.num_heads, self.head_dim)), angles)
         # The window KV keeps its FP8 quantize/dequantize boundary in training.
-        window_kv = quantize_cache(
-            apply_tail_rope(self.kv_norm(self.wkv(hidden_states)), angles), format="fp8", block_size=32
-        )
+        projection_rows = shard.maps.length if (reference_numerics and shard is not None) else None
+        projected_input = hidden_states
+        if projection_rows is not None:
+            projected_input = F.pad(hidden_states, (0, 0, 0, projection_rows - sequence))
+        projected = self.wkv(projected_input)
+        if projected_input is not hidden_states:
+            projected = projected[:, :sequence].contiguous()
+        window_kv = quantize_cache(apply_tail_rope(self.kv_norm(projected), angles), format="fp8", block_size=32)
+        if parallel:
+            assert shard is not None
+            window_kv = all_gather_stretch(window_kv, shard)
         kv = window_kv
         if self.compress_ratio:
             # Tokens of an incomplete trailing group keep their window slot but get no main-KV slot.
-            main_width = sequence // self.compress_ratio
+            row_length = window_kv.shape[1]
+            main_width = row_length // self.compress_ratio
             # The main KV rotates at the first token of every compression group.
+            row_position_ids: torch.Tensor = position_ids
+            if parallel:
+                assert shard is not None
+                row_position_ids = all_gather_stretch(position_ids, shard)
             compressed_angles = rope_angles(
-                position_ids[:, : main_width * self.compress_ratio : self.compress_ratio],
+                row_position_ids[:, : main_width * self.compress_ratio : self.compress_ratio],
                 dim=self.config.qk_rope_head_dim,
                 theta=self.rope_theta,
                 scaling=self.rope_scaling,
             )
             latent = None
             if self.compressor is not None:
-                latent = self.compressor(hidden_states)
-                complete_groups = token_valid[:, : main_width * self.compress_ratio]
+                if parallel:
+                    # The projections are per token and stay local; the pooling sees the whole row on
+                    # every rank and gives every rank the same main KV.
+                    assert shard is not None
+                    values, scores = self.compressor.project(projected_input)
+                    if projected_input is not hidden_states:
+                        values = values[:, :sequence].contiguous()
+                        if scores is not None:
+                            scores = scores[:, :sequence].contiguous()
+                    latent = self.compressor.pool(
+                        all_gather_stretch(values, shard),
+                        all_gather_stretch(scores, shard) if scores is not None else None,
+                        length=main_width * self.compress_ratio,
+                        dtype=hidden_states.dtype,
+                    )
+                else:
+                    latent = self.compressor(hidden_states)
+                row_valid = csa2_state.row_token_valid if parallel else token_valid
+                assert row_valid is not None
+                complete_groups = row_valid[:, : main_width * self.compress_ratio]
                 complete_groups = complete_groups.unflatten(1, (main_width, self.compress_ratio)).all(dim=-1)
                 csa2_state = replace(
                     csa2_state,
@@ -213,6 +253,8 @@ class CSA2Attention(nn.Module):
                     state=csa2_state,
                     positions=positions,
                     offsets=offsets,
+                    query_start=csa2_state.query_start,
+                    projection_rows=projection_rows,
                     match_fused_indexer=reference_numerics and self.config.sparse_attn_backend == "flash_mla_cudnn",
                 )
             if csa2_state.compressed_kv is None or csa2_state.topk_indices is None:
@@ -224,9 +266,12 @@ class CSA2Attention(nn.Module):
             position_ids=position_ids,
             positions=positions,
             window_size=self.window_size,
+            window_length=window_kv.shape[1],
             # A layer that attends to its window only has no main K/V, whatever selection the layer
             # before it left in the state.
             topk_indices=csa2_state.topk_indices if self.compress_ratio else None,
+            kv_token_valid=csa2_state.row_token_valid,
+            kv_seq_ids=csa2_state.row_seq_ids,
         )
         if reference_numerics:
             # Empty slots between the window and the compressed keys change reduction tiles.
