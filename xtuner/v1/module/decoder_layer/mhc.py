@@ -23,7 +23,9 @@ The HC machinery keeps ``hc_mult`` copies of the hidden state and replaces the p
    doubly-stochastic combination of the original streams plus the sub-block output.
 
 Consumed by ``xtuner/v1/model/moe/glm53/decoder_layer.py``, which wraps its attention and
-FFN sub-blocks with this ``hc_pre`` / sub_block / ``hc_post`` pattern.
+FFN sub-blocks with this ``hc_pre`` / sub_block / ``hc_post`` pattern, and by the single-pass
+mHC of DeepSeek-V4.1 (``xtuner/v1/module/decoder_layer/deepseek_v41/``): its ``hc.py`` takes
+:func:`sinkhorn_normalize` and its decoder layer :func:`hc_post`.
 """
 
 import os
@@ -36,7 +38,7 @@ from xtuner.v1.ops.fp32_linear import fp32_linear
 from xtuner.v1.utils.compile import maybe_compile
 
 
-__all__ = ["MHCConfig", "hc_split_sinkhorn", "hc_pre", "hc_post"]
+__all__ = ["MHCConfig", "sinkhorn_normalize", "hc_split_sinkhorn", "hc_pre", "hc_post"]
 
 # Opt-in switch for the DeepSeek TileKernels ``mhc`` backend (Hopper TileLang; see
 # https://github.com/deepseek-ai/TileKernels). Not yet ported to this branch -- porting the
@@ -66,6 +68,30 @@ class MHCConfig(BaseModel):
     hc_eps: float = 1e-6
     hc_sinkhorn_iters: int = 20
     projection_block_size: int = Field(default=0, ge=0)
+
+
+def sinkhorn_normalize(logits: Tensor, iters: int, eps: float) -> Tensor:
+    """Normalize mixing logits into an approximately doubly stochastic matrix.
+
+    The first round matches HF ``Glm5NextTextHyperConnection.forward`` exactly: using
+    ``torch.softmax`` (not a hand-rolled amax/exp/sum chain) matters -- an earlier
+    mathematically-equivalent manual softmax differed from HF by ~6e-8 fp32 ULP, enough to
+    flip a bf16 rounding boundary downstream (see the DeepSeek-V4 port's hc_sinkhorn.py).
+
+    Args:
+        logits (Tensor): Mixing logits of shape ``[..., hc_mult, hc_mult]``.
+        iters (int): Number of row/column normalization rounds.
+        eps (float): Additive stabilizer of every normalization denominator.
+
+    Returns:
+        Tensor: Tensor with the shape and dtype of ``logits``.
+    """
+    value = torch.softmax(logits, dim=-1) + eps
+    value = value / (value.sum(dim=-2, keepdim=True) + eps)
+    for _ in range(iters - 1):
+        value = value / (value.sum(dim=-1, keepdim=True) + eps)
+        value = value / (value.sum(dim=-2, keepdim=True) + eps)
+    return value
 
 
 def hc_split_sinkhorn(
@@ -112,18 +138,7 @@ def hc_split_sinkhorn(
     post = 2.0 * torch.sigmoid(post_logits)
 
     comb_flat = mixes[..., 2 * hc_mult :] * hc_scale[2] + hc_base[2 * hc_mult :]
-    comb_shape = comb_flat.shape[:-1] + (hc_mult, hc_mult)
-    comb = comb_flat.reshape(comb_shape)
-
-    # First iteration matches HF ``Glm5NextTextHyperConnection.forward`` exactly: using
-    # ``torch.softmax`` (not a hand-rolled amax/exp/sum chain) matters -- an earlier
-    # mathematically-equivalent manual softmax differed from HF by ~6e-8 fp32 ULP, enough to
-    # flip a bf16 rounding boundary downstream (see the DeepSeek-V4 port's hc_sinkhorn.py).
-    comb = torch.softmax(comb, dim=-1) + eps
-    comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
-    for _ in range(iters - 1):
-        comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+    comb = sinkhorn_normalize(comb_flat.reshape(comb_flat.shape[:-1] + (hc_mult, hc_mult)), iters, eps)
 
     return pre.to(orig_dtype), post.to(orig_dtype), comb.to(orig_dtype)
 
@@ -205,9 +220,9 @@ def hc_post(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
         x (Tensor): Inner-block output, shape ``[B, S, hidden_size]``.
         residual (Tensor): HC-expanded residual saved before :func:`hc_pre`, shape
             ``[B, S, hc_mult, hidden_size]``.
-        post (Tensor): Post weights from :func:`hc_pre`, shape ``[B, S, hc_mult]``.
-        comb (Tensor): Combination matrix from :func:`hc_pre`, shape
-            ``[B, S, hc_mult, hc_mult]``.
+    post (Tensor): Post weights of the mix, from :func:`hc_pre` or the single-pass mHC of
+        DeepSeek-V4.1, shape ``[B, S, hc_mult]``.
+    comb (Tensor): Combination matrix of the same mix, shape ``[B, S, hc_mult, hc_mult]``.
 
     Returns:
         Tensor: Updated HC-expanded streams, shape ``[B, S, hc_mult, hidden_size]``, cast
