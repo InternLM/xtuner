@@ -184,7 +184,7 @@ def get_pack_chunk_infos(
         proxy_attn_flops = np.ndarray(shape, dtype=proxy_attn_flops_dtype, buffer=existing_attn_shm.buf)
 
     item_buffer = []
-    length_buffer = []
+    packed_length = 0
     longest = 0
     pack_proxy_attn_flops = 0
 
@@ -193,14 +193,15 @@ def get_pack_chunk_infos(
     while len(inds) > 0:
         shfl_i = inds.pop()
 
-        if num_tokens[shfl_i] + sum(length_buffer) <= target:
+        next_length = packed_length + num_tokens[shfl_i]
+        if next_length <= target:
             item_buffer.append(shfl_i)
-            length_buffer.append(num_tokens[shfl_i])
+            packed_length = next_length
             pack_proxy_attn_flops += proxy_attn_flops[shfl_i]
             longest = max(longest, num_tokens[shfl_i])
         else:
             if len(item_buffer) > 0:
-                if sum(length_buffer) == target:
+                if packed_length == target:
                     info = {
                         "dataset_id": dataset_id,
                         "indices": item_buffer,
@@ -212,12 +213,11 @@ def get_pack_chunk_infos(
                         # Try to find the most suitable.
                         buffer_index = inds[-pack_extra_buffer_size:]
                         buffer = num_tokens[buffer_index]
-                        closest_indices = closest_sum_indices(buffer, target - sum(length_buffer))
+                        closest_indices = closest_sum_indices(buffer, target - packed_length)
                         indices_to_remove = []
                         for closest_inds in closest_indices:
                             indices_to_remove.append(closest_inds + len(inds) - len(buffer_index))
                             item_buffer.append(buffer_index[closest_inds])
-                            length_buffer.append(num_tokens[buffer_index[closest_inds]])
                             pack_proxy_attn_flops += proxy_attn_flops[buffer_index[closest_inds]]
                             longest = max(longest, num_tokens[buffer_index[closest_inds]])
 
@@ -233,7 +233,8 @@ def get_pack_chunk_infos(
                     pack_infos.append(info)
 
             item_buffer = [shfl_i]
-            length_buffer = [num_tokens[shfl_i]]
+            # Match the zero start of sum() for NumPy integer promotion.
+            packed_length = 0 + num_tokens[shfl_i]
             longest = num_tokens[shfl_i]
             pack_proxy_attn_flops = proxy_attn_flops[shfl_i]
 
