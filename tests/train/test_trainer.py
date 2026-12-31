@@ -21,14 +21,10 @@ from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.datasets.dataloader import Dataloader
 from xtuner.v1.datasets.sft_tokenize_fn import OpenaiTokenizeFunctionConfig
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model.compose.intern_s1 import InternS1Config, InternS1MiniConfig
-from xtuner.v1.model.compose.internvl import (
-    InternVL3P5Dense8BConfig,
-    InternVL3P5MoE30BA3Config,
-)
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense4BConfig, Qwen3Dense8BConfig
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE30BA3Config, Qwen3MoE235BA22Config
-from xtuner.v1.model.utils.misc import ModelForwardExtraLogInfo
+from xtuner.v1.model.core import ModelForwardExtraLogInfo
+from xtuner.v1.model.intern_s1 import InternS1Config, InternS1MiniConfig
+from xtuner.v1.model.internvl import InternVL3P5Dense8BConfig, InternVL3P5MoE30BA3Config
+from xtuner.v1.model.qwen3 import Qwen3Dense4BConfig, Qwen3Dense8BConfig, Qwen3MoE30BA3Config, Qwen3MoE235BA22Config
 from xtuner.v1.train.trainer import (
     HooksConfig,
     HookStage,

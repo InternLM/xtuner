@@ -142,7 +142,7 @@ class TestLocalhostTraceFields(unittest.IsolatedAsyncioTestCase):
         trace_store = SimpleNamespace(export_training_trace=SimpleNamespace(remote=export))
         with patch.object(loop_impl, "get_store", return_value=trace_store):
             for request_ids, require_experts, error in (
-                (None, False, "request IDs"),
+                (None, False, "request_ids"),
                 (["r0", "missing", "r1"], False, "uncommitted requests"),
                 (["r0", "r1"], True, "requires routed experts"),
                 (["r0", "r1"], False, None),

@@ -1,6 +1,7 @@
+import argparse
+import json
 import os
 from pathlib import Path
-import json
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -12,15 +13,12 @@ from xtuner.v1.config import (
     LRConfig,
 )
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
-from xtuner.v1.model.moe.moe import BalancingLossConfig
 from xtuner.v1.datasets.sft_tokenize_fn import OpenaiTokenizeFunctionConfig
-
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE30BA3Config
+from xtuner.v1.loss import CELossConfig
+from xtuner.v1.model.core.backbone import BalancingLossConfig
+from xtuner.v1.model.qwen3 import Qwen3MoE30BA3Config
 from xtuner.v1.train.trainer import Trainer
 from xtuner.v1.utils.device import get_device
-from xtuner.v1.loss import CELossConfig
-import argparse
-
 
 
 QWEN3_MOE_PATH = os.environ["QWEN3_MOE_PATH"]
@@ -225,7 +223,7 @@ def main():
         optim_cfg = AdamWConfig(lr=6e-05)
         lr_cfg = LRConfig(lr_type="cosine", lr_min=1e-6)
         fsdp_cfg = FSDPConfig(
-            torch_compile=False, #get_device() == "cuda",
+            torch_compile=False,  # get_device() == "cuda",
             cpu_offload=False,
             ep_size=moe_cfg.ep_size,
             # hsdp_sharding_size=4,
@@ -238,9 +236,7 @@ def main():
             },
         ]
 
-        dataloader_config = DataloaderConfig(
-            pack_max_length=16384
-        )
+        dataloader_config = DataloaderConfig(pack_max_length=16384)
         work_dir = f"{args.work_dir}-{name}"
         loss_cfg = CELossConfig(mode="chunk", chunk_size=1024, ignore_idx=-100)
         trainer = Trainer(
@@ -273,18 +269,10 @@ def main():
             plot_dir = trainer.exp_dir / "plots"
             plot_dir.mkdir(parents=True, exist_ok=True)
             plot_comparison_curves(lr, cur_lr, "lr", output_root=plot_dir)
-            plot_comparison_curves(
-                reduced_llm_loss, cur_reduced_llm, "reduced-loss", output_root=plot_dir
-            )
-            plot_comparison_curves(
-                grad_norm, cur_grad_norm, "grad_norm", output_root=plot_dir
-            )
-            plot_comparison_curves(
-                max_memory, cur_max_memory, "max_memory", output_root=plot_dir
-            )
-            plot_comparison_curves(
-                text_tokens, cur_text_tokens, "text_tokens", output_root=plot_dir
-            )
+            plot_comparison_curves(reduced_llm_loss, cur_reduced_llm, "reduced-loss", output_root=plot_dir)
+            plot_comparison_curves(grad_norm, cur_grad_norm, "grad_norm", output_root=plot_dir)
+            plot_comparison_curves(max_memory, cur_max_memory, "max_memory", output_root=plot_dir)
+            plot_comparison_curves(text_tokens, cur_text_tokens, "text_tokens", output_root=plot_dir)
             plot_comparison_curves(tgs, cur_tgs, "tgs", output_root=plot_dir)
         # del trainer
 

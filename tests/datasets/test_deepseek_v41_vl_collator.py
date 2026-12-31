@@ -21,6 +21,7 @@ TestDeepseekV41VLPackAdapterHooks
     test_attach_media_rejects_bad_token_types_shape  _v41_item_markers 拒绝 1D/错长 token_types 且不兜底 mm_token_type_ids
 TestV41ImageMarkersExtraLifecycle
     test_protocol_slots_and_to  满足 ContextExtra 协议、is_visual=True、非 dataclass、__slots__、to 不原地改源
+    test_cached_host_scalars_survive_lifecycle_without_item_sync  whole_image_count/has_non_text 在 to/split_sp/cat/fill_missing/broadcast 全程无同步保真
     test_cat_concatenates_and_validates_shapes  cat 沿 -1 拼接并对空列表/形状不符快速报错
     test_cat_validates_seq_ctx_lengths_and_rejects_0d  cat 校验 seq_ctxs 数量与 token 长度并拒绝 0D markers
     test_split_sp_pad_len_guard_and_raw_markers  split_sp 拒绝负 pad_len、以 TEXT(-1) 补齐并把完整补齐行存入 raw_markers
@@ -45,7 +46,7 @@ import dataclasses
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -180,11 +181,12 @@ def _broadcast_worker(rank: int, store_path: str) -> None:
         got, epoch, _ = transport.broadcast_batch(batch, dist.group.WORLD, epoch=3)
         assert epoch == 3
 
-        # 未切分 extra：raw_markers 保持 None，unsharded_markers 回退到 markers
+        # 未切分 extra：raw_markers 保持 None，unsharded_markers 回退到 markers，缓存标量精确还原
         extra = got[0]["seq_ctx"].get_extra("v41_image_markers", V41ImageMarkersExtra)
         assert extra is not None and isinstance(extra, V41ImageMarkersExtra)
         torch.testing.assert_close(extra.markers, expected)
         assert extra.raw_markers is None and torch.equal(extra.unsharded_markers, expected)
+        assert extra.whole_image_count == 2 and extra.has_non_text is True
 
         # 切分后 extra：markers 与 raw_markers 都经张量直传还原，共享 raw_markers 身份去重且控制报文零张量
         sharded_extra = got[1]["seq_ctx"].get_extra("v41_image_markers", V41ImageMarkersExtra)
@@ -194,6 +196,8 @@ def _broadcast_worker(rank: int, store_path: str) -> None:
         assert sharded_extra.raw_markers is not None
         torch.testing.assert_close(sharded_extra.raw_markers, raw)
         torch.testing.assert_close(sharded_extra.unsharded_markers, raw)
+        assert sharded_extra.whole_image_count == 2 and sharded_extra.has_non_text is True
+        assert shared_extra.whole_image_count == 2 and shared_extra.has_non_text is True
         assert sharded_extra.raw_markers is shared_extra.raw_markers
         assert captured_control and not _contains_tensor(captured_control[0])
         assert broadcast_count == len(captured_control[0][1])
@@ -461,6 +465,63 @@ class TestV41ImageMarkersExtraLifecycle:
         payload = extra.to_broadcast_payload()
         restored = V41ImageMarkersExtra.from_broadcast_payload(payload)
         assert torch.equal(restored.markers, extra.markers)
+
+    def test_cached_host_scalars_survive_lifecycle_without_item_sync(self, monkeypatch):
+        # 构造期在 CPU 缓存 whole_image_count/has_non_text，经 to/split_sp/fill_missing/cat/broadcast 全程 0 次 .item() 同步且数值保真
+        # 示例:
+        #   img_extra=[-1,0,1,1,2,3,-1] -> whole_image_count=2, has_non_text=True
+        #   delim_only=[-1,0,3]         -> whole_image_count=0, has_non_text=True
+        #   text_only=[-1,-1,-1]        -> whole_image_count=0, has_non_text=False
+        #   禁止 Tensor.item() 后执行 to("meta")/split_sp/fill_missing/cat/broadcast_payload 均无异常且标量保真
+        monkeypatch.setattr("xtuner.v1.data_proto.utils.dist.get_rank", lambda group: group.get_local_rank())
+        assert V41ImageMarkersExtra.__slots__ == ("markers", "raw_markers", "whole_image_count", "has_non_text")
+        assert V41ImageMarkersExtra.is_visual is True and "is_visual" not in V41ImageMarkersExtra.__slots__
+
+        img_extra = V41ImageMarkersExtra(
+            torch.tensor([[TEXT, IMAGE_START, IMAGE, IMAGE, IMAGE_NEW_LINE, IMAGE_END, TEXT]], dtype=torch.long)
+        )
+        delim_only = V41ImageMarkersExtra(torch.tensor([[TEXT, IMAGE_START, IMAGE_END]], dtype=torch.long))
+        text_only = V41ImageMarkersExtra(torch.tensor([[TEXT, TEXT, TEXT]], dtype=torch.long))
+
+        assert img_extra.whole_image_count == 2 and img_extra.has_non_text is True
+        assert delim_only.whole_image_count == 0 and delim_only.has_non_text is True
+        assert text_only.whole_image_count == 0 and text_only.has_non_text is False
+        assert not hasattr(img_extra, "__dict__") and not dataclasses.is_dataclass(img_extra)
+
+        text_ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, torch.arange(4).view(1, -1)),), device="cpu")
+        with patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected .item() host sync")):
+            moved_meta = img_extra.to("meta")
+            assert moved_meta.markers.device.type == "meta"
+            assert moved_meta.whole_image_count == 2 and moved_meta.has_non_text is True
+
+            if torch.cuda.is_available():
+                moved_cuda = img_extra.to("cuda")
+                assert moved_cuda.markers.device.type == "cuda"
+                assert moved_cuda.whole_image_count == 2 and moved_cuda.has_non_text is True
+
+            sharded = img_extra.split_sp(_FakeMesh(size=2, rank=1), pad_len=1)  # type: ignore[arg-type]
+            assert sharded.whole_image_count == 2 and sharded.has_non_text is True
+            sharded_meta = sharded.to("meta")
+            assert sharded_meta.whole_image_count == 2 and sharded_meta.has_non_text is True
+
+            filled = V41ImageMarkersExtra.fill_missing(text_ctx, img_extra)
+            assert filled.whole_image_count == 0 and filled.has_non_text is False
+
+            merged_mixed = V41ImageMarkersExtra.cat([text_only, img_extra, delim_only], [])
+            assert merged_mixed.whole_image_count == 2 and merged_mixed.has_non_text is True
+            merged_delim = V41ImageMarkersExtra.cat([text_only, delim_only], [])
+            assert merged_delim.whole_image_count == 0 and merged_delim.has_non_text is True
+            merged_text = V41ImageMarkersExtra.cat([text_only, filled], [])
+            assert merged_text.whole_image_count == 0 and merged_text.has_non_text is False
+
+            payload = sharded_meta.to_broadcast_payload()
+            restored = V41ImageMarkersExtra.from_broadcast_payload(payload)
+            assert restored.whole_image_count == 2 and restored.has_non_text is True
+            assert restored.markers.device.type == "meta" and restored.raw_markers is not None
+
+            # 已 SP 切分的 extra（raw_markers 非空）禁止直接送入 cat，防止局部 markers 与全局计数脱节
+            with pytest.raises(ValueError, match="unsharded extras"):
+                V41ImageMarkersExtra.cat([sharded], [])
 
     def test_cat_concatenates_and_validates_shapes(self):
         # 1D 与 2D markers 均沿 dim=-1 拼接；空列表与非序列维不一致抛 ValueError

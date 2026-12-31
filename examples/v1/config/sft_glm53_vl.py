@@ -14,7 +14,7 @@ from xtuner.v1.datasets import Glm53VLTokenizeFnConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model.compose.glm53 import Glm53BaseConfig
+from xtuner.v1.model.glm53 import Glm53BaseConfig
 from xtuner.v1.train import TrainerConfig
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 

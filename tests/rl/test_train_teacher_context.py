@@ -6,19 +6,25 @@ Covered behavior:
     - test_plain_text_teacher_rebuilds_2d_positions_for_text_samples: 纯文本样本清理冗余元数据并重建 2D 位置
     - test_teachers_never_inherit_rollout_routing: Teacher pack 永不继承 rollout routed experts
     - test_plain_text_teacher_rejects_multimodal_student_batch_without_ray_get: 非视觉 Teacher 在解析前拒绝像素
+    - test_pack_spec_strips_deepstack_and_visual_extras_by_need_visual: Pack 按 need_visual 剥离 DeepStack 与视觉 extra
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
+from typing import ClassVar, cast
 
 import numpy as np
 import pytest
 import torch
+from torch.distributed.device_mesh import DeviceMesh
+from typing_extensions import Self
 
+from xtuner.v1.data_proto import DeepStackExtra, SequenceContext
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
-from xtuner.v1.model import Qwen3Dense4BConfig
-from xtuner.v1.model.compose.qwen3_vl import Qwen3VLDense4BConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense4BConfig
+from xtuner.v1.model.qwen3_vl import Qwen3VLDense4BConfig
 from xtuner.v1.rl.distillation.trainer_adapter import DistillationTrainerAdapter
 from xtuner.v1.rl.trainer.pack import RankPlan
 from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch
@@ -76,6 +82,37 @@ def _mm_info() -> dict:
         "mm_token_type_ids": np.array([[0, 1, 0, 0]]),
         "num_img_tokens": [1],
     }
+
+
+class _RawVisualExtra:
+    """最小原始视觉 ContextExtra，用于验证 ``is_visual`` 剥离契约。"""
+
+    is_visual: ClassVar[bool] = True
+    __slots__ = ("marker",)
+
+    def __init__(self, marker: torch.Tensor) -> None:
+        self.marker = marker
+
+    def to(self, device: torch.device | str) -> Self:
+        return type(self)(self.marker.to(device))
+
+    def split_sp(self, sp_mesh: DeviceMesh, *, pad_len: int) -> Self:
+        return self
+
+    def to_broadcast_payload(self) -> dict[str, object]:
+        return {"marker": self.marker}
+
+    @classmethod
+    def from_broadcast_payload(cls, payload: Mapping[str, object]) -> Self:
+        return cls(cast(torch.Tensor, payload["marker"]))
+
+    @classmethod
+    def cat(cls, extras: Sequence[Self], seq_ctxs: Sequence[SequenceContext]) -> Self:
+        return cls(torch.cat([e.marker for e in extras], dim=0))
+
+
+class _MarkerExtra(_RawVisualExtra):
+    is_visual: ClassVar[bool] = False
 
 
 class TestTrainTeacherContext:
@@ -147,3 +184,32 @@ class TestTrainTeacherContext:
             list(batch.iter_packs([(0,)], spec))
 
         mock_ray_get.assert_not_called()
+
+    def test_pack_spec_strips_deepstack_and_visual_extras_by_need_visual(self) -> None:
+        # 行为:视觉与非视觉 pack 都剥离 DeepStack，仅非视觉 consumer 额外剥离 is_visual extra，且不改写源 sample。
+        def _with_extras(state: RolloutState) -> tuple[TrainBatch, SequenceContext]:
+            batch = _batch([state])
+            sample_ctx = batch._samples[0].seq_ctx
+            seq_len = sample_ctx.input_ids.size(-1)
+            sample_ctx.extras["deepstack"] = DeepStackExtra(
+                [torch.ones(1, 4)], torch.ones(1, seq_len, dtype=torch.bool)
+            )
+            sample_ctx.extras["raw_visual_marker"] = _RawVisualExtra(torch.ones(1, 2))
+            sample_ctx.extras["text_marker"] = _MarkerExtra(torch.ones(1, 1))
+            return batch, sample_ctx
+
+        vlm_batch, vlm_sample = _with_extras(_state(_mm_info(), use_3d=True))
+        vlm_pack = vlm_batch.pack(
+            (0,),
+            PackSpec(need_visual=True, need_routed_experts=False, position_layout="mrope_3d", device="cpu"),
+        )
+        assert set(vlm_pack.seq_ctx.extras) == {"raw_visual_marker", "text_marker"}
+        assert set(vlm_sample.extras) == {"deepstack", "raw_visual_marker", "text_marker"}
+
+        text_batch, text_sample = _with_extras(_state(use_3d=True))
+        text_pack = text_batch.pack(
+            (0,),
+            PackSpec(need_visual=False, need_routed_experts=False, device="cpu"),
+        )
+        assert set(text_pack.seq_ctx.extras) == {"text_marker"}
+        assert set(text_sample.extras) == {"deepstack", "raw_visual_marker", "text_marker"}

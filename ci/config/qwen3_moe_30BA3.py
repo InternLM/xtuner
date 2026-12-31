@@ -1,5 +1,5 @@
 import os
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE30BA3Config
+from xtuner.v1.model.qwen3 import Qwen3MoE30BA3Config
 from xtuner.v1.train import TrainerConfig
 from xtuner.v1.config import (
     AdamWConfig,

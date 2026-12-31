@@ -7,8 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from xtuner.v1.config.fsdp import FSDPConfig
 from xtuner.v1.data_proto.rl_data import SampleParams
-from xtuner.v1.model.base import TransformerConfig
-from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.model.core.base import TransformerConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig
 from xtuner.v1.rl.loss.distillation_loss import DistillationLossConfig
 from xtuner.v1.rl.model_utils import normalize_frozen_fsdp_cfg
 

@@ -32,7 +32,7 @@ from mmengine.runner import set_random_seed
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.loss import CELossContext
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model import Qwen3_5_VLMoE35BA3Config
+from xtuner.v1.model.qwen3_5 import Qwen3_5_VLMoE35BA3Config
 from xtuner.v1.profiler.prober import ProberList
 from xtuner.v1.profiler.prober_utils import setup_prober_list
 from xtuner.v1.utils import IGNORE_INDEX, XTUNER_DETERMINISTIC, set_deterministic

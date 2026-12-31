@@ -8,6 +8,7 @@ import pickle
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -15,6 +16,7 @@ from pathlib import Path
 from shutil import rmtree
 from typing import (
     Annotated,
+    Any,
     Callable,
     Literal,
     Protocol,
@@ -45,8 +47,8 @@ from xtuner.v1.datasets.config import BaseDataloaderConfig, DataloaderConfig, Da
 from xtuner.v1.engine import TrainEngine
 from xtuner.v1.engine.train_engine import TrainStepInfo
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model.base import ModelItem, XTunerBaseModelConfig
-from xtuner.v1.model.moe.moe import MoEConfig
+from xtuner.v1.model.core.backbone import MoEConfig
+from xtuner.v1.model.core.base import ModelItem, XTunerBaseModelConfig
 from xtuner.v1.patch import (
     patch_dcp_async_daemon_port,
     patch_dcp_save_state_dict,
@@ -492,6 +494,60 @@ class TrainerConfig(BaseModel):
             raise ValueError(f"grad_norm_dtype {value} is not supported, must be 'float32' or 'float64'")
 
 
+def write_resume_config_files(
+    checkpoint_path: Path,
+    *,
+    trainer_cfg: TrainerConfig | None,
+    model_cfg: XTunerBaseModelConfig | None,
+) -> None:
+    """Write ``trainer_config.json`` (+ pickle backup) or fallback ``model_config.json`` into a checkpoint dir."""
+    checkpoint_path.mkdir(parents=True, exist_ok=True)
+    if trainer_cfg is not None:
+        config_path = checkpoint_path / "trainer_config.json"
+        config_bin = checkpoint_path / "trainer_config.bin"
+        with config_path.open("w", encoding="utf-8") as config_file:
+            # serialize_as_any=True preserves concrete subclass fields of polymorphic model_cfg / sub-tower configs.
+            config_file.write(trainer_cfg.model_dump_json(indent=2, serialize_as_any=True))
+        with config_bin.open("wb") as config_bin_file:
+            pickle.dump(trainer_cfg, config_bin_file)
+    elif model_cfg is not None:
+        model_config_path = checkpoint_path / "model_config.json"
+        with model_config_path.open("w", encoding="utf-8") as model_config_file:
+            model_config_file.write(model_cfg.model_dump_json(indent=2, serialize_as_any=True))
+
+
+def validate_resume_model_config(
+    resume_from: Path | str, model_cfg: XTunerBaseModelConfig | None
+) -> Mapping[str, Any] | None:
+    """Validate ``model_cfg`` against saved checkpoint config before any DCP I/O and return the saved mapping.
+
+    Reads ``trainer_config.json['model_cfg']`` first, falling back to ``model_config.json``; when either side is
+    missing, logs the legacy-checkpoint warning and returns ``None`` without side effects.
+    """
+    resume_from = Path(resume_from)
+    saved_model_cfg: Any = None
+    trainer_cfg_path = resume_from / "trainer_config.json"
+    model_cfg_path = resume_from / "model_config.json"
+    if trainer_cfg_path.is_file():
+        with trainer_cfg_path.open("r", encoding="utf-8") as f:
+            trainer_cfg_data = json.load(f)
+        if isinstance(trainer_cfg_data, Mapping):
+            saved_model_cfg = trainer_cfg_data.get("model_cfg")
+    if saved_model_cfg is None and model_cfg_path.is_file():
+        with model_cfg_path.open("r", encoding="utf-8") as f:
+            saved_model_cfg = json.load(f)
+
+    if isinstance(saved_model_cfg, Mapping) and model_cfg is not None:
+        model_cfg.validate_resume_compatibility(saved_model_cfg)
+        return saved_model_cfg
+    log_rank0.warning(
+        f"No saved model config found under {resume_from} "
+        "(checked trainer_config.json and model_config.json); "
+        "skipping resume model config compatibility check."
+    )
+    return None
+
+
 class Trainer:
     """Trainer class for fine-tuning transformer models with FSDP support.
 
@@ -610,6 +666,7 @@ class Trainer:
         self._cur_step = 0
 
         self._trainer_cfg = trainer_cfg
+        self._model_cfg = model_cfg
 
         self._micro_batch_size: int | None = None
         if skip_checkpoint_validation:
@@ -988,6 +1045,8 @@ class Trainer:
         if self._async_checkpoint:
             self._wait_for_pending_checkpoint()
             self._engine.destroy_async_checkpoint_pg()
+
+        self._engine.model.destroy_runtime_resources()
 
         # TODO: Should use flush rather than close
         if self._async_hf_export or self._async_checkpoint:
@@ -1383,16 +1442,13 @@ class Trainer:
             lr_scheduler_state = self._lr_scheduler.state_dict()
             torch.save(lr_scheduler_state, scheduler_path)
 
-        # Save trainer config
-        if self._trainer_cfg is not None and self.rank == 0:
-            # TODO: Maybe we need a better way to serialize and deserialize config, rather than using pickle
-            config_path = checkpoint_path / "trainer_config.json"
-            config_bin = checkpoint_path / "trainer_config.bin"
-            with config_path.open("w") as config_file:
-                config_file.write(self._trainer_cfg.model_dump_json(indent=2))
-
-            with config_bin.open("wb") as config_bin_file:
-                pickle.dump(self._trainer_cfg, config_bin_file)
+        # Save trainer config (or model_config.json fallback when Trainer was instantiated directly)
+        if self.rank == 0:
+            write_resume_config_files(
+                checkpoint_path,
+                trainer_cfg=self._trainer_cfg,
+                model_cfg=self._current_model_cfg(),
+            )
 
         dist.barrier()
 
@@ -2171,6 +2227,9 @@ class Trainer:
         if not weights_path.exists():
             raise FileNotFoundError(f"Checkpoint at {resume_from} has no '{self._SAVE_WEIGHTS_DIR}/' directory.")
 
+        # Validate saved model config invariants before launching DCP I/O.
+        self._validate_resume_model_config(resume_from)
+
         self._engine.load_dcp(
             weights_dir=weights_path,
             load_states=load_checkpoint_cfg.load_optimizer_states,
@@ -2202,6 +2261,12 @@ class Trainer:
             assert self.total_step > self._cur_step
             scheduler_step = self.total_step - self._cur_step
             self._lr_scheduler = self.build_lr_scheduler(self._lr_cfg, scheduler_step)
+
+    def _current_model_cfg(self) -> XTunerBaseModelConfig | None:
+        return getattr(self._engine, "model_cfg", None) or getattr(self, "_model_cfg", None)
+
+    def _validate_resume_model_config(self, resume_from: Path) -> None:
+        validate_resume_model_config(resume_from, self._current_model_cfg())
 
     def _resume_dataloader(self, dataloader_path: Path):
         if not dataloader_path.exists():

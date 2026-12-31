@@ -16,8 +16,8 @@ from xtuner.v1.config.fsdp import FSDPConfig
 from xtuner.v1.config.optim import LRConfig, OptimConfig
 from xtuner.v1.datasets.config import DataloaderConfig
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model.base import TransformerConfig
-from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.model.core.base import TransformerConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig
 from xtuner.v1.rl.distillation import (
     DistillationConfig,
     DistillationTrainerAdapter,

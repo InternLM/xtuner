@@ -32,9 +32,12 @@ from PIL import Image
 from pydantic import ValidationError
 from tokenizers import Tokenizer, models
 
+from tests.model.deepseek_v41._helpers.deepseek_v41_automodel import (
+    automodel_deepseek_v41_available,
+    load_automodel_deepseek_v41,
+)
+from tests.model.deepseek_v41._helpers.deepseek_v41_vision import tiny_tokenizer, write_checkpoint_config
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
-from xtuner._testing.deepseek_v41_automodel import automodel_deepseek_v41_available, load_automodel_deepseek_v41
-from xtuner._testing.deepseek_v41_vision import tiny_tokenizer, write_checkpoint_config
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     ASSISTANT_TOKEN,
     BOS,

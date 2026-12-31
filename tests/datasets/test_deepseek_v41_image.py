@@ -11,8 +11,11 @@ import pytest
 import torch
 from PIL import Image, ImageOps
 
-from xtuner._testing.deepseek_v41_automodel import automodel_deepseek_v41_available, load_automodel_deepseek_v41
-from xtuner._testing.deepseek_v41_vision import write_checkpoint_config
+from tests.model.deepseek_v41._helpers.deepseek_v41_automodel import (
+    automodel_deepseek_v41_available,
+    load_automodel_deepseek_v41,
+)
+from tests.model.deepseek_v41._helpers.deepseek_v41_vision import write_checkpoint_config
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     IMAGE,
     IMAGE_END,

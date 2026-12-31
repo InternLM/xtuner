@@ -113,12 +113,12 @@ class TrainTeacherManager:
         config: TrainTeacherManagerConfig,
         *,
         chunk_size: int | None,
-        device: torch.device | str = DEVICE,
+        device: torch.device | str | None = None,
     ) -> None:
         self.target_config = config.target_config
         # Residency and every Teacher forward must use the role's compute device;
         # collect_targets refuses a conflicting explicit device below.
-        self._device = torch.device(device)
+        self._device = torch.device(DEVICE if device is None else device)
         mode: Literal["eager", "chunk"] = "chunk" if chunk_size is not None else "eager"
         self.logprob_config = LogProbConfig(chunk_size=chunk_size, mode=mode)
         self.topk_logprob_config: TopKLogProbConfig | None = None

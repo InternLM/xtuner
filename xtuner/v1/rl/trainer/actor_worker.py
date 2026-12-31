@@ -9,7 +9,7 @@ import time
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, cast
+from typing import TYPE_CHECKING, Any, Iterator, Literal, cast
 
 import torch
 import torch.distributed as dist
@@ -20,8 +20,8 @@ from xtuner.v1.engine.train_engine import TrainEngine, TrainStepInfo
 from xtuner.v1.loss import CELossConfig, LogProbConfig
 from xtuner.v1.loss.ce_loss import CELossContext
 from xtuner.v1.loss.mtp_loss import MTPLossConfig, MTPLossContext
-from xtuner.v1.model.base import ModelItem
-from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.model.core.base import ModelItem
+from xtuner.v1.model.core.compose import BaseComposeConfig
 from xtuner.v1.profiler import profiling_memory, profiling_time
 from xtuner.v1.rl.distillation import TrainTeacherManager, TrainTeacherTimings
 from xtuner.v1.rl.loss import BaseRLLossConfig, BaseRLLossContext, kl_penalty
@@ -122,7 +122,7 @@ class ActorWorker(RoleWorker):
         self._profile_memory = worker_cfg.profile_memory
 
         if worker_cfg.loss_cfg.chunk_size is not None:
-            mode = "chunk"
+            mode: Literal["eager", "chunk"] = "chunk"
         else:
             mode = "eager"
         self.logprob_cfg = LogProbConfig(chunk_size=worker_cfg.loss_cfg.chunk_size, mode=mode)

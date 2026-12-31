@@ -46,8 +46,8 @@ import torch
 from PIL import Image
 from tokenizers.normalizers import Lowercase
 
+from tests.model.deepseek_v41._helpers.deepseek_v41_vision import tiny_tokenizer, write_checkpoint_config
 from transformers import AutoTokenizer
-from xtuner._testing.deepseek_v41_vision import tiny_tokenizer, write_checkpoint_config
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     BOS,
     EOS,

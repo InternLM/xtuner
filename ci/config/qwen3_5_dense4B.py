@@ -23,7 +23,7 @@ from xtuner.v1.config import (
 from xtuner.v1.datasets import FTDPTokenizeFnConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model.dense.qwen3_5_text import Qwen3_5_VLTextDense4BConfig
+from xtuner.v1.model.qwen3_5 import Qwen3_5_VLTextDense4BConfig
 from xtuner.v1.train import TrainerConfig
 
 

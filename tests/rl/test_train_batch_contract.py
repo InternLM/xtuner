@@ -44,8 +44,8 @@ import torch
 from xtuner.v1.data_proto import sequence_context as sequence_context_module
 from xtuner.v1.data_proto.rl_data import RolloutState, Status, validate_rollout_group, validate_train_group
 from xtuner.v1.data_proto.sequence_context import SequenceContext
-from xtuner.v1.model.compose.qwen3_vl import Qwen3VLDense4BConfig
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense0P6BConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense0P6BConfig
+from xtuner.v1.model.qwen3_vl import Qwen3VLDense4BConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.rl.agent_loop_manager.produce_utils import ProduceBatchResult, _TaskRunner, take_train_batch
 from xtuner.v1.rl.agent_loop_manager.producer import ProduceProgress

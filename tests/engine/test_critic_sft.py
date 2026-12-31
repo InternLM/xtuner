@@ -25,7 +25,6 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -38,10 +37,11 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.loss.critic_loss import CriticLossConfig
-from xtuner.v1.model.base import BaseModel, HeadConfig, XTunerBaseModelConfig
-from xtuner.v1.model.compose.qwen3_5.qwen3_5_config import Qwen3_5_VLMoE35BA3Config
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense2BConfig
-from xtuner.v1.model.moe.qwen3_5_text import Qwen3_5_VLTextMoE35BA3BConfig
+from xtuner.v1.model.core.base import BaseModel, HeadConfig, XTunerBaseModelConfig
+from xtuner.v1.model.hf import bind_hf_checkpoint_io
+from xtuner.v1.model.qwen3 import Qwen3Dense2BConfig
+from xtuner.v1.model.qwen3_5.config import Qwen3_5_VLMoE35BA3Config
+from xtuner.v1.model.qwen3_5.text_moe import Qwen3_5_VLTextMoE35BA3BConfig
 from xtuner.v1.module.head import ValueHead
 from xtuner.v1.module.mtp.config import MTPConfig
 from xtuner.v1.utils.device import get_device
@@ -97,12 +97,10 @@ class _MappedCriticConfig(XTunerBaseModelConfig):
 class _MappedCriticModel(BaseModel):
     def __init__(self, config: _MappedCriticConfig):
         super().__init__(config)
+        bind_hf_checkpoint_io(self)
         self.backbone = torch.nn.Linear(config.hidden_size, config.hidden_size, bias=False)
         self.lm_head = torch.nn.Linear(config.hidden_size, 1, bias=False)
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return [key]
+        self._notify_weights_rematerialized()
 
 
 def _write_mapped_ckpt(tmpdir: str, tensors: dict) -> None:
@@ -130,8 +128,9 @@ class TestCriticCustomHFKeyMapping(unittest.TestCase):
         model = _MappedCriticModel(_MappedCriticConfig())
         expected = torch.tensor([[1.0, 2.0, 3.0, 4.0]], dtype=torch.float32)
 
-        # 公开 to_hf_key_list 已包含 critic 改名(hf_key_mapping 仍在 load spec 阶段单独应用)
-        self.assertEqual(model.to_hf_key_list("lm_head.weight"), ["value_head.weight"])
+        # 公开 checkpoint_io.to_hf_key_list 已包含 critic 改名(hf_key_mapping 仍在 load spec 阶段单独应用)
+        self.assertIsNotNone(model.checkpoint_io)
+        self.assertEqual(model.checkpoint_io.to_hf_key_list("lm_head.weight"), ["value_head.weight"])
 
         with tempfile.TemporaryDirectory() as tmpdir:
             _write_mapped_ckpt(
@@ -285,8 +284,9 @@ class TestCriticSFT(DeterministicDDPTestCase):
         pg = self.create_pg(str(DEVICE))
         with torch.device("meta"):
             model = _critic_model_cfg().build()
+        self.assertIsNotNone(model.language_model.checkpoint_io)
         self.assertEqual(
-            model.language_model.to_hf_key_list("lm_head.weight"),
+            model.language_model.checkpoint_io.to_hf_key_list("lm_head.weight"),
             ["value_head.weight"],
         )
         try:
@@ -305,13 +305,13 @@ class TestCriticSFT(DeterministicDDPTestCase):
             index_path = Path(tmpdir) / "model.safetensors.index.json"
             # actor checkpoint:无 value_head 权重,critic 模型放行(头稍后随机初始化)
             index_path.write_text(json.dumps({"weight_map": {"lm_head.weight": "model.safetensors"}}))
-            model.language_model._prepare_head_load(HFCheckpointLoader(tmpdir))
+            model.language_model._require_checkpoint_io()._prepare_head_load(HFCheckpointLoader(tmpdir))
 
             # critic checkpoint:含 value_head 权重,actor 模型必须拒绝(没有词表头)
             index_path.write_text(json.dumps({"weight_map": {"value_head.weight": "model.safetensors"}}))
             model.language_model.config.head_config.type = "lm_head"
             with self.assertRaisesRegex(RuntimeError, "Cannot load a checkpoint containing value_head"):
-                model.language_model._prepare_head_load(HFCheckpointLoader(tmpdir))
+                model.language_model._require_checkpoint_io()._prepare_head_load(HFCheckpointLoader(tmpdir))
 
         try:
             dist.destroy_process_group(pg)
