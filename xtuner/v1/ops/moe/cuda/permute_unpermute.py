@@ -299,7 +299,8 @@ def token_unpermute_sum_fp32_from_map(
     *,
     is_cuda_permute: bool,
 ) -> Tensor:
-    """FP32 top-k sum for weights already applied in activation, from ``permute``'s ``row_ids_map``.
+    """FP32 top-k sum for weights already applied in activation, from
+    ``permute``'s ``row_ids_map``.
 
     Handles ``-1`` dropped/remote slots and empty local outputs without data-dependent control flow.
     """

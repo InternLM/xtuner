@@ -60,7 +60,8 @@ class BaseComposeConfig(XTunerBaseModelConfig):
 
 @dataclass(frozen=True)
 class TowerSpec:
-    """Declarative tower entry shared by FSDP, HF save/load and RL WeightIterator.
+    """Declarative tower entry shared by FSDP, HF save/load and RL
+    WeightIterator.
 
     Args:
         name (str): Attribute name of the tower on the compose model (e.g. ``"vision_tower"``).
@@ -92,7 +93,8 @@ def to_hf_key_list_wrapper(fn: Callable[[str], list[str]], convertor: Callable[[
 
 
 class VisionTowerProtocol(Protocol):
-    """Minimal contract for vision towers exposing their FSDP block sequence for prefetch wiring.
+    """Minimal contract for vision towers exposing their FSDP block sequence
+    for prefetch wiring.
 
     Implementations return ``self.blocks`` (an ``nn.ModuleList``, also a ``Sequence[nn.Module]``) so AC-wrapped
     blocks stay registered on the tower when passed to ``shard_vision_tower``.
@@ -108,7 +110,8 @@ def shard_vision_tower(
     blocks: Sequence[nn.Module] | nn.ModuleList,
     fsdp_mesh: DeviceMesh,
 ) -> None:
-    """Shard a vision tower with fp32 master weights, vision AC, block FSDP and intra-block prefetch.
+    """Shard a vision tower with fp32 master weights, vision AC, block FSDP and
+    intra-block prefetch.
 
     Args:
         tower (BaseModel): Vision tower owning ``blocks`` and its ``precision`` policy.
@@ -176,11 +179,14 @@ def shard_vision_tower(
 
 
 class BaseComposeModel(BaseModel):
-    """Infrastructure-only multi-tower container (ADR-0004 Option 5B); each VLM writes its own forward."""
+    """Infrastructure-only multi-tower container (ADR-0004 Option 5B); each VLM
+    writes its own forward."""
 
-    language_model: BaseModel
-    vision_tower: BaseModel | None
-    multi_modal_projector: BaseModel | None
+    # Legacy VLMs attach nn.Module towers with custom forward signatures rather than BaseModel;
+    # new compose models redeclare these attributes with their concrete tower types.
+    language_model: Any
+    vision_tower: Any
+    multi_modal_projector: Any
     only_llm_forward: bool = False
 
     def __init__(self, config: BaseComposeConfig):
@@ -195,7 +201,8 @@ class BaseComposeModel(BaseModel):
         self._freeze_modules()
 
     def named_towers(self) -> tuple[TowerSpec, ...]:
-        """Default 3-tower order; subclasses extend/reorder to declare extra (e.g. audio) or ``None`` towers.
+        """Default 3-tower order; subclasses extend/reorder to declare extra
+        (e.g. audio) or ``None`` towers.
 
         Returns:
             tuple[TowerSpec, ...]: Towers in cross-tower execution order.
@@ -248,7 +255,8 @@ class BaseComposeModel(BaseModel):
         return edges
 
     def iter_weight_sync_towers(self, *, language_only: bool = False) -> list[tuple[str, BaseModel]]:
-        """Return ``(name, module)`` towers for RL HF-bucket weight sync, skipping ``None`` towers.
+        """Return ``(name, module)`` towers for RL HF-bucket weight sync,
+        skipping ``None`` towers.
 
         Args:
             language_only (bool): When True, return only ``is_language`` towers.
@@ -265,7 +273,8 @@ class BaseComposeModel(BaseModel):
     def attach_zero_dummy_visual(
         self, inputs_embeds: torch.Tensor, dummy_fn: Callable[[], torch.Tensor]
     ) -> torch.Tensor:
-        """Attach ``dummy_fn() * 0`` so vision FSDP all-gathers stay rank-symmetric on empty-media packs.
+        """Attach ``dummy_fn() * 0`` so vision FSDP all-gathers stay rank-
+        symmetric on empty-media packs.
 
         Args:
             inputs_embeds (torch.Tensor): Text token embeddings to return unchanged in value.

@@ -32,7 +32,8 @@ def _normalize_grids(image_grids_cpu: Sequence[tuple[int, int, int]] | torch.Ten
 
 
 def _dummy_empty_rows(dummy_out: torch.Tensor) -> torch.Tensor:
-    """Build a ``[0, C]`` tensor attached to the dummy graph (safe for 0-D/1-D/ND dummy outputs)."""
+    """Build a ``[0, C]`` tensor attached to the dummy graph (safe for
+    0-D/1-D/ND dummy outputs)."""
     zero_out = dummy_out * 0.0
     if zero_out.ndim == 0:
         return zero_out.reshape(1, 1)[:0]
@@ -40,7 +41,8 @@ def _dummy_empty_rows(dummy_out: torch.Tensor) -> torch.Tensor:
 
 
 class ImageFrameSharder:
-    """Whole-image / frame SP sharding across SP ranks (InternS1, DeepSeek-V4.1); 0 intra-ViT collectives."""
+    """Whole-image / frame SP sharding across SP ranks (InternS1,
+    DeepSeek-V4.1); 0 intra-ViT collectives."""
 
     @staticmethod
     def partition_images(
@@ -48,7 +50,8 @@ class ImageFrameSharder:
         *,
         sp_size: int,
     ) -> list[list[int]]:
-        """Pack whole images onto ``sp_size`` ranks by descending patch count (LPT greedy, pure CPU).
+        """Pack whole images onto ``sp_size`` ranks by descending patch count
+        (LPT greedy, pure CPU).
 
         Args:
             image_grids_cpu (Sequence[tuple[int, int, int]] | torch.Tensor): CPU ``(t, h, w)`` rows.
@@ -80,7 +83,8 @@ class ImageFrameSharder:
         dummy_fn: Callable[[], torch.Tensor],
         sp_mesh: DeviceMesh | None = None,
     ) -> torch.Tensor:
-        """Encode images sharded by whole-image cost and return global-order features on every SP rank.
+        """Encode images sharded by whole-image cost and return global-order
+        features on every SP rank.
 
         Args:
             pixel_values (torch.Tensor): ``[num_images, ...]`` image batches or ``[total_patches, ...]``
@@ -183,7 +187,8 @@ class ImageFrameSharder:
 
 
 class PatchSequenceSharder:
-    """Merge-aligned patch sequence SP sharding for Qwen3-VL / GLM-5.3 (runs ViT+projector locally per shard)."""
+    """Merge-aligned patch sequence SP sharding for Qwen3-VL / GLM-5.3 (runs
+    ViT+projector locally per shard)."""
 
     @staticmethod
     def shard_patches(
@@ -194,7 +199,8 @@ class PatchSequenceSharder:
         sp_rank: int | None = None,
         sp_size: int | None = None,
     ) -> tuple[torch.Tensor, int]:
-        """Shard 1D patches on ``merge_unit``-aligned boundaries, padding the tail to equal shard length.
+        """Shard 1D patches on ``merge_unit``-aligned boundaries, padding the
+        tail to equal shard length.
 
         Args:
             patches (torch.Tensor): Patch tensor ``[num_patches, ...]``.
@@ -240,7 +246,8 @@ class PatchSequenceSharder:
         total_tokens: int,
         sp_mesh: DeviceMesh | None = None,
     ) -> torch.Tensor:
-        """All-gather per-rank merged features differentiably and trim trailing SP padding rows.
+        """All-gather per-rank merged features differentiably and trim trailing
+        SP padding rows.
 
         Args:
             local_features (torch.Tensor): Local merged feature shard ``[local_merged_tokens, ...]``.
@@ -263,7 +270,8 @@ def splice_visual_features(
     *,
     expected_count: int | None = None,
 ) -> torch.Tensor:
-    """Vectorized differentiable splice of visual features into placeholder positions (no ``.item()`` sync).
+    """Vectorized differentiable splice of visual features into placeholder
+    positions (no ``.item()`` sync).
 
     Args:
         inputs_embeds (torch.Tensor): Text embeddings ``[..., seq, hidden]`` (not modified in place).
@@ -291,7 +299,8 @@ def _flatten_to_2d_chunks(
     local_grids: list[tuple[int, int, int]],
     local_patch_counts: list[int],
 ) -> list[torch.Tensor]:
-    """Normalize ``encode_fn`` output into one 2D ``[tokens_i, C]`` tensor per local image."""
+    """Normalize ``encode_fn`` output into one 2D ``[tokens_i, C]`` tensor per
+    local image."""
     if isinstance(encoded, torch.Tensor):
         if encoded.ndim == 2:
             if len(local_grids) == 1:

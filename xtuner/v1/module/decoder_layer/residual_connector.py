@@ -21,7 +21,8 @@ from xtuner.v1.utils.init_weight import init_params
 
 
 class _HCState(NamedTuple):
-    """Tensor-only residual payload passed from ``pre`` to ``post`` (PyTree-safe)."""
+    """Tensor-only residual payload passed from ``pre`` to ``post`` (PyTree-
+    safe)."""
 
     streams: torch.Tensor
     post: torch.Tensor
@@ -34,7 +35,8 @@ class ResidualConnector(nn.Module):
     fp32_param_names: tuple[str, ...] = ()
 
     def pre(self, x: torch.Tensor) -> tuple[torch.Tensor, Any]:
-        """Reduce residual input ``x`` into sub-block input and opaque ``state``.
+        """Reduce residual input ``x`` into sub-block input and opaque
+        ``state``.
 
         Args:
             x (torch.Tensor): Residual stream or single-stream hidden states.
@@ -45,7 +47,8 @@ class ResidualConnector(nn.Module):
         raise NotImplementedError
 
     def post(self, delta: torch.Tensor, state: Any) -> torch.Tensor:
-        """Combine sub-block output ``delta`` with the residual ``state`` from ``pre``.
+        """Combine sub-block output ``delta`` with the residual ``state`` from
+        ``pre``.
 
         Args:
             delta (torch.Tensor): Sub-block output.
@@ -61,7 +64,8 @@ class ResidualConnector(nn.Module):
 
 
 class PlainResidual(ResidualConnector):
-    """Standard pre-norm residual ``out = residual + delta`` (no parameters)."""
+    """Standard pre-norm residual ``out = residual + delta`` (no
+    parameters)."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -104,7 +108,8 @@ def _single_pass_hc_pre(
 
 
 class HyperConnection(ResidualConnector):
-    """GLM-5.3 mHC residual connector built on :mod:`.mhc` ``hc_pre`` / ``hc_post`` math.
+    """GLM-5.3 mHC residual connector built on :mod:`.mhc` ``hc_pre`` /
+    ``hc_post`` math.
 
     Args:
         hidden_size (int): Hidden dimension of a single residual stream.
@@ -176,7 +181,8 @@ class HyperConnection(ResidualConnector):
 
 
 class SinglePassHC(ResidualConnector):
-    """DeepSeek-V4.1 single-pass mHC residual connector (site-local self-contained module).
+    """DeepSeek-V4.1 single-pass mHC residual connector (site-local self-
+    contained module).
 
     Args:
         hidden_size (int): Hidden dimension of a single residual stream.

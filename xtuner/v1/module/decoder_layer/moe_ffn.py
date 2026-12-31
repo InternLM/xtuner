@@ -37,7 +37,8 @@ StateT = TypeVar("StateT")
 
 
 class LayerForwardOutput(NamedTuple):
-    """Explicit PyTree-native decoder-layer output (zero dict key guessing or collision)."""
+    """Explicit PyTree-native decoder-layer output (zero dict key guessing or
+    collision)."""
 
     hidden_states: torch.Tensor
     router_results: RouterResults | None = None
@@ -45,7 +46,8 @@ class LayerForwardOutput(NamedTuple):
 
 
 class PreMLPStep(Generic[StateT]):
-    """Explicit typed handoff between ``_before_mlp``, ``MoEFFN``, and ``_after_mlp`` (zero ``getattr`` reflection)."""
+    """Explicit typed handoff between ``_before_mlp``, ``MoEFFN``, and
+    ``_after_mlp`` (zero ``getattr`` reflection)."""
 
     __slots__ = ("ffn_input", "state", "shared_input", "route_step_idx", "router_kwargs")
 
@@ -68,7 +70,8 @@ class PreMLPStep(Generic[StateT]):
 
 
 class DispatchTicket(NamedTuple):
-    """Per-micro-batch pre-dispatch handle preserving Autograd ``sequence_nr_`` interleaving in Domino."""
+    """Per-micro-batch pre-dispatch handle preserving Autograd ``sequence_nr_``
+    interleaving in Domino."""
 
     ffn_input: torch.Tensor
     router_results: RouterResults
@@ -77,7 +80,8 @@ class DispatchTicket(NamedTuple):
 
 
 class MoEMeshContext:
-    """Plain ``__slots__`` container of MoE EP/ETP meshes passed at ``build`` time."""
+    """Plain ``__slots__`` container of MoE EP/ETP meshes passed at ``build``
+    time."""
 
     __slots__ = ("ep_mesh", "expert_tp_mesh", "ep_tp_mesh", "ep_runtime")
 
@@ -169,7 +173,8 @@ class MoEFFNConfig(BaseModel):
 
 
 class MoEFFN(nn.Module):
-    """Self-contained MoE FFN mounted at ``layer.mlp`` (owns gate, experts, shared experts, dispatcher)."""
+    """Self-contained MoE FFN mounted at ``layer.mlp`` (owns gate, experts,
+    shared experts, dispatcher)."""
 
     def __init__(
         self,
@@ -276,7 +281,8 @@ class MoEFFN(nn.Module):
         route_step_idx: int | None = None,
         **router_kwargs: Any,
     ) -> RouterResults:
-        """Compute router results for ``x``, replaying rollout routes when ``seq_ctx`` provides them.
+        """Compute router results for ``x``, replaying rollout routes when
+        ``seq_ctx`` provides them.
 
         Args:
             x (torch.Tensor): Normalized MoE input hidden states.
@@ -305,7 +311,8 @@ class MoEFFN(nn.Module):
         return cast(RouterResults, self.gate(x, rollout_routed_experts, **router_kwargs))
 
     def prepare_layer_inputs(self, hidden_states_list: list[torch.Tensor]) -> tuple[list[torch.Tensor], list[Any]]:
-        """Run MoonEP ``prepare_layer_inputs`` when the dispatcher provides it, else pass through.
+        """Run MoonEP ``prepare_layer_inputs`` when the dispatcher provides it,
+        else pass through.
 
         Args:
             hidden_states_list (list[torch.Tensor]): Per-micro-batch hidden states.
@@ -319,12 +326,14 @@ class MoEFFN(nn.Module):
         return prepare_fn(hidden_states_list)
 
     def prepare_single_input(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, Any]:
-        """Run ``prepare_layer_inputs`` for one sequence and unwrap the single input and layer state."""
+        """Run ``prepare_layer_inputs`` for one sequence and unwrap the single
+        input and layer state."""
         inputs, states = self.prepare_layer_inputs([hidden_states])
         return inputs[0], states[0]
 
     def shared_experts_forward(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        """Run the shared-experts branch (with optional sigmoid gate), or return ``None``."""
+        """Run the shared-experts branch (with optional sigmoid gate), or
+        return ``None``."""
         if self.shared_experts is None:
             return None
         shared_experts_out = self.shared_experts(hidden_states)
@@ -334,7 +343,8 @@ class MoEFFN(nn.Module):
         return shared_experts_out
 
     def _combine_epilogue(self, routed: torch.Tensor, shared: torch.Tensor | None) -> torch.Tensor:
-        """Fusable post-combine epilogue (compiled with ``fullgraph=True`` under EP; zero-op when factor==1 & no shared)."""
+        """Fusable post-combine epilogue (compiled with ``fullgraph=True``
+        under EP; zero-op when factor==1 & no shared)."""
         if shared is None and self.hidden_factor == 1.0:
             return routed
         combined = routed + shared if shared is not None else routed
@@ -351,7 +361,8 @@ class MoEFFN(nn.Module):
         async_op: bool = True,
         **router_kwargs: Any,
     ) -> DispatchTicket:
-        """Route and run ``dispatch_preprocess`` for one micro-batch (interleaved with attention in Loop A)."""
+        """Route and run ``dispatch_preprocess`` for one micro-batch
+        (interleaved with attention in Loop A)."""
         router_results = self.route(ffn_input, seq_ctx, route_step_idx=route_step_idx, **router_kwargs)
         pre_dispatched = self.dispatcher.dispatch_preprocess(
             hidden_states=ffn_input.reshape(-1, ffn_input.shape[-1]),
@@ -373,7 +384,8 @@ class MoEFFN(nn.Module):
         async_op: bool,
         return_split: bool = False,
     ) -> list[Any]:
-        """Run Loop B (dispatch + experts + pre-combine) and Loop C/D combine + shared experts for ``tickets``."""
+        """Run Loop B (dispatch + experts + pre-combine) and Loop C/D combine +
+        shared experts for ``tickets``."""
         pre_disps = [t.pre_dispatched for t in tickets]
         disp_list: list[Any] = []
         post_list: list[Any] = []
@@ -527,7 +539,8 @@ class MoEFFN(nn.Module):
         return_split: bool = False,
         **router_kwargs: Any,
     ) -> tuple[Any, RouterResults]:
-        """Standard PyTorch single-batch ``forward`` (called directly as ``self.mlp(ffn_in, seq_ctx)``).
+        """Standard PyTorch single-batch ``forward`` (called directly as
+        ``self.mlp(ffn_in, seq_ctx)``).
 
         ``reuse_during_recompute`` stays outside ``fullgraph=True`` regions with a stable callable.
         Under EP/ETP (``ep_size > 1 or expert_tp_size > 1``), dim-0 ``mark_dynamic`` is applied to dispatched
@@ -547,7 +560,8 @@ class MoEFFN(nn.Module):
         return out, ticket.router_results
 
     def forward_domino(self, tickets: list[DispatchTicket], *, return_split: bool = False) -> list[Any]:
-        """Run async Domino overlap over pre-dispatched tickets (Loops B, C, D)."""
+        """Run async Domino overlap over pre-dispatched tickets (Loops B, C,
+        D)."""
         return self._run_tickets(tickets, async_op=True, return_split=return_split)
 
 
@@ -562,7 +576,8 @@ def forward_domino_moe_layer(
     layer_ctx_list: Sequence[Any] | None = None,
     return_split: bool = False,
 ) -> list[LayerForwardOutput]:
-    """Layer-level Domino orchestrator (single-batch forward stays inline in each DecoderLayer).
+    """Layer-level Domino orchestrator (single-batch forward stays inline in
+    each DecoderLayer).
 
     When ``NaiveDispatcher`` runs without ETP (``_expert_tp is None``), ``async_op=True`` is unsupported,
     so each micro-batch falls back to synchronous ``mlp(...)``. Other dispatchers (e.g. ``TorchAll2All``

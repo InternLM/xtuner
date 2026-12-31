@@ -41,15 +41,18 @@ class MediaPackAdapter(Protocol):
     """
 
     def is_valid_item(self, item: dict[str, Any]) -> bool:
-        """Return True iff the item's placeholder count matches its expected visual token count."""
+        """Return True iff the item's placeholder count matches its expected
+        visual token count."""
         ...
 
     def no_loss_placeholder(self) -> dict[str, Any]:
-        """Return a short no-loss item (all ``IGNORE_INDEX`` labels, ``pixel_values=None``)."""
+        """Return a short no-loss item (all ``IGNORE_INDEX`` labels,
+        ``pixel_values=None``)."""
         ...
 
     def attach_media(self, seq_ctx: SequenceContext, items: list[dict[str, Any]]) -> SequenceContext:
-        """Concat kept items' media (cast to transport dtype on worker side) onto ``seq_ctx``."""
+        """Concat kept items' media (cast to transport dtype on worker side)
+        onto ``seq_ctx``."""
         ...
 
 
@@ -178,7 +181,8 @@ def pack_vl_instances(
     pack_to_max_length: bool = True,
     pad_chunk_size: int = 256,
 ) -> list[ColateItem]:
-    """Unified VL SFT collator skeleton with non-crashing dirty/truncation fallback (ADR-0004, F5).
+    """Unified VL SFT collator skeleton with non-crashing dirty/truncation
+    fallback (ADR-0004, F5).
 
     Invariants:
       1. Pre-pack single-pass validation drops and warns on dirty items; an all-dirty pack falls back
