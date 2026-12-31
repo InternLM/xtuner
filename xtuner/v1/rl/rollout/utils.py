@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 logger = get_logger()
 
 __all__ = [
+    "discard_lmdeploy_routes",
+    "fetch_lmdeploy_routes",
     "format_response_body_preview",
     "routed_expert_row_count",
     "merge_incremental_routed_experts",
@@ -31,35 +33,96 @@ __all__ = [
 ]
 
 
-async def fetch_lmdeploy_routes(client: Any, key: str) -> np.ndarray:
-    """Claim once.
+async def _discard_routed_expert_keys(store: Any, keys: Sequence[str]) -> None:
+    discard = getattr(store, "discard", None)
+    if discard is None or not keys:
+        return
 
-    Only a subsequent request may look up a replacement directory.
+    async def discard_one(key: str) -> None:
+        try:
+            result = discard.remote(key)
+            if hasattr(result, "__await__"):
+                await result
+        except Exception:
+            logger.warning("routed_experts discard failed for key=%s", key, exc_info=True)
+
+    tasks = [asyncio.ensure_future(discard_one(key)) for key in keys]
+    try:
+        await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+    except BaseException:
+        logger.warning("routed_experts discard interrupted", exc_info=True)
+
+
+async def discard_lmdeploy_routes(client: Any, raw_routes: Any) -> None:
+    """Idempotently discard routed-expert keys never claimed by the caller."""
+    if isinstance(raw_routes, str):
+        keys = [raw_routes]
+    elif isinstance(raw_routes, (list, tuple)) and raw_routes and all(isinstance(key, str) for key in raw_routes):
+        keys = [str(key) for key in raw_routes]
+    else:
+        return
+    try:
+        store = getattr(client, "_lmdeploy_actor", None)
+        if store is None:
+            store = ray.get_actor("shared_store", namespace="lmdeploy")
+            client._lmdeploy_actor = store
+    except Exception:
+        logger.warning("routed_experts discard failed to locate shared_store", exc_info=True)
+        return
+    await _discard_routed_expert_keys(store, keys)
+
+
+async def fetch_lmdeploy_routes(client: Any, keys: str | Sequence[str]) -> np.ndarray:
+    """Claim ordered routed-expert keys with zero leak on errors.
+
+    A single string key returns a zero-copy view and keeps its ref alive; multiple keys are concatenated into a new
+    array before refs are released. Claimed refs are freed and unclaimed keys discarded idempotently on failure.
     """
-    store = client._lmdeploy_actor
+    single = isinstance(keys, str)
+    key_list: list[str] = [str(keys)] if single else [str(key) for key in keys]
+    if not key_list:
+        raise ValueError("routed_experts key list must not be empty")
+    store = getattr(client, "_lmdeploy_actor", None)
     if store is None:
         store = ray.get_actor("shared_store", namespace="lmdeploy")
         client._lmdeploy_actor = store
-
+    use_take_ref = hasattr(store, "take_ref")
+    claimed: list[tuple[Any, int | None]] = []
+    parts: list[np.ndarray] = []
+    keep_view = False
     try:
-        # Select the protocol before claiming: both operations consume the key.
-        if not hasattr(store, "take_ref"):
-            return np.asarray(await store.get.remote(key))
-        ref, rows = await store.take_ref.remote(key)
-    except ray.exceptions.ActorDiedError:
-        # A late failure must not invalidate a newer handle.
-        if client._lmdeploy_actor is store:
-            client._lmdeploy_actor = None
-        raise
-
-    # The claim succeeded. Owner failures must not invalidate the directory.
-    routes = np.asarray(await ref)
-    if not 0 <= rows <= len(routes):
-        free_object_refs([ref])
-        raise ValueError(
-            f"Invalid routed expert row count: rows={rows}, available_rows={len(routes)}, routes_ref={ref!r}"
-        )
-    return routes[:rows]
+        for key in key_list:
+            try:
+                if use_take_ref:
+                    ref, rows = await store.take_ref.remote(key)
+                else:
+                    ref, rows = await store.get.remote(key), None
+            except ray.exceptions.ActorDiedError:
+                # A late directory failure must not invalidate a newer handle.
+                if getattr(client, "_lmdeploy_actor", None) is store:
+                    client._lmdeploy_actor = None
+                raise
+            claimed.append((ref, rows))
+            routes = np.asarray(await ref if hasattr(ref, "__await__") else ref)
+            if rows is not None and not 0 <= rows <= len(routes):
+                raise ValueError(
+                    f"Invalid routed expert row count: rows={rows}, available_rows={len(routes)}, routes_ref={ref!r}"
+                )
+            parts.append(routes if rows is None else routes[:rows])
+        if single:
+            keep_view = True
+            return parts[0]
+        return np.concatenate(parts, axis=0)
+    finally:
+        refs = [] if keep_view else [ref for ref, _ in claimed]
+        if refs:
+            try:
+                free_object_refs(refs)
+            except BaseException:
+                logger.warning("routed_experts ref release failed", exc_info=True)
+        remaining = key_list[len(claimed) :]
+        if remaining:
+            await _discard_routed_expert_keys(store, remaining)
 
 
 def format_response_body_preview(response: Any, limit: int = 512) -> str:

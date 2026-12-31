@@ -3,7 +3,7 @@ import os
 from argparse import Namespace
 from dataclasses import fields
 from pathlib import Path
-from typing import Any, Dict, List, Mapping
+from typing import Any, Dict, List, Literal, Mapping
 
 import numpy as np
 import ray
@@ -259,17 +259,17 @@ class LMDeployWorker(RolloutWorker):
 
         return RolloutTopology(engines=tuple(engines))
 
-    def offload(self):
+    def offload(self, mode: Literal["cancel", "suspend"] | None = None):
         """Offloads the model weights and KV cache."""
-        return self._sleep(level=2)
+        return self._sleep(level=2, mode=mode)
 
     def onload_weights(self):
         """Onloads the model weights by waking up the model."""
         return self._wake_up(tags=["weights"])
 
-    def onload_kvcache(self):
+    def onload_kvcache(self, policy_version: int | None = None):
         """Onloads the KV cache by waking up the model."""
-        return self._wake_up(tags=["kv_cache"])
+        return self._wake_up(tags=["kv_cache"], policy_version=policy_version)
 
     def _get_request_payload(self, rollout_state: RolloutState) -> dict:
         tools = rollout_state.tools
@@ -337,36 +337,44 @@ class LMDeployWorker(RolloutWorker):
             payload["mm_processor_kwargs"] = {"image": image_options}
         return payload
 
-    def _sleep(self, level: int = 1):
+    def _sleep(self, level: int = 1, mode: str | None = None):
         """Put the model into a sleep state to save resources.
 
         Args:
             level (int): The sleep level. Defaults to 1.
+            mode (str | None): Optional sleep mode (``suspend`` keeps frontend
+                request frames alive across the engine sleep).
 
         Returns:
             str: The response text from the server.
         """
         url = f"{self.server_url}/{self.endpoints['sleep']}"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_keys}"}
-        data = {"level": level}
+        data: dict[str, Any] = {"level": level}
+        if mode is not None:
+            data["mode"] = mode
         response = requests.post(url, headers=headers, params=data, timeout=600, allow_redirects=False)
         if response.status_code != 200:
             raise RuntimeError(f"LMDeploy offload failed: HTTP {response.status_code}")
         return response.text
 
-    def _wake_up(self, tags: List[str] | None = None):
+    def _wake_up(self, tags: List[str] | None = None, policy_version: int | None = None):
         """Wakes up the model from a sleep state.
 
         Args:
             tags (List[str] | None, optional): A list of tags to specify what
                 to wake up. Defaults to None.
+            policy_version (int | None): Rollout policy version installed by
+                this wakeup.
 
         Returns:
             str: The response text from the server.
         """
         url = f"{self.server_url}/{self.endpoints['wake_up']}"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_keys}"}
-        data = {"tags": tags}
+        data: dict[str, Any] = {"tags": tags}
+        if policy_version is not None:
+            data["policy_version"] = int(policy_version)
         response = requests.post(url, headers=headers, params=data, timeout=600, allow_redirects=False)
         if response.status_code != 200:
             raise RuntimeError(f"LMDeploy onload failed: HTTP {response.status_code}")

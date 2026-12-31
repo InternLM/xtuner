@@ -82,7 +82,7 @@ from .session_routing import (
 )
 from .trace_store import get_store
 from .turn_codec import TurnCodec, resolve_stop_words
-from .utils import fetch_lmdeploy_routes, routed_expert_row_count
+from .utils import discard_lmdeploy_routes, fetch_lmdeploy_routes, routed_expert_row_count
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +167,7 @@ class SessionServer:
     run_id: str | None = None
     stop_word: str = ""
     stop_words: tuple[str, ...] = ()
+    partial_rollout_mode: str = "drain"
     _lmdeploy_actor: Optional[ray.actor.ActorHandle] = None
 
     def __init__(
@@ -221,6 +222,7 @@ class SessionServer:
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
         self._lmdeploy_actor: Optional[ray.actor.ActorHandle] = None
+        self.partial_rollout_mode = getattr(cross_weight_update_rollout, "partial_rollout_mode", "drain")
         # 仅服务无 request_state 的直接单测 on_request->on_response 本地兜底；生产路径只走 request_state["prepared"]。
         self._pending_prepared: OrderedDict[str, PreparedTurn] = OrderedDict()
 
@@ -578,6 +580,29 @@ class SessionServer:
             require_complete_finish=False,
         )
 
+    @staticmethod
+    def _completion_step_spans(
+        spans: tuple[tuple[int, int], ...],
+        token_count: int,
+        lease: RequestLease | None,
+        require_spans: bool = False,
+    ) -> tuple[tuple[int, int], ...]:
+        """Validate normalized per-token model-step spans against the admitted
+        lease."""
+        if token_count == 0:
+            return ()
+        if not spans:
+            if require_spans:
+                raise RuntimeError("Suspend partial rollout response is missing weight_version_spans")
+            return ((int(lease.model_step), token_count),) if lease is not None else ()
+        if lease is not None and spans[0][0] < lease.model_step:
+            raise ValueError(f"weight_version_spans {spans!r} precedes lease.model_step={lease.model_step}")
+        if sum(count for _, count in spans) != token_count:
+            raise ValueError(
+                f"weight_version_spans token count mismatch: spans={spans!r}, output_tokens={token_count}"
+            )
+        return spans
+
     async def _commit_multimodal_turn(
         self,
         *,
@@ -594,6 +619,7 @@ class SessionServer:
         raw_routed_expert: Any,
         assistant_msg: dict,
         images: list[str],
+        completion_step_spans: tuple[tuple[int, int], ...] = (),
     ) -> dict:
         """多模态 on_response：本地校验 prepared 前缀句柄后单次 commit_turn（不再反查 Store）。"""
         image_token_id = self.multimodal_trace_image_token_id
@@ -679,7 +705,7 @@ class SessionServer:
         node_payload = TurnNode.build_unsequenced(
             request_id=lease.request_id,
             parent_seq=prepared.parent_seq if use_parent else None,
-            model_step=lease.model_step,
+            model_step=completion_step_spans[0][0] if completion_step_spans else lease.model_step,
             prompt_delta_ids=tuple(prompt_ids[matched_len:]),
             completion_ids=tuple(output_token_ids),
             completion_logprobs=tuple(output_logprobs),
@@ -700,6 +726,7 @@ class SessionServer:
             committed_at=time.time(),
             multimodal_prefix_eligible=True,
             template_rendered=rendered_prompt is not None,
+            completion_step_spans=completion_step_spans,
         )
         await self.store.commit_turn.remote(session_id, node_payload)
         return worker_resp
@@ -719,6 +746,7 @@ class SessionServer:
         output_logprobs: list[float],
         raw_routed_expert: Any,
         assistant_msg: dict,
+        completion_step_spans: tuple[tuple[int, int], ...] = (),
     ) -> dict:
         """纯文本 on_response：校验增量 R3 与资格后单次 commit_turn，无条件落盘
         tools/finish_reason。"""
@@ -785,7 +813,11 @@ class SessionServer:
         node_payload = TurnNode.build_unsequenced(
             request_id=lease.request_id if lease is not None else None,
             parent_seq=prepared.parent_seq,
-            model_step=lease.model_step if lease is not None else None,
+            model_step=(
+                completion_step_spans[0][0]
+                if completion_step_spans
+                else (lease.model_step if lease is not None else None)
+            ),
             prompt_delta_ids=tuple(delta_ids),
             completion_ids=tuple(output_token_ids),
             completion_logprobs=tuple(output_logprobs),
@@ -802,12 +834,35 @@ class SessionServer:
             shared_stop_text=shared_stop_text,
             committed_at=time.time(),
             multimodal_prefix_eligible=multimodal_prefix_eligible,
+            completion_step_spans=completion_step_spans,
         )
         await self.store.commit_turn.remote(session_id, node_payload)
         return worker_resp
 
     @observe_phase("model/trace")
-    async def on_response(
+    async def on_response(self, worker_resp: dict, fmt: str, orig_req_body: dict, **kwargs: Any) -> dict:
+        """Trace the assistant turn into trace_store with a single commit_turn
+        RPC."""
+        try:
+            return await self._trace_response(worker_resp, fmt, orig_req_body, **kwargs)
+        except BaseException:
+            # SharedStore.discard is idempotent: claimed keys are no-ops and
+            # unclaimed keys are released on any extraction/validation failure.
+            raw_routes = None
+            if isinstance(worker_resp, dict):
+                if fmt == FMT_ANTHROPIC:
+                    raw_routes = worker_resp.get("routed_experts")
+                else:
+                    choices = worker_resp.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        raw_routes = choices[0].get("routed_experts")
+            try:
+                await asyncio.shield(discard_lmdeploy_routes(self, raw_routes))
+            except BaseException:
+                get_logger().warning("routed_experts discard interrupted", exc_info=True)
+            raise
+
+    async def _trace_response(
         self,
         worker_resp: dict,
         fmt: str,
@@ -819,8 +874,6 @@ class SessionServer:
         is_multimodal: bool | None = None,
         prepared: PreparedTurn | None = None,
     ) -> dict:
-        """Trace the assistant turn into trace_store with a single commit_turn
-        RPC."""
         turn_finish = extract_turn_finish_reason(worker_resp, fmt)
         if turn_finish is None and (lease is not None or worker_resp.get("stop_reason") == "pause_turn"):
             reason = (
@@ -850,6 +903,12 @@ class SessionServer:
         output_token_ids = list(artifact.output_ids)
         output_logprobs = list(artifact.output_logprobs)
         raw_routed_expert = artifact.raw_routed_experts
+        completion_step_spans = self._completion_step_spans(
+            artifact.weight_version_spans,
+            len(output_token_ids),
+            lease,
+            require_spans=(self.partial_rollout_mode == "suspend" and lease is not None and lease.model_step > 0),
+        )
         images = (
             []
             if is_multimodal is False
@@ -870,6 +929,7 @@ class SessionServer:
                 raw_routed_expert=raw_routed_expert,
                 assistant_msg=assistant_msg,
                 images=images,
+                completion_step_spans=completion_step_spans,
             )
         else:
             result = await self._commit_text_turn(
@@ -885,6 +945,7 @@ class SessionServer:
                 output_logprobs=output_logprobs,
                 raw_routed_expert=raw_routed_expert,
                 assistant_msg=assistant_msg,
+                completion_step_spans=completion_step_spans,
             )
         pending = getattr(self, "_pending_prepared", None)
         if pending is not None:
@@ -1042,7 +1103,19 @@ class SessionServer:
                 async with self.request_gate.request(str(body["session_id"])) as lease:
                     if metrics is not None:
                         metrics.admitted(lease.request_id, lease.model_step)
-                    response = await self._forward_request(request, path=path, bound_body=body, lease=lease)
+                    try:
+                        response = await self._forward_request(request, path=path, bound_body=body, lease=lease)
+                    except asyncio.CancelledError:
+                        if lease.settlement is None:
+                            if not lease.headers_sent:
+                                lease.settlement = SettlementReceipt(True, "not_started_cancelled")
+                            elif self.defer_forward_timeouts or (
+                                self.partial_rollout_mode == "suspend"
+                                and self.request_gate is not None
+                                and self.request_gate.is_session_retired(lease.session_id)
+                            ):
+                                lease.settlement = SettlementReceipt(False, FORWARD_TIMEOUT)
+                        raise
                     if metrics is not None:
                         metrics.data["http_status"] = response.status
                     return response
@@ -1054,13 +1127,11 @@ class SessionServer:
     @asynccontextmanager
     async def _forwarding_client(self, lease: RequestLease | None, *, fmt: str):
         timeout = ClientTimeout(total=self.request_timeout, sock_connect=30)
-        headers_sent = False
         trace_configs = []
         if lease is not None:
 
             async def mark_headers_sent(*_):
-                nonlocal headers_sent
-                headers_sent = True
+                lease.headers_sent = True
 
             trace = TraceConfig()
             trace.on_request_headers_sent.append(mark_headers_sent)
@@ -1072,7 +1143,7 @@ class SessionServer:
             ) as client:
                 yield client
         except ClientConnectorError as exc:
-            if lease is None or headers_sent:
+            if lease is None or lease.headers_sent:
                 raise
             # 未发送请求头且 leased POST 不跳转或重试，连接异常可确认后端未启动。
             lease.settlement = SettlementReceipt(True, "not_started_connector_error")
@@ -1092,7 +1163,7 @@ class SessionServer:
             ) from exc
         except (asyncio.TimeoutError, TimeoutError) as exc:
             if lease is not None:
-                if isinstance(exc, ConnectionTimeoutError) and not headers_sent:
+                if isinstance(exc, ConnectionTimeoutError) and not lease.headers_sent:
                     lease.settlement = SettlementReceipt(True, "not_started_connect_timeout")
                 elif self.defer_forward_timeouts:
                     lease.settlement = SettlementReceipt(False, FORWARD_TIMEOUT)
@@ -1509,7 +1580,11 @@ class SessionServer:
         return web.Response(status=upstream_status, headers=resp_headers, body=final_raw_response)
 
     async def _decode_routed_experts(self, routed_experts: Any) -> np.ndarray:
-        if isinstance(routed_experts, str):
+        if isinstance(routed_experts, str) or (
+            isinstance(routed_experts, (list, tuple))
+            and routed_experts
+            and all(isinstance(key, str) for key in routed_experts)
+        ):
             return await fetch_lmdeploy_routes(self, routed_experts)
         return np.asarray(routed_experts)
 
@@ -1610,8 +1685,8 @@ class SessionServerActor:
         # 单机 Actor 仅退休并排空本机 RequestGate；共享 TraceStore 封口由 RolloutController 在全集群排空后统一执行。
         await self._gate().finish_agent_session(session_id, timeout)
 
-    async def seal_requests(self, epoch: int) -> None:
-        await self._gate().seal(epoch)
+    async def seal_requests(self, epoch: int, *, allow_suspended: bool = False) -> dict[str, Any]:
+        return await self._gate().seal(epoch, allow_suspended=allow_suspended)
 
     async def close_requests(self) -> None:
         await self._gate().close()

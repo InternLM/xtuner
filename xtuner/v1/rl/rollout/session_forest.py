@@ -71,12 +71,17 @@ class TurnNode:
     multimodal_prefix_eligible: bool = False
     # 多模态模板渲染失败时为 False；用于禁用增量 R3 偏移（替代旧 Trie 的渲染前缀键）。
     template_rendered: bool = True
+    # 跨权重更新轮次中每段生成 token 的 (model_step, count) 区间；空时回退为 model_step。
+    completion_step_spans: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if len(self.completion_ids) != len(self.completion_logprobs):
             raise ValueError("completion_ids and completion_logprobs length mismatch")
         if any(not math.isfinite(lp) for lp in self.completion_logprobs):
             raise ValueError("completion_logprobs must contain only finite floats")
+        steps = self.completion_step_spans
+        if steps and sum(count for _, count in steps) != len(self.completion_ids):
+            raise ValueError("completion_step_spans token count mismatch")
 
     @classmethod
     def build_unsequenced(cls, **kwargs: Any) -> TurnNode:
