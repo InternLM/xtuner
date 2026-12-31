@@ -13,6 +13,12 @@ TestMonitorLifecycle
 TestMemoryOutput
     test_short_write_is_retried
     test_synthetic_sources_cover_record_and_cgroup_versions
+TestNodeMemoryMonitor
+    test_node_monitor_uses_ray_actors_when_available
+    test_local_node_monitor_writes_start_and_stop
+    test_local_node_monitor_skips_nonzero_local_rank
+    test_disabled_node_monitor_does_not_create_output
+    test_invalid_node_monitor_interval_does_not_interrupt_training
 TestLogMemoryEvent
     test_line_converts_bytes_to_gib
     test_missing_and_non_memory_keys_are_skipped
@@ -30,7 +36,13 @@ from types import SimpleNamespace
 import pytest
 
 import xtuner.v1.utils.memory_watch as memory_watch
-from xtuner.v1.utils.memory_watch import MemoryEvent, _MemoryWatch, log_memory_event, monitor_rank_memory
+from xtuner.v1.utils.memory_watch import (
+    MemoryEvent,
+    _MemoryWatch,
+    log_memory_event,
+    monitor_node_memory,
+    monitor_rank_memory,
+)
 
 
 def _write(path: Path, content: str) -> None:
@@ -234,6 +246,13 @@ class TestMemoryOutput:
     def test_synthetic_sources_cover_record_and_cgroup_versions(self, tmp_path, version):
         # 合成 cgroup v1/v2 输入应生成正确的 rank/host 记录与 OOM 增量。
         proc_self, cgroup_root, node_root, membership, events = _prepare_synthetic_sources(tmp_path, version)
+        meminfo_path = tmp_path / "meminfo"
+        psi_path = tmp_path / "pressure_memory"
+        shm_path = tmp_path / "shm"
+        shm_path.mkdir()
+        _write(meminfo_path, "MemTotal: 100 kB\nMemAvailable: 40 kB\nCached: 20 kB\nShmem: 5 kB\n")
+        _write(psi_path, "some avg10=1.23 avg60=4.56 avg300=7.89 total=12345\n")
+        _write(psi_path, "full avg10=0.50 avg60=1.00 avg300=2.00 total=678\n")
         output = tmp_path / "rank.jsonl"
         watcher = _MemoryWatch(
             output,
@@ -242,6 +261,9 @@ class TestMemoryOutput:
             proc_self=proc_self,
             cgroup_root=cgroup_root,
             node_root=node_root,
+            meminfo_path=meminfo_path,
+            psi_path=psi_path,
+            shm_path=shm_path,
         )
 
         with watcher:
@@ -278,7 +300,89 @@ class TestMemoryOutput:
             8192 if version == 2 else 3
         )
         assert host_start["cgroup"]["cpuset.cpus.effective" if version == 2 else "cpuset.cpus"] == "2-3"
+        assert host_start["meminfo"]["MemTotal"] == 100 * 1024
+        assert host_start["meminfo"]["Shmem"] == 5 * 1024
+        assert host_start["psi"]["some"] == {"avg10": 1.23, "avg60": 4.56, "avg300": 7.89, "total": 12345}
+        assert host_start["psi"]["full"]["avg10"] == 0.5
+        assert host_start["shm"]["total"] >= host_start["shm"]["used"] >= 0
         assert host_stop["oom_kill_delta"] == 1
+
+
+class TestNodeMemoryMonitor:
+    """节点级内存监控的调度、输出和降级行为。"""
+
+    def test_node_monitor_uses_ray_actors_when_available(self, tmp_path, monkeypatch):
+        # Ray 已初始化时应按节点调度 actor 并在退出时停止。
+        _enable_monitor(monkeypatch, interval="5")
+        calls = []
+
+        def fake_start(output_dir, interval_s):
+            calls.append(("start", output_dir, interval_s))
+            return ["actor"]
+
+        def fake_stop(actors):
+            calls.append(("stop", actors))
+
+        monkeypatch.setattr(memory_watch, "_ray_is_initialized", lambda: True)
+        monkeypatch.setattr(memory_watch, "_start_ray_node_memory_actors", fake_start)
+        monkeypatch.setattr(memory_watch, "_stop_ray_node_memory_actors", fake_stop)
+
+        with monitor_node_memory(tmp_path):
+            pass
+
+        assert calls == [("start", (tmp_path / "memory").resolve(), 5.0), ("stop", ["actor"])]
+        assert not (tmp_path / "memory").exists()
+
+    def test_local_node_monitor_writes_start_and_stop(self, tmp_path, monkeypatch):
+        # 非 Ray 环境下，local rank 0 应写 node 文件并打印节点内存摘要。
+        _enable_monitor(monkeypatch, local_rank="0")
+        lines = []
+        monkeypatch.setattr(memory_watch, "_ray_is_initialized", lambda: False)
+        monkeypatch.setattr(memory_watch, "get_logger", lambda: SimpleNamespace(info=lines.append))
+
+        with monitor_node_memory(tmp_path):
+            pass
+
+        node_output = tmp_path / "memory" / f"node_{os.uname().nodename}.jsonl"
+        records = _records(node_output)
+        assert [record["event"] for record in records] == ["start", "stop"]
+        assert all(record["host"] == os.uname().nodename for record in records)
+        assert all("cgroup" in record and "host_nodes" in record for record in records)
+        assert all("meminfo" in record and "psi" in record and "shm" in record for record in records)
+        assert lines and lines[0].startswith(f"[NodeMemReport][host={os.uname().nodename}]")
+
+    def test_local_node_monitor_skips_nonzero_local_rank(self, tmp_path, monkeypatch):
+        # 非 Ray 环境下只有 local rank 0 写节点文件，避免同节点重复采样。
+        _enable_monitor(monkeypatch, local_rank="1")
+        monkeypatch.setattr(memory_watch, "_ray_is_initialized", lambda: False)
+
+        with monitor_node_memory(tmp_path):
+            pass
+
+        assert not (tmp_path / "memory").exists()
+
+    def test_disabled_node_monitor_does_not_create_output(self, tmp_path, monkeypatch):
+        # 开关关闭时，节点监控不得创建目录或文件。
+        monkeypatch.setenv("XTUNER_MEMORY_WATCH_ENABLED", "0")
+        monkeypatch.setattr(memory_watch, "_ray_is_initialized", lambda: False)
+
+        with monitor_node_memory(tmp_path):
+            pass
+
+        assert not (tmp_path / "memory").exists()
+
+    def test_invalid_node_monitor_interval_does_not_interrupt_training(self, tmp_path, monkeypatch, capsys):
+        # 非法采样间隔应降级为不监控，训练体仍正常执行。
+        _enable_monitor(monkeypatch, interval="0")
+        monkeypatch.setattr(memory_watch, "_ray_is_initialized", lambda: False)
+        entered = False
+
+        with monitor_node_memory(tmp_path):
+            entered = True
+
+        assert entered
+        assert not (tmp_path / "memory").exists()
+        assert "[XTuner memory watch] disabled" in capsys.readouterr().err
 
 
 class TestLogMemoryEvent:
