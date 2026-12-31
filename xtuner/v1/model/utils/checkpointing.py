@@ -25,14 +25,16 @@ __all__ = [
 
 
 def unwrap_checkpoint(module: nn.Module) -> nn.Module:
-    """Unwrap nested PyTorch ``CheckpointWrapper`` layers to the underlying module, or return ``module`` as-is."""
+    """Unwrap nested PyTorch ``CheckpointWrapper`` layers to the underlying
+    module, or return ``module`` as-is."""
     while isinstance(module, CheckpointWrapper):
         module = module._checkpoint_wrapped_module
     return module
 
 
 def clean_checkpoint_fqn(fqn: str) -> str:
-    """Strip all PyTorch ``CheckpointWrapper`` internal segments from a module/parameter FQN."""
+    """Strip all PyTorch ``CheckpointWrapper`` internal segments from a
+    module/parameter FQN."""
     return ".".join(part for part in fqn.split(".") if part != "_checkpoint_wrapped_module")
 
 

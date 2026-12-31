@@ -68,7 +68,8 @@ def _permute_topk_weights(
     row_ids_map: torch.Tensor | None,
     num_out_tokens: int,
 ) -> torch.Tensor:
-    """Align ``topk_weights`` with permuted rows by reusing ``row_ids_map`` (no extra argsort)."""
+    """Align ``topk_weights`` with permuted rows by reusing ``row_ids_map`` (no
+    extra argsort)."""
     if num_out_tokens == 0 or row_ids_map is None:
         # 切片保留 autograd 连接，避免 0-token 时下游反向与 topk_weights 断链
         return topk_weights.reshape(-1)[:0]
@@ -88,7 +89,8 @@ def _permute_topk_weights(
 def _row_of_slot_from_row_ids_map(
     row_ids_map: torch.Tensor, num_tokens: int, topk: int, *, torch_permuted: bool
 ) -> torch.Tensor:
-    """Invert ``permute``'s ``row_ids_map`` to ``row_of_slot`` without re-sorting ``topk_ids``.
+    """Invert ``permute``'s ``row_ids_map`` to ``row_of_slot`` without re-
+    sorting ``topk_ids``.
 
     For torch permute ``row_ids_map[p]`` is the flat row-major slot at permuted row ``p``; for
     grouped_gemm ``row_ids_map[k * N + n]`` is already the permuted row of slot ``(n, k)``.
