@@ -15,6 +15,7 @@ from typing_extensions import NotRequired
 from xtuner.v1.config.fsdp import FSDPConfig
 from xtuner.v1.config.optim import LRConfig, OptimConfig
 from xtuner.v1.datasets.config import DataloaderConfig
+from xtuner.v1.float8.fsdp_utils import _RL_FP8_QUANTIZE_IN_BF16_ENV
 from xtuner.v1.loss import CELossConfig
 from xtuner.v1.model.base import TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
@@ -55,6 +56,42 @@ if TYPE_CHECKING:
 
 DEVICE = get_device()
 DEVICE_MODULE = get_torch_device_module()
+
+
+def _model_cfg_has_float8_enabled(model_cfg: Any) -> bool:
+    if model_cfg is None:
+        return False
+    float8_cfg = getattr(model_cfg, "float8_cfg", None)
+    if float8_cfg is not None and getattr(float8_cfg, "enable_float8", False):
+        return True
+    text_config = getattr(model_cfg, "text_config", None)
+    if text_config is not None:
+        text_float8_cfg = getattr(text_config, "float8_cfg", None)
+        if text_float8_cfg is not None and getattr(text_float8_cfg, "enable_float8", False):
+            return True
+    return False
+
+
+def _build_training_worker_runtime_env_vars(worker_cfg: WorkerConfig) -> dict[str, str]:
+    env_vars = {
+        "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
+        "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
+        "HCCL_NPU_SOCKET_PORT_RANGE": "auto",
+    }
+    has_fp8 = _model_cfg_has_float8_enabled(worker_cfg.model_cfg) or (
+        worker_cfg.critic_cfg is not None and _model_cfg_has_float8_enabled(worker_cfg.critic_cfg.model_cfg)
+    )
+    if has_fp8:
+        # RL weight sync casts weights via .bfloat16() before rollout quantization;
+        # default to BF16-rounded FP8 quantization on the training side unless the
+        # user explicitly overrides XTUNER_RL_FP8_QUANTIZE_IN_BF16.
+        explicit_val = os.environ.get(_RL_FP8_QUANTIZE_IN_BF16_ENV)
+        if explicit_val is None and ray.is_initialized():
+            job_env_vars = ray.get_runtime_context().runtime_env.env_vars()
+            if isinstance(job_env_vars, dict):
+                explicit_val = job_env_vars.get(_RL_FP8_QUANTIZE_IN_BF16_ENV)
+        env_vars[_RL_FP8_QUANTIZE_IN_BF16_ENV] = "1" if explicit_val is None else explicit_val
+    return env_vars
 
 
 class WorkerConfig(BaseModel):
@@ -162,15 +199,9 @@ class WorkerConfig(BaseModel):
         from xtuner.v1.rl.trainer.controller import TrainingController
         from xtuner.v1.rl.utils import AutoAcceleratorWorkers
 
-        TrainingWorkerCls = ray.remote(
-            runtime_env={
-                "env_vars": {
-                    "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
-                    "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
-                    "HCCL_NPU_SOCKET_PORT_RANGE": "auto",
-                }
-            }
-        )(TrainingWorker)
+        TrainingWorkerCls = ray.remote(runtime_env={"env_vars": _build_training_worker_runtime_env_vars(self)})(
+            TrainingWorker
+        )
         train_workers, _ = AutoAcceleratorWorkers.from_placement_group(TrainingWorkerCls, self, placement_group)
         ray.wait([w.ready.remote() for w in train_workers])
         controller = TrainingController(
