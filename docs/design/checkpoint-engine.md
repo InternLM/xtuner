@@ -21,11 +21,11 @@ pip install 'checkpoint-engine[p2p]'
 
 - [ x ] checkpoint-engine colocate SGLang engine 的常规权重更新
 - [ ] checkpoint-engine colocate SGLang engine 的失败引擎重启
-- [ ] checkpoint-engine colocate LMDeploy engine 的权重更新
+- [x] checkpoint-engine colocate LMDeploy engine 的权重更新
 
 ## xtuner中使用方法
 
-当前 XTuner 中 checkpoint-engine 只用于 colocate 场景下的 SGLang rollout backend。配置 rollout 时设置：
+当前 XTuner 中 checkpoint-engine 支持 colocate 场景下的 SGLang 和 LMDeploy rollout backend（LMDeploy 仅支持 `pytorch` backend）。配置 rollout 时设置：
 
 ```python
 rollout_config = RolloutConfig(
