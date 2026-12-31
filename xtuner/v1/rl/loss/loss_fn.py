@@ -77,6 +77,8 @@ def pg_loss_fn(
     pg_losses1 = -ratio * advantages
     pg_losses2 = -torch.clamp(ratio, 1 - cliprange_low, 1 + cliprange_high) * advantages
     clip_pg_losses1 = torch.maximum(pg_losses1, pg_losses2)
+    # Dual-Clip PPO (Ye et al., "Mastering Complex Control in MOBA Games with Deep Reinforcement Learning",
+    # AAAI 2020, https://arxiv.org/abs/1912.09729)
     pg_losses3 = -clip_ratio_c * advantages
     clip_pg_losses2 = torch.min(pg_losses3, clip_pg_losses1)
     pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
