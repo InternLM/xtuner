@@ -14,7 +14,7 @@ import torch
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from transformers import PreTrainedTokenizerBase
-from xtuner.v1.data_proto.messages.glm52_chat import encode_literal_text
+from xtuner.v1.data_proto.messages.literal_tokens import encode_literal_text
 
 
 DEFAULT_PREFIX_MIN_CHARS = 16

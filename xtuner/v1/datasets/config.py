@@ -13,13 +13,14 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 from torch.distributed.device_mesh import DeviceMesh
 from torch.utils.data import ConcatDataset, RandomSampler, SequentialSampler
 from torch.utils.data import DataLoader as TorchDataLoader
-from typing_extensions import TypedDict
+from typing_extensions import Self, TypedDict
 
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 from xtuner.v1.utils import get_logger, log_rank0, profile_time
 
 from ..datasets.collator import ColateItem
 from .collator import (
+    deepseek_v41_vl_sft_collator,
     fake_collator,
     glm53_vl_sft_collator,
     intern_s1_vl_sft_collator,
@@ -28,10 +29,16 @@ from .collator import (
 )
 from .dataloader import BaseDataloader, Dataloader
 from .jsonl import JsonlDataset
-from .packing import ExpandSoftPackDataset, HardPackDataset, MLLMPretrainHybridPackDataset, _LegacySoftPackDataset
+from .packing import (
+    BucketedPack,
+    ExpandSoftPackDataset,
+    HardPackDataset,
+    MLLMPretrainHybridPackDataset,
+    _LegacySoftPackDataset,
+)
 from .preset_pack import PresetPackDataset
 from .preset_sampler import PresetSampler
-from .sampler import LengthGroupedSampler, ParallelSampler
+from .sampler import LengthBucketSampler, LengthGroupedSampler, ParallelSampler
 from .utils import CachableTokenizeFunction, tokenizer_xxhash
 from .vlm_jsonl import VLMJsonlDataset
 
@@ -170,6 +177,7 @@ def build_dataloader(
         log_rank0.info("[Dataset] Start packing data of ExpandSoftPackDataset.")
         dataset = ExpandSoftPackDataset(
             datasets,
+            pack_length_buckets=dataloader_config.pack_length_buckets,
             pack_max_length=dataloader_config.pack_max_length,
             pack_chunk_size=dataloader_config.pack_chunk_size,
             pack_workers=dataloader_config.pack_workers,
@@ -216,7 +224,19 @@ def build_dataloader(
         logger.debug(f"[Dataset] (Packed) {packed_samples} samples.")
 
     sampler: LengthGroupedSampler | ParallelSampler | RandomSampler | SequentialSampler
-    if dataloader_config.group_by_length:
+    if dataloader_config.pack_length_buckets is not None:
+        assert isinstance(dataset, ExpandSoftPackDataset)
+        sampler = LengthBucketSampler(
+            dataset=dataset,
+            global_batch_size=global_batch_size,
+            dp_mesh=dp_mesh,
+            seed=seed,
+            shuffle=shuffle,
+            round_up=dataloader_config.round_up,
+            group_by_length=dataloader_config.group_by_length,
+            micro_batch_size=micro_batch_size,
+        )
+    elif dataloader_config.group_by_length:
         assert shuffle, "Currently only shuffling is supported for LengthGroupedSampler."
         assert isinstance(
             dataset, (ExpandSoftPackDataset, _LegacySoftPackDataset, HardPackDataset, MLLMPretrainHybridPackDataset)
@@ -275,6 +295,17 @@ class BaseDataloaderConfig(BaseModel):
         raise NotImplementedError
 
 
+def _collate_length_bucket(instances: list[BucketedPack], *, collator, **kwargs):
+    # 不从运行时样本反推桶宽。读图失败时也要按全局批次约定的宽度补齐。
+    width = instances[0].pack_max_length
+    if any(row.pack_max_length != width for row in instances):
+        raise ValueError("A batch cannot contain multiple pack length buckets")
+    if any(sum(item["num_tokens"] for item in row) > width for row in instances):
+        raise ValueError("Runtime tokens exceed the planned pack length bucket")
+    kwargs["pack_max_length"] = width
+    return collator(instances, **kwargs)
+
+
 class DataloaderConfig(BaseDataloaderConfig):
     model_config = ConfigDict(title="Dataloader config for xtuner", extra="forbid", arbitrary_types_allowed=True)
 
@@ -286,6 +317,7 @@ class DataloaderConfig(BaseDataloaderConfig):
             "intern_s1_vl_sft_collator",
             "qwen3_vl_sft_collator",
             "glm53_vl_sft_collator",
+            "deepseek_v41_vl_sft_collator",
             "fake_collator",
         ]
         | str,
@@ -293,8 +325,9 @@ class DataloaderConfig(BaseDataloaderConfig):
     ] = "sft_llm_collator"
     # Extra keyword arguments bound into the collator partial, for collators that need more than
     # the four arguments the dataloader supplies itself. `glm53_vl_sft_collator` needs
-    # `image_token_id`/`merge_unit` to re-check its placeholder<->patch-count invariant after
-    # pack-level truncation; both are processor constants the dataloader cannot derive. Its
+    # `image_token_id`/`merge_unit` and `deepseek_v41_vl_sft_collator` `image_token_id`/
+    # `downsample_ratio` to re-check their placeholder<->patch-count invariant after pack-level
+    # truncation; all are processor constants the dataloader cannot derive. Their
     # `media_dtype` must track the vision tower's parameter dtype (bf16 by default; set
     # torch.float32 when the tower is trained in fp32, at the cost of 2x media memory).
     collator_kwargs: Annotated[dict, Parameter(help="extra kwargs bound into the collator")] = {}
@@ -304,6 +337,9 @@ class DataloaderConfig(BaseDataloaderConfig):
         Parameter(help="__legacy is only for debug; preset requires pack_config_path and sampler_config_path"),
     ] = "soft"
     pack_max_length: Annotated[int, Parameter(help="pack max length")] = 32768
+    pack_length_buckets: Annotated[
+        list[int] | None, Parameter(help="Increasing soft pack widths ending at pack_max_length")
+    ] = None
     pack_chunk_size: Annotated[int, Parameter(help="pack chunk size")] = 10000
     pack_workers: Annotated[int, Parameter(help="pack workers")] = 8
     global_pack: Annotated[bool, Parameter(help="enable or disable global pack mode")] = True
@@ -371,12 +407,28 @@ class DataloaderConfig(BaseDataloaderConfig):
             "intern_s1_vl_sft_collator": intern_s1_vl_sft_collator,
             "qwen3_vl_sft_collator": qwen3_vl_sft_collator,
             "glm53_vl_sft_collator": glm53_vl_sft_collator,
+            "deepseek_v41_vl_sft_collator": deepseek_v41_vl_sft_collator,
             "fake_collator": fake_collator,
         }
         collator = builtin.get(self.collator) or pydoc.locate(self.collator)
         if collator is None:
             raise ImportError(f"Cannot locate collator: {self.collator}")
-        return partial(collator, **self.collator_kwargs) if self.collator_kwargs else collator
+        if self.collator_kwargs:
+            collator = partial(collator, **self.collator_kwargs)
+        if self.pack_length_buckets is not None:
+            return partial(_collate_length_bucket, collator=collator)
+        return collator
+
+    @model_validator(mode="after")
+    def _validate_pack_length_buckets(self) -> Self:
+        widths = self.pack_length_buckets
+        if widths is None:
+            return self
+        if self.pack_level != "soft" or self.sampler_type != "none" or not self.pack_to_max_length:
+            raise ValueError("pack_length_buckets requires soft packing, pack_to_max_length and no preset sampler")
+        if not widths or widths[0] <= 0 or sorted(set(widths)) != widths or widths[-1] != self.pack_max_length:
+            raise ValueError("pack_length_buckets must be positive, strictly increasing and end at pack_max_length")
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -461,6 +513,7 @@ class DataloaderConfig(BaseDataloaderConfig):
                 log_rank0.info("[Dataset] Start packing data of ExpandSoftPackDataset.")
                 dataset = ExpandSoftPackDataset(
                     datasets,
+                    pack_length_buckets=self.pack_length_buckets,
                     pack_max_length=self.pack_max_length,
                     pack_chunk_size=self.pack_chunk_size,
                     pack_workers=self.pack_workers,
@@ -530,7 +583,19 @@ class DataloaderConfig(BaseDataloaderConfig):
                 return None
 
         sampler: LengthGroupedSampler | ParallelSampler | RandomSampler | SequentialSampler | PresetSampler
-        if self.sampler_type == "preset":
+        if self.pack_length_buckets is not None:
+            assert isinstance(dataset, ExpandSoftPackDataset)
+            sampler = LengthBucketSampler(
+                dataset=dataset,
+                global_batch_size=global_batch_size,
+                dp_mesh=dp_mesh,
+                seed=seed,
+                shuffle=shuffle,
+                round_up=self.round_up,
+                group_by_length=self.group_by_length,
+                micro_batch_size=micro_batch_size,
+            )
+        elif self.sampler_type == "preset":
             assert isinstance(dataset, PresetPackDataset)
             assert self.sampler_config_path is not None
             sampler = PresetSampler(

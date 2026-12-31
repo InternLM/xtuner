@@ -23,6 +23,7 @@ from tqdm import tqdm
 from xtuner.v1.utils import get_logger, is_local_rank0, log_rank0
 from xtuner.v1.utils.executor import SharedPoolExecutor
 
+from .data_item import DataItem
 from .jsonl import JsonlDataset
 from .utils import (
     _get_mmap_dir,
@@ -67,6 +68,14 @@ def get_pack_infos_by_soft_split(inds: list[int], dataset_id: int, num_tokens: n
 
         pack_infos.append(info)
     return pack_infos
+
+
+class BucketedPack(list[DataItem]):
+    """Preserve the planned width even when runtime image decoding fails."""
+
+    def __init__(self, items: list[DataItem], pack_max_length: int):
+        super().__init__(items)
+        self.pack_max_length = pack_max_length
 
 
 class _LegacySoftPackDataset(torch.utils.data.Dataset):
@@ -117,9 +126,12 @@ class _LegacySoftPackDataset(torch.utils.data.Dataset):
         return len(self.pack_infos)
 
     def __getitem__(self, item):
-        indices = self.pack_infos[item]["indices"]
-        dataset_id = self.pack_infos[item]["dataset_id"]
-        return [self.datasets[dataset_id][i] for i in indices]
+        info = self.pack_infos[item]
+        source = self.datasets[info["dataset_id"]]
+        items = [source[i] for i in info["indices"]]
+        if "pack_max_length" in info:
+            return BucketedPack(items, info["pack_max_length"])
+        return items
 
     def load_state_dict(self, state_dict):
         if self.seed != state_dict["seed"]:
@@ -321,7 +333,9 @@ class ExpandSoftPackDataset(_LegacySoftPackDataset):
         pack_chunk_size: int = 10000,
         pack_workers: int = 8,
         seed: int | None = None,
+        pack_length_buckets: list[int] | None = None,
     ):
+        self.pack_length_buckets = pack_length_buckets
         self.pack_extra_buffer_size = pack_extra_buffer_size
         self.pack_workers = pack_workers
         self.torch_random_generator = torch.Generator()
@@ -340,17 +354,36 @@ class ExpandSoftPackDataset(_LegacySoftPackDataset):
     def get_pack_infos(
         self, dataset: Sized, dataset_id: int, num_tokens: np.ndarray, proxy_attn_flops: np.ndarray | None = None
     ):
-        inds = torch.randperm(len(dataset), generator=self.torch_random_generator).tolist()
-        pack_infos = get_pack_infos_by_expand_soft_split(
-            inds,
-            dataset_id,
-            num_tokens,
-            proxy_attn_flops,
-            pack_max_length=self.pack_max_length,
-            pack_workers=self.pack_workers,
-            pack_chunk_size=self.pack_chunk_size,
-            pack_extra_buffer_size=self.pack_extra_buffer_size,
-        )
+        inds = torch.randperm(len(dataset), generator=self.torch_random_generator).numpy()
+        widths = self.pack_length_buckets or [self.pack_max_length]
+        buckets = None
+        if self.pack_length_buckets is not None:
+            # 按单条样本的缓存长度分桶，避免长回复被短桶截断或短样本填进长桶。
+            buckets = np.searchsorted(widths, num_tokens[inds])
+            if np.any(buckets == len(widths)):
+                raise ValueError(f"A sample exceeds the largest pack length bucket ({widths[-1]})")
+
+        pack_infos = []
+        for index, width in enumerate(widths):
+            selected = inds if buckets is None else inds[buckets == index]
+            if not len(selected):
+                continue
+            # 上一桶的上限已达本桶的一半时，两条样本必定放不下，跳过候选搜索和进程间复制。
+            single = index > 0 and widths[index - 1] * 2 >= width
+            rows = get_pack_infos_by_expand_soft_split(
+                selected.tolist(),
+                dataset_id,
+                num_tokens,
+                proxy_attn_flops,
+                pack_max_length=width,
+                pack_workers=1 if single else self.pack_workers,
+                pack_chunk_size=self.pack_chunk_size,
+                pack_extra_buffer_size=0 if single else self.pack_extra_buffer_size,
+            )
+            if buckets is not None:
+                for row in rows:
+                    row["pack_max_length"] = width
+            pack_infos.extend(rows)
         total_index = []
         for infos in pack_infos:
             total_index.extend(infos["indices"])
@@ -358,6 +391,25 @@ class ExpandSoftPackDataset(_LegacySoftPackDataset):
 
         pack_infos = Dataset.from_list(pack_infos)
         return pack_infos
+
+    def get_state_dict(self):
+        state = super().get_state_dict()
+        if self.pack_length_buckets is not None:
+            state.update(
+                pack_length_buckets=self.pack_length_buckets,
+                pack_chunk_size=self.pack_chunk_size,
+                pack_extra_buffer_size=self.pack_extra_buffer_size,
+            )
+        return state
+
+    def load_state_dict(self, state_dict):
+        if self.pack_length_buckets != state_dict.get("pack_length_buckets"):
+            raise ValueError("Cannot resume with different pack_length_buckets")
+        if self.pack_length_buckets is not None:
+            for key in ("pack_chunk_size", "pack_extra_buffer_size"):
+                if state_dict.get(key) != getattr(self, key):
+                    raise ValueError(f"Cannot resume length bucketing with different {key}")
+        super().load_state_dict(state_dict)
 
 
 def _hard_pack_chunk_core(

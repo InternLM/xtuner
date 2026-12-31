@@ -43,7 +43,7 @@ from typing import Literal, cast
 import torch
 
 from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig, MuonConfig
-from xtuner.v1.datasets import OpenaiTokenizeFunctionConfig
+from xtuner.v1.datasets import DeepseekV41VLTokenizeFnConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetCombine, DatasetConfig
 from xtuner.v1.loss import CELossConfig
 from xtuner.v1.model import get_model_config_from_hf
@@ -102,7 +102,10 @@ dataset_config: list[DatasetCombine] = [
             cache_dir=os.path.join(work_dir, "jsonl_cache"),
             cache_tag=f"deepseek_v41_{sample_max_length}",
         ),
-        "tokenize_fn": OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=sample_max_length),
+        "tokenize_fn": DeepseekV41VLTokenizeFnConfig(
+            model_path=DEEPSEEK_V41_MODEL_PATH,
+            max_length=sample_max_length,
+        ),
     }
 ]
 

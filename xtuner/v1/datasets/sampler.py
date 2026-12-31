@@ -13,7 +13,7 @@ from torch.utils.data import Sampler
 from xtuner.v1.utils import get_logger, log_rank0
 
 from .jsonl import JsonlDataset
-from .packing import MLLMPretrainHybridPackDataset, _LegacySoftPackDataset
+from .packing import ExpandSoftPackDataset, MLLMPretrainHybridPackDataset, _LegacySoftPackDataset
 from .preset_pack import PresetPackDataset
 
 
@@ -23,6 +23,14 @@ except ImportError:
     Column = type("Column", (), {})  # Dummy type for backward compatibility
 
 logger = get_logger()
+
+
+def _epoch_offset(consumed: int, total_size: int) -> int:
+    """Preserve an exhausted iterator until the trainer advances the epoch."""
+    # 最后一批交付时 Trainer 还没有收到 StopIteration，零偏移只表示尚未取样。
+    if not consumed:
+        return 0
+    return consumed % total_size or total_size
 
 
 class ParallelSampler(Sampler):
@@ -94,6 +102,9 @@ class ParallelSampler(Sampler):
 
     def __iter__(self) -> Iterator[int]:
         """Iterate the indices."""
+        if self.step == self.total_size:
+            self.step = 0
+            return
         # deterministically shuffle based on epoch and seed
         if self.shuffle:
             g = torch.Generator()
@@ -129,6 +140,9 @@ class ParallelSampler(Sampler):
         Args:
             epoch (int): Epoch number.
         """
+        # 恢复偏移只属于原 epoch。调用方可能在最后一批交付后、迭代器耗尽前切轮。
+        if epoch != self.epoch or self.step == self.total_size:
+            self.step = 0
         self.epoch = epoch
 
     def load_state_dict(self, state_dict) -> None:
@@ -148,10 +162,9 @@ class ParallelSampler(Sampler):
 
     def get_state_dict(self, total_consumed_steps: int):
         # Attention! Do not set self.step here, or it will cause the next __iter__ to get less samples.
-        step_mod = total_consumed_steps % self.total_size
         return {
             "epoch": self.epoch,
-            "step": step_mod,
+            "step": _epoch_offset(total_consumed_steps, self.total_size),
             "world_size": self.world_size,
             "shuffle": self.shuffle,
             "round_up": self.round_up,
@@ -236,6 +249,9 @@ class LengthGroupedSampler(Sampler):
 
     def __iter__(self) -> Iterator[int]:
         """Iterate the indices."""
+        if self.step == self.total_size:
+            self.step = 0
+            return
         if self.seed is not None:
             self.torch_generator.manual_seed(self.seed + self.epoch)
             self.random_generator.seed(self.seed + self.epoch)
@@ -273,6 +289,9 @@ class LengthGroupedSampler(Sampler):
         Args:
             epoch (int): Epoch number.
         """
+        # 恢复偏移只属于原 epoch。调用方可能在最后一批交付后、迭代器耗尽前切轮。
+        if epoch != self.epoch or self.step == self.total_size:
+            self.step = 0
         self.epoch = epoch
 
     def load_state_dict(self, state_dict: dict) -> None:
@@ -305,10 +324,9 @@ class LengthGroupedSampler(Sampler):
             dict: The state of the sampler.
         """
         # Attention! Do not set self.step here, or it will cause the next __iter__ to get less samples.
-        step_mod = total_consumed_steps % self.total_size
         return {
             "epoch": self.epoch,
-            "step": step_mod,
+            "step": _epoch_offset(total_consumed_steps, self.total_size),
             "world_size": self.world_size,
             "round_up": self.round_up,
             "num_samples": self.num_samples,
@@ -316,3 +334,79 @@ class LengthGroupedSampler(Sampler):
             "group_batch_size": self.group_batch_size,
             "group_size": self.group_size,
         }
+
+
+class LengthBucketSampler(ParallelSampler):
+    """Build single-width global batches before sharding them over DP."""
+
+    def __init__(
+        self,
+        dataset: ExpandSoftPackDataset,
+        global_batch_size: int,
+        dp_mesh: DeviceMesh | None,
+        seed: int,
+        shuffle: bool,
+        round_up: bool,
+        group_by_length: bool,
+        micro_batch_size: int,
+    ):
+        dp_size = dp_mesh.size() if dp_mesh is not None else 1
+        if micro_batch_size < 1 or global_batch_size < 1 or global_batch_size % (dp_size * micro_batch_size):
+            raise ValueError("Length buckets require global_batch_size divisible by DP size times micro_batch_size")
+        super().__init__(dataset, global_batch_size, dp_mesh, shuffle, seed, round_up)
+        assert dataset.pack_length_buckets is not None
+        if not len(dataset):
+            raise ValueError("No samples left for length bucketing")
+        widths = np.asarray(dataset.pack_infos["pack_max_length"])
+        self.buckets = [np.flatnonzero(widths == width) for width in dataset.pack_length_buckets]
+        self.costs = np.asarray(dataset.longest) if group_by_length else None
+
+        # 每桶独立补齐或丢弃不足一批的尾部，不能用另一桶的行凑齐全局批次。
+        extra = global_batch_size - 1 if round_up else 0
+        self.batch_counts = [(len(ids) + extra) // global_batch_size for ids in self.buckets]
+        self.total_size = sum(self.batch_counts) * global_batch_size
+        self.num_samples = self.total_size // self.world_size
+        if not self.total_size:
+            raise ValueError("No length bucket holds a full global batch with round_up=False")
+
+    def __iter__(self) -> Iterator[int]:
+        if self.step == self.total_size:
+            self.step = 0
+            return
+        rng = np.random.default_rng(self.seed + self.epoch)
+        size = self.global_batch_size
+        batches = []
+        for ids, count in zip(self.buckets, self.batch_counts):
+            if not count:
+                continue
+            order = rng.permutation(ids) if self.shuffle else ids
+            # np.resize 对不足一批的小桶循环取行，对丢尾模式只取完整批次。
+            rows = np.resize(order, count * size)
+            if self.shuffle and self.costs is not None:
+                # 按注意力计算量在局部窗口内平衡各卡，窗口大小与 DP 拓扑无关。
+                window = size * min(
+                    max(count // LengthGroupedSampler.GROUP_BATCH_FACTOR, 1), LengthGroupedSampler.MAX_GROUP_BATCH_SIZE
+                )
+                for start in range(0, len(rows), window):
+                    part = rows[start : start + window]
+                    part[:] = part[np.argsort(self.costs[part], kind="stable")]
+            batches.append(rows.reshape(count, size))
+
+        plan = np.concatenate(batches)
+        if self.shuffle:
+            rng.shuffle(plan, axis=0)
+        indices = plan.reshape(-1)[self.step + self.rank :: self.world_size]
+        yield from indices.tolist()
+        self.step = 0
+
+    def get_state_dict(self, total_consumed_steps: int):
+        state = super().get_state_dict(total_consumed_steps)
+        state.update(global_batch_size=self.global_batch_size, group_by_length=self.costs is not None)
+        return state
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        current = self.get_state_dict(0)
+        for key in ("global_batch_size", "round_up", "group_by_length", "total_size"):
+            if state_dict.get(key) != current[key]:
+                raise ValueError(f"Cannot resume length bucket sampling with different {key}")
+        super().load_state_dict(state_dict)
