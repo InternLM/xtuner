@@ -39,7 +39,7 @@ from xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_codec import Glm53VLCodec, Glm
 from xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn import Glm53VLTokenizeFnConfig
 from xtuner.v1.datasets.rl_tokenize_fn import RLGlm53VLTokenizeFnConfig
 from xtuner.v1.datasets.rl_tokenize_fn.glm53_vl_tokenize_fn import RLGlm53VLTokenizeFunction
-from xtuner.v1.model.compose.glm53 import Glm53BaseConfig
+from xtuner.v1.model.glm53 import Glm53BaseConfig
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoop
 from xtuner.v1.rl.agent_loop_manager.sampler import put_to_ray
 from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter, TrainTeacherConfig

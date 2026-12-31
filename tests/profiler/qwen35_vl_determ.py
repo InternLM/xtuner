@@ -40,8 +40,8 @@ from xtuner.v1.datasets import Qwen3VLTokenizeFnConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.loss import CELossContext
 from xtuner.v1.loss.ce_loss import CELossConfig
-from xtuner.v1.model import Qwen3_5_VLMoE35BA3Config
-from xtuner.v1.model.base import ModelItem
+from xtuner.v1.model.core.base import ModelItem
+from xtuner.v1.model.qwen3_5 import Qwen3_5_VLMoE35BA3Config
 from xtuner.v1.profiler.prober import ProberList
 from xtuner.v1.profiler.prober_utils import setup_prober_list
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, set_deterministic
@@ -184,7 +184,9 @@ def _prepare_model_input(data_batch: list[dict[str, Any]], loss_cfg: CELossConfi
 
     cu_seq_lens_list = [seq_ctx.cu_seq_lens_q for seq_ctx in seq_ctx_list]
     loss_ctx_list = CELossContext.build_batches(loss_ctx_list, cu_seq_lens_list=cu_seq_lens_list, sp_mesh=None)
-    return [ModelItem(seq_ctx=seq_ctx, loss_ctx={"lm": loss_ctx}) for seq_ctx, loss_ctx in zip(seq_ctx_list, loss_ctx_list)]
+    return [
+        ModelItem(seq_ctx=seq_ctx, loss_ctx={"lm": loss_ctx}) for seq_ctx, loss_ctx in zip(seq_ctx_list, loss_ctx_list)
+    ]
 
 
 def _total_loss(outputs: Any) -> torch.Tensor:
@@ -330,9 +332,7 @@ def _print_compare_summary(diffs: list[dict[str, Any]], diff_limit: int) -> int:
         "diff_count": len(diffs),
         "examples": diffs[:diff_limit],
         "gdn_examples": [
-            d
-            for d in diffs
-            if "self_attn.A_log" in d["name"] or "self_attn.in_proj_a.weight" in d["name"]
+            d for d in diffs if "self_attn.A_log" in d["name"] or "self_attn.in_proj_a.weight" in d["name"]
         ][:diff_limit],
     }
     all_summaries: list[dict[str, Any] | None] = [None for _ in range(dist.get_world_size())]
@@ -387,7 +387,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--global-batch-size", type=int, default=16)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--reduce-dtype", choices=("bf16", "fp32"), default="bf16")
-    parser.add_argument("--compile", action="store_true", help="Enable model compile; default matches sft_qwen35_mengke")
+    parser.add_argument(
+        "--compile", action="store_true", help="Enable model compile; default matches sft_qwen35_mengke"
+    )
     parser.add_argument("--deterministic", action="store_true", help="Set deterministic torch/NCCL knobs")
     parser.add_argument("--no-prober", action="store_true", help="Disable AccProber wrappers/dumps")
     parser.add_argument("--diff-limit", type=int, default=20)

@@ -4,7 +4,7 @@ import os
 import time
 from typing import Any, Dict, List
 
-import requests
+import requests  # type: ignore[import-untyped]
 import uvicorn
 from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict, Field

@@ -1,5 +1,5 @@
 from .attention import (
-    AttnOutputs,
+    AttentionOutput,
     GatedDeltaNet,
     GatedDeltaNetConfig,
     KDAConfig,
@@ -11,12 +11,11 @@ from .attention import (
 )
 from .dispatcher import NaiveDispatcher, TorchAll2AllDispatcher, build_dispatcher
 from .head import LMHead, ValueHead
-from .rms_norm import RMSNorm
+from .rms_norm import RMSNorm, RMSNormConfig
 from .rope import (
-    Qwen3VLTextRotaryEmbedding,
+    InterleavedMRoPEEmbedding,
     RopeScalingConfig,
     RotaryEmbedding,
-    RotaryEmbeddingProtocol,
     get_rope_embedding,
 )
 from .router import GreedyRouter, GreedyRouterConfig, NoAuxRouter, NoAuxRouterConfig, RouterResults
@@ -26,6 +25,7 @@ from .router import GreedyRouter, GreedyRouterConfig, NoAuxRouter, NoAuxRouterCo
 
 __all__ = [
     "RMSNorm",
+    "RMSNormConfig",
     "MultiHeadAttention",
     "MultiLatentAttention",
     "MHAConfig",
@@ -34,7 +34,7 @@ __all__ = [
     "GatedDeltaNet",
     "KDAConfig",
     "KimiDeltaAttention",
-    "AttnOutputs",
+    "AttentionOutput",
     "RopeScalingConfig",
     "RotaryEmbedding",
     "TorchAll2AllDispatcher",
@@ -47,7 +47,6 @@ __all__ = [
     "RouterResults",
     "LMHead",
     "ValueHead",
-    "Qwen3VLTextRotaryEmbedding",
+    "InterleavedMRoPEEmbedding",
     "get_rope_embedding",
-    "RotaryEmbeddingProtocol",
 ]

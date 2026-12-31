@@ -1,6 +1,6 @@
-"""GLM52DenseDecoderLayer 多 micro-batch 行为测试。
+"""StandardDecoderLayer（GLM-5.2 DSA 注意力 + DenseMLP）多 micro-batch 行为测试。
 
-TestGLM52DenseDecoderLayerMicroBatch
+TestStandardDecoderLayerMicroBatch
     test_batched_inputs_match_independent_forwards: 等长 micro-batch 的输出与梯度等价于独立调用。
 """
 
@@ -9,30 +9,34 @@ from copy import deepcopy
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.moe.glm52 import DSAMLAConfig
-from xtuner.v1.model.moe.glm52.decoder_layer import GLM52DenseDecoderLayer
+from xtuner.v1.model.glm52 import DSAMLAConfig
+from xtuner.v1.module import RMSNorm
+from xtuner.v1.module.decoder_layer import DenseMLPConfig, StandardDecoderLayer
 
 
-def _build_dense_dsa_layer() -> GLM52DenseDecoderLayer:
-    return GLM52DenseDecoderLayer(
-        hidden_size=4,
-        intermediate_size=8,
-        hidden_act="silu",
-        attention_config=DSAMLAConfig(
-            num_attention_heads=2,
-            head_dim=2,
-            kv_lora_rank=3,
-            q_lora_rank=4,
-            qk_nope_head_dim=2,
-            qk_rope_head_dim=2,
-            v_head_dim=3,
-            index_topk=4,
-            index_head_dim=4,
-            index_n_heads=2,
-            indexer_types=["full"],
-            sparse_mla_backend="torch",
-            indexer_backend="torch",
-        ),
+def _build_dense_dsa_layer() -> StandardDecoderLayer:
+    attention = DSAMLAConfig(
+        num_attention_heads=2,
+        head_dim=2,
+        kv_lora_rank=3,
+        q_lora_rank=4,
+        qk_nope_head_dim=2,
+        qk_rope_head_dim=2,
+        v_head_dim=3,
+        index_topk=4,
+        index_head_dim=4,
+        index_n_heads=2,
+        indexer_types=["full"],
+        sparse_mla_backend="torch",
+        indexer_backend="torch",
+    ).build(hidden_size=4, layer_type="full_attention", layer_idx=0)
+    return StandardDecoderLayer(
+        layer_idx=0,
+        layer_type="full_attention",
+        attention=attention,
+        mlp=DenseMLPConfig(hidden_size=4, intermediate_size=8, hidden_act="silu").build(),
+        input_layernorm=RMSNorm(4),
+        post_attention_layernorm=RMSNorm(4),
     )
 
 
@@ -56,7 +60,9 @@ def _build_inputs() -> tuple[
     return hidden_states, position_embeddings, seq_ctx
 
 
-class TestGLM52DenseDecoderLayerMicroBatch:
+class TestStandardDecoderLayerMicroBatch:
+    """StandardDecoderLayer 微批列表输入与逐批独立前反向等价性测试。"""
+
     def test_batched_inputs_match_independent_forwards(self):
         # 验证一次多输入调用与逐 micro-batch 调用产生相同输出、输入梯度和参数梯度。
         torch.manual_seed(0)
@@ -87,10 +93,10 @@ class TestGLM52DenseDecoderLayerMicroBatch:
             )
         ]
 
-        output_hidden = outputs["hidden_states"]
-        output_ids = outputs["dsa_topk_ids"]
-        reference_hidden = tuple(result["hidden_states"] for result in reference_outputs)
-        reference_ids = tuple(result["dsa_topk_ids"] for result in reference_outputs)
+        output_hidden = [o.hidden_states for o in outputs]
+        output_ids = [o.next_carry for o in outputs]
+        reference_hidden = tuple(result.hidden_states for result in reference_outputs)
+        reference_ids = tuple(result.next_carry for result in reference_outputs)
         for output, reference_output in zip(output_hidden, reference_hidden):
             torch.testing.assert_close(output, reference_output)
         for dsa_topk_ids, reference_dsa_topk_ids in zip(output_ids, reference_ids):

@@ -93,12 +93,26 @@ class V41ImageMarkersExtra:
     ``unsharded_markers`` without an SP ``all_gather``.
     """
 
-    __slots__ = ("markers", "raw_markers")
+    __slots__ = ("markers", "raw_markers", "whole_image_count", "has_non_text")
     is_visual: ClassVar[bool] = True
 
-    def __init__(self, markers: torch.Tensor, raw_markers: torch.Tensor | None = None) -> None:
+    def __init__(
+        self,
+        markers: torch.Tensor,
+        raw_markers: torch.Tensor | None = None,
+        *,
+        whole_image_count: int | None = None,
+        has_non_text: bool | None = None,
+    ) -> None:
         self.markers = markers
         self.raw_markers = raw_markers
+        source = raw_markers if raw_markers is not None else markers
+        if whole_image_count is None:
+            whole_image_count = int((source == IMAGE).sum().item())
+        if has_non_text is None:
+            has_non_text = True if whole_image_count > 0 else bool((source != TEXT).any().item())
+        self.whole_image_count = int(whole_image_count)
+        self.has_non_text = bool(has_non_text)
 
     @property
     def unsharded_markers(self) -> torch.Tensor:
@@ -110,14 +124,22 @@ class V41ImageMarkersExtra:
         return type(self)(
             self.markers.to(device),
             self.raw_markers.to(device) if self.raw_markers is not None else None,
+            whole_image_count=self.whole_image_count,
+            has_non_text=self.has_non_text,
         )
 
     def split_sp(self, sp_mesh: DeviceMesh, *, pad_len: int) -> Self:
         if pad_len < 0:
             raise ValueError(f"V41ImageMarkersExtra.split_sp pad_len must be >= 0, got {pad_len}")
         # Pad with TEXT (-1) like SequenceContext.split() pads input_ids; raw_markers keeps the whole padded row.
+        # 尾补 TEXT(-1) 不改变全局 IMAGE 计数与非文本标记，透传主机缓存标量避免设备同步。
         padded = torch.nn.functional.pad(self.markers, (0, pad_len), value=TEXT) if pad_len > 0 else self.markers
-        return type(self)(split_for_sequence_parallel(padded, dim=-1, sp_mesh=sp_mesh), raw_markers=padded)
+        return type(self)(
+            split_for_sequence_parallel(padded, dim=-1, sp_mesh=sp_mesh),
+            raw_markers=padded,
+            whole_image_count=self.whole_image_count,
+            has_non_text=self.has_non_text,
+        )
 
     @classmethod
     def fill_missing(cls, seq_ctx: SequenceContext, reference: Self) -> Self:
@@ -131,19 +153,36 @@ class V41ImageMarkersExtra:
             token_shape = seq_ctx.inputs_embeds.shape[:-1]
         else:
             raise ValueError("Filling missing v41_image_markers requires input_ids or inputs_embeds")
-        return cls(reference.markers.new_full(token_shape, TEXT), raw_markers=None)
+        return cls(
+            reference.markers.new_full(token_shape, TEXT),
+            raw_markers=None,
+            whole_image_count=0,
+            has_non_text=False,
+        )
 
     def to_broadcast_payload(self) -> dict[str, Any]:
-        return {"markers": self.markers, "raw_markers": self.raw_markers}
+        return {
+            "markers": self.markers,
+            "raw_markers": self.raw_markers,
+            "whole_image_count": self.whole_image_count,
+            "has_non_text": self.has_non_text,
+        }
 
     @classmethod
     def from_broadcast_payload(cls, payload: Mapping[str, Any]) -> Self:
-        return cls(markers=payload["markers"], raw_markers=payload.get("raw_markers"))
+        return cls(
+            markers=payload["markers"],
+            raw_markers=payload.get("raw_markers"),
+            whole_image_count=payload.get("whole_image_count"),
+            has_non_text=payload.get("has_non_text"),
+        )
 
     @classmethod
     def cat(cls, extras: Sequence[Self], seq_ctxs: Sequence[SequenceContext]) -> Self:
         if not extras:
             raise ValueError("Cannot concatenate an empty V41ImageMarkersExtra sequence")
+        if any(e.raw_markers is not None for e in extras):
+            raise ValueError("V41ImageMarkersExtra.cat only supports unsharded extras (raw_markers must be None)")
         if any(e.markers.ndim == 0 for e in extras):
             raise ValueError("V41ImageMarkersExtra.cat requires at least 1D markers, got 0D tensor")
         batch_shape = extras[0].markers.shape[:-1]
@@ -169,8 +208,13 @@ class V41ImageMarkersExtra:
                         f"V41ImageMarkersExtra markers length {e.markers.shape[-1]} != "
                         f"SequenceContext token length {ctx_len}"
                     )
-        # cat 只在未切分的上下文上运行，合并后的负载回到未切分语义（raw_markers=None）。
-        return cls(torch.cat([e.markers for e in extras], dim=-1), raw_markers=None)
+        # cat 只在未切分的上下文上运行，合并后的负载回到未切分语义（raw_markers=None），聚合主机标量零同步。
+        return cls(
+            torch.cat([e.markers for e in extras], dim=-1),
+            raw_markers=None,
+            whole_image_count=sum(e.whole_image_count for e in extras),
+            has_non_text=any(e.has_non_text for e in extras),
+        )
 
 
 class Piece(NamedTuple):

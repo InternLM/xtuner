@@ -13,8 +13,11 @@ nothing is copied.
 """
 
 import torch
-from fla.modules.l2norm import l2norm_bwd as origin_l2norm_bwd
-from fla.modules.l2norm import l2norm_fwd as origin_l2norm_fwd
+
+from xtuner.v1.ops.base import OptionalDep
+
+
+_FLA_L2NORM_DEP = OptionalDep("fla.modules.l2norm", install_hint="pip install flash-linear-attention")
 
 
 @torch.library.custom_op(
@@ -25,7 +28,8 @@ from fla.modules.l2norm import l2norm_fwd as origin_l2norm_fwd
 def l2norm_fwd(
     x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return origin_l2norm_fwd(x, eps=eps, output_dtype=output_dtype)
+    # custom_op 本体对 Dynamo 不透明，内部经 OptionalDep 运行时取核保证模块导入期零 fla 依赖且 fullgraph 不断图
+    return _FLA_L2NORM_DEP.require().l2norm_fwd(x, eps=eps, output_dtype=output_dtype)
 
 
 @l2norm_fwd.register_fake
@@ -44,7 +48,7 @@ def l2norm_fwd_fake(
     schema="(Tensor y, Tensor rstd, Tensor dy, float eps=1e-06) -> Tensor dx",
 )
 def l2norm_bwd(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    return origin_l2norm_bwd(y, rstd, dy, eps=eps)
+    return _FLA_L2NORM_DEP.require().l2norm_bwd(y, rstd, dy, eps=eps)
 
 
 @l2norm_bwd.register_fake

@@ -491,7 +491,7 @@ class TestDeterministicSparseMLABackward:
         # 直接驱动 multi-launch driver：topk 索引含 -1 空洞与重复合法索引；
         # 576 维（GLM-5.2 形状）额外覆盖 hdim_chunk=64 的 postprocess 路径。
         # 两次运行 dq/dkv 必须逐位一致。
-        from xtuner.v1.ops.sparse_mla.cudnn_dsa_det import flash_attn_bwd_sm90_multilaunch
+        from xtuner.v1.ops.sparse_mla._cudnn_dsa_det import flash_attn_bwd_sm90_multilaunch
 
         torch.manual_seed(0)
         seq_len, num_head, topk = 129, 64, 64
@@ -515,7 +515,7 @@ class TestDeterministicSparseMLABackward:
         # 128 个 query head/kv head > tile_m=64 时 scheduler 会用 blockIdx.y 区分
         # head-tile，仅靠 blockIdx.x 的分片偏移会让两个 CTA 共享分片、静默失去
         # 逐位可重复性——必须拒绝而不是回退到 stock。
-        from xtuner.v1.ops.sparse_mla.cudnn_dsa_det import flash_attn_bwd_sm90_multilaunch
+        from xtuner.v1.ops.sparse_mla._cudnn_dsa_det import flash_attn_bwd_sm90_multilaunch
 
         seq_len, num_head, head_dim, topk = 64, 128, 512, 64
         q = torch.randn(seq_len, num_head, head_dim, device="cuda", dtype=torch.bfloat16)
@@ -533,7 +533,7 @@ class TestDeterministicSparseMLABackward:
         # 单次 launch 的 CTA 数（=seqlen_q，每 query 一个 CTA）超过分片数时，
         # blockIdx.x % n_splits 会让多个 CTA 共享分片——必须拒绝，引导走
         # multi-launch driver。
-        from xtuner.v1.ops.sparse_mla.cudnn_dsa_det import flash_attn_bwd_sm90
+        from xtuner.v1.ops.sparse_mla._cudnn_dsa_det import flash_attn_bwd_sm90
 
         sm_count = torch.cuda.get_device_properties(0).multi_processor_count
         seq_len = sm_count + 64
@@ -553,7 +553,7 @@ class TestDeterministicSparseMLABackward:
         # 分片工作区为 n_splits × full KV × head_dim 的 FP32，随 S_k 线性增长
         # （16K/512 维约 4 GiB，512K/576 维约 144 GiB）；放不下的形状必须清晰
         # 报错并给出 chunk 建议，而不是静默 CUDA OOM。
-        from xtuner.v1.ops.sparse_mla import cudnn_dsa_det
+        from xtuner.v1.ops.sparse_mla import _cudnn_dsa_det as cudnn_dsa_det
 
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1024, 1024))
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
@@ -573,7 +573,7 @@ class TestDeterministicSparseMLABackward:
     @pytest.mark.skipif(not _flash_mla_cudnn_available(), reason="requires FlashMLA + cuDNN DSA runtimes")
     def test_deterministic_workspace_uses_cached_memory(self, monkeypatch):
         # 物理空闲显存不足时，分配器已预留但未使用的缓存仍可直接满足分配，不能误报 OOM。
-        from xtuner.v1.ops.sparse_mla import cudnn_dsa_det
+        from xtuner.v1.ops.sparse_mla import _cudnn_dsa_det as cudnn_dsa_det
 
         seq_len, num_head, head_dim, topk = 64, 64, 512, 64
         q = torch.randn(seq_len, num_head, head_dim, device="cuda", dtype=torch.bfloat16)
@@ -595,7 +595,7 @@ class TestDeterministicSparseMLABackward:
         # 空闲显存只够 4 个分片时，driver 必须把每次 launch 的 query 数自动收缩到
         # 4（launch 次数等比增多）而不是直接报错；收缩后两次运行仍须逐位一致，
         # 且 dq 与正常分片数逐位相同、dkv 数值一致（仅归约分组不同，容差对齐参考测试）。
-        from xtuner.v1.ops.sparse_mla import cudnn_dsa_det
+        from xtuner.v1.ops.sparse_mla import _cudnn_dsa_det as cudnn_dsa_det
 
         seq_len, num_head, head_dim, topk = 256, 64, 512, 64
         q = torch.randn(seq_len, num_head, head_dim, device="cuda", dtype=torch.bfloat16)
@@ -625,7 +625,7 @@ class TestDeterministicSparseMLABackward:
     @pytest.mark.skipif(not _flash_mla_cudnn_available(), reason="requires FlashMLA + cuDNN DSA runtimes")
     def test_deterministic_multilaunch_uses_four_aligned_splits(self, monkeypatch):
         # 最小 4 分片的第二个 launch 从 query 4 开始，topk_length 偏移 16 字节，无需 clone 即可对齐。
-        from xtuner.v1.ops.sparse_mla import cudnn_dsa_det
+        from xtuner.v1.ops.sparse_mla import _cudnn_dsa_det as cudnn_dsa_det
 
         seq_len, num_head, head_dim, topk = 8, 64, 512, 64
         q = torch.randn(seq_len, num_head, head_dim, device="cuda", dtype=torch.bfloat16)

@@ -304,182 +304,8 @@ def pack_vl_instances(
     return ret
 
 
-def intern_s1_vl_sft_collator(
-    instances: list[list[InternS1DataItem]],
-    pack_max_length: int,
-    padding_token_idx: int,
-    pack_to_max_length: bool = True,
-    pad_chunk_size: int = 256,
-) -> list[ColateItem]:
-    ret: list[ColateItem] = []
-    for instance in instances:
-        # If the token number of the packed sample is larger than the packed_max_length
-        if (total_num_tokens := sum(i["num_tokens"] for i in instance)) > pack_max_length:
-            logger.warning(
-                f"Found packed sample with {total_num_tokens} tokens, which is larger than the `pack_max_length`"
-                f"{pack_max_length}, which is unexpected for packed dataset. dropping samples from the end."
-            )
-
-            for drop_from in range(len(instance) - 1, -1, -1):
-                if total_num_tokens - instance[drop_from]["num_tokens"] <= pack_max_length:
-                    instance = instance[:drop_from]
-                    break
-                else:
-                    total_num_tokens -= instance[drop_from]["num_tokens"]
-
-        input_ids = torch.cat([torch.tensor(i["input_ids"]).view(1, -1) for i in instance], dim=-1)
-        labels = torch.cat([torch.tensor(i["labels"]).view(1, -1) for i in instance], dim=-1)
-
-        input_ids = input_ids[:, :-1]
-        shifted_labels = labels[:, 1:]
-        num_tokens = [i["num_tokens"] for i in instance]
-        if num_tokens[-1] == 1:
-            num_tokens = num_tokens[:-1]  # remove the last sample if it is a single token
-        else:
-            num_tokens[-1] -= 1  # remove the last token if it is not a single token
-
-        assert input_ids.shape == shifted_labels.shape, (
-            f"input_ids shape {input_ids.shape} != shifted_labels shape {shifted_labels.shape}"
-        )
-
-        if pack_to_max_length:
-            pad_len = pack_max_length - input_ids.shape[-1]
-        else:
-            pad_len = 0
-
-        if pad_len > 0:
-            input_ids = pad_to_max_length(input_ids, padding_token_idx, max_length=pack_max_length, dim=-1)
-            shifted_labels = pad_to_max_length(shifted_labels, IGNORE_INDEX, max_length=pack_max_length, dim=-1)
-            pad_chunk_tokens = split_to_chunks(pad_len, pad_chunk_size)
-            num_tokens = [0] + num_tokens + pad_chunk_tokens
-
-        elif pad_len < 0:
-            raise ValueError(
-                f"Internal Error! Packed sample length {input_ids.shape[-1]} is larger than"
-                f"packed_max_lenghth {pack_max_length}. Please report the bug to xtuner"
-            )
-        else:
-            num_tokens = [0] + num_tokens
-
-        cu_seq_lens = torch.cumsum(torch.IntTensor(num_tokens), dim=0).int()
-
-        num_img_tokens: list[list] = []
-        for data in instance:
-            num_img_tokens.append(data.get("num_img_tokens", [0]))
-
-        pixel_values: list | torch.Tensor | None
-        pixel_values = [i["pixel_values"] for i in instance if "pixel_values" in i]
-        if pixel_values:
-            pixel_values = torch.cat(pixel_values, dim=0)
-        else:
-            pixel_values = None
-
-        seq_ctx = SequenceContext(
-            input_ids=input_ids,  # type: ignore
-            cu_seq_lens_q=cu_seq_lens,  # type: ignore
-            cu_seq_lens_k=cu_seq_lens,  # type: ignore
-            max_length_q=max(num_tokens),
-            max_length_k=max(num_tokens),
-            num_padding=pad_len,
-            pixel_values=pixel_values,  # type: ignore
-            num_img_tokens=num_img_tokens,
-        )
-        ret.append(
-            {
-                "seq_ctx": seq_ctx,
-                "shifted_labels": shifted_labels,
-            }
-        )
-
-    return ret
-
-
-def qwen3_vl_sft_collator(
-    instances: list[list[QwenVL3DataItem]],
-    pack_max_length: int,
-    padding_token_idx: int,
-    pack_to_max_length: bool = True,
-    pad_chunk_size: int = 256,
-) -> list[ColateItem]:
-    ret: list[ColateItem] = []
-    for instance in instances:
-        # If the token number of the packed sample is larger than the packed_max_length
-        seq_ctx, shifted_labels, instance = build_text_ctx_labels(  # type: ignore
-            instance,
-            pack_max_length,
-            padding_token_idx,
-            pack_to_max_length,
-            pad_chunk_size,
-        )
-
-        all_position_ids_none = all(
-            "position_ids" not in _instance or _instance["position_ids"] is None for _instance in instance
-        )
-
-        position_ids_list = []
-        if not all_position_ids_none:
-            for _instance in instance:
-                if "position_ids" in _instance and _instance["position_ids"] is not None:
-                    position_ids_ = _instance["position_ids"][..., :pack_max_length]
-                    position_ids_list.append(position_ids_)
-                else:
-                    position_ids_ = (
-                        torch.arange(len(_instance["input_ids"]))
-                        .view(1, 1, -1)
-                        .expand(3, len(_instance["input_ids"]), -1)
-                    )
-                    position_ids_list.append(position_ids_)
-
-        assert len(position_ids_list) == len(instance) or len(position_ids_list) == 0, (
-            f"position_ids_list length {len(position_ids_list)} != instance length {len(instance)} or "
-            f"position_ids_list is not empty"
-        )
-
-        position_ids: torch.Tensor | None = None
-        if len(position_ids_list) > 0:
-            position_ids = torch.cat(position_ids_list, dim=-1)
-            position_ids = position_ids[:, :, :-1]
-            if pack_to_max_length and pack_max_length - position_ids.shape[-1] > 0:
-                position_ids = pad_to_max_length(position_ids, 0, max_length=pack_max_length, dim=-1)
-
-        num_img_tokens: list[list[int]] = []
-        for data in instance:
-            num_img_tokens.append(data.get("num_img_tokens", [0]))
-
-        pixel_values: list | torch.Tensor | None
-        pixel_values = [i["pixel_values"] for i in instance if "pixel_values" in i]
-        if pixel_values:
-            pixel_values = torch.cat(pixel_values, dim=0)
-        else:
-            pixel_values = None
-
-        image_grid_thw: list | torch.Tensor | None
-        image_grid_thw = [i["image_grid_thw"] for i in instance if "image_grid_thw" in i]
-        if image_grid_thw:
-            image_grid_thw = torch.cat(image_grid_thw, dim=0)
-        else:
-            image_grid_thw = None
-
-        if position_ids is not None:
-            seq_ctx.position_ids = position_ids  # type: ignore
-
-        seq_ctx.pixel_values = pixel_values  # type: ignore
-        seq_ctx.image_grid_thw = image_grid_thw
-        seq_ctx.num_img_tokens = num_img_tokens
-
-        if position_ids is not None:
-            assert seq_ctx.input_ids is not None, "input_ids should not be None"
-            assert position_ids.shape[-1] == seq_ctx.input_ids.shape[-1], (
-                f"position_ids length {position_ids.shape[-1]} != input_ids length {seq_ctx.input_ids.shape[-1]}"
-            )
-        ret.append(
-            {
-                "seq_ctx": seq_ctx,
-                "shifted_labels": shifted_labels,
-            }
-        )
-
-    return ret
+def _normalize_packs(instances: Sequence[Any]) -> list[list[dict[str, Any]]]:
+    return [[instance] if isinstance(instance, dict) else list(instance) for instance in instances]
 
 
 def _reuse_single_or_cat(tensors: list[torch.Tensor]) -> torch.Tensor | None:
@@ -490,8 +316,331 @@ def _reuse_single_or_cat(tensors: list[torch.Tensor]) -> torch.Tensor | None:
     return torch.cat(tensors, dim=0) if tensors else None
 
 
+def _cat_media(items: list[dict[str, Any]], key: str, dtype: torch.dtype | None = None) -> torch.Tensor | None:
+    tensors = [i[key].to(dtype) if dtype is not None else i[key] for i in items if i.get(key) is not None]
+    return _reuse_single_or_cat(tensors)
+
+
+def _slice_item(item: Mapping[str, Any], effective_len: int, *tensor_keys: str) -> dict[str, Any]:
+    out = dict(item)
+    out["input_ids"] = item["input_ids"][:effective_len]
+    if "labels" in item:
+        out["labels"] = item["labels"][:effective_len]
+    out["num_tokens"] = effective_len
+    for key in tensor_keys:
+        val = out.get(key)
+        if val is not None:
+            out[key] = val[..., :effective_len]
+    return out
+
+
+def _base_no_loss_placeholder(padding_token_idx: int, **extra: Any) -> dict[str, Any]:
+    return {
+        "input_ids": [padding_token_idx] * 2,
+        "labels": [IGNORE_INDEX] * 2,
+        "num_tokens": 2,
+        "num_imgs": [0],
+        "num_img_tokens": [0],
+        "pixel_values": None,
+        **extra,
+    }
+
+
+class InternS1VLPackAdapter:
+    """``MediaPackAdapter`` for Intern-S1 / InternVL on top of
+    ``pack_vl_instances``."""
+
+    def __init__(
+        self,
+        padding_token_idx: int = 0,
+        image_token_id: int | None = None,
+        num_image_token: int | None = None,
+    ) -> None:
+        if num_image_token is not None and num_image_token <= 0:
+            raise ValueError(f"num_image_token must be positive, got {num_image_token}")
+        self.padding_token_idx = padding_token_idx
+        self.image_token_id = image_token_id
+        self.num_image_token = num_image_token
+
+    def is_valid_item(self, item: dict[str, Any]) -> bool:
+        pixel_values = item.get("pixel_values")
+        has_declared = "num_img_tokens" in item and item["num_img_tokens"] is not None
+        declared_tokens = sum(item["num_img_tokens"]) if has_declared else 0
+
+        if pixel_values is None:
+            if declared_tokens != 0:
+                return False
+            expected_count = 0
+        else:
+            if not isinstance(pixel_values, torch.Tensor) or pixel_values.ndim < 1 or pixel_values.shape[0] <= 0:
+                return False
+            if self.num_image_token is not None:
+                expected_count = int(pixel_values.shape[0]) * self.num_image_token
+                if has_declared and declared_tokens != expected_count:
+                    return False
+            else:
+                if has_declared and declared_tokens <= 0:
+                    return False
+                expected_count = declared_tokens
+
+        # 显式传入 image_token_id 时同步校验占位符计数；未传入时仅执行媒体结构一致性校验（D4 兼容）。
+        if self.image_token_id is not None and item["input_ids"].count(self.image_token_id) != expected_count:
+            return False
+        return True
+
+    def no_loss_placeholder(self) -> dict[str, Any]:
+        return _base_no_loss_placeholder(self.padding_token_idx)
+
+    def attach_media(self, seq_ctx: SequenceContext, items: list[dict[str, Any]]) -> SequenceContext:
+        return seq_ctx.copy(
+            pixel_values=cast(torch.FloatTensor | None, _cat_media(items, "pixel_values")),
+            num_img_tokens=[i.get("num_img_tokens", [0]) for i in items],
+        )
+
+
+def intern_s1_vl_sft_collator(
+    instances: Sequence[Sequence[InternS1DataItem] | InternS1DataItem],
+    pack_max_length: int,
+    padding_token_idx: int,
+    pack_to_max_length: bool = True,
+    pad_chunk_size: int = 256,
+    *,
+    image_token_id: int | None = None,
+    num_image_token: int | None = None,
+) -> list[ColateItem]:
+    adapter = InternS1VLPackAdapter(
+        padding_token_idx=padding_token_idx,
+        image_token_id=image_token_id,
+        num_image_token=num_image_token,
+    )
+    return pack_vl_instances(
+        _normalize_packs(instances),
+        adapter=adapter,
+        pack_max_length=pack_max_length,
+        padding_token_idx=padding_token_idx,
+        pack_to_max_length=pack_to_max_length,
+        pad_chunk_size=pad_chunk_size,
+    )
+
+
+class Qwen3VLPackAdapter:
+    """``MediaPackAdapter`` for Qwen3-VL / Qwen3.5-VL on top of
+    ``pack_vl_instances``."""
+
+    def __init__(
+        self,
+        padding_token_idx: int = 0,
+        image_token_id: int | None = None,
+        video_token_id: int | None = None,
+        merge_unit: int = 4,
+    ) -> None:
+        if merge_unit <= 0:
+            raise ValueError(f"merge_unit must be positive, got {merge_unit}")
+        self.padding_token_idx = padding_token_idx
+        self.image_token_id = image_token_id
+        self.video_token_id = video_token_id
+        self.merge_unit = merge_unit
+
+    def is_valid_item(self, item: dict[str, Any]) -> bool:
+        pixel_values = item.get("pixel_values")
+        image_grid_thw = item.get("image_grid_thw")
+        has_declared = "num_img_tokens" in item and item["num_img_tokens"] is not None
+        declared_patches = sum(item["num_img_tokens"]) if has_declared else 0
+
+        if (pixel_values is None) != (image_grid_thw is None):
+            return False
+        if pixel_values is None:
+            if declared_patches != 0:
+                return False
+            expected_count = 0
+        else:
+            if (
+                not isinstance(pixel_values, torch.Tensor)
+                or not isinstance(image_grid_thw, torch.Tensor)
+                or image_grid_thw.ndim != 2
+                or image_grid_thw.shape[-1] != 3
+                or image_grid_thw.shape[0] == 0
+                or bool((image_grid_thw <= 0).any().item())
+            ):
+                return False
+            raw_patches = int(image_grid_thw.prod(dim=1).sum().item())
+            if pixel_values.shape[0] != raw_patches or raw_patches % self.merge_unit != 0:
+                return False
+            if has_declared and declared_patches != raw_patches:
+                return False
+            expected_count = raw_patches // self.merge_unit
+
+        ids = item["input_ids"]
+        # 显式传入 image/video_token_id 时执行前后置占位符计数双检；未传入时保持 D4 媒体结构校验。
+        if self.image_token_id is not None or self.video_token_id is not None:
+            placeholder_count = ids.count(self.image_token_id) if self.image_token_id is not None else 0
+            if self.video_token_id is not None and self.video_token_id != self.image_token_id:
+                placeholder_count += ids.count(self.video_token_id)
+            if placeholder_count != expected_count:
+                return False
+
+        pos = item.get("position_ids")
+        if pos is not None and tuple(pos.shape) != (3, 1, len(ids)):
+            raise ValueError(f"Qwen3-VL position_ids shape {tuple(pos.shape)} != (3, 1, {len(ids)})")
+        return True
+
+    def truncate_item(self, item: Mapping[str, Any], effective_len: int) -> dict[str, Any]:
+        return _slice_item(item, effective_len, "position_ids")
+
+    def no_loss_placeholder(self) -> dict[str, Any]:
+        return _base_no_loss_placeholder(self.padding_token_idx, image_grid_thw=None, position_ids=None)
+
+    def attach_media(self, seq_ctx: SequenceContext, items: list[dict[str, Any]]) -> SequenceContext:
+        assert seq_ctx.input_ids is not None, "input_ids should not be None"
+        target_len = seq_ctx.input_ids.shape[-1]
+        unpadded_len = target_len - seq_ctx.num_padding
+
+        position_ids: torch.Tensor | None = None
+        if any(item.get("position_ids") is not None for item in items):
+            position_ids_list: list[torch.Tensor] = []
+            for item in items:
+                pos = item.get("position_ids")
+                if pos is not None:
+                    if tuple(pos.shape) != (3, 1, len(item["input_ids"])):
+                        raise ValueError(
+                            f"Qwen3-VL position_ids shape {tuple(pos.shape)} != (3, 1, {len(item['input_ids'])})"
+                        )
+                    position_ids_list.append(pos)
+                else:
+                    # 纯文本项混入含 3D mRoPE 的图文包时补齐 (3, 1, L)（修复原 expand(3, L, -1) 形状错误）。
+                    position_ids_list.append(torch.arange(len(item["input_ids"])).view(1, 1, -1).expand(3, 1, -1))
+            position_ids = torch.cat(position_ids_list, dim=-1)
+            if position_ids.shape[-1] != unpadded_len:
+                raise ValueError(
+                    f"Qwen3-VL packed position_ids length {position_ids.shape[-1]} != "
+                    f"unpadded input_ids length {unpadded_len}"
+                )
+            if seq_ctx.num_padding > 0:
+                position_ids = pad_to_max_length(position_ids, 0, max_length=target_len, dim=-1)
+
+        overrides: dict[str, Any] = {
+            "pixel_values": cast(torch.FloatTensor | None, _cat_media(items, "pixel_values")),
+            "image_grid_thw": _cat_media(items, "image_grid_thw"),
+            "num_img_tokens": [i.get("num_img_tokens", [0]) for i in items],
+        }
+        if position_ids is not None:
+            overrides["position_ids"] = cast(torch.LongTensor, position_ids)
+        return seq_ctx.copy(**overrides)
+
+
+def qwen3_vl_sft_collator(
+    instances: Sequence[Sequence[QwenVL3DataItem] | QwenVL3DataItem],
+    pack_max_length: int,
+    padding_token_idx: int,
+    pack_to_max_length: bool = True,
+    pad_chunk_size: int = 256,
+    *,
+    image_token_id: int | None = None,
+    video_token_id: int | None = None,
+    merge_unit: int = 4,
+) -> list[ColateItem]:
+    adapter = Qwen3VLPackAdapter(
+        padding_token_idx=padding_token_idx,
+        image_token_id=image_token_id,
+        video_token_id=video_token_id,
+        merge_unit=merge_unit,
+    )
+    return pack_vl_instances(
+        _normalize_packs(instances),
+        adapter=adapter,
+        pack_max_length=pack_max_length,
+        padding_token_idx=padding_token_idx,
+        pack_to_max_length=pack_to_max_length,
+        pad_chunk_size=pad_chunk_size,
+    )
+
+
+def _glm53_item_types(item: Mapping[str, Any]) -> torch.Tensor:
+    """Per-item ``mm_token_type_ids`` (0=text, 1=image, 2=video) as ``(1, L)``;
+    missing means all text."""
+    types = item.get("mm_token_type_ids")
+    if types is None:
+        return torch.zeros((1, len(item["input_ids"])), dtype=torch.long)
+    if tuple(types.shape) != (1, len(item["input_ids"])):
+        raise ValueError(f"GLM-5.3 per-token type shape {tuple(types.shape)} != (1, {len(item['input_ids'])})")
+    return types
+
+
+class Glm53VLPackAdapter:
+    """``MediaPackAdapter`` for GLM-5.3-Flash on top of
+    ``pack_vl_instances``."""
+
+    def __init__(
+        self,
+        image_token_id: int,
+        merge_unit: int,
+        padding_token_idx: int = 0,
+        media_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        if merge_unit <= 0:
+            raise ValueError(f"merge_unit must be positive, got {merge_unit}")
+        self.image_token_id = image_token_id
+        self.merge_unit = merge_unit
+        self.padding_token_idx = padding_token_idx
+        self.media_dtype = media_dtype
+
+    def is_valid_item(self, item: dict[str, Any]) -> bool:
+        ids = item["input_ids"]
+        placeholder_count = ids.count(self.image_token_id)
+        expected_count = sum(item.get("num_img_tokens", ())) // self.merge_unit
+        # 先按占位符计数过滤脏行，再校验幸存项的 mm_token_type_ids 存在性与 (1, L) 形状。
+        if placeholder_count != expected_count:
+            return False
+        item_types = item.get("mm_token_type_ids")
+        if item_types is None and expected_count > 0:
+            raise ValueError(
+                f"GLM-5.3 visual item requires its per-token type field (expected {expected_count} tokens)"
+            )
+        if item_types is not None and tuple(item_types.shape) != (1, len(ids)):
+            raise ValueError(f"GLM-5.3 per-token type shape {tuple(item_types.shape)} != (1, {len(ids)})")
+        return True
+
+    def truncate_item(self, item: Mapping[str, Any], effective_len: int) -> dict[str, Any]:
+        return _slice_item(item, effective_len, "mm_token_type_ids")
+
+    def no_loss_placeholder(self) -> dict[str, Any]:
+        return _base_no_loss_placeholder(
+            self.padding_token_idx, mm_token_type_ids=torch.zeros((1, 2), dtype=torch.long)
+        )
+
+    def attach_media(self, seq_ctx: SequenceContext, items: list[dict[str, Any]]) -> SequenceContext:
+        assert seq_ctx.input_ids is not None, "input_ids should not be None"
+        target_len = seq_ctx.input_ids.shape[-1]
+        unpadded_len = target_len - seq_ctx.num_padding
+
+        mm_token_type_ids = (
+            torch.cat([_glm53_item_types(i) for i in items], dim=-1)
+            if items
+            else torch.zeros((1, 0), dtype=torch.long)
+        )
+        if mm_token_type_ids.shape[-1] != unpadded_len:
+            raise ValueError(
+                f"GLM-5.3 packed mm_token_type_ids length {mm_token_type_ids.shape[-1]} != "
+                f"unpadded input_ids length {unpadded_len}"
+            )
+        if seq_ctx.num_padding > 0:
+            mm_token_type_ids = pad_to_max_length(mm_token_type_ids, 0, max_length=target_len, dim=-1)
+
+        # Worker 侧在 cat 与跨进程 IPC 前转为 media_dtype（默认 bf16），同 dtype 时 .to() 零拷贝复用。
+        return seq_ctx.copy(
+            pixel_values=cast(torch.FloatTensor | None, _cat_media(items, "pixel_values", self.media_dtype)),
+            image_grid_thw=_cat_media(items, "image_grid_thw"),
+            pixel_values_videos=cast(
+                torch.FloatTensor | None, _cat_media(items, "pixel_values_videos", self.media_dtype)
+            ),
+            video_grid_thw=_cat_media(items, "video_grid_thw"),
+            mm_token_type_ids=mm_token_type_ids,
+            num_img_tokens=[i.get("num_img_tokens", [0]) for i in items],
+        )
+
+
 def glm53_vl_sft_collator(
-    instances: list[list[Glm53VLDataItem] | Glm53VLDataItem],
+    instances: Sequence[Sequence[Glm53VLDataItem] | Glm53VLDataItem],
     pack_max_length: int,
     padding_token_idx: int,
     image_token_id: int,
@@ -500,147 +649,22 @@ def glm53_vl_sft_collator(
     pad_chunk_size: int = 256,
     media_dtype: torch.dtype = torch.bfloat16,
 ) -> list[ColateItem]:
-    """Collate GLM-5.3 packs into text contexts and concatenated media.
-
-    Args:
-        instances (list[list[Glm53VLDataItem] | Glm53VLDataItem]): Tokenized items, one inner
-            list per pack; a lone item is a pack of one (``pack_level="none"``).
-        pack_max_length (int): Maximum packed token length.
-        padding_token_idx (int): Padding token id for ``input_ids``.
-        image_token_id (int): Image placeholder token id, re-checked against the patch
-            count after pack-level truncation.
-        merge_unit (int): Vision tower spatial-merge unit (``spatial_merge_size ** 2``).
-        pack_to_max_length (bool): Pad every pack up to ``pack_max_length``.
-        pad_chunk_size (int): Padding granularity when ``pack_to_max_length`` is off.
-        media_dtype (torch.dtype): Transport dtype applied element-wise to image/video
-            patches before the pack-level concat (worker side, pre-IPC). Keep it equal to
-            the vision tower's parameter dtype (bf16 by default); a lower-precision value
-            under an fp32 tower rounds the patches at pack time.
-
-    Returns:
-        list[ColateItem]: One ``{"seq_ctx", "shifted_labels"}`` dict per pack.
-    """
-    ret: list[ColateItem] = []
-    for instance in instances:
-        if isinstance(instance, dict):
-            instance = [instance]
-        # 占位符计数与媒体特征不符的样本（纯文本含字面 <|image|>、cache/runtime 计数漂移等）
-        # 会在模型 splice 时计数错位崩溃；打包前丢弃并告警，不让单条异常样本中断训练——
-        # 线上 256 卡 Step 8 挂掉的直接原因就是此处原来的逐样本 assert。pack 末尾用 padding
-        # 补齐，丢样本不改变序列长度，DP 各 rank 的 collective 序列保持同步。
-        kept_instance: list[Glm53VLDataItem] = []
-        for data in instance:
-            placeholder_count = data["input_ids"].count(image_token_id)
-            expected_count = sum(data.get("num_img_tokens", [])) // merge_unit
-            if placeholder_count != expected_count:
-                logger.warning(
-                    f"GLM-5.3-Flash visual placeholder count {placeholder_count} != expected {expected_count}; "
-                    f"discard sample (num_tokens={data.get('num_tokens')}) from this pack instead of "
-                    "halting training."
-                )
-                continue
-            # 先过滤占位符不匹配的脏行，再对幸存样本做截断前类型字段存在性与 (1, L) 形状校验。
-            item_types = data.get("mm_token_type_ids")
-            if item_types is None and expected_count > 0:
-                raise ValueError(
-                    f"GLM-5.3 visual item requires its per-token type field (expected {expected_count} tokens)"
-                )
-            if item_types is not None and tuple(item_types.shape) != (1, len(data["input_ids"])):
-                raise ValueError(
-                    f"GLM-5.3 per-token type shape {tuple(item_types.shape)} != (1, {len(data['input_ids'])})"
-                )
-            kept_instance.append(data)
-        if not kept_instance:
-            # 单样本 pack 是正常情况（长样本独占一个 pack、长度分组尾部等），整包被滤只说明
-            # 这个 pack 恰好没有好样本，推不出系统性故障；此时 raise 会让单条脏样本中断训练
-            # （E02 回归）。退回无 loss 占位项，照常走 build_text_ctx_labels：pack_to_max_length
-            # 补 padding 保持序列长度，labels 全 IGNORE 对 loss 贡献为 0，与 runtime 通道
-            # _discard_damaged_sample 的占位语义一致。系统性数据/代码问题由数据集级统计与
-            # 配置校验暴露，不在此处报错。
-            no_loss_placeholder: Glm53VLDataItem = {
-                "input_ids": [padding_token_idx] * 2,
-                "labels": [IGNORE_INDEX] * 2,
-                "num_tokens": 2,
-                "num_imgs": [0],
-                "num_img_tokens": [0],
-                "mm_token_type_ids": torch.zeros((1, 2), dtype=torch.long),
-            }
-            kept_instance = [no_loss_placeholder]
-        seq_ctx, shifted_labels, instance = build_text_ctx_labels(  # type: ignore
-            kept_instance,
-            pack_max_length,
-            padding_token_idx,
-            pack_to_max_length,
-            pad_chunk_size,
-        )
-
-        num_img_tokens: list[list[int]] = [data.get("num_img_tokens", [0]) for data in instance]
-
-        # Cast image/video patches to the transport dtype (default bf16) on the worker side,
-        # before cat and the cross-process IPC: the vision tower's patch_embed casts patches to
-        # its parameter dtype anyway, so fp32 media would only double the bytes crossing shm,
-        # main-process residency, and H2D. No-op when the dtypes already match.
-        pixel_values = _reuse_single_or_cat(
-            [i["pixel_values"].to(media_dtype) for i in instance if "pixel_values" in i]
-        )
-        image_grid_thw = _reuse_single_or_cat([i["image_grid_thw"] for i in instance if "image_grid_thw" in i])
-        pixel_values_videos = _reuse_single_or_cat(
-            [i["pixel_values_videos"].to(media_dtype) for i in instance if "pixel_values_videos" in i]
-        )
-        video_grid_thw = _reuse_single_or_cat([i["video_grid_thw"] for i in instance if "video_grid_thw" in i])
-
-        # mm_token_type_ids must track input_ids through the exact same [:, :-1] drop + pad
-        # (design doc §8.3). Slice each item to its own (possibly pack-truncated) input_ids
-        # length first, so the rare single-oversized-item edge case in `build_text_ctx_labels`
-        # (which truncates that item's input_ids/labels but knows nothing about this
-        # GLM53-specific field) can't leave a stale, longer mm_token_type_ids behind.
-        # Pure-text survivors without mm_token_type_ids default to 0.
-        mm_token_type_ids = torch.cat(
-            [
-                i["mm_token_type_ids"][:, : len(i["input_ids"])]
-                if i.get("mm_token_type_ids") is not None
-                else torch.zeros((1, len(i["input_ids"])), dtype=torch.long)
-                for i in instance
-            ],
-            dim=-1,
-        )
-        mm_token_type_ids = mm_token_type_ids[:, :-1]
-        if seq_ctx.num_padding > 0:
-            mm_token_type_ids = pad_to_max_length(mm_token_type_ids, 0, max_length=pack_max_length, dim=-1)
-
-        assert seq_ctx.input_ids is not None, "input_ids should not be None"
-        assert mm_token_type_ids.shape[-1] == seq_ctx.input_ids.shape[-1], (
-            f"mm_token_type_ids length {mm_token_type_ids.shape[-1]} != input_ids length {seq_ctx.input_ids.shape[-1]}"
-        )
-
-        # Re-assert the placeholder<->patch-count invariant per sample after truncation: the
-        # pre-filter above has already dropped samples that were corrupt on arrival, so a
-        # failure here means build_text_ctx_labels's own pack-level truncation desynced media
-        # from text — a packing bug, not dirty data, and it must stay loud instead of silently
-        # training on half a visual span (design doc §8.4).
-        for data in instance:
-            placeholder_count = data["input_ids"].count(image_token_id)
-            expected_count = sum(data.get("num_img_tokens", [])) // merge_unit
-            assert placeholder_count == expected_count, (
-                f"GLM-5.3-Flash visual placeholder count {placeholder_count} != expected {expected_count} "
-                "after pack truncation; pack_max_length is too small to hold this sample's visual span."
-            )
-
-        seq_ctx.pixel_values = pixel_values  # type: ignore
-        seq_ctx.image_grid_thw = image_grid_thw
-        seq_ctx.pixel_values_videos = pixel_values_videos  # type: ignore
-        seq_ctx.video_grid_thw = video_grid_thw
-        seq_ctx.mm_token_type_ids = mm_token_type_ids
-        seq_ctx.num_img_tokens = num_img_tokens
-
-        ret.append(
-            {
-                "seq_ctx": seq_ctx,
-                "shifted_labels": shifted_labels,
-            }
-        )
-
-    return ret
+    """Collate GLM-5.3 packs via ``pack_vl_instances`` into text contexts and
+    concatenated media."""
+    adapter = Glm53VLPackAdapter(
+        image_token_id=image_token_id,
+        merge_unit=merge_unit,
+        padding_token_idx=padding_token_idx,
+        media_dtype=media_dtype,
+    )
+    return pack_vl_instances(
+        _normalize_packs(instances),
+        adapter=adapter,
+        pack_max_length=pack_max_length,
+        padding_token_idx=padding_token_idx,
+        pack_to_max_length=pack_to_max_length,
+        pad_chunk_size=pad_chunk_size,
+    )
 
 
 def _deepseek_v41_span_tokens(data: Mapping[str, Any], downsample_ratio: int) -> int:
@@ -712,27 +736,15 @@ class DeepseekV41VLPackAdapter:
         return True
 
     def truncate_item(self, item: Mapping[str, Any], effective_len: int) -> dict[str, Any]:
-        out = dict(item)
-        out["input_ids"] = item["input_ids"][:effective_len]
-        out["labels"] = item["labels"][:effective_len]
-        out["num_tokens"] = effective_len
         # 辅助逐 token 字段同步截到 effective_len，image_grid_thw 保持原值以便复查切半图像段。
-        value = out.get("token_types")
-        if value is not None:
-            out["token_types"] = value[..., :effective_len]
+        out = _slice_item(item, effective_len, "token_types")
         out["_post_shift_truncated"] = True
         return out
 
     def no_loss_placeholder(self) -> dict[str, Any]:
-        return {
-            "input_ids": [self.padding_token_idx] * 2,
-            "labels": [IGNORE_INDEX] * 2,
-            "num_tokens": 2,
-            "num_imgs": [0],
-            "num_img_tokens": [0],
-            "token_types": torch.full((1, 2), TEXT, dtype=torch.long),
-            "pixel_values": None,
-        }
+        return _base_no_loss_placeholder(
+            self.padding_token_idx, token_types=torch.full((1, 2), TEXT, dtype=torch.long)
+        )
 
     def attach_media(self, seq_ctx: SequenceContext, items: list[dict[str, Any]]) -> SequenceContext:
         # pack_vl_instances 传入的 items 已截到 post-shift 的 effective_len，长度之和必须等于未补齐长度，再按 num_padding 补 TEXT(-1)。
@@ -755,12 +767,8 @@ class DeepseekV41VLPackAdapter:
         mm_token_type_ids[markers != TEXT] = int(ModalityId.IMAGE)
 
         return seq_ctx.copy(
-            pixel_values=_reuse_single_or_cat(
-                [i["pixel_values"].to(self.media_dtype) for i in items if i.get("pixel_values") is not None]
-            ),
-            image_grid_thw=_reuse_single_or_cat(
-                [i["image_grid_thw"] for i in items if i.get("image_grid_thw") is not None]
-            ),
+            pixel_values=cast(torch.FloatTensor | None, _cat_media(items, "pixel_values", self.media_dtype)),
+            image_grid_thw=_cat_media(items, "image_grid_thw"),
             num_img_tokens=[data.get("num_img_tokens", [0]) for data in items],
             mm_token_type_ids=mm_token_type_ids,
             extras={**seq_ctx.extras, "v41_image_markers": V41ImageMarkersExtra(markers=markers)},
@@ -805,9 +813,8 @@ def deepseek_v41_vl_sft_collator(
         padding_token_idx=padding_token_idx,
         media_dtype=media_dtype,
     )
-    packs = [[instance] if isinstance(instance, dict) else list(instance) for instance in instances]
     return pack_vl_instances(
-        cast(list[list[dict[str, Any]]], packs),
+        _normalize_packs(instances),
         adapter=adapter,
         pack_max_length=pack_max_length,
         padding_token_idx=padding_token_idx,

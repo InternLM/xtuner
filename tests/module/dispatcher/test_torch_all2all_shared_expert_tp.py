@@ -168,7 +168,7 @@ def _assert_shared_expert_tp_async_stages(
     assert stages["async_all_gather_rows"] == ["dispatch"]
     assert stages["async_all_gather_per_rank_metadata"] == ["dispatch"]
     assert stages["async_reduce_scatter_rows_sum"] == ["combine"]
-    assert set(stages["comm_stream"]) == {dispatcher._comm_stream.cuda_stream}
+    assert set(stages["comm_stream"]) == {dispatcher._comm_stream.cuda_stream}  # type: ignore[union-attr]
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA/NCCL is required for real All2All ExpertTP validation.")

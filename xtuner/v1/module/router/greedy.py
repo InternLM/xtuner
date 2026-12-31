@@ -4,14 +4,13 @@ from typing import Annotated, Literal
 
 import torch
 from cyclopts import Parameter
-from pydantic import BaseModel, ConfigDict
-from torch import nn
+from pydantic import ConfigDict
 from torch.nn import functional as F
 
-from .protocol import RouterProtocol, RouterResults
+from xtuner.v1.module.decoder_layer.contract import Router, RouterConfig, RouterResults
 
 
-class GreedyRouterConfig(BaseModel):
+class GreedyRouterConfig(RouterConfig):
     model_config = ConfigDict(extra="forbid")
     scoring_func: Annotated[Literal["sigmoid", "softmax"], Parameter(group="router")]
     router_scaling_factor: Annotated[float, Parameter(group="router")]
@@ -27,6 +26,7 @@ class GreedyRouterConfig(BaseModel):
         cfg = self.model_dump()
         use_grouped_router = cfg.pop("use_grouped_router")
         router_n_groups = cfg.pop("router_n_groups")
+        cfg.pop("supports_bias_update", None)
         if use_grouped_router:
             print("Using GreedyGroupedRouter")
             assert router_n_groups is not None, "router_n_groups must be specified for GreedyGroupedRouter"
@@ -44,7 +44,7 @@ class GreedyRouterConfig(BaseModel):
             )
 
 
-class GreedyRouter(nn.Module, RouterProtocol):
+class GreedyRouter(Router):
     def __init__(
         self,
         *,
@@ -87,14 +87,20 @@ class GreedyRouter(nn.Module, RouterProtocol):
 
         # moe forward
         # (e, )
-        tokens_per_expert = torch.histc(topk_ids, bins=self.n_routed_experts, min=0, max=self.n_routed_experts)
+        # CPU torch.histc 不支持 int64；转 float 计数后转回原 dtype，与 CUDA 一致保留 -1 哨兵过滤
+        tokens_per_expert = torch.histc(
+            topk_ids.float() if topk_ids.device.type == "cpu" else topk_ids,
+            bins=self.n_routed_experts,
+            min=0,
+            max=self.n_routed_experts,
+        ).to(topk_ids.dtype)
 
         return {
             "logits": logits,
             "router_weights": routing_weights,
             "topk_weights": topk_weights,
             "topk_ids": topk_ids,
-            "topkens_per_expert": tokens_per_expert,
+            "tokens_per_expert": tokens_per_expert,
         }
 
 
@@ -163,12 +169,18 @@ class GreedyGroupedRouter(GreedyRouter):
 
         # moe forward
         # (e, )
-        tokens_per_expert = torch.histc(topk_ids, bins=self.n_routed_experts, min=0, max=self.n_routed_experts)
+        # CPU torch.histc 不支持 int64；转 float 计数后转回原 dtype，与 CUDA 一致保留 -1 哨兵过滤
+        tokens_per_expert = torch.histc(
+            topk_ids.float() if topk_ids.device.type == "cpu" else topk_ids,
+            bins=self.n_routed_experts,
+            min=0,
+            max=self.n_routed_experts,
+        ).to(topk_ids.dtype)
 
         return {
             "logits": logits,
             "router_weights": routing_weights,
             "topk_weights": topk_weights,
             "topk_ids": topk_ids,
-            "topkens_per_expert": tokens_per_expert,
+            "tokens_per_expert": tokens_per_expert,
         }

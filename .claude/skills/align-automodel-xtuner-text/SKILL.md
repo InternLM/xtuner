@@ -190,7 +190,7 @@ independent, or counting non-independent localization as a blind-test pass.
   reported choice after checking rank/restart boundaries. Exit `1` means a criterion failed, `2` an input/
   execution error; descriptive exit `0` is not a pass. A scalar criterion pass is not a training-parity verdict.
 - `--plot` is optional and requires matplotlib; run from the repository root. Self-test without training:
-  `python3 .claude/skills/align-automodel-xtuner-text/scripts/test_compare_step_metrics.py`.
+  `python3 .agents/skills/align-automodel-xtuner-text/scripts/test_compare_step_metrics.py`.
 
 **Behavior changes in this version** (older invocations may now fail loudly):
 - Criterion mode requires `--expected-updates START:END` and full coverage on both sides.

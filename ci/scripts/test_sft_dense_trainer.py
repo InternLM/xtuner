@@ -14,7 +14,7 @@ from xtuner.v1.config import (
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.datasets import FTDPTokenizeFnConfig
 from xtuner.v1.loss import CELossContext
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense8BConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense8BConfig
 from xtuner.v1.train.trainer import Trainer
 from xtuner.v1.utils.compile import maybe_compile
 import argparse

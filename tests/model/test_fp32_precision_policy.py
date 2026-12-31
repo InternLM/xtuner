@@ -1,10 +1,9 @@
 """FP32 declaration contract for `PrecisionPolicy`.
 
-TestPrecisionPolicyDeclarations
-    declarations resolve to runtime names, drive the checkpoint dtype, and are validated
+TestPrecisionPolicyDeclarations     declarations resolve to runtime names, drive the checkpoint dtype, and are
+validated
 
-TestPinnedGradReduction
-    pinned parameters are reduced exactly once, on every model family that can own them
+TestPinnedGradReduction     pinned parameters are reduced exactly once, on every model family that can own them
 """
 
 from __future__ import annotations
@@ -15,9 +14,10 @@ from torch.distributed.tensor import DTensor, Replicate
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model.compose.base import BaseComposeModel
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense, Qwen3DenseConfig
+from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.core.compose import BaseComposeModel
+from xtuner.v1.model.hf import bind_hf_checkpoint_io
+from xtuner.v1.model.qwen3 import Qwen3Dense, Qwen3DenseConfig
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig
 
 
@@ -45,20 +45,19 @@ class _WeightOnlyModel(BaseModel):
 
     def __init__(self) -> None:
         super().__init__(XTunerBaseModelConfig())
+        bind_hf_checkpoint_io(self)
         self.weight = nn.Parameter(torch.ones(4, dtype=torch.float32))
         self.bias = nn.Parameter(torch.ones(4, dtype=torch.float32))
         self.register_buffer("running_stat", torch.ones(4, dtype=torch.float32))
         self.fp32_param_names = ("weight",)
         self.fp32_buffer_names = ("running_stat",)
-        self._init_load_spec()
-
-    def to_hf_key_list(self, key: str) -> list[str]:
-        return [key]
+        self._notify_weights_rematerialized()
 
 
 class _GatedDeltaNetHolder(BaseModel):
     def __init__(self) -> None:
         super().__init__(XTunerBaseModelConfig())
+        bind_hf_checkpoint_io(self)
         self.self_attn = GatedDeltaNetConfig(
             num_value_heads=2,
             num_key_heads=1,
@@ -68,10 +67,7 @@ class _GatedDeltaNetHolder(BaseModel):
             hidden_act="silu",
             rms_norm_eps=1e-6,
         ).build(hidden_size=16)
-        self._init_load_spec()
-
-    def to_hf_key_list(self, key: str) -> list[str]:
-        return [key]
+        self._notify_weights_rematerialized()
 
 
 class TestPrecisionPolicyDeclarations:
@@ -87,11 +83,11 @@ class TestPrecisionPolicyDeclarations:
 
     def test_unknown_declaration_fails_loudly(self):
         model = _WeightOnlyModel()
-        model.fp32_param_names = ("wieght",)
+        model.fp32_param_names = ("unknown_param",)
         try:
-            model.precision.param_names
+            model.sync_precision()
         except ValueError as exc:
-            assert "wieght" in str(exc)
+            assert "unknown_param" in str(exc)
         else:
             raise AssertionError("a misspelt declaration must not resolve silently")
 
@@ -100,6 +96,7 @@ class TestPrecisionPolicyDeclarations:
         # A real module declaration reaches the checkpoint through its runtime name, with no HF key
         # namespace involved.
         model.layers["0"].input_layernorm.fp32_param_names = ("weight",)
+        model.sync_precision()
         assert model.precision.save_dtype("layers.0.input_layernorm.weight", torch.bfloat16, is_buffer=False) == (
             torch.float32
         )
@@ -117,6 +114,7 @@ class TestPrecisionPolicyDeclarations:
     def test_undeclared_buffer_keeps_its_runtime_dtype_on_save(self):
         model = _WeightOnlyModel()
         model.fp32_buffer_names = ()
+        model.sync_precision()
         assert model.precision.save_dtype("running_stat", torch.float32, is_buffer=True) == torch.float32
         # A bf16 persistent buffer stays bf16; saving must not rewrite unrelated buffers.
         assert model.precision.save_dtype("running_stat", torch.bfloat16, is_buffer=True) == torch.bfloat16

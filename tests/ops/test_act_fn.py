@@ -7,9 +7,9 @@ TestClampedSwigluFP32
     test_differs_from_the_native_formula_in_bfloat16                 bfloat16 下与原实现不同
     test_router_weights_go_into_the_float32_product                  路由权重乘在 float32 的乘积里，梯度流到权重
     test_without_router_weights_nothing_changes                      不给路由权重时结果不变
-    test_triton_clamped_swiglu_fp32_kernels_on_cpu_interpreter       Triton CPU 解释器校验融合/非融合前后向核
+    test_triton_clamped_swiglu_fp32_kernels_on_cpu_interpreter       Triton CPU 解释器校验融合/非融合前后向核与 NaN 传播
     test_triton_custom_ops_fake_and_compile_contracts                校验 custom_op register_fake、0 行与 fullgraph 编译
-    test_triton_cuda_public_entrypoints_eager_and_compile            真 GPU 校验融合/非融合公开入口的前反向对齐与 fullgraph 编译
+    test_triton_cuda_public_entrypoints_eager_and_compile            真 GPU 校验融合/非融合公开入口前反向对齐、oracle 回退与 fullgraph 编译
 
 TestActFnSelection
     test_gated_act_fn_in_fp32_matches_the_fused_function             分开的两路投影与拼接版本逐位相同
@@ -23,6 +23,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -30,9 +31,15 @@ import torch.nn.functional as F
 from pydantic import ValidationError
 
 import xtuner
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
-from xtuner.v1.ops import act_fn as act_fn_ops
-from xtuner.v1.ops.act_fn import get_gated_act_fn, native_clamped_swiglu, native_clamped_swiglu_fp32
+from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
+from xtuner.v1.ops.act_fn import (
+    TRITON_CLAMPED_SWIGLU_FP32_ACT,
+    TritonClampedSwiGLUFP32Op,
+    get_gated_act_fn,
+    native_clamped_swiglu,
+    native_clamped_swiglu_fp32,
+    resolve_routed_clamped_swiglu,
+)
 
 
 LIMIT = 10.0
@@ -103,20 +110,19 @@ class TestClampedSwigluFP32:
 
     def test_triton_clamped_swiglu_fp32_kernels_on_cpu_interpreter(self):
         # 通过 Triton CPU 解释器直接跑前/反向两枚 Triton kernel，覆盖跨行列瓦片、限幅边界、
-        # 有无 router_weights、仅求 grad_w 以及融合/非融合布局的数值与梯度对齐。
-        if not getattr(act_fn_ops, "_HAS_TRITON", False):
+        # 有无 router_weights、仅求 grad_w、NaN 传播以及融合/非融合布局的数值与梯度对齐。
+        if not TRITON_CLAMPED_SWIGLU_FP32_ACT.is_available("cuda"):
             pytest.skip("triton clamped_swiglu_fp32 kernels are unavailable")
         repo_root = Path(xtuner.__file__).resolve().parent.parent
         script = """
 import torch
 import triton
-from xtuner.v1.ops.act_fn import (
+from xtuner.v1.ops.act_fn import get_gated_act_fn, native_clamped_swiglu_fp32
+from xtuner.v1.ops.act_fn._clamped_swiglu_triton import (
     _CLAMPED_SWIGLU_COLS,
     _CLAMPED_SWIGLU_ROWS,
     _clamped_swiglu_fp32_bwd_kernel,
     _clamped_swiglu_fp32_fwd_kernel,
-    get_gated_act_fn,
-    native_clamped_swiglu_fp32,
 )
 
 torch.manual_seed(29)
@@ -126,10 +132,10 @@ bwd_grid = (triton.cdiv(rows, _CLAMPED_SWIGLU_ROWS),)
 
 # 1) 融合布局 + router_weights（含限幅上/下界与严格越界值）
 x_f32 = torch.randn(rows, 2 * width, dtype=torch.float32) * 8.0
-x_f32[0, 0] = limit          # gate == limit（梯度放行）
-x_f32[0, 1] = limit + 5.0    # gate > limit（梯度归零）
-x_f32[0, width + 0] = limit  # up == limit（梯度放行）
-x_f32[0, width + 1] = -limit # up == -limit（梯度放行）
+x_f32[0, 0] = limit                 # gate == limit（梯度放行）
+x_f32[0, 1] = limit + 5.0           # gate > limit（梯度归零）
+x_f32[0, width + 0] = limit         # up == limit（梯度放行）
+x_f32[0, width + 1] = -limit        # up == -limit（梯度放行）
 x_f32[0, width + 2] = limit + 4.0   # up > limit（梯度归零）
 x_f32[0, width + 3] = -limit - 4.0  # up < -limit（梯度归零）
 w_f32 = torch.rand(rows, dtype=torch.float32) * 1.5
@@ -233,24 +239,49 @@ _clamped_swiglu_fp32_bwd_kernel[bwd_grid](
 )
 torch.testing.assert_close(dg_triton, ref_g.grad, rtol=1e-5, atol=1e-5)
 torch.testing.assert_close(du_triton, ref_u.grad, rtol=1e-5, atol=1e-5)
+
+# 4) NaN 传播契约：PropagateNan.ALL 确保 NaN 不被 tl.minimum/maximum 静默吞为 limit
+nan_x = torch.tensor([[float("nan"), 10.0, 1.0, float("nan")], [1.0, 2.0, 3.0, 4.0]], dtype=torch.float32)
+nan_w = torch.tensor([0.5, 0.5], dtype=torch.float32)
+nan_out = torch.empty(2, 2, dtype=torch.float32)
+_clamped_swiglu_fp32_fwd_kernel[(1, 1)](
+    nan_x, nan_x, nan_w, nan_out,
+    4, 4, 2, 2,
+    2, 2, limit,
+    HAS_WEIGHTS=True, ROWS=_CLAMPED_SWIGLU_ROWS, COLS=_CLAMPED_SWIGLU_COLS,
+)
+assert torch.isnan(nan_out[0, 0]) and torch.isnan(nan_out[0, 1])
+assert torch.isfinite(nan_out[1]).all()
+nan_dx = torch.empty_like(nan_x)
+nan_dw = torch.empty_like(nan_w)
+_clamped_swiglu_fp32_bwd_kernel[(1,)](
+    nan_x, nan_x, nan_w, torch.ones(2, 2), nan_dx, nan_dx, nan_dw,
+    4, 4, 2, 2,
+    2, limit, width=2,
+    HAS_WEIGHTS=True, WRITE_GATE_GRAD=True, WRITE_UP_GRAD=True, WRITE_W_GRAD=True,
+    ROWS=_CLAMPED_SWIGLU_ROWS, COLS=_CLAMPED_SWIGLU_COLS,
+)
+assert nan_dx[0, 0].item() == 0.0 and nan_dx[0, 3].item() == 0.0 and torch.isnan(nan_dw[0])
 print("OK")
 """
         env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
         env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
-        result = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300
-        )
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "OK" in result.stdout
 
     def test_triton_custom_ops_fake_and_compile_contracts(self):
         # 校验 custom_op 的 Meta(register_fake) / register_autograd 契约（含 0 行、3D、1D+标量权重、可选 grad）
         # 以及 fullgraph=True 动态编译无 graph break。
-        if not getattr(act_fn_ops, "_HAS_TRITON", False):
+        if not TRITON_CLAMPED_SWIGLU_FP32_ACT.is_available("cuda"):
             pytest.skip("triton clamped_swiglu_fp32 custom ops are unavailable")
-
-        fused_op = act_fn_ops._clamped_swiglu_fp32_cuda
-        unfused_op = act_fn_ops._clamped_swiglu_fp32_unfused_cuda
+        resolve_routed_clamped_swiglu()
+        from xtuner.v1.ops.act_fn._clamped_swiglu_triton import (
+            _clamped_swiglu_fp32_cuda as fused_op,
+        )
+        from xtuner.v1.ops.act_fn._clamped_swiglu_triton import (
+            _clamped_swiglu_fp32_unfused_cuda as unfused_op,
+        )
 
         # 2D + router_weights
         fx = torch.empty((12, 32), dtype=torch.bfloat16, device="meta", requires_grad=True)
@@ -315,7 +346,9 @@ print("OK")
         )
         out_c.sum().backward()
 
-        compiled_unfused = torch.compile(get_gated_act_fn("silu", LIMIT, act_in_fp32=True), fullgraph=True, dynamic=True)
+        compiled_unfused = torch.compile(
+            get_gated_act_fn("silu", LIMIT, act_in_fp32=True), fullgraph=True, dynamic=True
+        )
         cg = torch.randn(4, 16, dtype=torch.float32, requires_grad=True)
         cu = torch.randn(4, 16, dtype=torch.float32, requires_grad=True)
         out_cu = compiled_unfused(cg, cu)
@@ -324,11 +357,12 @@ print("OK")
         )
         out_cu.sum().backward()
 
+    @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
     def test_triton_cuda_public_entrypoints_eager_and_compile(self):
-        # 通过真实公开入口在 CUDA 上实跑融合/非融合前反向、0 行空输入、非连续张量、限幅边界
-        # 及 torch.compile(fullgraph=True, dynamic=True)，防止包装层传参或编译契约回归。
-        if not getattr(act_fn_ops, "_HAS_TRITON", False):
+        # 通过真实公开入口在 CUDA 上实跑融合/非融合前反向、0 行空输入、非连续张量、限幅边界、
+        # XTUNER_HF_IMPL 实时回退及 torch.compile(fullgraph=True, dynamic=True)。
+        if not TRITON_CLAMPED_SWIGLU_FP32_ACT.is_available("cuda"):
             pytest.skip("triton clamped_swiglu_fp32 custom ops are unavailable")
 
         torch.manual_seed(41)
@@ -380,7 +414,7 @@ print("OK")
         assert x0.grad is not None and x0.grad.shape == (0, 2 * width)
         assert w0.grad is not None and w0.grad.shape == (0,)
 
-        # 2) 非融合入口 get_gated_act_fn("silu", LIMIT, act_in_fp32=True)（shared experts）
+        # 2) 非融合入口 get_gated_act_fn("silu", LIMIT, act_in_fp32=True) & TritonClampedSwiGLUFP32Op.call_split
         unfused_fn = get_gated_act_fn("silu", LIMIT, act_in_fp32=True)
         g_cpu = x_cpu[:, :width].contiguous()
         u_cpu = x_cpu[:, width:].contiguous()
@@ -396,6 +430,14 @@ print("OK")
         torch.testing.assert_close(out_unfused.cpu(), ref_unfused.detach(), rtol=2**-7, atol=1e-2)
         torch.testing.assert_close(g_cuda.grad.cpu(), ref_g.grad, rtol=2**-7, atol=1e-2)
         torch.testing.assert_close(u_cuda.grad.cpu(), ref_u.grad, rtol=2**-7, atol=1e-2)
+
+        # XTUNER_HF_IMPL=true 实时切回 PyTorch oracle
+        op = TritonClampedSwiGLUFP32Op(limit=LIMIT)
+        with patch.dict(os.environ, {"XTUNER_HF_IMPL": "true"}):
+            oracle_fused = op(x_cuda.detach(), router_weights=w_cuda.detach())
+            oracle_split = op.call_split(g_cuda.detach(), u_cuda.detach())
+        torch.testing.assert_close(oracle_fused.cpu(), ref_out.detach(), rtol=0, atol=0)
+        torch.testing.assert_close(oracle_split.cpu(), ref_unfused.detach(), rtol=0, atol=0)
 
         # 3) 真 CUDA 上 torch.compile(fullgraph=True, dynamic=True) 无断图且与 Eager 一致
         compiled_fused = torch.compile(native_clamped_swiglu_fp32, fullgraph=True, dynamic=True)
@@ -449,9 +491,7 @@ print("OK")
         torch.testing.assert_close(tu.grad, tu_eag.grad, rtol=0, atol=0)
 
         # 5) NaN 传播契约：有效 gate/up 为 NaN 时不得被 tl.minimum/maximum 静默吞为有限值
-        nan_x_cpu = torch.tensor(
-            [[float("nan"), 10.0, 1.0, float("nan")], [1.0, 2.0, 3.0, 4.0]], dtype=torch.float32
-        )
+        nan_x_cpu = torch.tensor([[float("nan"), 10.0, 1.0, float("nan")], [1.0, 2.0, 3.0, 4.0]], dtype=torch.float32)
         nan_w_cpu = torch.tensor([0.5, 0.5], dtype=torch.float32)
         ref_nx = nan_x_cpu.clone().requires_grad_(True)
         ref_nw = nan_w_cpu.clone().requires_grad_(True)

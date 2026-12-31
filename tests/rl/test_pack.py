@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from xtuner.v1.data_proto.rl_data import RolloutState, count_mm_patches
-from xtuner.v1.model import Qwen3Dense4BConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense4BConfig
 from xtuner.v1.rl.distillation import (
     DistillationConfig,
     DistillationTrainerAdapter,

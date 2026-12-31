@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from collections import defaultdict
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.distributed as dist
@@ -10,15 +12,16 @@ from torch.distributed.tensor import DTensor
 from torch.utils.hooks import RemovableHandle
 from typing_extensions import TypedDict
 
-from xtuner.v1.model import MoE
-from xtuner.v1.model.base import BaseModel as XTunerBaseModel
-from xtuner.v1.model.base import ModelItem
 from xtuner.v1.module import LMHead, MHAConfig, MLAConfig, MultiHeadAttention, MultiLatentAttention
 from xtuner.v1.module.attention.gated_deltanet import FusedRMSNormGated, has_fused_rms_norm_gated
-from xtuner.v1.module.decoder_layer.dense_decoder_layer import DenseDecoderLayer
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEDecoderLayer
+from xtuner.v1.module.decoder_layer.contract import AttentionOutput, DecoderLayerContract
 from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.dtensor import cal_total_norm, group_tensors_by_device_mesh_and_placements
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.model.core import BaseModel as XTunerBaseModel
+    from xtuner.v1.model.core import ModelItem, MoEModelOutputs
 
 
 DEVICE = get_device()
@@ -26,14 +29,12 @@ DEVICE = get_device()
 
 RMS_NORM_MONITOR_MODULES = (
     nn.Embedding,
-    DenseDecoderLayer,
-    MoEDecoderLayer,
+    DecoderLayerContract,
     LMHead,
 )
 
 SMALL_VAL = -1e9
 
-MOE_MODEL_CLS = (MoE,)
 ATTENTION_CLS = (MultiHeadAttention, MultiLatentAttention)
 
 
@@ -124,7 +125,7 @@ class InternalMetricsRecorder:
                     elif self._attn_monitor_type == "softmax_lse":
                         self.attn_max_lse[module.name] = torch.tensor(SMALL_VAL).to(DEVICE)
 
-        if isinstance(self.model, MoE):
+        if getattr(self.model, "moe_runtime", None) is not None:
             if self.internal_metrics_cfg.monitor_moe_router_logits_stats:
                 metrics["router_logits_max"] = {}
                 metrics["router_logits_mean"] = {}
@@ -205,12 +206,13 @@ class InternalMetricsRecorder:
         """Register attention output hook as a forward hook."""
         self._check_closed()
 
-        def hook(module, input, output):
-            if output.get("softmax_lse") is not None:
-                self.attn_max_lse[module.name] = torch.max(self.attn_max_lse[module.name], output["softmax_lse"].max())
+        def hook(module, input, output: AttentionOutput):
+            softmax_lse, attn_logits = output.softmax_lse, output.attn_logits
+            if softmax_lse is not None:
+                self.attn_max_lse[module.name] = torch.max(self.attn_max_lse[module.name], softmax_lse.max())
 
-            if output.get("attn_logits") is not None:
-                self.attn_max_logits[module.name] = max(self.attn_max_logits[module.name], output["attn_logits"].max())
+            if attn_logits is not None:
+                self.attn_max_logits[module.name] = torch.max(self.attn_max_logits[module.name], attn_logits.max())
 
         hook_handle: RemovableHandle = module.register_forward_hook(hook)
         self.hooks.append(hook_handle)
@@ -238,7 +240,10 @@ class InternalMetricsRecorder:
                 self.calculate_module_weight_min_max(module.A_log, f"{self._clean_module_name(name)}.A_log")
 
         additional_kwargs = {}
-        if self.internal_metrics_cfg.monitor_moe_router_logits_stats and isinstance(self.model, MoE):
+        if (
+            self.internal_metrics_cfg.monitor_moe_router_logits_stats
+            and getattr(self.model, "moe_runtime", None) is not None
+        ):
             # for MoE model, add additional kwargs to return necessary stats
             additional_kwargs["return_router_logits"] = True
 
@@ -254,11 +259,11 @@ class InternalMetricsRecorder:
                 seq_ctx = data_batch["seq_ctx"]
                 loss_ctx = data_batch["loss_ctx"]
 
-                output = self.model(seq_ctx=seq_ctx, loss_ctx=loss_ctx, **additional_kwargs)  # type:ignore[arg-type]
+                output = cast("MoEModelOutputs", self.model(seq_ctx=seq_ctx, loss_ctx=loss_ctx, **additional_kwargs))
 
                 if (
                     self.internal_metrics_cfg.monitor_moe_load_balance_stats
-                    and (cur_tokens_per_expert := output.tokens_per_expert_global) is not None
+                    and (cur_tokens_per_expert := getattr(output, "tokens_per_expert_global", None)) is not None
                 ):
                     # At this point, tokens_per_expert_global is already all-reduced into current rank.
                     # [num_layers, num_experts]
@@ -269,7 +274,7 @@ class InternalMetricsRecorder:
 
                 if (
                     self.internal_metrics_cfg.monitor_moe_router_logits_stats
-                    and (cur_router_logits := output.router_logits) is not None
+                    and (cur_router_logits := getattr(output, "router_logits", None)) is not None
                 ):
                     for layer_name, router_logits in cur_router_logits.items():
                         # [bsz, packed_len, num_experts]

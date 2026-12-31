@@ -1,14 +1,15 @@
 import os
+
 import torch
 import torch.distributed as dist
 from torch import nn
 
-from transformers import AutoModelForCausalLM, AutoConfig
-
+from transformers import AutoConfig, AutoModelForCausalLM
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE30BA3Config
+from xtuner.v1.model.qwen3 import Qwen3MoE30BA3Config
 from xtuner.v1.module.rope.rope import FourierEmbedding, RopeParametersConfig
 from xtuner.v1.utils.device import get_device
+
 
 DEVICE = get_device()
 
@@ -22,7 +23,7 @@ class MyModel(nn.Module):
             # same usage with MoE.__init__()
             self.fope = FourierEmbedding(config)
         self.fc = nn.Linear(10, 10)
-    
+
     def forward(self, x, position_ids):
         cos, sin = self.fope(x, position_ids)
         y = self.fc(x)
@@ -35,14 +36,16 @@ class TestFoPE(DeterministicDDPTestCase):
         torch.accelerator.set_device_index(int(dist.get_rank()))
 
         # 1. create & operate
-        model_cfg = Qwen3MoE30BA3Config(rope_parameters_cfg=RopeParametersConfig(
-            rope_type="default",
-            rope_theta=1000000.0,
-            # fope specific parameters
-            fope_init_factor=0.1,
-            fope_sep_head=True,
-            num_inv_freq=None,
-        ))
+        model_cfg = Qwen3MoE30BA3Config(
+            rope_parameters_cfg=RopeParametersConfig(
+                rope_type="default",
+                rope_theta=1000000.0,
+                # fope specific parameters
+                fope_init_factor=0.1,
+                fope_sep_head=True,
+                num_inv_freq=None,
+            )
+        )
         model = MyModel(model_cfg).to(DEVICE)
 
         # 2. check
@@ -50,15 +53,15 @@ class TestFoPE(DeterministicDDPTestCase):
         world_size = dist.get_world_size()
         # torch gather sin_coef and cos_coef tensors from all ranks
         sin_coef, cos_coef = model.fope.sin_coef, model.fope.cos_coef
-        sin_coef_list = [torch.zeros_like(sin_coef) for _ in range(world_size)] if rank == 0 else None 
-        cos_coef_list = [torch.zeros_like(cos_coef) for _ in range(world_size)] if rank == 0 else None 
+        sin_coef_list = [torch.zeros_like(sin_coef) for _ in range(world_size)] if rank == 0 else None
+        cos_coef_list = [torch.zeros_like(cos_coef) for _ in range(world_size)] if rank == 0 else None
         dist.gather(sin_coef, sin_coef_list, dst=0)
         dist.gather(cos_coef, cos_coef_list, dst=0)
         if rank == 0:
             for i in range(world_size):
                 assert torch.equal(sin_coef, sin_coef_list[i])
                 assert torch.equal(cos_coef, cos_coef_list[i])
-    
+
     def test_fope_forward(self):
         self.create_pg(DEVICE)
         torch.accelerator.set_device_index(int(dist.get_rank()))
@@ -76,7 +79,8 @@ class TestFoPE(DeterministicDDPTestCase):
             max_position_embeddings=seq_len,
             rope_parameters_cfg=RopeParametersConfig(
                 **fope_scaling_kwargs,
-            ))
+            ),
+        )
         fope = FourierEmbedding(model_cfg).to(DEVICE)
 
         # prepare input
@@ -100,11 +104,7 @@ class TestFoPE(DeterministicDDPTestCase):
         print(f"hf_config: {hf_config}")
 
         hf_model = AutoModelForCausalLM.from_pretrained(
-            QWEN3_MOE_FOPE_PATH,
-            config=hf_config,
-            dtype=torch.bfloat16,
-            trust_remote_code=True,
-            device_map=DEVICE
+            QWEN3_MOE_FOPE_PATH, config=hf_config, dtype=torch.bfloat16, trust_remote_code=True, device_map=DEVICE
         )
         print(f"hf_model.model.rotary_emb.num_inv_freq: {hf_model.model.rotary_emb.num_inv_freq}")
         with torch.no_grad():

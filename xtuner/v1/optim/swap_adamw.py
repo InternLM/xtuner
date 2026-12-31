@@ -5,13 +5,23 @@ import torch
 from torch.optim.adam import adam as torch_adam
 
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module
+from xtuner.v1.utils.dtensor import SAFE_FOREACH_NUMEL
 
-from .adamw import AdamW
+from .adamw import AdamW, _iter_aligned_chunks
+from .adamw import _safe_foreach_numel as _adamw_safe_foreach_numel
 
 
 DEVICE = get_device()
 DEVICE_MODULE = get_torch_device_module()
 logger = get_logger()
+_DEFAULT_SAFE_FOREACH_NUMEL: int = SAFE_FOREACH_NUMEL
+# Cap per-chunk host<->device staging per moment tensor at 64M elements (~256 MiB FP32).
+_SWAP_CHUNK_MAX_NUMEL: int = 64 * 1024 * 1024
+
+
+def _swap_chunk_limit() -> int:
+    limit = SAFE_FOREACH_NUMEL if SAFE_FOREACH_NUMEL != _DEFAULT_SAFE_FOREACH_NUMEL else _adamw_safe_foreach_numel()
+    return max(1, min(limit, _SWAP_CHUNK_MAX_NUMEL))
 
 
 class SwapAdamW(AdamW):
@@ -229,6 +239,7 @@ class SwapAdamW(AdamW):
             with torch.enable_grad():
                 loss = closure()
 
+        chunk_limit = _swap_chunk_limit()
         for group in self.param_groups:
             amsgrad = bool(group["amsgrad"])
             beta1, beta2 = group["betas"]
@@ -248,20 +259,15 @@ class SwapAdamW(AdamW):
                 assert isinstance(cpu_exp_avg, torch.Tensor)
                 assert isinstance(cpu_exp_avg_sq, torch.Tensor)
 
-                exp_avg = self._to_local_tensor(cpu_exp_avg).to(device=DEVICE, non_blocking=True)
-                exp_avg_sq = self._to_local_tensor(cpu_exp_avg_sq).to(device=DEVICE, non_blocking=True)
-                max_exp_avg_sq = None
-                if amsgrad:
-                    assert isinstance(cpu_max_exp_avg_sq, torch.Tensor)
-                    max_exp_avg_sq = self._to_local_tensor(cpu_max_exp_avg_sq).to(device=DEVICE, non_blocking=True)
-
-                torch_adam(
-                    [self._to_local_tensor(param)],
-                    [self._to_local_tensor(param.grad)],
-                    [exp_avg],
-                    [exp_avg_sq],
-                    [max_exp_avg_sq] if max_exp_avg_sq is not None else [],
-                    [step_tensor],
+                local_param = self._to_local_tensor(param)
+                local_grad = self._to_local_tensor(param.grad)
+                local_cpu_exp_avg = self._to_local_tensor(cpu_exp_avg)
+                local_cpu_exp_avg_sq = self._to_local_tensor(cpu_exp_avg_sq)
+                local_cpu_max_exp_avg_sq = (
+                    self._to_local_tensor(cpu_max_exp_avg_sq) if amsgrad and cpu_max_exp_avg_sq is not None else None
+                )
+                target_device = local_param.device
+                adam_kwargs = dict(
                     amsgrad=amsgrad,
                     has_complex=torch.is_complex(param),
                     lr=group["lr"],
@@ -279,11 +285,57 @@ class SwapAdamW(AdamW):
                     decoupled_weight_decay=group["decoupled_weight_decay"],
                 )
 
-                # Write the updated moments back into the same pinned host buffers.
-                self._to_local_tensor(cpu_exp_avg).copy_(exp_avg, non_blocking=True)
-                self._to_local_tensor(cpu_exp_avg_sq).copy_(exp_avg_sq, non_blocking=True)
-                if amsgrad and max_exp_avg_sq is not None:
-                    self._to_local_tensor(cpu_max_exp_avg_sq).copy_(max_exp_avg_sq, non_blocking=True)
+                if local_param.numel() <= chunk_limit:
+                    exp_avg = local_cpu_exp_avg.to(device=target_device, non_blocking=True)
+                    exp_avg_sq = local_cpu_exp_avg_sq.to(device=target_device, non_blocking=True)
+                    max_exp_avg_sq = (
+                        local_cpu_max_exp_avg_sq.to(device=target_device, non_blocking=True)
+                        if local_cpu_max_exp_avg_sq is not None
+                        else None
+                    )
+                    torch_adam(
+                        [local_param],
+                        [local_grad],
+                        [exp_avg],
+                        [exp_avg_sq],
+                        [max_exp_avg_sq] if max_exp_avg_sq is not None else [],
+                        [step_tensor],
+                        **adam_kwargs,
+                    )
+                    # Write the updated moments back into the same pinned host buffers.
+                    local_cpu_exp_avg.copy_(exp_avg, non_blocking=True)
+                    local_cpu_exp_avg_sq.copy_(exp_avg_sq, non_blocking=True)
+                    if local_cpu_max_exp_avg_sq is not None and max_exp_avg_sq is not None:
+                        local_cpu_max_exp_avg_sq.copy_(max_exp_avg_sq, non_blocking=True)
+                else:
+                    # 大张量按 chunk_limit 分块做 H2D -> AdamW -> D2H，避免整表搬运 OOM 或 32-bit foreach 溢出。
+                    chunk_inputs: tuple[torch.Tensor, ...] = (
+                        (local_param, local_grad, local_cpu_exp_avg, local_cpu_exp_avg_sq, local_cpu_max_exp_avg_sq)
+                        if local_cpu_max_exp_avg_sq is not None
+                        else (local_param, local_grad, local_cpu_exp_avg, local_cpu_exp_avg_sq)
+                    )
+                    step_before = step_tensor.clone()
+                    for chunk in _iter_aligned_chunks(chunk_inputs, chunk_limit):
+                        exp_avg = chunk[2].to(device=target_device, non_blocking=True)
+                        exp_avg_sq = chunk[3].to(device=target_device, non_blocking=True)
+                        max_exp_avg_sq = chunk[4].to(device=target_device, non_blocking=True) if amsgrad else None
+                        chunk_kwargs = adam_kwargs
+                        if adam_kwargs["fused"] and not all(t.is_contiguous() for t in (chunk[0], chunk[1])):
+                            chunk_kwargs = {**adam_kwargs, "fused": False}
+                        torch_adam(
+                            [chunk[0]],
+                            [chunk[1]],
+                            [exp_avg],
+                            [exp_avg_sq],
+                            [max_exp_avg_sq] if max_exp_avg_sq is not None else [],
+                            [step_before.clone()],
+                            **chunk_kwargs,
+                        )
+                        chunk[2].copy_(exp_avg, non_blocking=True)
+                        chunk[3].copy_(exp_avg_sq, non_blocking=True)
+                        if amsgrad and max_exp_avg_sq is not None:
+                            chunk[4].copy_(max_exp_avg_sq, non_blocking=True)
+                    step_tensor.add_(1)
 
         DEVICE_MODULE.synchronize()
         return loss

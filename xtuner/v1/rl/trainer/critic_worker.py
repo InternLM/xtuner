@@ -12,8 +12,8 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from xtuner.v1.config.optim import LRConfig, OptimConfig
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.engine.train_engine import TrainEngine
-from xtuner.v1.model.base import ModelItem, TransformerConfig
-from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.model.core.base import ModelItem, TransformerConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig
 from xtuner.v1.rl.advantage.gae import normalize_with_moments
 from xtuner.v1.rl.advantage.stats import TokenStats
 from xtuner.v1.rl.loss import CriticLossConfig
@@ -88,7 +88,9 @@ class CriticWorker(RoleWorker):
     def __init__(self, worker_cfg: CriticWorkerConfig, ctx: RoleContext, fsdp_cfg) -> None:
         super().__init__(worker_cfg, ctx)
         model_cfg = worker_cfg.model_cfg
-        head_cfg = model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
+        head_cfg = cast(
+            TransformerConfig, model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
+        )
         if head_cfg.head_config.type != "value_head":
             raise ValueError("CriticWorker requires model_cfg.head_config.type='value_head'")
         self.engine = TrainEngine(

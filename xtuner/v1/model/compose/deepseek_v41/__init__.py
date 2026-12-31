@@ -1,15 +1,7 @@
-# Copyright (c) OpenMMLab. All rights reserved.
-from .deepseek_v41_config import DeepseekV41AlignerConfig, DeepseekV41BaseConfig, DeepseekV41VisionConfig
-from .modeling_aligner import DeepseekV41Aligner
-from .modeling_deepseek_v41 import DeepseekV41ForConditionalGeneration
-from .modeling_vision import DeepseekV41VisionModel
+"""Compatibility re-export for external read-only ``dsv41-alignment-
+handoff/align/vision/sft_dsv41_reduced_vl.py``."""
+
+from xtuner.v1.model.deepseek_v41 import DeepseekV41BaseConfig as DeepseekV41BaseConfig
 
 
-__all__ = [
-    "DeepseekV41VisionConfig",
-    "DeepseekV41AlignerConfig",
-    "DeepseekV41BaseConfig",
-    "DeepseekV41VisionModel",
-    "DeepseekV41Aligner",
-    "DeepseekV41ForConditionalGeneration",
-]
+__all__ = ["DeepseekV41BaseConfig"]

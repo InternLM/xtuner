@@ -73,11 +73,11 @@ jobs:
       - name: Linting
         run: |
           if [ "${{ needs.detect_changes.outputs.only_rl }}" = "true" ]; then
-            lint_target="xtuner/v1/rl"
+            lint_targets="xtuner/v1/rl tests/rl"
           else
-            lint_target="xtuner/v1"
+            lint_targets="xtuner/v1 xtuner/_testing plugins/mini_agent tests/plugins/mini_agent tests/rl tests/ops tests/module tests/model"
           fi
-          pre-commit run --files $(find "$lint_target" -type f)
+          pre-commit run --files $(find $lint_targets -type f) .dev_scripts/check_agent_boundaries.py .dev_scripts/check_model_boundaries.py .dev_scripts/_model_boundary_*.py
 
   unit_test:
     runs-on: [h_cluster]

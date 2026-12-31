@@ -45,8 +45,9 @@ from xtuner._testing.testcase import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.config.optim import AdamWConfig, MuonConfig
 from xtuner.v1.engine.train_engine import TrainEngine
-from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.module.decoder_layer.dense_decoder_layer import DenseMLP
+from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.hf import bind_hf_checkpoint_io
+from xtuner.v1.module.decoder_layer.dense_mlp import DenseMLPConfig
 from xtuner.v1.optim import AdamW, SwapAdamW
 from xtuner.v1.optim.muon import Muon, _muonsplit_newton_schulz, adamw_update_foreach, zeropower_via_newtonschulz5
 
@@ -245,13 +246,14 @@ class ToyMoEModel(BaseModel):
 
     def __init__(self, config: ToyMoEModelConfig):
         super().__init__(config)
+        bind_hf_checkpoint_io(self)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         # 4 linear layers to fill a full batch (Muon regular, all_to_all)
         self.fcs = nn.ModuleList([nn.Linear(config.hidden_size, config.hidden_size, bias=False) for _ in range(4)])
         # DenseMLP — 3 more Muon regular params (remainder batch, agrs)
-        self.mlp = DenseMLP(
+        self.mlp = DenseMLPConfig(
             hidden_size=config.hidden_size, intermediate_size=config.intermediate_size, hidden_act="silu"
-        )
+        ).build()
         self.norm = nn.LayerNorm(config.hidden_size)
         # fused_w1w3: (n_routed_experts * 2 * moe_intermediate_size, hidden_size)
         self.fused_w1w3 = nn.Linear(

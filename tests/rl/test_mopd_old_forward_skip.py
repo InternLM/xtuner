@@ -31,7 +31,7 @@ import torch
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.loss import LogProbConfig
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense0P6BConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense0P6BConfig
 from xtuner.v1.rl.distillation.trainer_adapter import DistillationTrainerAdapter
 from xtuner.v1.rl.loss import DistillationLossConfig, GRPOLossConfig
 from xtuner.v1.rl.rollout_is import RolloutImportanceSampling

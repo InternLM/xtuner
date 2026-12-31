@@ -10,6 +10,7 @@
   - test_legacy_deepstack_top_level_fields_preserved
 - TestSequenceContextLifecycle
   - test_to_keeps_media_on_cpu_and_moves_eager_and_extras
+  - test_to_keeps_media_grids_on_cpu_and_cat_copy_preserve
   - test_to_npu_policy_keeps_cu_seq_lens_on_cpu_with_shared_identity
   - test_to_respects_offload_rollout_routed_experts_and_meta_offsets
   - test_copy_invalidates_raw_caches_only_when_overridden
@@ -21,6 +22,9 @@
   - test_cat_and_from_list_merge_extras_via_classmethod
   - test_cat_fills_partial_extras_via_fill_missing_hook
   - test_cat_partial_extras_without_hook_or_mixed_types_still_raise
+  - test_cat_concatenates_cu_seq_lens_q_cpu_and_handles_optional_none
+  - test_chunk_with_2d_block_table_tensor
+  - test_sp_domain_slice_validate_shard_size_and_clear_raw_embeds_cache
 - TestVisualExtraTeacherStripping
   - test_pack_strips_visual_extras_only_for_plain_text_consumer
 """
@@ -242,16 +246,15 @@ class TestSequenceContextContract:
         ds = DeepStackExtra((torch.ones(1, 4),), torch.ones(1, 2, dtype=torch.bool))
         assert ds.is_visual is True and not hasattr(ds, "__dict__")
 
-    def test_legacy_deepstack_top_level_fields_preserved(self) -> None:
-        # 验证过渡期顶层 deepstack_visual_embeds / visual_pos_masks 构造、copy、data 兼容不丢字段
-        embeds = [torch.ones(2, 4)]
-        masks = torch.ones(1, 9, dtype=torch.bool)
-        ctx = _make_ctx(deepstack_visual_embeds=embeds, visual_pos_masks=masks)
-        assert ctx.deepstack_visual_embeds is embeds and ctx.visual_pos_masks is masks
-        cp = ctx.copy(num_padding=0)
-        assert cp.deepstack_visual_embeds is embeds and cp.visual_pos_masks is masks
-        rebuilt = SequenceContext(**ctx.data)
-        assert rebuilt.deepstack_visual_embeds is embeds and rebuilt.visual_pos_masks is masks
+    def test_deepstack_top_level_fields_removed(self) -> None:
+        # 验证已废弃的顶层 DeepStack 字段不再被 SequenceContext 接受或挂载，统一走 extras["deepstack"]
+        import inspect
+
+        params = inspect.signature(SequenceContext.__init__).parameters
+        assert "deepstack_visual_embeds" not in params and "visual_pos_masks" not in params
+        ctx = _make_ctx()
+        assert not hasattr(ctx, "deepstack_visual_embeds") and not hasattr(ctx, "visual_pos_masks")
+        assert "deepstack_visual_embeds" not in ctx.data and "visual_pos_masks" not in ctx.data
 
 
 class TestSequenceContextLifecycle:
@@ -274,6 +277,49 @@ class TestSequenceContextLifecycle:
         assert ctx.position_ids is not None and ctx.position_ids.device.type == "meta"
         assert ctx.max_length_q.device.type == "cpu" and ctx.max_length_k.device.type == "cpu"
         assert ctx.extras["m"].tokens.device.type == "meta"  # type: ignore[attr-defined]
+
+    def test_to_keeps_media_grids_on_cpu_and_cat_copy_preserve(self) -> None:
+        # 验证 image_grid_thw 与 video_grid_thw 经 .to() 保持 CPU 驻留与对象身份，cat() 走 cat0 且 copy() 透传
+        # 示例:
+        #   c1(img=[[1,2,2]], vid=[[2,2,2]]) + c2(img=[[1,4,4]], vid=[[3,2,2]])
+        #   cat -> img=[[1,2,2],[1,4,4]], vid=[[2,2,2],[3,2,2]] (CPU)
+        #   packed.to("meta"/"cuda") -> input_ids 上目标设备，image_grid_thw/video_grid_thw 留 CPU 原对象
+        c1 = _make_ctx(
+            seq_len=4,
+            num_padding=0,
+            image_grid_thw=torch.tensor([[1, 2, 2]], dtype=torch.long),
+            video_grid_thw=torch.tensor([[2, 2, 2]], dtype=torch.long),
+            mm_token_type_ids=torch.tensor([[0, 1, 2, 0]], dtype=torch.long),
+        )
+        c2 = _make_ctx(
+            seq_len=5,
+            num_padding=1,
+            image_grid_thw=torch.tensor([[1, 4, 4]], dtype=torch.long),
+            video_grid_thw=torch.tensor([[3, 2, 2]], dtype=torch.long),
+            mm_token_type_ids=torch.tensor([[0, 1, 2, 0, 0]], dtype=torch.long),
+        )
+        packed = SequenceContext.cat([c1, c2])
+        assert packed.image_grid_thw is not None and packed.video_grid_thw is not None
+        assert packed.image_grid_thw.tolist() == [[1, 2, 2], [1, 4, 4]]
+        assert packed.video_grid_thw.tolist() == [[2, 2, 2], [3, 2, 2]]
+
+        img_grid_ref = packed.image_grid_thw
+        vid_grid_ref = packed.video_grid_thw
+        copied = packed.copy(num_padding=0)
+        assert copied.image_grid_thw is img_grid_ref and copied.video_grid_thw is vid_grid_ref
+
+        target_devices: list[torch.device | str] = [torch.device("meta")]
+        if torch.cuda.is_available():
+            target_devices.append("cuda")
+        for target in target_devices:
+            ctx = packed.copy()
+            ret = ctx.to(target)
+            assert ret is ctx
+            expected_dev = torch.device(target).type
+            assert ctx.input_ids is not None and ctx.input_ids.device.type == expected_dev
+            assert ctx.mm_token_type_ids is not None and ctx.mm_token_type_ids.device.type == expected_dev
+            assert ctx.image_grid_thw is img_grid_ref and ctx.image_grid_thw.device.type == "cpu"
+            assert ctx.video_grid_thw is vid_grid_ref and ctx.video_grid_thw.device.type == "cpu"
 
     def test_to_npu_policy_keeps_cu_seq_lens_on_cpu_with_shared_identity(
         self, monkeypatch: pytest.MonkeyPatch
@@ -419,7 +465,7 @@ class TestSequenceContextLifecycle:
         assert m1 is not None and m1.tokens.tolist() == [[5, 6, 7, 8, -1]]
         assert s1.extras is not ctx.extras
 
-        ds_ctx = _make_ctx(deepstack_visual_embeds=None).with_extra(
+        ds_ctx = _make_ctx().with_extra(
             "deepstack", DeepStackExtra((torch.ones(2, 4),), torch.ones(1, 9, dtype=torch.bool))
         )
         with pytest.raises(RuntimeError, match="post-SP"):
@@ -537,6 +583,84 @@ class TestSequenceContextLifecycle:
         ]
         with pytest.raises(TypeError, match="matching ContextExtra types"):
             SequenceContext.cat(mixed_types_partial)
+
+    def test_cat_concatenates_cu_seq_lens_q_cpu_and_handles_optional_none(self) -> None:
+        # 验证 cat 按累计偏移拼接 cu_seq_lens_q_cpu（模拟 GPU 上非 CPU 偏移 + CPU 多文档缓存），任一分段为 None 安全置 None
+        c1 = _make_ctx(seq_len=4, num_padding=0)
+        c2 = _make_ctx(seq_len=3, num_padding=0)
+        for ctx, cu_cpu in ((c1, [0, 2, 4]), (c2, [0, 1, 3])):
+            ctx.cu_seq_lens_q = torch.empty(len(cu_cpu), dtype=torch.int32, device="meta")
+            ctx.cu_seq_lens_k = torch.empty(len(cu_cpu), dtype=torch.int32, device="meta")
+            ctx.cu_seq_lens_q_cpu = torch.IntTensor(cu_cpu)
+
+        packed = SequenceContext.cat([c1, c2])
+        assert packed.cu_seq_lens_q_cpu is not None
+        assert packed.cu_seq_lens_q_cpu.tolist() == [0, 2, 4, 5, 7]
+
+        c2.cu_seq_lens_q_cpu = None
+        packed_with_none = SequenceContext.cat([c1, c2])
+        assert packed_with_none.cu_seq_lens_q_cpu is None
+
+        c1.cu_seq_lens_q_cpu = None
+        assert SequenceContext.cat([c1, c2]).cu_seq_lens_q_cpu is None
+
+    def test_chunk_with_2d_block_table_tensor(self) -> None:
+        # 验证 chunk 对 2D block_table Tensor 使用 is not None 判断并逐段切片（不触发 bool(Tensor) 异常）
+        ids = torch.arange(8, dtype=torch.long).unsqueeze(0)
+        cu = torch.IntTensor([0, 4, 8])
+        block_table = torch.arange(8, dtype=torch.int32).reshape(2, 4)
+        ctx = SequenceContext(
+            input_ids=ids,
+            cu_seq_lens_q=cu,
+            cu_seq_lens_k=cu.clone(),
+            max_length_q=4,
+            max_length_k=4,
+            block_table=block_table,
+            position_ids=ids.clone(),
+        )
+
+        chunks = ctx.chunk(2)
+        assert len(chunks) == 2
+        for i, chunk in enumerate(chunks):
+            assert chunk.input_ids is not None and chunk.input_ids.tolist() == ids[:, i * 4 : (i + 1) * 4].tolist()
+            assert chunk.block_table is not None
+            assert chunk.block_table.tolist() == block_table[i : i + 1].tolist()
+            assert chunk.cu_seq_lens_q.tolist() == [0, 4]
+
+        ctx_without_block_table = _make_ctx(seq_len=4).copy(block_table=None)
+        assert all(chunk.block_table is None for chunk in ctx_without_block_table.chunk(1))
+
+    def test_sp_domain_slice_validate_shard_size_and_clear_raw_embeds_cache(self) -> None:
+        # 验证 SequenceContext 封装 SP 分片切片/连续分片校验/shard_size 只读属性与 raw_inputs_embeds 缓存清理
+        mesh = _FakeMesh(2, 1)
+        ctx = _make_ctx(seq_len=6, sequence_parallel_mesh=mesh, shard_start=3, shard_size=3)
+        assert ctx.shard_size == 3 and ctx.shard_start == 3
+
+        unsharded = torch.arange(36).reshape(1, 6, 6)
+        assert torch.equal(ctx.slice_sp_tokens(unsharded), unsharded[:, 3:6, :])
+        assert torch.equal(ctx.slice_sp_tokens(unsharded, seq_dim=2), unsharded[:, :, 3:6])
+        plain = _make_ctx(seq_len=6)
+        assert plain.slice_sp_tokens(unsharded) is unsharded
+        one_rank = _make_ctx(seq_len=6, sequence_parallel_mesh=_FakeMesh(1, 0))
+        assert one_rank.slice_sp_tokens(unsharded) is unsharded
+
+        ctx.validate_equal_contiguous_sp_shard(3)
+        with pytest.raises(ValueError, match="equal contiguous shards"):
+            ctx.validate_equal_contiguous_sp_shard(2)
+        bad_start = _make_ctx(seq_len=6, sequence_parallel_mesh=mesh, shard_start=2, shard_size=3)
+        with pytest.raises(ValueError, match="equal contiguous shards"):
+            bad_start.validate_equal_contiguous_sp_shard(3)
+
+        with_raw_cache = _make_ctx(
+            seq_len=6,
+            inputs_embeds=torch.ones(1, 6, 4),
+            sequence_parallel_mesh=mesh,
+            shard_start=3,
+            shard_size=3,
+        )
+        with_raw_cache._raw_inputs_embeds = torch.ones(1, 6, 4)
+        with_raw_cache.clear_raw_inputs_embeds_cache()
+        assert with_raw_cache._raw_inputs_embeds is None
 
 
 class TestVisualExtraTeacherStripping:

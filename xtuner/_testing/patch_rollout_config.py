@@ -11,7 +11,8 @@ _ORIGINAL_DEFAULT_ATTR = "_xtuner_testing_dist_port_base_original_default"
 
 
 def reset_rollout_config_dist_port_base_sequence(initial_base: int | None = None) -> int:
-    """Reset the next automatic RolloutConfig dist_port_base for this process."""
+    """Reset the next automatic RolloutConfig dist_port_base for this
+    process."""
     from xtuner.v1.rl.rollout.worker import RolloutConfig
 
     if initial_base is None:
@@ -23,14 +24,16 @@ def reset_rollout_config_dist_port_base_sequence(initial_base: int | None = None
 
 
 def get_rollout_config_dist_port_base_default() -> int:
-    """Return the dist_port_base that the next implicit RolloutConfig will use."""
+    """Return the dist_port_base that the next implicit RolloutConfig will
+    use."""
     from xtuner.v1.rl.rollout.worker import RolloutConfig
 
     return int(getattr(RolloutConfig, _NEXT_BASE_ATTR, RolloutConfig.model_fields["dist_port_base"].default))
 
 
 def patch_rollout_config_dist_port_base(step: int = 24, initial_base: int | None = None) -> None:
-    """Assign a per-process dist_port_base sequence to implicit RolloutConfig defaults.
+    """Assign a per-process dist_port_base sequence to implicit RolloutConfig
+    defaults.
 
     When ``dist_port_base`` is not passed to ``RolloutConfig(...)``, each new
     object receives the next base port in a process-local sequence. Explicit
@@ -56,7 +59,9 @@ def patch_rollout_config_dist_port_base(step: int = 24, initial_base: int | None
         with getattr(RolloutConfig, _LOCK_ATTR):
             next_base = int(getattr(RolloutConfig, _NEXT_BASE_ATTR))
             updated_base = next_base + int(getattr(RolloutConfig, _STEP_ATTR))
-            updated_base = (updated_base - dist_port_base_default) % (65536 - dist_port_base_default) + dist_port_base_default
+            updated_base = (updated_base - dist_port_base_default) % (
+                65536 - dist_port_base_default
+            ) + dist_port_base_default
             setattr(RolloutConfig, _NEXT_BASE_ATTR, updated_base)
             return next_base
 

@@ -14,8 +14,7 @@ sampling. Keep the settings unchanged when resuming.
 
 ``MTP_ANCHOR_MODE=dynamic`` samples each packed row from ``MTP_ANCHOR_SEED`` (default 101) plus
 its zero-based position in the training stream. Keep the seed, global batch size and input order
-on resume. ``MTP_ANCHOR_MODE=fixed`` replays the base seed on every row for alignment and is the
-default with ``REFERENCE_NUMERICS=1``.
+on resume. ``MTP_ANCHOR_MODE=fixed`` replays the base seed on every row for alignment.
 
 With length-bucket packing support, set ``PACK_LENGTH_BUCKETS=16384,32768`` to group samples
 up to 16K separately from longer samples. The largest bucket sets both length limits. Each global
@@ -103,7 +102,7 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig, MuonConfig
 from xtuner.v1.datasets import DeepseekV41VLTokenizeFnConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41BaseConfig
+from xtuner.v1.model.deepseek_v41 import DeepseekV41BaseConfig
 from xtuner.v1.train import LoadCheckpointConfig, TrainerConfig
 
 
@@ -161,16 +160,11 @@ text = model_cfg.text_config
 text.lm_loss_cfg = loss_cfg
 text.ep_size = EP_SIZE
 text.freeze_engram_tables = _get_bool_env("FREEZE_ENGRAM_TABLES", True)
-# Use contiguous ranks for the first lookup hop. Unset keeps direct lookup.
-lookup_inner_group_size = os.environ.get("V41_ENGRAM_LOOKUP_INNER_GROUP_SIZE")
-if lookup_inner_group_size and text.engram is not None:
-    text.engram.lookup_inner_group_size = int(lookup_inner_group_size)
 text.freeze_backbone = _get_bool_env("FREEZE_BACKBONE")
 if text.freeze_backbone:
     if text.dspark is None:
         raise ValueError("FREEZE_BACKBONE=1 requires ENABLE_MTP=1 for draft-only training.")
     model_cfg.freeze_vision = model_cfg.freeze_projector = True
-text.reference_numerics = _get_bool_env("REFERENCE_NUMERICS")
 if text.dspark is not None:
     if "MTP_NUM_ANCHORS" in os.environ:
         text.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
@@ -180,7 +174,7 @@ if text.dspark is not None:
     text.dspark.anchor_seed = int(os.environ.get("MTP_ANCHOR_SEED", "101"))
     text.dspark.anchor_mode = cast(
         'Literal["fixed", "dynamic"]',
-        os.environ.get("MTP_ANCHOR_MODE", "fixed" if text.reference_numerics else "dynamic"),
+        os.environ.get("MTP_ANCHOR_MODE", "dynamic"),
     )
 text.compile_cfg = False
 text.attention.sparse_attn_backend = cast(
@@ -188,10 +182,9 @@ text.attention.sparse_attn_backend = cast(
 )
 block = int(os.environ.get("PROJECTION_BLOCK_SIZE", "0"))
 text.hc.projection_block_size = text.router_projection_block_size = block
-vision_default = "sdpa" if text.reference_numerics else "flash_attention"
 model_cfg.vision_config.attn_impl = cast(
     'Literal["flash_attention", "flex_attention", "eager_attention", "sdpa"]',
-    os.environ.get("VISION_ATTN_IMPL", vision_default).strip().lower(),
+    os.environ.get("VISION_ATTN_IMPL", "flash_attention").strip().lower(),
 )
 
 # A plain checkpoint also works with the original image processor. Apply explicit budgets

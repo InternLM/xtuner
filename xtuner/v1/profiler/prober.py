@@ -12,13 +12,14 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
+from xtuner.v1.module.decoder_layer.contract import AttentionOutput
 from xtuner.v1.utils import get_logger, log_rank0
 
 
 if TYPE_CHECKING:
     # Don't import model and module here to avoid circular import.
     # Because the model and module may import ProberList to debug.
-    from xtuner.v1.module.decoder_layer.moe_decoder_layer import RouterResults
+    from xtuner.v1.module.decoder_layer import RouterResults
 else:
     RouterResults = dict
 
@@ -372,7 +373,9 @@ class ProberList:
                 hidden_states = kwargs["hidden_states"]
             ProberList.before_attention(name, hidden_states)
             outputs = forward(*args, **kwargs)
-            if isinstance(outputs, tuple):
+            if isinstance(outputs, AttentionOutput):
+                hidden_states = outputs.projected_output
+            elif isinstance(outputs, tuple):
                 hidden_states = outputs[0]
             else:
                 hidden_states = outputs
@@ -794,9 +797,9 @@ class AccProber(BaseProber):
         cls.record_tensor(hidden_states, f"[{name}][before]hidden_states")
 
     @classmethod
-    def after_attention(cls, name: str, outputs: torch.Tensor):
-        if isinstance(outputs, dict):
-            outputs = outputs["projected_output"]
+    def after_attention(cls, name: str, outputs: AttentionOutput | torch.Tensor):
+        if isinstance(outputs, AttentionOutput):
+            outputs = outputs.projected_output
         else:
             assert isinstance(outputs, torch.Tensor), f"Unsupported outputs type: {type(outputs)}"
 

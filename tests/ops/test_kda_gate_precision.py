@@ -1,15 +1,14 @@
 """KDA forget gate 的 FP32 参数梯度与编译精度。
 
-TestKDAGatePrecision
-    test_forward_and_gradients_match_reference  前向不变，输入、衰减参数和 bias 梯度匹配独立公式
-    test_compile_preserves_forward_and_gradients  fullgraph 编译保持前向及全部梯度
+TestKDAGatePrecision     test_forward_and_gradients_match_reference  前向不变，输入、衰减参数和 bias 梯度匹配独立公式
+test_compile_preserves_forward_and_gradients  fullgraph 编译保持前向及全部梯度
 """
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from xtuner.v1.ops.kda.fused_kda_gate import fused_kda_gate
+from xtuner.v1.ops.kda._fused_kda_gate import fused_kda_gate
 
 
 def _reference_gate(
@@ -49,8 +48,8 @@ class TestKDAGatePrecision:
         from fla.ops.kda.gate import fused_kda_gate as fla_gate
 
         values = _inputs(dtype, seq_len=2048)
-        inputs = values if with_bias else values[:2]
-        reference_inputs = tuple(value.detach().clone().requires_grad_() for value in inputs)
+        inputs: tuple[torch.Tensor, ...] = values if with_bias else values[:2]
+        reference_inputs: tuple[torch.Tensor, ...] = tuple(value.detach().clone().requires_grad_() for value in inputs)
         bias = inputs[2] if with_bias else None
         reference_bias = reference_inputs[2] if with_bias else None
 
@@ -75,7 +74,11 @@ class TestKDAGatePrecision:
     def test_compile_preserves_forward_and_gradients(self, dtype: torch.dtype) -> None:
         # 实际 fullgraph 编译包含外部 dtype 转换和自定义反向，三种梯度均与 eager 一致。
         inputs = _inputs(dtype, seq_len=257)
-        compiled_inputs = tuple(value.detach().clone().requires_grad_() for value in inputs)
+        compiled_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] = (
+            inputs[0].detach().clone().requires_grad_(),
+            inputs[1].detach().clone().requires_grad_(),
+            inputs[2].detach().clone().requires_grad_(),
+        )
         compiled_gate = torch.compile(fused_kda_gate, fullgraph=True)
         expected = fused_kda_gate(*inputs, lower_bound=-5.0)
         output = compiled_gate(*compiled_inputs, lower_bound=-5.0)

@@ -1,8 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
-import functools
-import subprocess
-import sys
 from typing import Literal
 
 import torch
@@ -10,8 +7,21 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.ops.base import OptionalDep
 
 from .protocol import SparseMLAOutputs
+
+
+def _validate_tilelang(mod: object) -> None:
+    if not (hasattr(mod, "jit") and hasattr(mod, "language")):
+        raise RuntimeError("tilelang module is missing required jit/language entrypoints")
+
+
+TILELANG_DEP = OptionalDep(
+    "tilelang",
+    install_hint="pip install tilelang",
+    validator=_validate_tilelang,
+)
 
 
 def tilelang_sparse_mla(
@@ -66,7 +76,7 @@ def _tilelang_sparse_mla_forward(
     indices: Tensor,
     scaling: float | None,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    from .tilelang_sparse_mla_fwd import sparse_mla_fwd_interface
+    from ._tilelang_sparse_mla_fwd import sparse_mla_fwd_interface
 
     q = q.contiguous()
     kv = kv.contiguous()
@@ -127,7 +137,7 @@ def _tilelang_sparse_mla_backward_op(
     lse_log2: Tensor,
     scaling: float | None,
 ) -> tuple[Tensor, Tensor]:
-    from .tilelang_sparse_mla_bwd import sparse_mla_bwd
+    from ._tilelang_sparse_mla_bwd import sparse_mla_bwd
 
     dq, dkv = sparse_mla_bwd(q, kv, raw_output, grad_output, indices, lse_log2, sm_scale=scaling)
     return dq, dkv.to(kv.dtype)
@@ -349,7 +359,7 @@ def _tilelang_dsa_topk_indices_from_ranges(
     ends: Tensor,
     index_topk: int,
 ) -> Tensor:
-    from .tilelang_indexer_fwd import indexer_fwd_interface
+    from ._tilelang_indexer_fwd import indexer_fwd_interface
 
     logits = indexer_fwd_interface(q, k, weights, starts, ends, clean_logits=True)
     topk = min(index_topk, k.shape[0])
@@ -382,7 +392,7 @@ def _deep_select_dsa_topk_indices_from_ranges(
 ) -> Tensor:
     import deep_select
 
-    from .tilelang_indexer_fwd import indexer_fwd_interface
+    from ._tilelang_indexer_fwd import indexer_fwd_interface
 
     # clean_logits keeps [0, start) at -inf so those keys never beat a valid key.
     logits = indexer_fwd_interface(q, k, weights, starts, ends, clean_logits=True)
@@ -412,21 +422,11 @@ def _(
     return torch.empty((q.shape[0], 1, topk), device=q.device, dtype=torch.int32)
 
 
-@functools.cache
 def _tilelang_runtime_import_error() -> str | None:
-    result = subprocess.run(
-        [sys.executable, "-c", "import tilelang"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if result.returncode == 0:
+    if TILELANG_DEP.is_available():
         return None
-    return result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "unknown import failure"
+    return str(TILELANG_DEP._error) if TILELANG_DEP._error is not None else "unknown import failure"
 
 
 def ensure_tilelang_runtime_available() -> None:
-    detail = _tilelang_runtime_import_error()
-    if detail is not None:
-        raise RuntimeError(f"TileLang SparseMLA runtime is unavailable: {detail}")
+    TILELANG_DEP.require()

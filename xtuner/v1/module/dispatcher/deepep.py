@@ -1,12 +1,14 @@
-from typing import Literal, TypeAlias, cast
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal, TypeAlias, cast
 
 import torch
 import torch.distributed as dist
-from deep_ep import EventOverlap
 from mmengine.utils import is_installed
 from typing_extensions import override
 
-from xtuner.v1.ops import permute, unpermute
+from xtuner.v1.ops import MoEPermuteOp
+from xtuner.v1.ops.base import MoEPermuteBackendName
 from xtuner.v1.ops.comm.deepep_op import (
     buffer_capture,
     combine_backward,
@@ -14,7 +16,6 @@ from xtuner.v1.ops.comm.deepep_op import (
     dispatch_backward,
     dispatch_forward,
 )
-from xtuner.v1.ops.moe.cuda.permute_unpermute import token_unpermute_sum_fp32_from_map
 from xtuner.v1.utils import copy_method_signature, get_device, get_logger
 
 from . import XTUNER_DISPATCHER_DEBUG
@@ -26,12 +27,11 @@ from .base import (
     PostDispatchResult,
     PreCombineResult,
     PreDispatchResult,
-    _permute_topk_weights,
 )
 
 
-if get_device() == "npu":
-    from torch_npu.contrib import transfer_to_npu  # noqa
+if TYPE_CHECKING:
+    from deep_ep import EventOverlap
 
 
 DEVICE = get_device()
@@ -275,6 +275,8 @@ class DeepEPDispatcher(
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
         router_weight_in_activation: bool = False,
+        moe_permute_backend: MoEPermuteBackendName | MoEPermuteOp = "auto",
+        device: str | torch.device | None = None,
     ):
         """DeepEP-backed MoE dispatcher.
 
@@ -306,6 +308,8 @@ class DeepEPDispatcher(
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
             router_weight_in_activation=router_weight_in_activation,
+            moe_permute_backend=moe_permute_backend,
+            device=device,
         )
         assert self._process_group is not None, (
             "Process group must be provided for `DeepEPDispatcher`. "
@@ -337,6 +341,8 @@ class DeepEPDispatcher(
         async_op: bool = False,
     ) -> DeepEPPreDispatchResult:
         if async_op:
+            from deep_ep import EventOverlap
+
             backward_previous_event = EventOverlap(None)
             if hidden_states.grad_fn is not None:
                 hidden_states.grad_fn.register_prehook(
@@ -468,12 +474,15 @@ class DeepEPDispatcher(
         recv_topk_idx_numel = dispatched["topk_ids"].numel()
         num_neg_one_idx = recv_topk_idx_numel - num_out_tokens
 
-        permuted_hidden_states, row_ids_map = permute(
+        permute_op = self._active_permute_op(dispatched["hidden_states"])
+        permuted_hidden_states, permuted_weights, row_ids_map = permute_op.permute(
             dispatched["hidden_states"],
             dispatched["topk_ids"].int(),
+            topk_weights=dispatched["topk_weights"] if self._router_weight_in_activation else None,
             num_out_tokens=num_out_tokens,
             num_negative_one_in_indices=num_neg_one_idx,
         )
+        assert row_ids_map is not None
         # Per-call pinned allocation is cheap here: PyTorch's caching host
         # allocator pools pinned blocks, so `cudaHostAlloc` only fires on cold
         # start; steady-state cost is sub-microsecond.
@@ -501,14 +510,9 @@ class DeepEPDispatcher(
         if decoding:
             raise NotImplementedError
         else:
-            permuted_weights = (
-                _permute_topk_weights(dispatched["topk_weights"], row_ids_map, num_out_tokens)
-                if self._router_weight_in_activation
-                else None
-            )
             return DeepEPPostDispatchResult(
                 hidden_states=permuted_hidden_states,
-                row_ids_map=row_ids_map,
+                row_ids_map=cast(torch.Tensor, row_ids_map),
                 tokens_per_expert=tokens_per_expert,
                 permuted_weights=permuted_weights,
             )
@@ -524,23 +528,29 @@ class DeepEPDispatcher(
         async_op: bool = False,
         decoding: bool = False,
     ) -> DeepEPPreCombineResult:
+        permute_op = self._active_permute_op(hidden_states)
         if self._router_weight_in_activation:
             # 权重已在激活内乘入，在 FP32 中对本地 topk 求和，避免 grouped_gemm unpermute 逐专家 BF16 舍入
-            hidden_states = token_unpermute_sum_fp32_from_map(
+            hidden_states = permute_op.unpermute(
                 hidden_states,
                 post_dispatched["row_ids_map"],
                 num_tokens=dispatched["topk_weights"].shape[0],
                 topk=dispatched["topk_weights"].shape[1],
-                is_cuda_permute=(getattr(permute, "__name__", "") == "cuda_token_permute"),
+                sum_fp32=True,
+                expert_order=self._use_expert_order(),
             )
         else:
-            hidden_states = unpermute(
+            hidden_states = permute_op.unpermute(
                 hidden_states,
                 post_dispatched["row_ids_map"],
+                num_tokens=dispatched["topk_weights"].shape[0],
+                topk=dispatched["topk_weights"].shape[1],
                 probs=dispatched["topk_weights"],
             )
 
         if async_op:
+            from deep_ep import EventOverlap
+
             backward_previous_event = EventOverlap(None)
             forward_finished_event = buffer_capture()
             if hidden_states.grad_fn is not None:
@@ -576,6 +586,8 @@ class DeepEPDispatcher(
         decoding: bool = False,
     ) -> DeepEPCombineResult:
         if async_op:
+            from deep_ep import EventOverlap
+
             backward_previous_event = EventOverlap(None)
             assert pre_combined["forward_finished_event"] is not None, "Please use `async_op=True` for combine!"
             pre_combined["forward_finished_event"].current_stream_wait()

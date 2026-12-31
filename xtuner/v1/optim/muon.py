@@ -39,13 +39,26 @@ from torch.distributed.tensor.placement_types import Placement, Shard
 from torch.optim.optimizer import Optimizer as TorchOptimizer
 from torch.optim.optimizer import ParamsT
 
+from xtuner.v1.utils import dtensor as _dtensor_utils
 from xtuner.v1.utils import get_torch_device_module
-from xtuner.v1.utils.dtensor import group_tensors_by_device_mesh_and_placements
+from xtuner.v1.utils.dtensor import (
+    SAFE_FOREACH_NUMEL,
+    group_tensors_by_device_mesh_and_placements,
+    needs_chunked_foreach,
+)
 
 from .optimizer import Optimizer
 
 
 DEVICE_MODULE = get_torch_device_module()
+_DEFAULT_SAFE_FOREACH_NUMEL: int = SAFE_FOREACH_NUMEL
+_ADAMW_CHUNK_MAX_BYTES: int = 256 * 1024 * 1024  # Cap peak scratch buffers at <= 256 MiB.
+
+
+def _safe_foreach_numel() -> int:
+    if SAFE_FOREACH_NUMEL != _DEFAULT_SAFE_FOREACH_NUMEL:
+        return SAFE_FOREACH_NUMEL
+    return _dtensor_utils.SAFE_FOREACH_NUMEL
 
 
 def _local_tensor(value: Tensor) -> Tensor:
@@ -232,22 +245,20 @@ def adamw_update(
     """AdamW optimizer algorithm."""
     assert X.shape == G.shape
     assert X.shape == M.shape
+    assert X.shape == V.shape
 
-    # Update momentum and variance
-    # M = beta1 * M + (1 - beta1) * G
-    M.lerp_(G.to(M.dtype), 1 - beta1)
-    # V = beta2 * V + (1 - beta2) * G * G
-    V.mul_(beta2).addcmul_(G, G, value=1 - beta2)
+    # Match adamw_update_foreach dtype promotion and rounding (e.g. BF16 grad + FP32 moments).
+    g_m = G.to(dtype=M.dtype)
+    M.lerp_(g_m, 1 - beta1)
+    g_square = (g_m * g_m).to(dtype=V.dtype)
+    del g_m
+    V.lerp_(g_square, 1 - beta2)
+    del g_square
 
     # Bias correction
     bias_correction1 = 1 - beta1**step
     bias_correction2 = 1 - beta2**step
     bias_correction2_sqrt = bias_correction2.sqrt()
-
-    # The goal is to compute the following in-place:
-    # M = M / bias_correction1
-    # V = V / bias_correction2
-    # X = X - lr * M / (sqrt(V) + epsilon)
 
     # sqrt(V / bias_correction2) = sqrt(V) / sqrt(bias_correction2)
     denom = V.sqrt().div_(bias_correction2_sqrt).add_(epsilon)
@@ -258,9 +269,81 @@ def adamw_update(
     # Apply weight decay
     X.mul_(1 - lr * weight_decay)
 
-    # Weight update
-    # X = X - adj_lr * M / denom
-    X.addcdiv_(M, denom, value=-adj_lr)
+    # Weight update: X = X - adj_lr * M / denom (reuse denom buffer in place)
+    update = torch.div(M, denom, out=denom)
+    update.mul_(adj_lr)
+    X.sub_(update)
+
+
+def _adamw_update_chunked(
+    X: Tensor,
+    G: Tensor,
+    M: Tensor,
+    V: Tensor,
+    lr: Tensor,
+    beta1: Tensor,
+    beta2: Tensor,
+    weight_decay: Tensor,
+    step: int,
+    epsilon: float,
+    *,
+    limit: int | None = None,
+) -> None:
+    """Apply ``adamw_update`` in bounded-memory chunks when ``X.numel()``
+    exceeds ``limit``."""
+    if X.numel() == 0:
+        return
+    effective_limit = _safe_foreach_numel() if limit is None else limit
+    if effective_limit <= 0:
+        raise ValueError(f"limit must be positive, got {effective_limit}")
+    if X.numel() <= effective_limit or X.ndim == 0:
+        adamw_update(X, G, M, V, lr, beta1, beta2, weight_decay, step, epsilon)
+        return
+
+    elem_bytes = max(X.element_size(), M.element_size(), V.element_size(), 4)
+    max_chunk_numel = max(1, min(effective_limit, _ADAMW_CHUNK_MAX_BYTES // (2 * elem_bytes)))
+
+    row_numel = X.numel() // X.shape[0]
+    if row_numel <= max_chunk_numel:
+        chunk_rows = max_chunk_numel // row_numel
+        for start in range(0, X.shape[0], chunk_rows):
+            rows = min(chunk_rows, X.shape[0] - start)
+            adamw_update(
+                X.narrow(0, start, rows),
+                G.narrow(0, start, rows),
+                M.narrow(0, start, rows),
+                V.narrow(0, start, rows),
+                lr,
+                beta1,
+                beta2,
+                weight_decay,
+                step,
+                epsilon,
+            )
+        return
+
+    dim = max(range(X.ndim), key=X.size)
+    half = (X.size(dim) + 1) // 2
+    for x_sub, g_sub, m_sub, v_sub in zip(
+        X.split(half, dim=dim),
+        G.split(half, dim=dim),
+        M.split(half, dim=dim),
+        V.split(half, dim=dim),
+        strict=True,
+    ):
+        _adamw_update_chunked(
+            x_sub,
+            g_sub,
+            m_sub,
+            v_sub,
+            lr,
+            beta1,
+            beta2,
+            weight_decay,
+            step,
+            epsilon,
+            limit=max_chunk_numel,
+        )
 
 
 def adamw_update_foreach(  # type: ignore
@@ -1136,8 +1219,13 @@ class Muon(Optimizer):
                 if self._swap_optimizer:
                     host_momentums, momentums = _swap_in(momentums, weights)
                     host_variances, variances = _swap_in(variances, weights)
+                update_fn = (
+                    adamw_update_serial_async
+                    if needs_chunked_foreach(weights, limit=_safe_foreach_numel())
+                    else adamw_update_foreach_async
+                )
                 yield AsyncTask(
-                    adamw_update_foreach_async(
+                    update_fn(
                         X=weights,
                         G=grads,
                         M=momentums,
@@ -1813,6 +1901,32 @@ def adamw_update_foreach_async(
     if V_host is not None:
         for host, updated in zip(V_host, V):
             host.copy_(updated, non_blocking=True)
+    yield
+
+
+def adamw_update_serial_async(
+    X: list[Tensor],  # Model weights (modified in place)
+    G: list[Tensor],  # Gradient
+    M: list[Tensor],  # Momentum buffer (modified in place)
+    V: list[Tensor],  # Variance buffer (modified in place)
+    lr: Tensor,  # Learning rate (scalar tensor)
+    beta1: Tensor,  # Beta 1 (scalar tensor)
+    beta2: Tensor,  # Beta 2 (scalar tensor)
+    weight_decay: Tensor,  # Weight decay (scalar tensor)
+    step: int,
+    epsilon: float,
+    M_host: list[Tensor] | None = None,
+    V_host: list[Tensor] | None = None,
+) -> Generator[None, None, None]:
+    """Async wrapper around serial/chunked AdamW updates for oversized
+    shards."""
+    assert len(X) == len(G) == len(M) == len(V)
+    for idx, (x, g, m, v) in enumerate(zip(X, G, M, V, strict=True)):
+        _adamw_update_chunked(x, g, m, v, lr, beta1, beta2, weight_decay, step, epsilon)
+        if M_host is not None:
+            M_host[idx].copy_(m, non_blocking=True)
+        if V_host is not None:
+            V_host[idx].copy_(v, non_blocking=True)
     yield
 
 

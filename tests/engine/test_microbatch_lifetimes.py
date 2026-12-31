@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from xtuner.v1.engine import train_engine
-from xtuner.v1.model.base import ModelOutputs
+from xtuner.v1.model.core.base import ModelOutputs
 
 
 class _Outputs(ModelOutputs):

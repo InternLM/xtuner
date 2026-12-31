@@ -10,9 +10,10 @@ import torch
 from torch.distributed._tensor import DTensor
 
 from xtuner.v1.config.fsdp import FSDPConfig
-from xtuner.v1.model.base import BaseModel as XtunerBaseModel
-from xtuner.v1.model.base import PreparedHFParams, TransformerConfig
-from xtuner.v1.model.compose.base import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model.core.base import BaseModel as XtunerBaseModel
+from xtuner.v1.model.core.base import TransformerConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model.hf import PreparedHFParams
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module
 
 
@@ -106,7 +107,7 @@ def prepare_frozen_model(
     load_from: str | Path,
 ) -> tuple[FrozenModel, PreparedHFParams | dict[str, PreparedHFParams]]:
     """Prepare ordinary CPU tensors for a previously built model shell."""
-    return model, model.prepare_hf(load_from)
+    return model, cast(PreparedHFParams | dict[str, PreparedHFParams], model.prepare_hf(load_from))
 
 
 def materialize_frozen_model(
@@ -118,7 +119,7 @@ def materialize_frozen_model(
 ) -> FrozenModel:
     """Materialize prepared tensors and move the model to the compute
     device."""
-    model.materialize_prepared_hf(prepared)  # type: ignore[arg-type]
+    model.materialize_prepared_hf(prepared, device=device)  # type: ignore[arg-type]
     model.eval()  # type: ignore
     model.to_device(device)  # type: ignore
     if precompute_fp8_scales:

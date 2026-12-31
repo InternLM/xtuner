@@ -17,6 +17,13 @@ class FSDPConfig(BaseModel):
     reshard_after_forward: Annotated[bool, Parameter(help="Reshard model parameters after forward pass")] = True
     recompute_ratio: Annotated[float, Parameter(help="Gradient checkpointing ratio for memory optimization")] = 1.0
     vision_recompute_ratio: Annotated[float, Parameter(help="Recompute ratio for vision modules")] = 1.0
+    recompute_last_layer: Annotated[
+        bool,
+        Parameter(
+            help="Also apply activation checkpointing to the last transformer/draft layer "
+            "(default False skips last layer for MoE/draft models; True saves peak VRAM on multi-stream/MoE models)"
+        ),
+    ] = False
     checkpoint_preserve_rng_state: Annotated[bool, Parameter(help="Preserve RNG state during checkpointing")] = True
     # Training-time FSDP CPU offload is version-sensitive for XTuner model configs
     # that keep selected fp32 trainable parameters outside FSDP (see
@@ -28,6 +35,10 @@ class FSDPConfig(BaseModel):
     # Keep this disabled unless the target model/config has explicitly validated
     # the full-offload path on the target PyTorch version.
     cpu_offload: Annotated[bool, Parameter(help="Enable CPU offloading for memory optimization")] = False
+    activation_offload: Annotated[
+        Optional[bool],
+        Parameter(help="Enable activation CPU offloading; None falls back to XTUNER_ACTIVATION_OFFLOAD env var"),
+    ] = None
     # TODO: (caoweihan) Convert `torch.dtype` to `Annotated` for compatibility with cyclopts
     param_dtype: Annotated[torch.dtype, Parameter(help="Data type for model parameters")] = torch.bfloat16
     reduce_dtype: Annotated[torch.dtype, Parameter(help="Data type for reduction operations")] = torch.bfloat16

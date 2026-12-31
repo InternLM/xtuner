@@ -63,7 +63,8 @@ def test_indexer_topk_from_ranges_routes_selector(monkeypatch, selector):
 
 
 def test_indexer_topk_from_ranges_defaults_to_torch_selector(monkeypatch):
-    """Callers that predate the selector (e.g. the KPool indexer) keep the historical kernel."""
+    """Callers that predate the selector (e.g. the KPool indexer) keep the
+    historical kernel."""
     calls = _patch_kernels(monkeypatch)
 
     q, k, weights, starts, ends = _ranges_inputs()

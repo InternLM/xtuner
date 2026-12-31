@@ -8,7 +8,7 @@
 - TestGAEAdvantageEstimation —— GAE 优势/回报与 session 目标语义
 - TestTrainingSchedule —— pass 顺序、update 切分与 warmup 计数
 - TestResidencyAndGuards —— set_residency 跨角色搬运与 role placement 守卫
-- TestCriticConstruction —— critic 复用宿主 FSDP/SP 拓扑并 strict 加载
+- TestCriticConstruction —— critic 复用宿主 FSDP/SP 拓扑并按 config 默认加载
 - TestRoleCheckpoint —— role checkpoint 的步号/scheduler/RNG 契约
 - TestCriticSegmentTargets —— TrainBatch 上的 segment targets 写入与统计
 - TestControllerPPOGuards —— token estimator / critic 构造期配对校验
@@ -33,8 +33,8 @@ from torch.testing._internal.common_distributed import DistributedTestBase
 from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.config.optim import LRConfig
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
-from xtuner.v1.model.base import HeadConfig
-from xtuner.v1.model.dense.qwen3 import Qwen3Dense0P6BConfig
+from xtuner.v1.model.core.base import HeadConfig
+from xtuner.v1.model.qwen3 import Qwen3Dense0P6BConfig
 from xtuner.v1.rl.advantage import (
     DecoupledGAEAdvantageConfig,
     DecoupledGAEEstimator,
@@ -526,7 +526,7 @@ class TestResidencyAndGuards(unittest.TestCase):
 class TestCriticConstruction(unittest.TestCase):
     """critic 构造复用宿主拓扑，不再持有 host。"""
 
-    def test_critic_uses_host_fsdp_and_strict_load(self):
+    def test_critic_uses_host_fsdp_and_default_load(self):
         self.assertNotIn("fsdp_cfg", CriticWorkerConfig.model_fields)
         self.assertNotIn("sp_size", CriticWorkerConfig.model_fields)
 
@@ -556,7 +556,7 @@ class TestCriticConstruction(unittest.TestCase):
         self.assertFalse(hasattr(worker, "host"))
         self.assertIs(train_engine.call_args.kwargs["fsdp_cfg"], fsdp_cfg)
         self.assertIs(build_scheduler.call_args.args[0], train_engine.return_value.optimizer)
-        train_engine.return_value.from_hf.assert_called_once_with("/tmp/critic", strict=True)
+        train_engine.return_value.from_hf.assert_called_once_with("/tmp/critic")
 
 
 class _CustomTokenEstimator(TokenAdvantageEstimator):

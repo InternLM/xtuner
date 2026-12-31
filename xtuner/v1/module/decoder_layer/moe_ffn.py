@@ -1,16 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Standalone ``MoEFFN`` module (ADR-0002, Option 3B, Stage 1 PR 1.2).
+"""Standalone ``MoEFFN`` L3 DeepClass (ADR-0002, Option 3B).
 
 ``MoEFFN`` is a true ``nn.Module`` mounted at ``layer.mlp`` (symmetric with dense ``mlp``) owning
 ``gate``, ``experts`` (``MoEBlock``), ``shared_experts``, ``shared_expert_gate`` and ``dispatcher``.
-Single-batch forward calls standard ``self.mlp(ffn_input, seq_ctx)`` inline in the decoder layer;
-micro-batch Domino delegates to ``forward_domino_moe_layer`` without callback inversion.
+It exposes single-batch ``__call__`` plus Domino primitives ``supports_async_domino``, ``pre_dispatch``
+and ``forward_domino`` with zero knowledge of decoder layers or callback inversion.
 
-Import boundary: lives in ``xtuner/v1/module/`` and never imports ``xtuner/v1/model/``.
+Import boundary: lives in Rank-3 ``xtuner/v1/module/decoder_layer/`` and never imports Rank-4 module subpackages or ``xtuner/v1/model/``.
 """
 
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Generic, Literal, NamedTuple, TypeVar, cast, overload
+from collections.abc import Callable
+from typing import Any, Literal, NamedTuple, cast, overload
 
 import torch
 import torch.nn as nn
@@ -20,7 +20,8 @@ from torch.distributed.device_mesh import DeviceMesh
 from xtuner.v1.config.generate import GenerateConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8 import Float8Config
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import (
+from xtuner.v1.module.decoder_layer.contract import RouterConfig, RouterResults
+from xtuner.v1.module.decoder_layer.moe_components import (
     MoEActFnConfig,
     MoEBlock,
     MoEGate,
@@ -30,43 +31,7 @@ from xtuner.v1.module.decoder_layer.moe_decoder_layer import (
 from xtuner.v1.module.dispatcher import build_dispatcher
 from xtuner.v1.module.dispatcher.base import NaiveDispatcher
 from xtuner.v1.module.linear import build_linear
-from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouterConfig, RouterResults
-
-
-StateT = TypeVar("StateT")
-
-
-class LayerForwardOutput(NamedTuple):
-    """Explicit PyTree-native decoder-layer output (zero dict key guessing or
-    collision)."""
-
-    hidden_states: torch.Tensor
-    router_results: RouterResults | None = None
-    layer_extra: Any = None
-
-
-class PreMLPStep(Generic[StateT]):
-    """Explicit typed handoff between ``_before_mlp``, ``MoEFFN``, and
-    ``_after_mlp`` (zero ``getattr`` reflection)."""
-
-    __slots__ = ("ffn_input", "state", "shared_input", "route_step_idx", "router_kwargs")
-
-    def __init__(
-        self,
-        ffn_input: torch.Tensor,
-        state: StateT,
-        *,
-        shared_input: torch.Tensor | None = None,
-        route_step_idx: int | None = None,
-        router_kwargs: Mapping[str, Any] | None = None,
-    ) -> None:
-        self.ffn_input = ffn_input
-        self.state = state
-        # 预留给 Latent MoE 等 routed/shared 输入不同的模型在 Domino Loop 3 异步重叠；None 时默认复用 ffn_input
-        self.shared_input = shared_input
-        # 预留 route_step_idx：服务未来 Looped 层按执行步做 RL 路由回放；None 时默认沿用物理 layer_idx
-        self.route_step_idx = route_step_idx
-        self.router_kwargs: Mapping[str, Any] = router_kwargs if router_kwargs is not None else {}
+from xtuner.v1.ops.base import OpBackendConfig, resolve_backend_choice
 
 
 class DispatchTicket(NamedTuple):
@@ -103,7 +68,7 @@ class MoEFFNConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
-    hidden_size: int
+    hidden_size: int | None = None
     moe_intermediate_size: int
     n_routed_experts: int
     num_experts_per_tok: int = 2
@@ -116,11 +81,7 @@ class MoEFFNConfig(BaseModel):
     gate_bias: bool = False
     moe_bias: bool = False
     hidden_factor: float = 1.0
-    router_config: GreedyRouterConfig | NoAuxRouterConfig = Field(
-        default_factory=lambda: GreedyRouterConfig(
-            scoring_func="softmax", router_scaling_factor=1.0, norm_topk_prob=True
-        )
-    )
+    router_config: RouterConfig | None = None
     router_compute_dtype: Literal["float32", "native"] = "float32"
     router_projection_block_size: int = 0
     moe_act_fn_cfg: MoEActFnConfig = Field(default_factory=MoEActFnConfig)
@@ -133,6 +94,7 @@ class MoEFFNConfig(BaseModel):
     def build(
         self,
         *,
+        hidden_size: int | None = None,
         layer_idx: int = 0,
         mesh_ctx: MoEMeshContext | None = None,
         ep_mesh: DeviceMesh | None = None,
@@ -142,10 +104,12 @@ class MoEFFNConfig(BaseModel):
         generate_config: GenerateConfig | None = None,
         gate_override: nn.Module | None = None,
         layer_fqn: str | None = None,
+        op_cfg: OpBackendConfig | None = None,
     ) -> "MoEFFN":
         """Build a :class:`MoEFFN` with runtime mesh and layer context.
 
         Args:
+            hidden_size (int | None): Optional hidden size overriding ``self.hidden_size``.
             layer_idx (int): Physical layer index used for default route replay lookup.
             mesh_ctx (MoEMeshContext | None): Optional mesh bundle; explicit mesh kwargs win.
             ep_mesh (DeviceMesh | None): Expert-parallel mesh.
@@ -159,8 +123,16 @@ class MoEFFNConfig(BaseModel):
         Returns:
             MoEFFN: Constructed module instance.
         """
+        resolved_hidden_size = hidden_size if hidden_size is not None else self.hidden_size
+        if resolved_hidden_size is None:
+            raise ValueError("MoEFFNConfig.build requires hidden_size")
+        config = (
+            self
+            if self.hidden_size == resolved_hidden_size
+            else self.model_copy(update={"hidden_size": resolved_hidden_size})
+        )
         return MoEFFN(
-            config=self,
+            config=config,
             layer_idx=layer_idx,
             mesh_ctx=mesh_ctx,
             ep_mesh=ep_mesh,
@@ -170,6 +142,7 @@ class MoEFFNConfig(BaseModel):
             generate_config=generate_config,
             gate_override=gate_override,
             layer_fqn=layer_fqn,
+            op_cfg=op_cfg,
         )
 
 
@@ -179,9 +152,8 @@ class MoEFFN(nn.Module):
 
     def __init__(
         self,
-        config: MoEFFNConfig | None = None,
+        config: MoEFFNConfig,
         *,
-        cfg: MoEFFNConfig | None = None,
         layer_idx: int = 0,
         mesh_ctx: MoEMeshContext | None = None,
         ep_mesh: DeviceMesh | None = None,
@@ -191,16 +163,13 @@ class MoEFFN(nn.Module):
         generate_config: GenerateConfig | None = None,
         gate_override: nn.Module | None = None,
         layer_fqn: str | None = None,
-        **overrides: Any,
+        op_cfg: OpBackendConfig | None = None,
     ) -> None:
         super().__init__()
-        base_cfg = config or cfg
-        if base_cfg is None:
-            resolved_cfg = MoEFFNConfig.model_validate(overrides)
-        elif overrides:
-            resolved_cfg = MoEFFNConfig.model_validate({**base_cfg.model_dump(), **overrides})
-        else:
-            resolved_cfg = base_cfg
+        resolved_cfg = config
+        if resolved_cfg.hidden_size is None:
+            raise ValueError("MoEFFN requires config.hidden_size or build(hidden_size=...)")
+        hidden_size = resolved_cfg.hidden_size
 
         if mesh_ctx is not None:
             ep_mesh = ep_mesh if ep_mesh is not None else mesh_ctx.ep_mesh
@@ -223,7 +192,7 @@ class MoEFFN(nn.Module):
         self.recv_tokens_hook: Callable[[int], None] | None = None
 
         self.gate: nn.Module = gate_override or MoEGate(
-            hidden_size=resolved_cfg.hidden_size,
+            hidden_size=hidden_size,
             n_routed_experts=resolved_cfg.n_routed_experts,
             num_experts_per_tok=resolved_cfg.num_experts_per_tok,
             router_config=resolved_cfg.router_config,
@@ -232,7 +201,7 @@ class MoEFFN(nn.Module):
             router_projection_block_size=resolved_cfg.router_projection_block_size,
         )
         self.experts = MoEBlock(
-            hidden_size=resolved_cfg.hidden_size,
+            hidden_size=hidden_size,
             moe_intermediate_size=resolved_cfg.moe_intermediate_size,
             n_routed_experts=resolved_cfg.n_routed_experts,
             moe_bias=resolved_cfg.moe_bias,
@@ -244,12 +213,13 @@ class MoEFFN(nn.Module):
             is_gated=resolved_cfg.is_gated,
             act_fn=resolved_cfg.act_fn,
             act_takes_router_weights=resolved_cfg.moe_act_fn_cfg.takes_router_weights,
+            op_cfg=op_cfg,
         )
         self.shared_experts: MoEMLP | None = None
         self.shared_expert_gate: nn.Module | None = None
         if resolved_cfg.n_shared_experts > 0:
             self.shared_experts = MoEMLP(
-                hidden_size=resolved_cfg.hidden_size,
+                hidden_size=hidden_size,
                 n_shared_experts=resolved_cfg.n_shared_experts,
                 moe_intermediate_size=resolved_cfg.moe_intermediate_size,
                 hidden_act=resolved_cfg.hidden_act,
@@ -259,11 +229,12 @@ class MoEFFN(nn.Module):
                 float8_cfg=float8_cfg,
             )
             if resolved_cfg.with_shared_expert_gate:
-                self.shared_expert_gate = build_linear(resolved_cfg.hidden_size, 1, bias=False)
+                self.shared_expert_gate = build_linear(hidden_size, 1, bias=False)
 
         process_group = ep_mesh.get_group() if ep_mesh is not None else None
         tp_group = expert_tp_mesh.get_group() if expert_tp_mesh is not None else None
         ep_tp_group = ep_tp_mesh._flatten().get_group() if ep_tp_mesh is not None else None
+        moe_permute_backend = resolve_backend_choice(op_cfg, "moe_permute")
         # 多态 dispatcher 具体签名略有差异（base.py 未遵循 LSP），这里按 GenericDispatcher 协议关键字调用
         self.dispatcher: Any = build_dispatcher(
             dispatcher=resolved_cfg.dispatcher,
@@ -274,7 +245,16 @@ class MoEFFN(nn.Module):
             training_dtype="fp8" if float8_cfg is not None else "bf16",
             generate_dtype=generate_config.dtype if generate_config is not None else "bf16",
             router_weight_in_activation=resolved_cfg.router_weight_in_activation,
+            moe_permute_backend=moe_permute_backend,
         )
+
+    @property
+    def supports_async_domino(self) -> bool:
+        """True when the dispatcher supports overlapped async Domino
+        dispatch/combine."""
+        # 无 ETP 的 NaiveDispatcher 不支持 async_op=True，由上层 BaseMoEDecoderLayer 复用单批同步路径；
+        # 其他 dispatcher（如 TorchAll2All + RWA）保持显式 async_op=True 的 fail-fast 契约。
+        return not (isinstance(self.dispatcher, NaiveDispatcher) and self.dispatcher._expert_tp is None)
 
     def route(
         self,
@@ -313,27 +293,6 @@ class MoEFFN(nn.Module):
             )
         return cast(RouterResults, self.gate(x, rollout_routed_experts, **router_kwargs))
 
-    def prepare_layer_inputs(self, hidden_states_list: list[torch.Tensor]) -> tuple[list[torch.Tensor], list[Any]]:
-        """Run MoonEP ``prepare_layer_inputs`` when the dispatcher provides it,
-        else pass through.
-
-        Args:
-            hidden_states_list (list[torch.Tensor]): Per-micro-batch hidden states.
-
-        Returns:
-            tuple[list[torch.Tensor], list[Any]]: Prepared inputs and per-micro-batch layer states.
-        """
-        prepare_fn = getattr(self.dispatcher, "prepare_layer_inputs", None)
-        if prepare_fn is None:
-            return hidden_states_list, [None] * len(hidden_states_list)
-        return prepare_fn(hidden_states_list)
-
-    def prepare_single_input(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, Any]:
-        """Run ``prepare_layer_inputs`` for one sequence and unwrap the single
-        input and layer state."""
-        inputs, states = self.prepare_layer_inputs([hidden_states])
-        return inputs[0], states[0]
-
     def shared_experts_forward(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         """Run the shared-experts branch (with optional sigmoid gate), or
         return ``None``."""
@@ -359,7 +318,6 @@ class MoEFFN(nn.Module):
         seq_ctx: SequenceContext | None = None,
         *,
         shared_input: torch.Tensor | None = None,
-        layer_state: Any = None,
         route_step_idx: int | None = None,
         async_op: bool = True,
         **router_kwargs: Any,
@@ -408,7 +366,7 @@ class MoEFFN(nn.Module):
             if self.recv_tokens_hook is not None:
                 self.recv_tokens_hook(int(post["hidden_states"].shape[0]))
             if self._is_ep_or_etp:
-                # EP/ETP 下进 fullgraph MoEBlock 前标动态 dim 0，防重编译风暴并确保前向与重入 AC 重算共用同一 AOTAutograd save plan
+                # EP/ETP 下进 fullgraph MoEBlock 前标弱动态 dim 0，防重编译风暴并确保前向与重入 AC 重算共用同一 AOTAutograd save plan
                 torch._dynamo.maybe_mark_dynamic(post["hidden_states"], 0)
                 if post["permuted_weights"] is not None:
                     torch._dynamo.maybe_mark_dynamic(post["permuted_weights"], 0)
@@ -499,7 +457,6 @@ class MoEFFN(nn.Module):
         seq_ctx: SequenceContext | None = None,
         *,
         shared_input: torch.Tensor | None = None,
-        layer_state: Any = None,
         route_step_idx: int | None = None,
         return_split: Literal[False] = False,
         **router_kwargs: Any,
@@ -512,7 +469,6 @@ class MoEFFN(nn.Module):
         seq_ctx: SequenceContext | None = None,
         *,
         shared_input: torch.Tensor | None = None,
-        layer_state: Any = None,
         route_step_idx: int | None = None,
         return_split: Literal[True],
         **router_kwargs: Any,
@@ -525,7 +481,6 @@ class MoEFFN(nn.Module):
         seq_ctx: SequenceContext | None = None,
         *,
         shared_input: torch.Tensor | None = None,
-        layer_state: Any = None,
         route_step_idx: int | None = None,
         return_split: bool,
         **router_kwargs: Any,
@@ -537,7 +492,6 @@ class MoEFFN(nn.Module):
         seq_ctx: SequenceContext | None = None,
         *,
         shared_input: torch.Tensor | None = None,
-        layer_state: Any = None,
         route_step_idx: int | None = None,
         return_split: bool = False,
         **router_kwargs: Any,
@@ -554,7 +508,6 @@ class MoEFFN(nn.Module):
             ffn_input,
             seq_ctx,
             shared_input=shared_input,
-            layer_state=layer_state,
             route_step_idx=route_step_idx,
             async_op=False,
             **router_kwargs,
@@ -566,67 +519,3 @@ class MoEFFN(nn.Module):
         """Run async Domino overlap over pre-dispatched tickets (Loops B, C,
         D)."""
         return self._run_tickets(tickets, async_op=True, return_split=return_split)
-
-
-def forward_domino_moe_layer(
-    mlp: MoEFFN,
-    hidden_states_list: list[torch.Tensor],
-    *,
-    seq_ctx_list: list[SequenceContext],
-    position_embeddings_list: Sequence[Any],
-    before_mlp: Callable[..., PreMLPStep[StateT]],
-    after_mlp: Callable[[Any, RouterResults, PreMLPStep[StateT]], LayerForwardOutput],
-    layer_ctx_list: Sequence[Any] | None = None,
-    return_split: bool = False,
-) -> list[LayerForwardOutput]:
-    """Layer-level Domino orchestrator (single-batch forward stays inline in
-    each DecoderLayer).
-
-    When ``NaiveDispatcher`` runs without ETP (``_expert_tp is None``), ``async_op=True`` is unsupported,
-    so each micro-batch falls back to synchronous ``mlp(...)``. Other dispatchers (e.g. ``TorchAll2All``
-    with ``router_weight_in_activation=True``) keep their explicit ``async_op=True`` fail-fast contract.
-    """
-    hs_list, l_states = mlp.prepare_layer_inputs(hidden_states_list)
-    ctxs = layer_ctx_list if layer_ctx_list is not None else [None] * len(hs_list)
-    if isinstance(mlp.dispatcher, NaiveDispatcher) and mlp.dispatcher._expert_tp is None:
-        fallback_outs: list[LayerForwardOutput] = []
-        for h_i, ls_i, s_ctx_i, pos_i, l_ctx_i in zip(
-            hs_list, l_states, seq_ctx_list, position_embeddings_list, ctxs, strict=True
-        ):
-            step_i = before_mlp(h_i, seq_ctx=s_ctx_i, pos_emb=pos_i, layer_ctx=l_ctx_i)
-            out_i, rr_i = mlp(
-                step_i.ffn_input,
-                s_ctx_i,
-                shared_input=step_i.shared_input,
-                layer_state=ls_i,
-                route_step_idx=step_i.route_step_idx,
-                return_split=return_split,
-                **step_i.router_kwargs,
-            )
-            fallback_outs.append(after_mlp(out_i, rr_i, step_i))
-        return fallback_outs
-
-    # Loop A：逐微批交错执行 before_mlp 与 pre_dispatch(async_op=True)，保持反向 Autograd sequence_nr_ 交错重叠
-    steps: list[PreMLPStep[StateT]] = []
-    tickets: list[DispatchTicket] = []
-    for h_i, ls_i, s_ctx_i, pos_i, l_ctx_i in zip(
-        hs_list, l_states, seq_ctx_list, position_embeddings_list, ctxs, strict=True
-    ):
-        step_i = before_mlp(h_i, seq_ctx=s_ctx_i, pos_emb=pos_i, layer_ctx=l_ctx_i)
-        tickets.append(
-            mlp.pre_dispatch(
-                step_i.ffn_input,
-                s_ctx_i,
-                shared_input=step_i.shared_input,
-                layer_state=ls_i,
-                route_step_idx=step_i.route_step_idx,
-                async_op=True,
-                **step_i.router_kwargs,
-            )
-        )
-        steps.append(step_i)
-    mlp_outs = mlp.forward_domino(tickets, return_split=return_split)
-    return [
-        after_mlp(out_i, t_i.router_results, step_i)
-        for out_i, t_i, step_i in zip(mlp_outs, tickets, steps, strict=True)
-    ]

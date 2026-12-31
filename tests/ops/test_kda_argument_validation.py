@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from xtuner.v1.ops.kda.causal_conv1d import CausalConv1dFunction, causal_conv1d
-from xtuner.v1.ops.kda.chunk_kda import ChunkKDAFunction, chunk_kda
+from xtuner.v1.ops.causal_conv1d.fla_triton import CausalConv1dFunction, causal_conv1d
+from xtuner.v1.ops.kda._chunk_kda import ChunkKDAFunction, chunk_kda
 
 
 @pytest.fixture(params=["conv", "chunk"])
@@ -56,7 +56,7 @@ def test_conv_rejects_unsupported_backend(monkeypatch, backend):
         causal_conv1d(torch.zeros(1, 2, 1), torch.zeros(1, 1), backend=backend)
 
 
-@pytest.mark.parametrize("option", ["backned", "chunk_indices", "seq_idx"])
+@pytest.mark.parametrize("option", ["invalid_option", "chunk_indices", "seq_idx"])
 def test_conv_rejects_unknown_options(monkeypatch, option):
     monkeypatch.setattr(CausalConv1dFunction, "apply", lambda *args: pytest.fail("Kernel must not run"))
     with pytest.raises(TypeError, match=option):

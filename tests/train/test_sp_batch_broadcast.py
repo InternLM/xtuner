@@ -153,8 +153,6 @@ def _broadcast_worker(rank: int, store_path: str) -> None:
                 num_padding=2,
                 raw_num_padding=2,
                 position_ids=pos,
-                deepstack_visual_embeds=[torch.ones(3, 4)],
-                visual_pos_masks=ds_mask,
                 extras={"markers": extra, "deepstack": deepstack},
                 shard_start=0,
                 shard_size=12,
@@ -184,7 +182,6 @@ def _broadcast_worker(rank: int, store_path: str) -> None:
         assert ctx.position_ids.tolist() == [list(range(12))]
         assert ctx.num_padding == 2 and ctx.raw_num_padding == 2
         assert ctx.input_ids.shape == (1, 12)
-        assert ctx.deepstack_visual_embeds is not None and len(ctx.deepstack_visual_embeds) == 1
 
         private = ctx.get_extra("markers", _PrivateExtra)
         assert private is not None and private.label == "marker"

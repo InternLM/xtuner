@@ -12,73 +12,6 @@ _A2A_TRITON_PACK = os.getenv("XTUNER_A2A_TRITON_PACK", "0") == "1"
 _A2A_TOKEN_MAJOR = os.getenv("XTUNER_A2A_TOKEN_MAJOR", "0") == "1"
 
 
-@torch.library.custom_op("xtuner::transpose_pack_2d", mutates_args=(), device_types="cuda")
-def _transpose_pack_2d(x: torch.Tensor) -> torch.Tensor:
-    """Materialize a CUDA transpose with independent contiguous storage.
-
-    Args:
-        x (torch.Tensor): CUDA tensor [tokens, channels], with arbitrary strides.
-            Supports float16, bfloat16 and float32.
-
-    Returns:
-        torch.Tensor: Contiguous [channels, tokens] tensor of the same dtype.
-    """
-    x = x.contiguous()
-    s, d = x.shape
-    y = x.new_empty((d, s))
-    if x.numel():
-        # Custom-op execution is opaque to Dynamo; fake registration stays Torch-only.
-        from ._a2a_triton import _transpose_2d_kernel
-
-        grid = ((s + 255) // 256, (d + 255) // 256)
-        _transpose_2d_kernel[grid](x, y, s, d, BLOCK=256, num_warps=4)
-    return y
-
-
-@_transpose_pack_2d.register_fake
-def _transpose_pack_2d_fake(x: torch.Tensor) -> torch.Tensor:
-    return x.new_empty((x.shape[1], x.shape[0]))
-
-
-def _transpose_pack_2d_backward(ctx: FunctionCtx, grad: torch.Tensor) -> torch.Tensor:
-    return _transpose_pack_2d(grad)
-
-
-_transpose_pack_2d.register_autograd(_transpose_pack_2d_backward)
-
-
-@torch.library.custom_op("xtuner::a2a_swap_groups", mutates_args=(), device_types="cuda")
-def _swap_groups(x: torch.Tensor) -> torch.Tensor:
-    """Swap the first two axes into independent contiguous CUDA storage.
-
-    Args:
-        x (torch.Tensor): Tensor of shape [tokens, ranks, channels], or the inverse
-            layout [ranks, tokens, channels]. Arbitrary input strides are supported.
-
-    Returns:
-        torch.Tensor: Contiguous tensor with its first two axes exchanged, preserving dtype.
-    """
-    a, b, c = x.shape
-    output = x.new_empty((b, a, c))
-    if x.numel():
-        from ._a2a_triton import _swap_groups_kernel
-
-        _swap_groups_kernel[((x.numel() + 1023) // 1024,)](x, output, a, c, x.numel(), *x.stride(), BLOCK=1024)
-    return output
-
-
-@_swap_groups.register_fake
-def _swap_groups_fake(x: torch.Tensor) -> torch.Tensor:
-    return x.new_empty((x.shape[1], x.shape[0], x.shape[2]))
-
-
-def _swap_groups_backward(ctx: FunctionCtx, grad: torch.Tensor) -> torch.Tensor:
-    return _swap_groups(grad)
-
-
-_swap_groups.register_autograd(_swap_groups_backward)
-
-
 def ulysses_all_to_all(
     input: torch.Tensor,
     scatter_dim: int,
@@ -167,3 +100,70 @@ def ulysses_all_to_all(
 
 
 all_to_all_single_autograd = _all_to_all_single_autograd
+
+
+@torch.library.custom_op("xtuner::transpose_pack_2d", mutates_args=(), device_types="cuda")
+def _transpose_pack_2d(x: torch.Tensor) -> torch.Tensor:
+    """Materialize a CUDA transpose with independent contiguous storage.
+
+    Args:
+        x (torch.Tensor): CUDA tensor [tokens, channels], with arbitrary strides.
+            Supports float16, bfloat16 and float32.
+
+    Returns:
+        torch.Tensor: Contiguous [channels, tokens] tensor of the same dtype.
+    """
+    x = x.contiguous()
+    s, d = x.shape
+    y = x.new_empty((d, s))
+    if x.numel():
+        # Custom-op execution is opaque to Dynamo; fake registration stays Torch-only.
+        from ._a2a_triton import _transpose_2d_kernel
+
+        grid = ((s + 255) // 256, (d + 255) // 256)
+        _transpose_2d_kernel[grid](x, y, s, d, BLOCK=256, num_warps=4)
+    return y
+
+
+@_transpose_pack_2d.register_fake
+def _transpose_pack_2d_fake(x: torch.Tensor) -> torch.Tensor:
+    return x.new_empty((x.shape[1], x.shape[0]))
+
+
+def _transpose_pack_2d_backward(ctx: FunctionCtx, grad: torch.Tensor) -> torch.Tensor:
+    return _transpose_pack_2d(grad)
+
+
+_transpose_pack_2d.register_autograd(_transpose_pack_2d_backward)
+
+
+@torch.library.custom_op("xtuner::a2a_swap_groups", mutates_args=(), device_types="cuda")
+def _swap_groups(x: torch.Tensor) -> torch.Tensor:
+    """Swap the first two axes into independent contiguous CUDA storage.
+
+    Args:
+        x (torch.Tensor): Tensor of shape [tokens, ranks, channels], or the inverse
+            layout [ranks, tokens, channels]. Arbitrary input strides are supported.
+
+    Returns:
+        torch.Tensor: Contiguous tensor with its first two axes exchanged, preserving dtype.
+    """
+    a, b, c = x.shape
+    output = x.new_empty((b, a, c))
+    if x.numel():
+        from ._a2a_triton import _swap_groups_kernel
+
+        _swap_groups_kernel[((x.numel() + 1023) // 1024,)](x, output, a, c, x.numel(), *x.stride(), BLOCK=1024)
+    return output
+
+
+@_swap_groups.register_fake
+def _swap_groups_fake(x: torch.Tensor) -> torch.Tensor:
+    return x.new_empty((x.shape[1], x.shape[0], x.shape[2]))
+
+
+def _swap_groups_backward(ctx: FunctionCtx, grad: torch.Tensor) -> torch.Tensor:
+    return _swap_groups(grad)
+
+
+_swap_groups.register_autograd(_swap_groups_backward)

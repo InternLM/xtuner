@@ -1,17 +1,18 @@
+from typing import cast
+
 import torch
 from torch import nn
 from torch.distributed.tensor import DTensor
-from typing import cast
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.model.moe.qwen3 import Qwen3MoEConfig
-from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.router.greedy import GreedyRouterConfig
-from xtuner.v1.module import RMSNorm
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEGate
-from xtuner.v1.module.grouped_linear.moe_group_linear import GroupedLinear
 from xtuner.v1.float8.float8_gmm_tile_wise import TileWiseFloat8GroupedLinear
+from xtuner.v1.model.qwen3 import Qwen3MoEConfig
+from xtuner.v1.module import RMSNorm
+from xtuner.v1.module.attention import MHAConfig
+from xtuner.v1.module.decoder_layer.moe_components import MoEGate
+from xtuner.v1.module.grouped_linear.moe_group_linear import GroupedLinear
+from xtuner.v1.module.router.greedy import GreedyRouterConfig
 
 
 def _get_model_config() -> Qwen3MoEConfig:
@@ -74,15 +75,9 @@ def _examine_weights(model: nn.Module):
 
     def _check_params_constant(param: torch.Tensor, expected_value: float):
         param = param.full_tensor() if isinstance(param, DTensor) else param
-        assert torch.all(torch.isclose(
-            param,
-            torch.tensor(expected_value, device=param.device),
-            rtol=1e-5,
-            atol=1e-5
-        )), (
-            f"Constant initialization assertion failed for param {name}, "
-            f"expected all values to be ~{expected_value}"
-        )
+        assert torch.all(
+            torch.isclose(param, torch.tensor(expected_value, device=param.device), rtol=1e-5, atol=1e-5)
+        ), f"Constant initialization assertion failed for param {name}, expected all values to be ~{expected_value}"
 
     examined_params = set()
 

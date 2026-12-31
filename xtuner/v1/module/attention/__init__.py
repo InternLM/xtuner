@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from .attn_outputs import AttnOutputs
-from .csa2 import CSA2Attention, CSA2Config
+from xtuner.v1.module.decoder_layer.contract import AttentionOutput
+
 from .gated_deltanet import GatedDeltaNet, GatedDeltaNetConfig
 from .kda import KDAConfig, KimiDeltaAttention
 from .mha import MHAConfig, MultiHeadAttention
@@ -12,9 +12,7 @@ __all__ = [
     "MultiHeadAttention",
     "MHAConfig",
     "MLAConfig",
-    "CSA2Attention",
-    "CSA2Config",
-    "AttnOutputs",
+    "AttentionOutput",
     "GatedDeltaNet",
     "GatedDeltaNetConfig",
     "KDAConfig",

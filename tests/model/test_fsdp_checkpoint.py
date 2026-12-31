@@ -3,7 +3,7 @@ import torch
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.dense.qwen3 import Qwen3DenseConfig
+from xtuner.v1.model.qwen3 import Qwen3DenseConfig
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.utils.compile import is_compiled_function
 
@@ -64,9 +64,9 @@ class TestFSDPCheckpoint(DeterministicDDPTestCase):
 
     def test_qwen3_vl_checkpoint_compile_allows_pytree_boundary(self):
         self.create_pg("cuda")
-        from xtuner.v1.model.compose.qwen3_vl.qwen3_vl_config import Qwen3VLVisionConfig
+        from xtuner.v1.model.qwen3_vl.config import Qwen3VLVisionConfig
 
-        compile_target = "xtuner.v1.model.compose.qwen3_vl.modeling_vision.Qwen3VLVisionLayer.forward"
+        compile_target = "xtuner.v1.model.qwen3_vl.vision.Qwen3VLVisionLayer.forward"
         config = Qwen3VLVisionConfig(
             depth=1,
             hidden_size=32,
@@ -96,9 +96,9 @@ class TestFSDPCheckpoint(DeterministicDDPTestCase):
 
     def test_intern_s1_checkpoint_compile_allows_pytree_boundary(self):
         self.create_pg("cuda")
-        from xtuner.v1.model.compose.intern_s1.intern_s1_config import InternS1VisionConfig
+        from xtuner.v1.model.intern_s1.config import InternS1VisionConfig
 
-        compile_target = "xtuner.v1.model.compose.intern_s1.modeling_vision.InternS1VisionLayer.forward"
+        compile_target = "xtuner.v1.model.intern_s1.vision.InternS1VisionLayer.forward"
         config = InternS1VisionConfig(
             image_size=(4, 4),
             patch_size=(2, 2),
@@ -123,7 +123,7 @@ class TestFSDPCheckpoint(DeterministicDDPTestCase):
     def test_mixed_dense_checkpoint_compile_allows_pytree_boundary(self):
         self.create_pg("cuda")
         from xtuner.v1.loss.ce_loss import CELossConfig
-        from xtuner.v1.model.dense.qwen3_5_text import Qwen3_5_VLTextDenseConfig
+        from xtuner.v1.model.qwen3_5.text_dense import Qwen3_5_VLTextDenseConfig
         from xtuner.v1.module.attention import GatedDeltaNetConfig
 
         config = Qwen3_5_VLTextDenseConfig(

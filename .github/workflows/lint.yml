@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Set up Python 3.12
         uses: actions/setup-python@v2
         with:
@@ -20,4 +22,23 @@ jobs:
           pip install pre-commit
           pre-commit install
       - name: Linting
-        run: pre-commit run --files $(find xtuner/v1 plugins/mini_agent tests/plugins/mini_agent tests/rl -type f) .dev_scripts/check_agent_boundaries.py
+        run: >-
+          pre-commit run --files
+          $(find xtuner/v1 xtuner/_testing plugins/mini_agent tests/plugins/mini_agent tests/rl
+          tests/ops tests/module tests/model -type f)
+          .dev_scripts/check_agent_boundaries.py
+          .dev_scripts/check_model_boundaries.py
+          .dev_scripts/_model_boundary_*.py
+      # ubuntu-latest runs bare Python without torch/XTuner runtime deps, so run AST mode here;
+      # full blocked-deps subprocess mode is enforced by GitLab ci/workflow/lint.yaml ($CI_ENV)
+      # and GitHub unit_test.yaml (tests/model/test_boundaries_e2e.py in the PyTorch container).
+      - name: Model & Ops boundaries (AST mode)
+        run: python .dev_scripts/check_model_boundaries.py --skip-subprocess
+      - name: New-model diff core-zone guard
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'core-zone-approved')
+        run: |
+          git fetch --no-tags origin "${{ github.base_ref }}" || true
+          if ! python .dev_scripts/check_model_boundaries.py --check-new-model-diff "origin/${{ github.base_ref }}"; then
+            echo "::warning::Read-only core-zone modifications detected against origin/${{ github.base_ref }}; requires explicit human D* approval (add label 'core-zone-approved' to acknowledge)."
+            exit 1
+          fi

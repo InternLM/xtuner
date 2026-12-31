@@ -9,7 +9,8 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import Shard as DTensorShard
 from torch.distributed.tensor import distribute_tensor
 
-from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.hf import bind_hf_checkpoint_io
 from xtuner.v1.utils import load_spec as load_spec_module
 from xtuner.v1.utils.interleaved_shard import InterleavedShard, RuntimeLayout
 from xtuner.v1.utils.load_spec import LoadSpec, ShardDescriptor, unshard_tensors_for_hf_save
@@ -342,21 +343,30 @@ class TestHFLoadPlan:
         single_rank_group: dist.ProcessGroup,
         set_shard_rank: Callable[[int, int], None],
     ) -> None:
-        from xtuner.v1.model.moe.qwen3_5_text import Qwen3_5_VLTextMoE
+        from xtuner.v1.model.hf.adapter import StandardHFWeightAdapter
+        from xtuner.v1.model.qwen3_5.text_moe import Qwen3_5_VLTextMoE
 
         set_shard_rank(2, 0)
+        from xtuner.v1.model.hf import CheckpointIO
+
         model = object.__new__(Qwen3_5_VLTextMoE)
+        model._checkpoint_io = CheckpointIO(
+            model,  # type: ignore[arg-type]
+            hf_weight_adapter=StandardHFWeightAdapter(
+                prefix="model.language_model.", expert_layout="stacked_3d_gate_up_down", n_routed_experts=2
+            ),
+        )
         packed = torch.arange(2 * 4 * 3).reshape(2, 4, 3)
         canonical = packed.flatten(0, 1)
         spec = LoadSpec(
-            name="layers.0.experts.fused_w1w3.weight",
-            global_hf_keys=["model.layers.0.mlp.experts.gate_up_proj"],
+            name="layers.0.mlp.experts.fused_w1w3.weight",
+            global_hf_keys=["model.language_model.layers.0.mlp.experts.gate_up_proj"],
             global_shape=tuple(canonical.shape),
             shards=[ShardDescriptor(dim=0, group=single_rank_group, interleave_factor=4)],
         )
         target = torch.empty(4, 3, dtype=packed.dtype)
 
-        spec.plan_hf_load().load_into([packed], target, model.hf_tensor_to_canonical)
+        spec.plan_hf_load().load_into([packed], target, model.checkpoint_io.hf_tensor_to_canonical)
 
         torch.testing.assert_close(target, canonical[(0, 2, 4, 6), :])
 
@@ -365,21 +375,30 @@ class TestHFLoadPlan:
         single_rank_group: dist.ProcessGroup,
         set_shard_rank: Callable[[int, int], None],
     ) -> None:
-        from xtuner.v1.model.moe.qwen3vl_text import Qwen3VLTextMoE
+        from xtuner.v1.model.hf.adapter import StandardHFWeightAdapter
+        from xtuner.v1.model.qwen3_vl.text_moe import Qwen3VLTextMoE
 
         set_shard_rank(2, 0)
+        from xtuner.v1.model.hf import CheckpointIO
+
         model = object.__new__(Qwen3VLTextMoE)
+        model._checkpoint_io = CheckpointIO(
+            model,  # type: ignore[arg-type]
+            hf_weight_adapter=StandardHFWeightAdapter(
+                prefix="model.language_model.", expert_layout="stacked_3d_in_out", n_routed_experts=2
+            ),
+        )
         packed = torch.arange(2 * 3 * 4).reshape(2, 3, 4)
         canonical = packed.transpose(1, 2).reshape(8, 3)
         spec = LoadSpec(
-            name="layers.0.experts.fused_w1w3.weight",
-            global_hf_keys=["model.layers.0.mlp.experts.gate_up_proj"],
+            name="layers.0.mlp.experts.fused_w1w3.weight",
+            global_hf_keys=["model.language_model.layers.0.mlp.experts.gate_up_proj"],
             global_shape=tuple(canonical.shape),
             shards=[ShardDescriptor(dim=0, group=single_rank_group, interleave_factor=4)],
         )
         target = torch.empty(4, 3, dtype=packed.dtype)
 
-        spec.plan_hf_load().load_into([packed], target, model.hf_tensor_to_canonical)
+        spec.plan_hf_load().load_into([packed], target, model.checkpoint_io.hf_tensor_to_canonical)
 
         torch.testing.assert_close(target, canonical[(0, 2, 4, 6), :])
 
@@ -388,21 +407,27 @@ class TestHFLoadPlan:
         single_rank_group: dist.ProcessGroup,
         set_shard_rank: Callable[[int, int], None],
     ) -> None:
-        from xtuner.v1.model.moe.gpt_oss import GptOss
+        from xtuner.v1.model.gpt_oss import GptOss
+        from xtuner.v1.model.gpt_oss.weight_adapter import GptOssWeightAdapter
+        from xtuner.v1.model.hf import CheckpointIO
 
         set_shard_rank(2, 0)
         model = object.__new__(GptOss)
+        model._checkpoint_io = CheckpointIO(
+            model,  # type: ignore[arg-type]
+            hf_weight_adapter=GptOssWeightAdapter(n_routed_experts=2, tie_word_embeddings=False),
+        )
         packed = torch.arange(2 * 3 * 4).reshape(2, 3, 4)
-        canonical = model.hf_tensor_to_canonical("layers.0.experts.fused_w1w3.weight", packed)
+        canonical = model.checkpoint_io.hf_tensor_to_canonical("layers.0.mlp.experts.fused_w1w3.weight", packed)
         spec = LoadSpec(
-            name="layers.0.experts.fused_w1w3.weight",
+            name="layers.0.mlp.experts.fused_w1w3.weight",
             global_hf_keys=["model.layers.0.mlp.experts.gate_up_proj"],
             global_shape=tuple(canonical.shape),
             shards=[ShardDescriptor(dim=0, group=single_rank_group, interleave_factor=4)],
         )
         target = torch.empty(4, 3, dtype=packed.dtype)
 
-        spec.plan_hf_load().load_into([packed], target, model.hf_tensor_to_canonical)
+        spec.plan_hf_load().load_into([packed], target, model.checkpoint_io.hf_tensor_to_canonical)
 
         torch.testing.assert_close(target, canonical[(0, 2, 4, 6), :])
 
@@ -411,14 +436,20 @@ class TestHFLoadPlan:
         single_rank_group: dist.ProcessGroup,
         set_shard_rank: Callable[[int, int], None],
     ) -> None:
-        from xtuner.v1.model.moe.glm52 import Glm52MoE
+        from xtuner.v1.model.glm52 import Glm52MoE
+        from xtuner.v1.model.hf import CheckpointIO
+        from xtuner.v1.model.hf.adapter import StandardHFWeightAdapter
 
         set_shard_rank(2, 0)
         model = object.__new__(Glm52MoE)
+        model._checkpoint_io = CheckpointIO(
+            model,  # type: ignore[arg-type]
+            hf_weight_adapter=StandardHFWeightAdapter(expert_layout="per_expert_split", n_routed_experts=2),
+        )
         packed = torch.arange(2 * 4 * 3).reshape(2, 4, 3)
         canonical = packed.flatten(0, 1)
         spec = LoadSpec(
-            name="layers.0.experts.fused_w1w3.weight",
+            name="layers.0.mlp.experts.fused_w1w3.weight",
             global_hf_keys=["gate", "up"],
             global_shape=tuple(canonical.shape),
             fused_dim=0,
@@ -426,7 +457,7 @@ class TestHFLoadPlan:
         )
         target = torch.empty(4, 3, dtype=packed.dtype)
 
-        spec.plan_hf_load().load_into([packed[:1], packed[1:]], target, model.hf_tensor_to_canonical)
+        spec.plan_hf_load().load_into([packed[:1], packed[1:]], target, model.checkpoint_io.hf_tensor_to_canonical)
 
         torch.testing.assert_close(target, canonical[(0, 2, 4, 6), :])
 
@@ -465,6 +496,7 @@ class TestHFLoadPlan:
 class TestHFSavePolicy:
     def test_fused_keys_are_split_across_save_ranks(self, monkeypatch: pytest.MonkeyPatch) -> None:
         model = BaseModel(XTunerBaseModelConfig())
+        bind_hf_checkpoint_io(model)
         model.config.hf_save_cfg.max_save_rank = 4
         spec = LoadSpec(
             name="layers.0.experts.fused_w1w3.weight",
@@ -479,7 +511,10 @@ class TestHFSavePolicy:
         expected_ranges = {0: (0, 2), 1: (2, 4), 2: (4, 6), 3: (6, 8), 4: (0, 0)}
         for rank, expected_range in expected_ranges.items():
             monkeypatch.setattr(dist, "get_rank", lambda group=None, rank=rank: rank)
-            assert model._hf_save_key_range(spec.plan_hf_save(distributed_save=True)) == expected_range
+            assert (
+                getattr(model._require_checkpoint_io(), "_hf_save_key_range")(spec.plan_hf_save(distributed_save=True))
+                == expected_range
+            )
 
     def test_preserved_fused_shard_exposes_local_hf_keys(
         self,
@@ -728,21 +763,21 @@ class TestBaseModelHFSave:
         class BufferModel(BaseModel):
             def __init__(self) -> None:
                 super().__init__(XTunerBaseModelConfig())
+                bind_hf_checkpoint_io(self)
                 self.register_buffer("rotary_coef", torch.tensor([1.25], dtype=torch.float32), persistent=True)
-                self._init_load_spec()
-
-            def to_hf_key_list(self, key: str) -> list[str]:
-                return [key]
-
-            def _model_hf_keys(self, key: str) -> list[str]:
-                return [key]
+                self._notify_weights_rematerialized()
 
         model = BufferModel()
 
         [(names, tensors)] = list(
-            model._get_hf_param(model._load_spec_params(), dtype=torch.bfloat16, distributed_save=True)
+            model.checkpoint_io.get_hf_param(
+                getattr(model._require_checkpoint_io(), "_load_spec_params")(),
+                dtype=torch.bfloat16,
+                distributed_save=True,
+            )
         )
 
         assert names == ["rotary_coef"]
         assert tensors[0].dtype == torch.float32
+        assert isinstance(model.rotary_coef, torch.Tensor)
         assert torch.equal(tensors[0], model.rotary_coef)

@@ -160,7 +160,7 @@ class BalancingLossContext(nn.Module):
             tokens_per_expert_for_loss = tokens_per_expert_global
         else:
             valid_tokens = max(non_pad_token, 1)
-            scale_global = n_routed_experts / (valid_tokens * num_experts_per_tok)
+            scale_global = n_routed_experts / (valid_tokens * num_experts_per_tok)  # type: ignore[assignment]
             routing_weights_mean_global = local_gating_sum / valid_tokens
             tokens_per_expert_for_loss = tokens_per_expert_local
 

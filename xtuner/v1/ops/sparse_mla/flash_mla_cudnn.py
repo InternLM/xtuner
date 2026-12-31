@@ -172,6 +172,17 @@ _flash_mla_cudnn_forward.register_autograd(
 )
 
 
+def flash_mla_supports_attn_sink() -> bool:
+    """Return whether installed `flash_mla.flash_mla_sparse_fwd` accepts
+    `attn_sink`."""
+    try:
+        from flash_mla import flash_mla_sparse_fwd
+
+        return "attn_sink" in inspect.signature(flash_mla_sparse_fwd).parameters
+    except Exception:
+        return False
+
+
 def ensure_flash_mla_cudnn_runtime_available(attn_sink: bool = False) -> None:
     """Say whether the flash_mla_cudnn backend can run on this machine.
 
@@ -181,9 +192,6 @@ def ensure_flash_mla_cudnn_runtime_available(attn_sink: bool = False) -> None:
     ensure_flash_mla_runtime_available()
     ensure_cudnn_dsa_runtime_available()
     if attn_sink:
-        from flash_mla import flash_mla_sparse_fwd
-
-        # Validate the long-KV path before the first large backward allocates its workspace.
         options = _sink_backward_options()
         if options:
             from cudnn.deepseek_sparse_attention.sparse_attention_backward import sparse_attention_backward_wrapper
@@ -193,10 +201,5 @@ def ensure_flash_mla_cudnn_runtime_available(attn_sink: bool = False) -> None:
                 raise RuntimeError(
                     f"Deterministic attention sink requires cuDNN backward support for {sorted(missing)}."
                 )
-
-        try:
-            takes_the_sink = "attn_sink" in inspect.signature(flash_mla_sparse_fwd).parameters
-        except ValueError:
-            takes_the_sink = False
-        if not takes_the_sink:
-            raise RuntimeError("The attention sink needs a flash_mla whose flash_mla_sparse_fwd takes attn_sink.")
+    if attn_sink and not flash_mla_supports_attn_sink():
+        raise RuntimeError("The attention sink needs a flash_mla whose flash_mla_sparse_fwd takes attn_sink.")
