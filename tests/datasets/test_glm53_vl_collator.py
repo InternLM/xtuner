@@ -9,6 +9,11 @@ TestGlm53VlSftCollator
     test_glm53_collator_pure_text_sample_has_no_media 纯文本样本不带媒体字段
     test_glm53_collator_drops_placeholder_mismatch_sample  占位符计数不符的样本打包前丢弃、不崩溃
     test_glm53_collator_all_corrupt_pack_no_loss_placeholder  整包被滤退无 loss 占位项，不中断训练
+    test_reused_oversized_item_keeps_its_original_length  超长单样本重复 collate 不篡改缓存 item 且结果一致
+    test_placeholder_mismatch_is_filtered_before_type_lookup  先滤占位符不符脏行再查 mm_token_type_ids
+    test_surviving_visual_item_without_mm_token_type_ids_raises  幸存带图样本缺 mm_token_type_ids 报错
+    test_mm_token_type_ids_shape_checked_before_truncation  截断前校验幸存项 mm_token_type_ids 为 (1, L)
+    test_pure_text_item_without_mm_token_type_ids_defaults_to_zero  纯文本幸存项缺 mm_token_type_ids 默认补 0
 TestGlm53VlCollatorCastsMediaToBf16
     test_image_media_is_bf16_after_collate            图像媒体 collate 后为 bf16、grid 仍 int64
     test_video_media_is_bf16_after_collate            视频媒体同型
@@ -123,6 +128,63 @@ class TestGlm53VlSftCollator:
     IMAGE_TOKEN_ID = 999
     MERGE_UNIT = 4
 
+    def test_reused_oversized_item_keeps_its_original_length(self):
+        # 同一个超长 item 连续打包两次：调用方原 dict 的 input_ids/labels/num_tokens/mm_token_type_ids 均不被原地截断，两次结果一致
+        item = _glm53_item(14, self.IMAGE_TOKEN_ID, 2)
+        first, second = glm53_vl_sft_collator(
+            [[item], [item]], 10, 0, self.IMAGE_TOKEN_ID, self.MERGE_UNIT, media_dtype=torch.float32
+        )
+        assert len(item["input_ids"]) == len(item["labels"]) == item["num_tokens"] == 14
+        assert item["mm_token_type_ids"].shape == (1, 14)
+        assert torch.equal(first["seq_ctx"].mm_token_type_ids, second["seq_ctx"].mm_token_type_ids)
+        assert torch.equal(first["shifted_labels"], second["shifted_labels"])
+        seq_ctx = first["seq_ctx"]
+        assert seq_ctx.input_ids is not None and seq_ctx.input_ids.shape == seq_ctx.mm_token_type_ids.shape == (1, 10)
+        # 截断副本共享原 item 的媒体张量引用（零拷贝）
+        assert seq_ctx.pixel_values is item["pixel_values"]
+
+    @pytest.mark.parametrize("keep_one", [True, False])
+    def test_placeholder_mismatch_is_filtered_before_type_lookup(self, keep_one):
+        # 占位符计数不符且缺 mm_token_type_ids 的脏行须先被过滤，不触发缺类型字段的 ValueError
+        broken = _glm53_item(6, self.IMAGE_TOKEN_ID, 2)
+        broken["input_ids"][0] = 100
+        del broken["mm_token_type_ids"]
+        pack = [broken]
+        if keep_one:
+            pack.append(_glm53_item(6, self.IMAGE_TOKEN_ID, 2))
+        (batch,) = glm53_vl_sft_collator([pack], 16, 0, self.IMAGE_TOKEN_ID, self.MERGE_UNIT)
+        expected = [[8]] if keep_one else [[0]]
+        assert batch["seq_ctx"].num_img_tokens == expected
+        assert batch["shifted_labels"].ne(IGNORE_INDEX).any().item() is keep_one
+
+    def test_surviving_visual_item_without_mm_token_type_ids_raises(self):
+        # 占位符计数合法的带图幸存样本若缺 mm_token_type_ids，立即抛 ValueError
+        item = _glm53_item(10, self.IMAGE_TOKEN_ID, 2)
+        del item["mm_token_type_ids"]
+        with pytest.raises(ValueError, match="per-token type"):
+            glm53_vl_sft_collator([[item]], 16, 0, self.IMAGE_TOKEN_ID, self.MERGE_UNIT)
+
+    @pytest.mark.parametrize("bad_shape", [(14,), (1, 13), (2, 14), (1, 10)])
+    def test_mm_token_type_ids_shape_checked_before_truncation(self, bad_shape):
+        # 超长样本的 mm_token_type_ids 形状须在截断前对原长 L=14 校验（含 (1,10) 截断后长度也不放行），失败时原 item 不变
+        item = _glm53_item(14, self.IMAGE_TOKEN_ID, 2)
+        item["mm_token_type_ids"] = torch.zeros(bad_shape, dtype=torch.long)
+        with pytest.raises(ValueError, match="per-token type shape"):
+            glm53_vl_sft_collator([[item]], 10, 0, self.IMAGE_TOKEN_ID, self.MERGE_UNIT)
+        assert len(item["input_ids"]) == item["num_tokens"] == 14
+        assert tuple(item["mm_token_type_ids"].shape) == bad_shape
+
+    def test_pure_text_item_without_mm_token_type_ids_defaults_to_zero(self):
+        # 纯文本幸存项缺 mm_token_type_ids 时按文本模态 0 填充并保持与 input_ids 同长
+        item = _glm53_item(6, self.IMAGE_TOKEN_ID, 0)
+        del item["mm_token_type_ids"]
+        (batch,) = glm53_vl_sft_collator([[item]], 16, 0, self.IMAGE_TOKEN_ID, self.MERGE_UNIT)
+        seq_ctx = batch["seq_ctx"]
+        assert seq_ctx.input_ids is not None
+        assert seq_ctx.mm_token_type_ids is not None
+        assert seq_ctx.mm_token_type_ids.shape == seq_ctx.input_ids.shape
+        assert (seq_ctx.mm_token_type_ids == 0).all()
+
     def test_glm53_collator_keeps_media_with_instance(self):
         # 4 placeholders * merge_unit(4) = 16 raw patches.
         item = _glm53_item(text_len=10, image_token_id=self.IMAGE_TOKEN_ID, num_placeholders=4)
@@ -192,6 +254,7 @@ class TestGlm53VlSftCollator:
         seq_ctx = result[0]["seq_ctx"]
         assert logger_mock.warning.called
         # 只剩 good 样本：2 placeholders * merge_unit(4) = 8 raw patches。
+        assert seq_ctx.pixel_values is not None
         assert seq_ctx.pixel_values.shape == (8, 8)
         assert seq_ctx.num_img_tokens == [[8]]
 
@@ -221,6 +284,7 @@ class TestGlm53VlSftCollator:
         assert seq_ctx.pixel_values is None
         assert seq_ctx.image_grid_thw is None
         assert seq_ctx.num_img_tokens == [[0]]
+        assert seq_ctx.mm_token_type_ids is not None
         assert (seq_ctx.mm_token_type_ids == 0).all()
 
     def test_glm53_collator_is_reachable_by_name_from_dataloader_config(self):
