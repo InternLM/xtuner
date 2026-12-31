@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Tests for the DeepSeek-V4.1-Flash native DSpark parallel drafter (``mtp.0`` .. ``mtp.2``).
+"""Tests for the DeepSeek-V4.1-Flash native DSpark parallel drafter (``mtp.0``
+.. ``mtp.2``).
 
 TestDSparkConfig:
     test_dspark_config_validation_and_from_hf  模型默认关闭草稿，显式启用时读取并验证原生配置
@@ -184,7 +185,8 @@ def build_model(config: DeepseekV41Config | None = None, device: str = "cpu"):
 
 @contextmanager
 def cpu_runtime_devices():
-    """Keep loss/model default ``DEVICE`` constants on CPU when GPUs are visible."""
+    """Keep loss/model default ``DEVICE`` constants on CPU when GPUs are
+    visible."""
     targets = (
         "xtuner.v1.loss.ce_loss.DEVICE",
         "xtuner.v1.loss.moe_loss.DEVICE",
@@ -352,7 +354,7 @@ class TestDSparkConfig:
         assert "mtp.0.attn_hc.fn" in pinned
         assert "mtp.2.mlp_hc.scale" in pinned
         assert "mtp.2.confidence_head.proj.weight" in pinned
-        assert model.mtp[-1].confidence_head.proj.weight.dtype == torch.float32
+        assert cast(Any, model.mtp[-1]).confidence_head.proj.weight.dtype == torch.float32
 
         # Meta-device construction + to_empty + init_weights leaves every MTP parameter & buffer finite.
         with patch("torch.cuda.Stream"), torch.device("meta"):
@@ -1282,7 +1284,8 @@ def _reference_target_features(
     *,
     doc_lengths: list[int] | None = None,
 ) -> SimpleNamespace:
-    """Capture AutoModel's DSpark target features and final norm output per packed document."""
+    """Capture AutoModel's DSpark target features and final norm output per
+    packed document."""
     target_layer_ids = [3, 4, 5]
     modules = ref_target.get_dspark_target_feature_modules(target_layer_ids)
     lengths = doc_lengths or [input_ids.shape[1]]
@@ -1318,7 +1321,8 @@ def _reference_target_features(
 
 @needs_automodel
 class TestAutoModelDSparkParity:
-    """FP32 forward, loss, and parameter-gradient parity against NVIDIA NeMo AutoModel."""
+    """FP32 forward, loss, and parameter-gradient parity against NVIDIA NeMo
+    AutoModel."""
 
     def _build_pair(self, *, detach_target: bool = True):
         from nemo_automodel.components.models.common import BackendConfig
@@ -1654,6 +1658,7 @@ class TestAutoModelDSparkParity:
         weights_dir = mtp_weights_env or os.environ.get("XTUNER_TEST_DEEPSEEK_V41_WEIGHTS")
         if not weights_dir or (not mtp_weights_env and not Path(weights_dir).is_dir()):
             pytest.skip("XTUNER_TEST_DEEPSEEK_V41_MTP_WEIGHTS / XTUNER_TEST_DEEPSEEK_V41_WEIGHTS is not set")
+        assert weights_dir is not None
         root = Path(weights_dir)
         assert root.is_dir(), f"MTP weights directory does not exist: {root}"
         weight_map = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]

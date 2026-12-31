@@ -139,7 +139,8 @@ RELEASED_TEXT = {
 
 
 def released_raw(vocab_size, *, with_engram, with_mtp=False):
-    """A released-style ``config.json`` content, with or without Engram and native DSpark MTP.
+    """A released-style ``config.json`` content, with or without Engram and
+    native DSpark MTP.
 
     The text fields sit under ``text_config`` as in the release. The tokenizer loader reads this file
     too, and only the released layout parses with a ``model_type`` it does not know.

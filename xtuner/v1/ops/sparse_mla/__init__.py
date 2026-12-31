@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""L1 SparseMLA and DSA indexer ops with static ``match`` resolution and ``OptionalDep`` checks."""
+"""L1 SparseMLA and DSA indexer ops with static ``match`` resolution and
+``OptionalDep`` checks."""
 
 from typing import assert_never
 

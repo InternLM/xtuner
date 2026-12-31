@@ -111,7 +111,8 @@ def create_packing_block_causal_mask(
     cu_seqlens_q_cpu: torch.Tensor | None = None,
     device: str | torch.device | None = None,
 ) -> BlockMask:
-    """Build or fetch a bounded cached BlockMask keyed by pure-Python `(cu_offsets, window_size, causal, device)`."""
+    """Build or fetch a bounded cached BlockMask keyed by pure-Python
+    `(cu_offsets, window_size, causal, device)`."""
     if isinstance(seq_lens, torch.Tensor):
         target_device = str(device if device is not None else seq_lens.device)
         host_source = cu_seqlens_q_cpu if cu_seqlens_q_cpu is not None else seq_lens
@@ -135,7 +136,8 @@ def eager_attention(
     causal: bool = True,
     **kwargs: Any,
 ) -> AttnOpOutputs:
-    """Legacy eager entry backed by `TorchEagerAttnOp` (exact HF BF16 matmul + FP32 softmax)."""
+    """Legacy eager entry backed by `TorchEagerAttnOp` (exact HF BF16 matmul +
+    FP32 softmax)."""
     return TORCH_EAGER_ATTN(
         q,
         k,
@@ -239,7 +241,8 @@ attn_impl_mapping = {
 
 
 def get_attn_impl_fn(attn_impl: str):
-    """Resolve legacy `attn_impl` callable; live `XTUNER_HF_IMPL` forces HF-bitwise eager path."""
+    """Resolve legacy `attn_impl` callable; live `XTUNER_HF_IMPL` forces HF-
+    bitwise eager path."""
     if use_hf_oracle():
         return eager_attention
     return attn_impl_mapping[attn_impl]

@@ -409,9 +409,9 @@ class TestInternS1(DeterministicDDPTestCase):
 
             # Test saved hf tensor value match the origin hf tensor value
             if dist.get_rank() == 0:
-                with open(origin_index_path, "r") as f:
+                with open(origin_index_path) as f:
                     origin_index = json.load(f)
-                with open(saved_index_path, "r") as f:
+                with open(saved_index_path) as f:
                     saved_index = json.load(f)
 
                 for key in origin_index["weight_map"].keys():
@@ -534,7 +534,8 @@ class TestInternS1VisionContracts:
 
 
 class TestInternComposeFailFastAndFullyShard:
-    """InternS1ForConditionalGeneration 的 BaseComposeModel.fully_shard 复用与占位符 fail-fast 行为。"""
+    """InternS1ForConditionalGeneration 的 BaseComposeModel.fully_shard 复用与占位符
+    fail-fast 行为。"""
 
     IMAGE_TOKEN_ID = 99
 

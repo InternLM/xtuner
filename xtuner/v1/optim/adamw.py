@@ -41,7 +41,8 @@ def _iter_strided_chunks(tensors: Sequence[torch.Tensor], limit: int) -> Iterato
 
 
 def _iter_aligned_chunks(tensors: Sequence[torch.Tensor], limit: int) -> Iterator[tuple[torch.Tensor, ...]]:
-    """Yield in-place view tuples whose element count is bounded by ``limit``."""
+    """Yield in-place view tuples whose element count is bounded by
+    ``limit``."""
     numel = tensors[0].numel()
     if numel <= limit:
         yield tuple(tensors)
@@ -56,7 +57,8 @@ def _iter_aligned_chunks(tensors: Sequence[torch.Tensor], limit: int) -> Iterato
 
 
 class AdamW(torch.optim.AdamW, Optimizer):
-    """AdamW with the shared state-device interface and ``SAFE_FOREACH_NUMEL`` chunking.
+    """AdamW with the shared state-device interface and ``SAFE_FOREACH_NUMEL``
+    chunking.
 
     Training, constructor arguments, and checkpoint schema match ``torch.optim.AdamW``. When any
     parameter group's local shard elements exceed ``SAFE_FOREACH_NUMEL`` (avoiding 32-bit CUDA

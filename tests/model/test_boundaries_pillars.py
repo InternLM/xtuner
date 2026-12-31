@@ -1,4 +1,5 @@
 """``check_model_boundaries.py`` 支柱规则 R11/R12/R14 与 M1/M2/算子容差备案护栏正反例单元测试。
+
 - TestModelBoundaryCheckerPillarRules
   - test_r11_core_no_transformers_safetensors_imports, test_r11_core_forbids_model_hf_incl_type_checking
   - test_r11_base_and_compose_init_zero_hf_fields, test_r12_no_dunder_getattr_in_package_inits

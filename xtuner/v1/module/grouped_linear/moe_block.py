@@ -32,7 +32,8 @@ class MoEActFnConfig(BaseModel):
 
     @property
     def takes_router_weights(self) -> bool:
-        """Whether the activation multiplies the per-row routing weight in float32."""
+        """Whether the activation multiplies the per-row routing weight in
+        float32."""
         return self.act_type == "clamped_swiglu_fp32"
 
     @model_validator(mode="after")

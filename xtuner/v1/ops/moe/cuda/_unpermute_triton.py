@@ -183,9 +183,7 @@ def _setup_unpermute_from_map_context(ctx, inputs, output) -> None:
 
 def _unpermute_from_map_backward(ctx, grad_output: Tensor):
     (row_ids_map,) = ctx.saved_tensors
-    grad_flat = _unpermute_from_map_cuda_bwd(
-        grad_output, row_ids_map, ctx.input_shape[0], ctx.num_tokens, ctx.topk
-    )
+    grad_flat = _unpermute_from_map_cuda_bwd(grad_output, row_ids_map, ctx.input_shape[0], ctx.num_tokens, ctx.topk)
     return grad_flat.reshape(ctx.input_shape), None, None, None
 
 
@@ -273,9 +271,7 @@ def triton_unpermute_sum_fp32(input_act: Tensor, row_of_slot: Tensor, topk: int)
     return _unpermute_sum_cuda(input_act, row_of_slot, input_act.size(0) // topk, topk)
 
 
-def triton_unpermute_sum_fp32_from_map(
-    input_act: Tensor, row_ids_map: Tensor, num_tokens: int, topk: int
-) -> Tensor:
+def triton_unpermute_sum_fp32_from_map(input_act: Tensor, row_ids_map: Tensor, num_tokens: int, topk: int) -> Tensor:
     if num_tokens == 0:
         return input_act[:0]
     if input_act.size(0) == 0:

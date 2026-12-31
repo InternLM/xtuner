@@ -1,4 +1,5 @@
-"""Pure-PyTorch RoPE contracts for Rank-3 ``module/rope/protocol.py`` (no HuggingFace imports)."""
+"""Pure-PyTorch RoPE contracts for Rank-3 ``module/rope/protocol.py`` (no
+HuggingFace imports)."""
 
 from __future__ import annotations
 
@@ -18,7 +19,8 @@ class BaseRotaryEmbedding(nn.Module, ABC):
 
 
 class DefaultRotaryEmbedding(BaseRotaryEmbedding):
-    """Standard pure-PyTorch RoPE (inv_freq / cos / sin) without any HuggingFace import."""
+    """Standard pure-PyTorch RoPE (inv_freq / cos / sin) without any
+    HuggingFace import."""
 
     inv_freq: torch.Tensor
 

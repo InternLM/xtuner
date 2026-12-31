@@ -40,10 +40,13 @@ def build(config, device="cpu"):
 
 
 def load_on_cpu(model, source):
-    """Load a checkpoint into a model that lives on the CPU. Nothing is
+    """Load a checkpoint into a model that lives on the CPU.
+
+    Nothing is
     patched: without an accelerator the base class takes its own CPU path,
     and with one its profiling and its wait for the accelerator run as they
-    are."""
+    are.
+    """
     return model.from_hf(source, strict=True)
 
 
@@ -242,7 +245,8 @@ def test_cpu_offload_is_refused_for_the_split_engram_tables(tmp_path):
 
 
 class TestSFTResume:
-    """The SFT examples recover training state and retain the frozen HF weights."""
+    """The SFT examples recover training state and retain the frozen HF
+    weights."""
 
     @pytest.mark.parametrize("with_images", [False, True])
     def test_sft_resume_keeps_source_for_frozen_rows(

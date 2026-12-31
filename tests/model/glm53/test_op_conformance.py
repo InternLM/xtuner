@@ -1,4 +1,5 @@
-"""L2 模型私有算子（GLM-5.3 ``ops/`` KPool）``OpConformanceSuite`` 外部 Gold 锚定与 Gate 1~7 Good Tests。
+"""L2 模型私有算子（GLM-5.3 ``ops/`` KPool）``OpConformanceSuite`` 外部 Gold 锚定与 Gate 1~7
+Good Tests。
 
 - TestKPoolConventions
   - test_resolve_kpool_static_backends_and_oracle  get_kpool_topk_indices 覆盖全部 6 后端，resolve_kpool_op 静态匹配且加速后端 oracle 回退 TorchKPoolOp
@@ -141,7 +142,8 @@ def _kp_call(
 
 
 def _make_kp_fp64_gold(topk: int, kpool: int, alignment: int, *, sort_rows: bool = False):
-    """Independent pure-Python/FP64 reference computing KPool pooling, weighted scoring, and tail expansion."""
+    """Independent pure-Python/FP64 reference computing KPool pooling, weighted
+    scoring, and tail expansion."""
 
     def gold(
         q: torch.Tensor, k: torch.Tensor, gate: torch.Tensor, weights: torch.Tensor, ape: torch.Tensor
@@ -359,27 +361,31 @@ class TestTileLangKPoolConformance(OpConformanceSuite):
 
 @pytest.mark.gpu
 class TestTileLangDeepSelectKPoolConformance(OpConformanceSuite):
-    """GPU 上验证 TileLangDeepSelect KPool 相对独立 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 TileLangDeepSelect KPool 相对独立 FP64/Torch oracle 的 O1~O3 与 Gate
+    1~7 契约。"""
 
     SPEC = _gpu_kpool_spec(TILELANG_DEEP_SELECT_KPOOL, "tilelang_deepselect_kpool_gpu")
 
 
 @pytest.mark.gpu
 class TestTileLangCooperativeKPoolConformance(OpConformanceSuite):
-    """GPU 上验证 TileLang Cooperative KPool 相对独立 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 TileLang Cooperative KPool 相对独立 FP64/Torch oracle 的 O1~O3 与 Gate
+    1~7 契约。"""
 
     SPEC = _gpu_kpool_spec(TILELANG_COOPERATIVE_KPOOL, "tilelang_cooperative_kpool_gpu")
 
 
 @pytest.mark.gpu
 class TestLMDeployBF16KPoolConformance(OpConformanceSuite):
-    """GPU 上验证 LMDeployBF16KPoolOp（head_dim=128, kpool=4, topk=2048）的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 LMDeployBF16KPoolOp（head_dim=128, kpool=4, topk=2048）的 O1~O3 与
+    Gate 1~7 契约。"""
 
     SPEC = _gpu_kpool_spec(LMDEPLOY_BF16_KPOOL, "lmdeploy_bf16_kpool_gpu", topk=2048, alignment=512)
 
 
 @pytest.mark.gpu
 class TestLMDeployFP8KPoolConformance(OpConformanceSuite):
-    """GPU 上验证 LMDeployFP8KPoolOp（head_dim=128, kpool=4, topk=2048）的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 LMDeployFP8KPoolOp（head_dim=128, kpool=4, topk=2048）的 O1~O3 与
+    Gate 1~7 契约。"""
 
     SPEC = _gpu_kpool_spec(LMDEPLOY_FP8_KPOOL, "lmdeploy_fp8_kpool_gpu", topk=2048, alignment=512, sort_rows=True)

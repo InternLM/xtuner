@@ -1,4 +1,5 @@
-"""L1 ``sparse_mla`` 算子族 ``OpConformanceSuite`` 外部 Gold 锚定与 Gate 1~7 Good Tests。
+"""L1 ``sparse_mla`` 算子族 ``OpConformanceSuite`` 外部 Gold 锚定与 Gate 1~7 Good
+Tests。
 
 - TestSparseMLAConventions
   - test_resolve_sparse_mla_and_indexer_backends  静态 match 解析器返回对应后端单例、预热设备且 oracle 自决回 Torch
@@ -672,7 +673,8 @@ def _cpu_smla_sink_spec() -> OpConformanceSpec:
 
 
 class TestTorchSparseMLAWithSinkConformance(OpConformanceSuite):
-    """CPU 上验证带 attn_sink 与全 -1 padding 行的 TorchSparseMLAOp FP64 外部锚点与 Gate 1~5。"""
+    """CPU 上验证带 attn_sink 与全 -1 padding 行的 TorchSparseMLAOp FP64 外部锚点与 Gate
+    1~5。"""
 
     SPEC = _cpu_smla_sink_spec()
 
@@ -724,28 +726,32 @@ def _gpu_smla_spec(op, name: str) -> OpConformanceSpec:
 
 @pytest.mark.gpu
 class TestFlashMLASparseMLAConformance(OpConformanceSuite):
-    """GPU 上验证 FlashMLASparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 FlashMLASparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7
+    契约。"""
 
     SPEC = _gpu_smla_spec(FLASH_MLA_SPARSE_MLA, "flash_mla_sparse_mla_gpu")
 
 
 @pytest.mark.gpu
 class TestTileLangSparseMLAConformance(OpConformanceSuite):
-    """GPU 上验证 TileLangSparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 TileLangSparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7
+    契约。"""
 
     SPEC = _gpu_smla_spec(TILELANG_SPARSE_MLA, "tilelang_sparse_mla_gpu")
 
 
 @pytest.mark.gpu
 class TestCuDNNDSASparseMLAConformance(OpConformanceSuite):
-    """GPU 上验证 CuDNNDSASparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 CuDNNDSASparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7
+    契约。"""
 
     SPEC = _gpu_smla_spec(CUDNN_DSA_SPARSE_MLA, "cudnn_dsa_sparse_mla_gpu")
 
 
 @pytest.mark.gpu
 class TestFlashMLACuDNNSparseMLAConformance(OpConformanceSuite):
-    """GPU 上验证 FlashMLACuDNNSparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 FlashMLACuDNNSparseMLAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7
+    契约。"""
 
     SPEC = _gpu_smla_spec(FLASH_MLA_CUDNN_SPARSE_MLA, "flash_mla_cudnn_sparse_mla_gpu")
 
@@ -770,7 +776,8 @@ def _gpu_flash_mla_sink_spec() -> OpConformanceSpec:
 
 @pytest.mark.gpu
 class TestFlashMLACuDNNSparseMLAWithSinkConformance(OpConformanceSuite):
-    """GPU 上验证 FlashMLA cuDNN 带 attn_sink 的 SparseMLA 相对 Torch oracle 的 Gate 1~5 与全 -1 查询。"""
+    """GPU 上验证 FlashMLA cuDNN 带 attn_sink 的 SparseMLA 相对 Torch oracle 的 Gate
+    1~5 与全 -1 查询。"""
 
     SPEC = _gpu_flash_mla_sink_spec()
 
@@ -816,27 +823,31 @@ def _gpu_di_spec(op, name: str, seq_len: int, index_topk: int, fp64_tol: float =
 
 @pytest.mark.gpu
 class TestTileLangDSAIndexerConformance(OpConformanceSuite):
-    """GPU 上验证 TileLangDSAIndexerOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 TileLangDSAIndexerOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7
+    契约。"""
 
     SPEC = _gpu_di_spec(TILELANG_DSA_INDEXER, "tilelang_dsa_indexer_gpu", 256, 32)
 
 
 @pytest.mark.gpu
 class TestTileLangDeepSelectDSAConformance(OpConformanceSuite):
-    """GPU 上验证 TileLangDeepSelectDSAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 TileLangDeepSelectDSAOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7
+    契约。"""
 
     SPEC = _gpu_di_spec(TILELANG_DEEP_SELECT_INDEXER, "deepselect_dsa_indexer_gpu", 256, 32)
 
 
 @pytest.mark.gpu
 class TestDeepGemmFP8DSAIndexerConformance(OpConformanceSuite):
-    """GPU 上验证 DeepGemmFP8DSAIndexerOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 DeepGemmFP8DSAIndexerOp 相对 FP64/Torch oracle 的 O1~O3 与 Gate 1~7
+    契约。"""
 
     SPEC = _gpu_di_spec(DEEP_GEMM_FP8_INDEXER, "deep_gemm_fp8_indexer_gpu", 64, 32)
 
 
 @pytest.mark.gpu
 class TestCuteDSLDSAIndexerConformance(OpConformanceSuite):
-    """GPU 上验证 CuteDSLDSAIndexerOp（q=(32,128), topk=1024 核约束）相对 FP64/Torch oracle 的契约。"""
+    """GPU 上验证 CuteDSLDSAIndexerOp（q=(32,128), topk=1024 核约束）相对 FP64/Torch
+    oracle 的契约。"""
 
     SPEC = _gpu_di_spec(CUTE_DSL_INDEXER, "cute_dsl_indexer_gpu", 2048, 1024, fp64_tol=5e-3)

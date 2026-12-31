@@ -1,4 +1,5 @@
-"""顶层 ``model/__init__.py`` 惰性导出、VLM ``from_hf`` 解析、InternVL Critic 路由与 D15 外部兼容导入测试。
+"""顶层 ``model/__init__.py`` 惰性导出、VLM ``from_hf`` 解析、InternVL Critic 路由与 D15
+外部兼容导入测试。
 
 - TestF2F3CoreVerificationVlmRoutingAndInternVLCritic
   - test_registry_routes_glm5_next_and_deepseek_v41_vlm_and_text_configs glm5_next/glm5_next_text 与 deepseek_v41（VL/纯文本）/deepseek_v41_text 路由到预期 Config
@@ -365,7 +366,8 @@ class TestExternalHandoffD15:
 
 
 class TestF2F3CoreVerificationVlmRoutingAndInternVLCritic:
-    """Core Verification #2: VLM registry routing, pure-JSON HF path check and InternVL Critic strict load."""
+    """Core Verification #2: VLM registry routing, pure-JSON HF path check and
+    InternVL Critic strict load."""
 
     def test_registry_routes_glm5_next_and_deepseek_v41_vlm_and_text_configs(self) -> None:
         # 验证 glm5_next/glm5_next_text 与 deepseek_v41（VL/纯文本）/deepseek_v41_text 路由到预期 Config
@@ -614,7 +616,8 @@ class TestVLMConfigFromHFParsing:
 
 
 class TestModelInitLazyD2:
-    """`model/__init__.py` 标准 PEP 562 静态 ``match`` 冻结导出与 `model_mapping` 惰性兼容契约（D1/D2）。"""
+    """`model/__init__.py` 标准 PEP 562 静态 ``match`` 冻结导出与 `model_mapping`
+    惰性兼容契约（D1/D2）。"""
 
     def test_model_init_ast_pep562_match_and_no_eager_instantiation(self) -> None:
         # 验证 model/__init__.py 使用标准 PEP 562 静态 match、零 importlib/__class__/AutoConfig 且顶层无任何 Config(...) 实例化调用

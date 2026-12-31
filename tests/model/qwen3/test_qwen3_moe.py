@@ -343,9 +343,9 @@ class TestQwen3MoE(DeterministicDDPTestCase):
 
             # Test saved hf tensor value match the origin hf tensor value
             if dist.get_rank() == 0:
-                with open(origin_index_path, "r") as f:
+                with open(origin_index_path) as f:
                     origin_index = json.load(f)
-                with open(saved_index_path, "r") as f:
+                with open(saved_index_path) as f:
                     saved_index = json.load(f)
 
                 for key in origin_index["weight_map"].keys():
@@ -431,13 +431,13 @@ class TestQwen3MoE(DeterministicDDPTestCase):
             dist.barrier()
 
             if dist.get_rank() == 0:
-                with open(origin_index_path, "r") as f:
+                with open(origin_index_path) as f:
                     origin_index = json.load(f)
-                with open(saved_index_path, "r") as f:
+                with open(saved_index_path) as f:
                     saved_index = json.load(f)
-                with open(origin_hf_path / "config.json", "r") as f:
+                with open(origin_hf_path / "config.json") as f:
                     origin_config = json.load(f)
-                with open(saved_hf_path / "config.json", "r") as f:
+                with open(saved_hf_path / "config.json") as f:
                     saved_config = json.load(f)
 
                 self.assertEqual(origin_config.get("model_type"), saved_config.get("model_type"))
@@ -563,9 +563,9 @@ class TestQwen3MoE(DeterministicDDPTestCase):
                 # check config.json is same as the origin config.json
                 origin_config_path = load_from / "config.json"
                 saved_config_path = tmpdir / "config.json"
-                with open(origin_config_path, "r") as f:
+                with open(origin_config_path) as f:
                     origin_config = json.load(f)
-                with open(saved_config_path, "r") as f:
+                with open(saved_config_path) as f:
                     saved_config = json.load(f)
 
                 assert check_dict_equal(origin_config, saved_config)
@@ -575,9 +575,9 @@ class TestQwen3MoE(DeterministicDDPTestCase):
                 # safetensors
                 origin_index_path = load_from / "model.safetensors.index.json"
                 saved_index_path = tmpdir / "model.safetensors.index.json"
-                with open(origin_index_path, "r") as f:
+                with open(origin_index_path) as f:
                     origin_index = json.load(f)
-                with open(saved_index_path, "r") as f:
+                with open(saved_index_path) as f:
                     saved_index = json.load(f)
                 # check rotary_emb.sin_coef and rotary_emb.cos_coef are saved
                 assert "model.rotary_emb.sin_coef" in saved_index["weight_map"]

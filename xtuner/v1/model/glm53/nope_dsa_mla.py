@@ -469,7 +469,8 @@ class NoPEDSAMultiLatentAttention(MultiLatentAttention):
         bsz: int,
         seq_len: int,
     ) -> AttentionOutput:
-        """Match HF ``Glm5NextTextAttention`` eager FP32 math exactly for oracle parity.
+        """Match HF ``Glm5NextTextAttention`` eager FP32 math exactly for
+        oracle parity.
 
         The production absorbed path folds ``kv_b_proj`` into query/output einsums; that is
         algebraically equivalent but groups FP32 reductions differently, so the HF oracle uses

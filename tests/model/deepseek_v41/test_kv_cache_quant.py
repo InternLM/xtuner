@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Straight-through KV cache quantization of DeepSeek-V4.1, against hand-written rounding.
+"""Straight-through KV cache quantization of DeepSeek-V4.1, against hand-
+written rounding.
 
 - TestOverflowAndNaN
   - test_nvfp4_stays_finite_beyond_the_largest_scale

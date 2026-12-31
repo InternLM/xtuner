@@ -51,7 +51,8 @@ __all__ = [
 @runtime_checkable
 class HasLogicalRows(Protocol):
     def dcp_logical_rows(self) -> Mapping[str, int]:
-        """Return relative param name -> logical row count for padded dim-0 sharded tables."""
+        """Return relative param name -> logical row count for padded dim-0
+        sharded tables."""
         ...
 
 
@@ -215,7 +216,8 @@ class RuntimeLayout:
         return shard_size
 
     def owned_runs(self) -> list[Run]:
-        """Return this rank's contiguous runs in global coordinates in O(runs) time."""
+        """Return this rank's contiguous runs in global coordinates in O(runs)
+        time."""
         if not self.global_shape:
             raise ValueError("RuntimeLayout.owned_runs requires at least 1 tensor dimension")
 

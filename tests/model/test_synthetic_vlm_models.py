@@ -1,4 +1,5 @@
 """Tier 1 ``SyntheticModelConformanceSuite`` VLM/compose 合成模型冒烟与模型专属契约门禁测试。
+
 - TestQwen3VLTextDenseConformance / TestQwen3VLTextMoEConformance / TestQwen3VLComposeConformance
   - test_deepstack_extra_cat_and_broadcast_roundtrip DeepStackExtra ContextExtra 协议、cat 合并与 2 进程 gloo 广播恢复
 - TestGlm53ComposeConformance 继承合成门禁（Compose 三塔 I2 + language_only）
@@ -548,7 +549,8 @@ class TestQwen3VLTextMoEConformance(SyntheticModelConformanceSuite):
 
 
 class TestQwen3VLComposeConformance(SyntheticModelConformanceSuite):
-    """Qwen3-VL Compose：M1、I2 三塔+language_only、I4、I6 与 DeepStackExtra + SP 广播门禁。"""
+    """Qwen3-VL Compose：M1、I2 三塔+language_only、I4、I6 与 DeepStackExtra + SP
+    广播门禁。"""
 
     SPEC = _make_spec(
         key="qwen3vl_dense",

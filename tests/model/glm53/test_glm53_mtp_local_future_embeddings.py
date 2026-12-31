@@ -1,4 +1,5 @@
-"""Real XTuner GLM53 supplied-embedding regression without optional HF generation imports."""
+"""Real XTuner GLM53 supplied-embedding regression without optional HF
+generation imports."""
 
 import pytest
 import torch

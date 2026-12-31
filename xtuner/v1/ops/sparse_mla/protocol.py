@@ -71,7 +71,8 @@ class DSATopKIndicesProtocol(Protocol):
 
 
 class SparseMLAOp(OpBackend, ABC):
-    """L1 SparseMLA backend contract (``OpBackend`` + callable sparse attention)."""
+    """L1 SparseMLA backend contract (``OpBackend`` + callable sparse
+    attention)."""
 
     supports_attn_sink: ClassVar[bool] = False
 
@@ -104,7 +105,8 @@ class SparseMLAOp(OpBackend, ABC):
 
 
 class DSAIndexerOp(OpBackend, ABC):
-    """L1 per-token DSA top-k indexer contract (``OpBackend`` + callable indexer)."""
+    """L1 per-token DSA top-k indexer contract (``OpBackend`` + callable
+    indexer)."""
 
     @abstractmethod
     def oracle_op(self) -> DSAIndexerOp: ...

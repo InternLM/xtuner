@@ -1,4 +1,5 @@
-"""FP64 / numeric comparison helpers and non-distributed M1/M2/Compile/AC/Domino/DCP primitives.
+"""FP64 / numeric comparison helpers and non-distributed
+M1/M2/Compile/AC/Domino/DCP primitives.
 
 Split out of ``model_conformance.py``; all symbols are re-exported there for backward compatibility.
 Pure helper module with zero ``pytest.skip`` / ``unittest.SkipTest`` (enforced by R14).
@@ -84,7 +85,8 @@ HF_LAYER_ATOL = 0.0
 
 
 def verify_hf_checkpoint_dir(hf_dir: Path) -> Path:
-    """Verify a mounted HF checkpoint directory has ``config.json`` and every referenced shard on disk.
+    """Verify a mounted HF checkpoint directory has ``config.json`` and every
+    referenced shard on disk.
 
     Checks ``model.safetensors.index.json`` ``weight_map`` shard files when an index is present, otherwise
     requires ``model.safetensors``. Raises ``FileNotFoundError`` on any missing directory, config or shard,
@@ -115,7 +117,8 @@ def verify_hf_checkpoint_dir(hf_dir: Path) -> Path:
 
 
 def resolve_hf_checkpoint_dir(spec: ModelConformanceSpec) -> Path:
-    """Resolve ``spec.hf_checkpoint_env_var`` to a verified mounted checkpoint dir, failing RED when absent."""
+    """Resolve ``spec.hf_checkpoint_env_var`` to a verified mounted checkpoint
+    dir, failing RED when absent."""
     env_name = spec.hf_checkpoint_env_var
     raw = os.environ.get(env_name)
     if not raw or not raw.strip():
@@ -147,7 +150,8 @@ def _load_safetensors_dir(hf_dir: Path) -> dict[str, torch.Tensor]:
 
 
 def assert_nonzero_media_grad(grad: torch.Tensor | None, label: str = "pixel_values") -> None:
-    """Assert ``pixel_values.grad`` exists, is finite and has strictly positive L2 norm (F3 VLM gate)."""
+    """Assert ``pixel_values.grad`` exists, is finite and has strictly positive
+    L2 norm (F3 VLM gate)."""
     if not isinstance(grad, torch.Tensor):
         raise AssertionError(f"{label}: expected non-None pixel_values.grad tensor, got {type(grad).__name__}")
     norm = float(grad.detach().float().norm().item())
@@ -228,11 +232,12 @@ def default_dcp_roundtrip_check(spec: ModelConformanceSpec, hf_dir: Path | None 
 
 
 def _build_internal_model(spec: ModelConformanceSpec, hf_dir: Path | None = None, *, ep_size: int = 1) -> Any:
-    built = spec.build_tiny_config() if getattr(spec, "build_tiny_config", None) is not None else None
+    tiny_builder = spec.build_tiny_config
+    built = tiny_builder() if tiny_builder is not None else None
     if built is None:
         assert spec.build_model_from_hf is not None, f"{spec.name}: requires build_tiny_config or build_model_from_hf"
         resolved_hf = hf_dir if hf_dir is not None else resolve_hf_checkpoint_dir(spec)
-        builder = spec.build_model_from_hf
+        builder: Any = spec.build_model_from_hf
         if ep_size > 1 and "ep_size" in inspect.signature(builder).parameters:
             model = builder(resolved_hf, ep_size=ep_size)
         else:
@@ -263,8 +268,9 @@ def _build_mounted_model(spec: ModelConformanceSpec, hf_dir: Path) -> Any:
 
 
 def _build_dcp_model(spec: ModelConformanceSpec, hf_dir: Path | None = None) -> nn.Module:
-    if getattr(spec, "build_tiny_config", None) is not None:
-        built = spec.build_tiny_config()
+    tiny_builder = spec.build_tiny_config
+    if tiny_builder is not None:
+        built = tiny_builder()
         model = built if isinstance(built, nn.Module) else built.build()
     else:
         assert spec.build_model_from_hf is not None
@@ -278,7 +284,8 @@ def _build_dcp_model(spec: ModelConformanceSpec, hf_dir: Path | None = None) -> 
 
 
 def _assert_no_ep_claimed(spec: ModelConformanceSpec, hf_dir: Path, capability: str) -> None:
-    """显式不适用断言：关闭 EP/dp2ep 时模型配置与运行时确实未声明 EP（config.ep_size=1 且 MoE 运行时未开 EP）。"""
+    """显式不适用断言：关闭 EP/dp2ep 时模型配置与运行时确实未声明 EP（config.ep_size=1 且 MoE 运行时未开
+    EP）。"""
     model = _build_internal_model(spec, hf_dir)
     root_cfg = getattr(model, "config", None)
     cfgs = [root_cfg, getattr(root_cfg, "text_config", None)]
@@ -360,21 +367,24 @@ def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
 
 
 def _internal_gate_tols(spec: ModelConformanceSpec, default_rtol: float, default_atol: float) -> tuple[float, float]:
-    """Use explicit BF16 elementwise tolerances only for specs whose internal arithmetic must stay BF16."""
+    """Use explicit BF16 elementwise tolerances only for specs whose internal
+    arithmetic must stay BF16."""
     if getattr(spec, "internal_dtype", torch.float32) == torch.bfloat16:
         return I_GATE_BF16_RTOL, I_GATE_BF16_ATOL
     return default_rtol, default_atol
 
 
 def compile_grad_tols(spec: ModelConformanceSpec) -> tuple[float, float]:
-    """Return (global concatenated grad rel_l2, per-param grad rel_l2) for the compile gate."""
+    """Return (global concatenated grad rel_l2, per-param grad rel_l2) for the
+    compile gate."""
     if getattr(spec, "internal_dtype", torch.float32) == torch.bfloat16:
         return COMPILE_BF16_GRAD_REL_L2_TOL, COMPILE_BF16_PARAM_GRAD_REL_L2_TOL
     return COMPILE_GRAD_REL_L2_TOL, COMPILE_PARAM_GRAD_REL_L2_TOL
 
 
 def domino_grad_tols(spec: ModelConformanceSpec) -> tuple[float, float]:
-    """Return (global concatenated grad rel_l2, per-param grad rel_l2) for the Domino gate."""
+    """Return (global concatenated grad rel_l2, per-param grad rel_l2) for the
+    Domino gate."""
     if getattr(spec, "internal_dtype", torch.float32) == torch.bfloat16:
         return I_GATE_BF16_RTOL, I_GATE_BF16_RTOL
     return DOMINO_GRAD_REL_L2_TOL, DOMINO_PARAM_GRAD_REL_L2_TOL
@@ -463,13 +473,14 @@ def _fp64_gated_rms_norm_hf_order(
 
 @contextmanager
 def _internal_fp64_numerics(spec: ModelConformanceSpec) -> Iterator[None]:
-    """Isolate shape-dependent FP32 reduction noise in FP32 internal split gates.
+    """Isolate shape-dependent FP32 reduction noise in FP32 internal split
+    gates.
 
-    cuBLAS selects different K-reduction orders for packed vs micro-batch/SP-local shapes, and PyTorch's
-    row-count-dependent FP32 mean reduction in zero-centered RMSNorm moves the last ULP. Qwen3.5's
-    large-magnitude gate heads amplify that ~1e-7 forward noise through softplus/exp cancellation. Running
-    those reductions in FP64 for the algebraic split-invariance gates keeps the strict FP32 tolerances
-    meaningful without loosening them; production kernels remain covered by M2/M3 and compiled/eager gates.
+    cuBLAS selects different K-reduction orders for packed vs micro-batch/SP-local shapes, and PyTorch's row-count-
+    dependent FP32 mean reduction in zero-centered RMSNorm moves the last ULP. Qwen3.5's large-magnitude gate heads
+    amplify that ~1e-7 forward noise through softplus/exp cancellation. Running those reductions in FP64 for the
+    algebraic split-invariance gates keeps the strict FP32 tolerances meaningful without loosening them; production
+    kernels remain covered by M2/M3 and compiled/eager gates.
     """
     if getattr(spec, "internal_dtype", torch.float32) != torch.float32:
         yield
@@ -495,7 +506,8 @@ def _internal_fp64_numerics(spec: ModelConformanceSpec) -> Iterator[None]:
 
 @contextmanager
 def _internal_tf32_guard() -> Iterator[None]:
-    """Disable TF32 in single-process internal gates to keep FP32 parity deterministic."""
+    """Disable TF32 in single-process internal gates to keep FP32 parity
+    deterministic."""
     prev_matmul = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
@@ -536,10 +548,11 @@ def _m2_twin_default_check(
             allow_tf32=False,
         ):
             assert spec.build_reduced_hf_twin is not None
+            twin_builder: Any = spec.build_reduced_hf_twin
             if hf_dir is not None:
-                hf_twin_runner, xt_model, make_samples = spec.build_reduced_hf_twin(hf_dir)
+                hf_twin_runner, xt_model, make_samples = twin_builder(hf_dir)
             else:
-                hf_twin_runner, xt_model, make_samples = spec.build_reduced_hf_twin()  # type: ignore[call-arg]
+                hf_twin_runner, xt_model, make_samples = twin_builder()
             xt_samples = make_samples()
             hf_samples = make_samples()
             if not xt_samples or len(xt_samples) != len(hf_samples):

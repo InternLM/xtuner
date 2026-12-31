@@ -15,7 +15,8 @@ _TRITON_EXT = OptionalDep(
 
 
 class TritonRMSNormOp(RMSNormOp):
-    """Thin lazy wrapper over existing `rms_norm/gpu.py` Triton kernel (zero kernel math changes)."""
+    """Thin lazy wrapper over existing `rms_norm/gpu.py` Triton kernel (zero
+    kernel math changes)."""
 
     name = "triton"
 

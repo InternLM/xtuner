@@ -38,7 +38,8 @@ from .dsa_topk_sharing import dsa_topk_source_layer, dsa_topk_source_layers
 
 
 class Glm52StackHooks(StackHooks[None, Glm52DSACarry, None]):
-    """Thread source layers' ``dsa_topk_ids`` to shared layers via ``before_layer`` and ``Glm52DSACarry``."""
+    """Thread source layers' ``dsa_topk_ids`` to shared layers via
+    ``before_layer`` and ``Glm52DSACarry``."""
 
     def __init__(self, source_layers: Sequence[int], *, dsa_topk_offload: bool | None = None) -> None:
         self.source_layers = tuple(source_layers)
@@ -127,7 +128,8 @@ class Glm52StackHooks(StackHooks[None, Glm52DSACarry, None]):
 
 
 class _Glm52MTPLayer(MTPLayer):
-    """MTP layer threading ``dsa_topk_ids`` into its ``StandardDecoderLayer`` via ``carry``."""
+    """MTP layer threading ``dsa_topk_ids`` into its ``StandardDecoderLayer``
+    via ``carry``."""
 
     @override
     def forward(
@@ -179,7 +181,8 @@ class _Glm52MTPLayer(MTPLayer):
 
 
 class _Glm52MTPBlock(MTPBlock):
-    """MTP block carrying each depth's ``dsa_topk_ids`` to the next depth (``index_share_for_mtp_iteration``)."""
+    """MTP block carrying each depth's ``dsa_topk_ids`` to the next depth
+    (``index_share_for_mtp_iteration``)."""
 
     @override
     def _call_decoder_layer(
@@ -340,10 +343,12 @@ class Glm52MoEConfig(MoEConfig):
                 for layer_idx in range(self.num_hidden_layers)
             ]
         else:
-            indexer_types = list(self.attention.indexer_types)
+            indexer_types = cast(list[Literal["full", "shared"]], list(self.attention.indexer_types))
 
         num_physical_mtp_layers = 1 if self.mtp_config.share_weights else self.mtp_config.num_layers
-        expected_mtp_types: list[Literal["full", "shared"]] = ["full"] + ["shared"] * (num_physical_mtp_layers - 1)
+        expected_mtp_types: list[Literal["full", "shared"]] = cast(
+            list[Literal["full", "shared"]], ["full"] + ["shared"] * (num_physical_mtp_layers - 1)
+        )
         if len(indexer_types) == self.num_hidden_layers:
             indexer_types.extend(expected_mtp_types)
         elif (
@@ -360,7 +365,8 @@ class Glm52MoEConfig(MoEConfig):
         return indexer_types
 
     def patch_hf_config_for_export(self, raw_cfg: dict[str, Any], report: Any) -> None:
-        """Set ``num_nextn_predict_layers`` from the exported MTP layer keys."""
+        """Set ``num_nextn_predict_layers`` from the exported MTP layer
+        keys."""
         target = raw_cfg.get("text_config", raw_cfg)
         if not isinstance(target, dict):
             return

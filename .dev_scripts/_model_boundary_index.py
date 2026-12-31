@@ -1,4 +1,5 @@
-"""Single-pass repository AST/text index and shared path/import helpers for boundary rules."""
+"""Single-pass repository AST/text index and shared path/import helpers for
+boundary rules."""
 
 import ast
 import importlib.util
@@ -17,7 +18,8 @@ from _model_boundary_constants import (
 
 
 def resolve_subpath_rank(rel_path: str) -> int | None:
-    """Map a repo-relative path under ``xtuner/v1/{ops,module,model,float8}`` to its 1..7 DAG rank."""
+    """Map a repo-relative path under ``xtuner/v1/{ops,module,model,float8}``
+    to its 1..7 DAG rank."""
     norm = rel_path.replace("\\", "/").lstrip("./")
     parts = norm.split("/")
     if len(parts) < 4 or parts[0] != "xtuner" or parts[1] != "v1":
@@ -53,7 +55,8 @@ def resolve_subpath_rank(rel_path: str) -> int | None:
 
 
 def rank_of_module(dotted: str) -> int | None:
-    """Map an imported dotted module name under ``xtuner.v1.{ops,module,model,float8}`` to its DAG rank."""
+    """Map an imported dotted module name under
+    ``xtuner.v1.{ops,module,model,float8}`` to its DAG rank."""
     segs = dotted.split(".")
     if len(segs) < 3 or segs[0] != "xtuner" or segs[1] != "v1":
         return None
@@ -105,7 +108,8 @@ _RANK_CONTAINER_ROOTS = frozenset(
 
 
 def _rank_check_targets(node: ast.Import | ast.ImportFrom, pkg: str) -> list[str]:
-    """Return rank-check targets including container ``base`` itself so low ranks cannot trigger higher-rank __init__."""
+    """Return rank-check targets including container ``base`` itself so low
+    ranks cannot trigger higher-rank __init__."""
     if isinstance(node, ast.Import):
         return [a.name for a in node.names]
     try:
@@ -166,7 +170,8 @@ def _is_tc_test(node: ast.expr, tc_names: set[str]) -> bool:
 
 
 def _iter_module_scope_stmts(stmts: Iterable[ast.stmt], tc_names: set[str]) -> Iterable[ast.stmt]:
-    """Yield statements executed at import time (skipping function bodies and TYPE_CHECKING branches)."""
+    """Yield statements executed at import time (skipping function bodies and
+    TYPE_CHECKING branches)."""
     for stmt in stmts:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -198,7 +203,8 @@ def _iter_module_scope_stmts(stmts: Iterable[ast.stmt], tc_names: set[str]) -> I
 
 
 def _iter_module_scope_imports(stmts: Iterable[ast.stmt], tc_names: set[str]) -> Iterable[ast.Import | ast.ImportFrom]:
-    """Yield imports executed at module scope without yielding unrelated statements."""
+    """Yield imports executed at module scope without yielding unrelated
+    statements."""
     for stmt in stmts:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -244,7 +250,8 @@ def _import_targets(node: ast.Import | ast.ImportFrom, pkg: str, root_pkg: str =
 
 
 def _pure_reexport_shim_reasons(tree: ast.Module) -> list[tuple[int, str]]:
-    """Return (lineno, reason) for statements beyond pure static re-exports + __all__ + docstrings (empty = shim)."""
+    """Return (lineno, reason) for statements beyond pure static re-exports +
+    __all__ + docstrings (empty = shim)."""
     bad: list[tuple[int, str]] = []
     for node in tree.body:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
@@ -275,7 +282,8 @@ def _pure_reexport_shim_reasons(tree: ast.Module) -> list[tuple[int, str]]:
 
 
 def _d15_testing_shim_reasons(tree: ast.Module, allowed_prefix: str) -> list[tuple[int, str]]:
-    """Return (lineno, reason) violations for a D15 testing shim (empty = pure re-export from allowed_prefix)."""
+    """Return (lineno, reason) violations for a D15 testing shim (empty = pure
+    re-export from allowed_prefix)."""
     bad = _pure_reexport_shim_reasons(tree)
     saw_valid_import = False
     for node in tree.body:
@@ -292,7 +300,8 @@ def _d15_testing_shim_reasons(tree: ast.Module, allowed_prefix: str) -> list[tup
 
 
 def _is_legacy_shim_file_rel(rel: str) -> bool:
-    """True for files located at the explicit external compatibility shim locations."""
+    """True for files located at the explicit external compatibility shim
+    locations."""
     if any(rel.startswith(f"xtuner/v1/model/{cat}/") for cat in ("dense", "moe", "compose", "utils")):
         return True
     if rel in {f"xtuner/v1/model/{name}.py" for name in _LEGACY_SHIM_MODEL_MODULES}:
@@ -307,7 +316,8 @@ def _is_legacy_shim_target(target: str) -> bool:
 
 
 def _iter_eager_calls(stmts: Iterable[ast.stmt]) -> Iterable[ast.Call]:
-    """Yield ast.Call nodes in module-scope statements without descending into lazy def/lambda bodies."""
+    """Yield ast.Call nodes in module-scope statements without descending into
+    lazy def/lambda bodies."""
     for stmt in stmts:
         stack: list[ast.AST] = [stmt]
         while stack:
@@ -320,7 +330,8 @@ def _iter_eager_calls(stmts: Iterable[ast.stmt]) -> Iterable[ast.Call]:
 
 
 def _iter_module_level_stmts(stmts: Iterable[ast.stmt], tc_names: set[str]) -> Iterable[ast.stmt]:
-    """Yield module-level statements including module-scope if/try/with/for/match control flow.
+    """Yield module-level statements including module-scope
+    if/try/with/for/match control flow.
 
     Function and class bodies are not descended into, so class methods named ``__getattr__``
     (e.g. lazy attribute proxies) are not treated as module-level ``__getattr__`` definitions.
@@ -350,7 +361,8 @@ def _iter_module_level_stmts(stmts: Iterable[ast.stmt], tc_names: set[str]) -> I
 
 
 def _module_defined_names(tree: ast.Module, tc_names: set[str]) -> set[str]:
-    """Return top-level names locally defined (def/class/assign) at module scope, excluding imports."""
+    """Return top-level names locally defined (def/class/assign) at module
+    scope, excluding imports."""
     names: set[str] = set()
     for stmt in _iter_module_level_stmts(tree.body, tc_names):
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -378,7 +390,8 @@ def _is_pytest_raises_with(node: ast.AST) -> bool:
 
 
 class _CollectedOpSpec(NamedTuple):
-    """Resolved OpConformanceSpec site with call-origin metadata for fail-closed R14 and OPS-R6 checks."""
+    """Resolved OpConformanceSpec site with call-origin metadata for fail-
+    closed R14 and OPS-R6 checks."""
 
     lineno: int
     keywords: dict[str, ast.expr]
@@ -392,7 +405,8 @@ def _collect_op_conformance_specs(
     *,
     include_uncalled_helpers: bool = False,
 ) -> list[_CollectedOpSpec]:
-    """Resolve OpConformanceSpec(...) calls (direct and via top-level helper factories), skipping pytest.raises."""
+    """Resolve OpConformanceSpec(...) calls (direct and via top-level helper
+    factories), skipping pytest.raises."""
     parents: dict[ast.AST, ast.AST] = {}
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
@@ -518,7 +532,8 @@ def _collect_op_conformance_specs(
 
 
 def _op_conformance_test_files(root: Path) -> list[Path]:
-    """Return all L1 (tests/ops/test_op_conformance_*.py) and L2 (tests/model/*/test_op_conformance*.py) files."""
+    """Return all L1 (tests/ops/test_op_conformance_*.py) and L2
+    (tests/model/*/test_op_conformance*.py) files."""
     files: list[Path] = []
     l1_dir = root / "tests" / "ops"
     if l1_dir.is_dir():
@@ -632,7 +647,8 @@ def _eval_static_iterable(node: ast.expr, *, max_items: int = 2000) -> list[Any]
 def _eval_static_str_collection(
     node: ast.expr, bindings: dict[str, ast.expr], *, max_items: int = 2000, _depth: int = 0
 ) -> frozenset[str] | None:
-    """Safely evaluate static string collections (literals, frozenset/list/tuple, +, |, and simple f-string comps)."""
+    """Safely evaluate static string collections (literals,
+    frozenset/list/tuple, +, |, and simple f-string comps)."""
     if _depth > 8:
         return None
     if isinstance(node, ast.Name) and node.id in bindings:
@@ -745,7 +761,8 @@ class _PyFile:
 
     @property
     def all_imports(self) -> list[ast.Import | ast.ImportFrom]:
-        """Return every import in the file (module scope, function bodies, TryStar/match and TYPE_CHECKING) by line."""
+        """Return every import in the file (module scope, function bodies,
+        TryStar/match and TYPE_CHECKING) by line."""
         if self._all_imports is None:
             self._all_imports = sorted(
                 (n for n in self.nodes if isinstance(n, (ast.Import, ast.ImportFrom))),
@@ -769,7 +786,8 @@ class _PyFile:
 
 
 class _RepoIndex:
-    """Parse every Python file at most once and reuse its AST, imports, defs, lines and text across all rules."""
+    """Parse every Python file at most once and reuse its AST, imports, defs,
+    lines and text across all rules."""
 
     def __init__(self, root: Path) -> None:
         self.root = root

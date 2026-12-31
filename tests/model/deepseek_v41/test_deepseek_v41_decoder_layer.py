@@ -211,7 +211,8 @@ def _tiny_base_model(layer: DeepseekV41DecoderLayer) -> BaseModel:
 
 
 def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
-    """仅在 CPU 下替换系统内核边界的 permute/unpermute/group_gemm/histc 及未启用的 CUDA stream，项目模块全走真实路径。"""
+    """仅在 CPU 下替换系统内核边界的 permute/unpermute/group_gemm/histc 及未启用的 CUDA
+    stream，项目模块全走真实路径。"""
     if torch.cuda.is_available():
         return
 
@@ -541,7 +542,8 @@ class TestDeepseekV41DecoderLayerStructure:
 
 
 class TestDeepseekV41DecoderLayerForward:
-    """单层/双层真实前反向、vision bias、参考数值路径与 MoE 骨架集成（CUDA 原生；CPU 仅替换系统内核与未使用的 CUDA stream）。"""
+    """单层/双层真实前反向、vision bias、参考数值路径与 MoE 骨架集成（CUDA 原生；CPU 仅替换系统内核与未使用的 CUDA
+    stream）。"""
 
     def test_single_layer_forward_backward_and_dspark_capture(self, monkeypatch: pytest.MonkeyPatch):
         # 验证单层前反向：hidden_states/pre_mix 形状与精度正确，所有子模块与输入梯度非零，dspark 捕获可 detach

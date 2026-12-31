@@ -1,4 +1,5 @@
-"""Boundary rules R1-R4 and shared ops/module-scope graph helpers (single-pass indexed)."""
+"""Boundary rules R1-R4 and shared ops/module-scope graph helpers (single-pass
+indexed)."""
 
 import ast
 import importlib.util
@@ -56,7 +57,8 @@ def _ops_py_files(root: Path, repo: _RepoIndex | None = None) -> list[Path]:
 
 
 def _is_legacy_l2_ops_shim_dir(d: Path, model_root: Path, repo: _RepoIndex | None = None) -> bool:
-    """True only for legacy model/{dense,moe,compose}/<fam>/ops dirs that purely re-export canonical model.<fam>.ops."""
+    """True only for legacy model/{dense,moe,compose}/<fam>/ops dirs that
+    purely re-export canonical model.<fam>.ops."""
     index = repo or _RepoIndex(model_root)
     rel = d.relative_to(model_root).parts
     if len(rel) != 3 or rel[0] not in ("dense", "moe", "compose") or rel[2] != "ops":
@@ -110,7 +112,8 @@ def _l2_ops_packages(root: Path, repo: _RepoIndex | None = None) -> list[str]:
 def _internal_module_scope_graph(
     root: Path, repo: _RepoIndex | None = None
 ) -> tuple[dict[Path, str], dict[Path, set[Path]]]:
-    """Return (path -> dotted module, file -> module-scope internal file dependencies) over xtuner/**/*.py."""
+    """Return (path -> dotted module, file -> module-scope internal file
+    dependencies) over xtuner/**/*.py."""
     index = repo or _RepoIndex(root)
     all_py = index.py_files_under(root / "xtuner")
     mod_to_path: dict[str, Path] = {}

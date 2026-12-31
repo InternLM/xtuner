@@ -1,4 +1,5 @@
-"""Operator conformance suite (Stage 2 PR 2.1b): O1~O3 external Gold anchors + Gate 1~7 invariants.
+"""Operator conformance suite (Stage 2 PR 2.1b): O1~O3 external Gold anchors +
+Gate 1~7 invariants.
 
 A test class mixes ``OpConformanceSuite`` and declares ``SPEC: OpConformanceSpec``. The two-stage
 transitive chain anchors ``op.oracle_op()`` to external truth (HF submodule bitwise or FP64 math
@@ -74,7 +75,8 @@ __all__ = [
 
 @dataclass(frozen=True)
 class OpConformanceSpec:
-    """Declarative spec enforcing external Gold anchoring (O1) before internal Gate 1~7 checks."""
+    """Declarative spec enforcing external Gold anchoring (O1) before internal
+    Gate 1~7 checks."""
 
     name: str
     op: Any
@@ -159,7 +161,8 @@ def build_massive_activation_stress_inputs(
 
 
 def _call_spec(fn: Callable[..., torch.Tensor], op: OpBackend, inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
-    """Support both `fn(op, inputs)` and `fn(*inputs)` call conventions without TypeError retries."""
+    """Support both `fn(op, inputs)` and `fn(*inputs)` call conventions without
+    TypeError retries."""
     try:
         params = list(inspect.signature(fn).parameters.values())
     except (TypeError, ValueError):
@@ -275,7 +278,8 @@ def _collect_module_optional_deps(op: Any) -> list[OptionalDep]:
 
 
 def _collect_matching_optional_deps(deps: list[OptionalDep]) -> list[OptionalDep]:
-    """Return `deps` plus any same-package `OptionalDep` instances already loaded under `xtuner.v1.*`."""
+    """Return `deps` plus any same-package `OptionalDep` instances already
+    loaded under `xtuner.v1.*`."""
     target_names = {dep.module_name for dep in deps}
     seen: dict[int, OptionalDep] = {id(dep): dep for dep in deps}
     for mod_name, mod in list(sys.modules.items()):
@@ -297,7 +301,8 @@ def verify_external_gold_anchors(
     hf_atol: float | None = None,
     fp64_rel_l2_tol: float | None = None,
 ) -> None:
-    """O1a (HF submodule) and/or O1b (FP64 exact math) anchoring of `spec.op.oracle_op()` on `inputs`."""
+    """O1a (HF submodule) and/or O1b (FP64 exact math) anchoring of
+    `spec.op.oracle_op()` on `inputs`."""
     oracle = spec.op.oracle_op()
 
     def oracle_fn(*xs: torch.Tensor) -> torch.Tensor:
@@ -450,7 +455,11 @@ def verify_sp_shard_parity(
 
 
 class OpConformanceSuite:
-    """Mixin implementing all 9 conformance methods (`O1/O2`, `O3`, `Gate 1~7`). Subclasses set `SPEC`."""
+    """Mixin implementing all 9 conformance methods (`O1/O2`, `O3`, `Gate
+    1~7`).
+
+    Subclasses set `SPEC`.
+    """
 
     SPEC: ClassVar[OpConformanceSpec]
 

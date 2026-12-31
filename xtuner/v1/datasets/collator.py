@@ -54,15 +54,18 @@ class MediaPackAdapter(Protocol):
     """
 
     def is_valid_item(self, item: dict[str, Any]) -> bool:
-        """Return True iff the item's placeholder count matches its expected visual token count."""
+        """Return True iff the item's placeholder count matches its expected
+        visual token count."""
         ...
 
     def no_loss_placeholder(self) -> dict[str, Any]:
-        """Return a short no-loss item (all ``IGNORE_INDEX`` labels, ``pixel_values=None``)."""
+        """Return a short no-loss item (all ``IGNORE_INDEX`` labels,
+        ``pixel_values=None``)."""
         ...
 
     def attach_media(self, seq_ctx: SequenceContext, items: list[dict[str, Any]]) -> SequenceContext:
-        """Concat kept items' media (cast to transport dtype on worker side) onto ``seq_ctx``."""
+        """Concat kept items' media (cast to transport dtype on worker side)
+        onto ``seq_ctx``."""
         ...
 
 
@@ -191,7 +194,8 @@ def pack_vl_instances(
     pack_to_max_length: bool = True,
     pad_chunk_size: int = 256,
 ) -> list[ColateItem]:
-    """Unified VL SFT collator skeleton with non-crashing dirty/truncation fallback (ADR-0004, F5).
+    """Unified VL SFT collator skeleton with non-crashing dirty/truncation
+    fallback (ADR-0004, F5).
 
     Invariants:
       1. Pre-pack single-pass validation drops and warns on dirty items; an all-dirty pack falls back
@@ -343,7 +347,8 @@ def _base_no_loss_placeholder(padding_token_idx: int, **extra: Any) -> dict[str,
 
 
 class InternS1VLPackAdapter:
-    """``MediaPackAdapter`` for Intern-S1 / InternVL on top of ``pack_vl_instances``."""
+    """``MediaPackAdapter`` for Intern-S1 / InternVL on top of
+    ``pack_vl_instances``."""
 
     def __init__(
         self,
@@ -419,7 +424,8 @@ def intern_s1_vl_sft_collator(
 
 
 class Qwen3VLPackAdapter:
-    """``MediaPackAdapter`` for Qwen3-VL / Qwen3.5-VL on top of ``pack_vl_instances``."""
+    """``MediaPackAdapter`` for Qwen3-VL / Qwen3.5-VL on top of
+    ``pack_vl_instances``."""
 
     def __init__(
         self,
@@ -550,7 +556,8 @@ def qwen3_vl_sft_collator(
 
 
 def _glm53_item_types(item: Mapping[str, Any]) -> torch.Tensor:
-    """Per-item ``mm_token_type_ids`` (0=text, 1=image, 2=video) as ``(1, L)``; missing means all text."""
+    """Per-item ``mm_token_type_ids`` (0=text, 1=image, 2=video) as ``(1, L)``;
+    missing means all text."""
     types = item.get("mm_token_type_ids")
     if types is None:
         return torch.zeros((1, len(item["input_ids"])), dtype=torch.long)
@@ -560,7 +567,8 @@ def _glm53_item_types(item: Mapping[str, Any]) -> torch.Tensor:
 
 
 class Glm53VLPackAdapter:
-    """``MediaPackAdapter`` for GLM-5.3-Flash on top of ``pack_vl_instances``."""
+    """``MediaPackAdapter`` for GLM-5.3-Flash on top of
+    ``pack_vl_instances``."""
 
     def __init__(
         self,
@@ -641,7 +649,8 @@ def glm53_vl_sft_collator(
     pad_chunk_size: int = 256,
     media_dtype: torch.dtype = torch.bfloat16,
 ) -> list[ColateItem]:
-    """Collate GLM-5.3 packs via ``pack_vl_instances`` into text contexts and concatenated media."""
+    """Collate GLM-5.3 packs via ``pack_vl_instances`` into text contexts and
+    concatenated media."""
     adapter = Glm53VLPackAdapter(
         image_token_id=image_token_id,
         merge_unit=merge_unit,
@@ -668,7 +677,8 @@ def _deepseek_v41_span_tokens(data: Mapping[str, Any], downsample_ratio: int) ->
 
 
 def _v41_item_markers(item: Mapping[str, Any]) -> torch.Tensor:
-    """Per-item native ``token_types`` (-1..3) as a ``(1, L)`` tensor; missing types mean all text."""
+    """Per-item native ``token_types`` (-1..3) as a ``(1, L)`` tensor; missing
+    types mean all text."""
     types = item.get("token_types")
     if types is None:
         return torch.full((1, len(item["input_ids"])), TEXT, dtype=torch.long)
@@ -775,7 +785,8 @@ def deepseek_v41_vl_sft_collator(
     pad_chunk_size: int = 256,
     media_dtype: torch.dtype = torch.bfloat16,
 ) -> list[ColateItem]:
-    """Collate DeepSeek-V4.1 packs via ``pack_vl_instances`` and attach image patches and markers.
+    """Collate DeepSeek-V4.1 packs via ``pack_vl_instances`` and attach image
+    patches and markers.
 
     Args:
         instances (list[list[DeepseekV41VLDataItem] | DeepseekV41VLDataItem]): Tokenized items, one

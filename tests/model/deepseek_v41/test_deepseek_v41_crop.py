@@ -127,8 +127,9 @@ def tensors_of(directory: Path) -> dict[str, torch.Tensor]:
 
 
 def truncate_after_header(shard: Path) -> None:
-    """Cut a shard's data short but keep its header: the tool reads the tensor sizes from the
-    header alone, so the failure lands in the middle of the copy instead of at startup."""
+    """Cut a shard's data short but keep its header: the tool reads the tensor
+    sizes from the header alone, so the failure lands in the middle of the copy
+    instead of at startup."""
     raw = shard.read_bytes()
     length = int.from_bytes(raw[:8], "little")
     shard.write_bytes(raw[: 8 + length + 8])
@@ -338,7 +339,8 @@ class TestCrop:
 
 
 class TestDSparkCrop:
-    """The optional draft stages of a cropped checkpoint need an explicit feature mapping."""
+    """The optional draft stages of a cropped checkpoint need an explicit
+    feature mapping."""
 
     @pytest.fixture
     def draft(self, release: Path) -> Path:

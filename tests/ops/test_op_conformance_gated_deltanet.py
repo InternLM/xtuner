@@ -1,4 +1,5 @@
-"""GatedDeltaNet OpBackend、独立 FP64 数学真值一致性与 IEEE FP32 `dqkwg` 反向后端真值 Good Tests。
+"""GatedDeltaNet OpBackend、独立 FP64 数学真值一致性与 IEEE FP32 `dqkwg` 反向后端真值 Good
+Tests。
 
 - TestGDNBackendBehavior
   - test_resolver_oracle_and_hf_env_contract  解析器静态分发、oracle 锚点与 XTUNER_HF_IMPL 切换契约
@@ -53,7 +54,8 @@ def _gated_delta_rule_fp64_gold(
     cu_seqlens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = True,
 ) -> torch.Tensor:
-    """Independent textbook per-timestep FP64 GatedDeltaNet recurrence (zero `fla` calls).
+    """Independent textbook per-timestep FP64 GatedDeltaNet recurrence (zero
+    `fla` calls).
 
     Per document/head, state `S` (`[K, V]`) updates with scalar log-decay `g_t` per head:
       `S <- exp(g_t) S`, `delta_t = beta_t (v_t - k_t^T S)`, `S <- S + k_t delta_t^T`,
@@ -405,7 +407,8 @@ class TestTorchChunkGatedDeltaRuleConformance(OpConformanceSuite):
 
 @pytest.mark.gpu
 class TestFLAChunkGatedDeltaRuleConformance(OpConformanceSuite):
-    """生产 FLA_CHUNK_GATED_DELTA_RULE 的 GPU BF16 OpConformance 门禁与独立 FP32 严格核验（allow_tf32=False）。"""
+    """生产 FLA_CHUNK_GATED_DELTA_RULE 的 GPU BF16 OpConformance 门禁与独立 FP32
+    严格核验（allow_tf32=False）。"""
 
     SPEC = OpConformanceSpec(
         name="fla_chunk_gated_delta_rule_gpu",
@@ -479,7 +482,8 @@ class TestFLAChunkGatedDeltaRuleConformance(OpConformanceSuite):
 
 
 def _gdn_dqkwg_fp64_loss(q, k, v, do, h_var, dh, w_var, dv, g_nat, *, scale, state_v_first, spans):
-    """`chunk_fwd_o` + 状态递推 + delta-rule `w` 项的纯 FP64 标量目标（对应 `chunk_bwd_dqkwg`）。"""
+    """`chunk_fwd_o` + 状态递推 + delta-rule `w` 项的纯 FP64 标量目标（对应
+    `chunk_bwd_dqkwg`）。"""
     HV = v.shape[2]
     h_chunks = h_var.double().reshape(-1, HV, h_var.shape[-2], h_var.shape[-1])
     dh_chunks = dh.reshape(-1, HV, dh.shape[-2], dh.shape[-1]).double()
@@ -519,7 +523,8 @@ def _gdn_dqkwg_fp64_loss(q, k, v, do, h_var, dh, w_var, dv, g_nat, *, scale, sta
 
 
 class TestGatedDeltaNetBackwardMathTruth:
-    """`_pytorch_chunk_bwd_dqkwg` 对独立 FP64 GatedDeltaNet 递推目标 autograd 的数学真值测试。"""
+    """`_pytorch_chunk_bwd_dqkwg` 对独立 FP64 GatedDeltaNet 递推目标 autograd
+    的数学真值测试。"""
 
     @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
     @pytest.mark.parametrize("varlen", [False, True])

@@ -87,7 +87,8 @@ class CPUThreadTaskCoordinator:
 
 
 def collect_dcp_logical_rows(model: Any) -> dict[str, int]:
-    """Collect ``HasLogicalRows`` declarations from ``model`` keyed by clean FQN (pure, side-effect-free)."""
+    """Collect ``HasLogicalRows`` declarations from ``model`` keyed by clean
+    FQN (pure, side-effect-free)."""
     logical_rows: dict[str, int] = {}
     for module_name, module in model.named_modules():
         if not isinstance(module, HasLogicalRows):

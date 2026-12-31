@@ -1,4 +1,5 @@
-"""CPU checks for the modality/token contract and zero-sync splice behavior at the GLM53 splice boundary.
+"""CPU checks for the modality/token contract and zero-sync splice behavior at
+the GLM53 splice boundary.
 
 - TestGlm53SpliceValidation
   - test_misaligned_modality_ids_raise_before_collectives
@@ -13,6 +14,7 @@
 
 import os
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -321,7 +323,7 @@ class TestGlm53ConfigAndVisionEnvContracts:
             attn_impl="eager_attention",
             fully_shard=False,
         )
-        vision = vision_cfg.build().eval()
+        vision: Any = vision_cfg.build().eval()
         orig_getenv = os.getenv
 
         def _forbid_env(key: str, default=None):

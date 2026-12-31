@@ -410,12 +410,11 @@ class TestExplicitKPoolConfig:
 
 
 class TestNoPEDSAMLAConfigRMSNormEps:
-    """q/kv a-layernorm 的 eps 必须能从 config 传入（回归：曾固定在 RMSNorm 默认 1e-6）。
+    """Q/kv a-layernorm 的 eps 必须能从 config 传入（回归：曾固定在 RMSNorm 默认 1e-6）。
 
-    公开 GLM-5.3-Flash checkpoint 的 text config 携带 rms_norm_eps=1e-5，HF 与
-    Automodel 都按该值构造这两个 norm；xtuner 曾落到 RMSNorm 类默认 1e-6，静默偏离
-    checkpoint 定义。q_a latent 逐 token 方差（约 1e-4~7e-4）与 eps 同量级，1e-6/1e-5
-    之差使 norm 输出偏移约 1%（每 token 中位数），并经 indexer/MoE 的近并列选择放大。
+    公开 GLM-5.3-Flash checkpoint 的 text config 携带 rms_norm_eps=1e-5，HF 与 Automodel 都按该值构造这两个 norm；xtuner 曾落到 RMSNorm 类默认
+    1e-6，静默偏离 checkpoint 定义。q_a latent 逐 token 方差（约 1e-4~7e-4）与 eps 同量级，1e-6/1e-5 之差使 norm 输出偏移约 1%（每 token 中位数），并经
+    indexer/MoE 的近并列选择放大。
     """
 
     _BASE_KWARGS = dict(

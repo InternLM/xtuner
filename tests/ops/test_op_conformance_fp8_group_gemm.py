@@ -1,4 +1,5 @@
-"""FP8 TileWise-Activation / BlockWise-Weight Grouped GEMM L1 算子契约与一致性 Good Tests。
+"""FP8 TileWise-Activation / BlockWise-Weight Grouped GEMM L1 算子契约与一致性 Good
+Tests。
 
 - TestFP8GroupGemmResolversAndContracts
   - test_float8_group_gemm_abc_and_concrete_subclasses  Float8GroupGemmOp 为 OpBackend ABC 子类，三个具体后端均显式继承
@@ -52,7 +53,8 @@ def _make_fp8_gg_inputs(dtype: torch.dtype, device: str) -> tuple[torch.Tensor, 
 
 
 def _fp64_block_fp8_group_gemm_gold(x: torch.Tensor, w: torch.Tensor, tokens_per_expert: torch.Tensor) -> torch.Tensor:
-    """独立 FP64 规格参考：1x128 激活 tile + 128x128 权重 block FP8-E4M3 量化反量化 + STE 逐专家乘。"""
+    """独立 FP64 规格参考：1x128 激活 tile + 128x128 权重 block FP8-E4M3 量化反量化 + STE
+    逐专家乘。"""
     block = 128
     fp8_max = torch.finfo(torch.float8_e4m3fn).max
     eps = 1e-12
@@ -149,7 +151,8 @@ class TestFP8GroupGemmResolversAndContracts:
 
 
 class TestTorchFP8GroupGemmDualInputPaths:
-    """验证 TorchFloat8BlockGroupGemmOp 对普通 BF16/FP32 与 Float8Tensor/FSDP2 双输入形态的前反向一致。"""
+    """验证 TorchFloat8BlockGroupGemmOp 对普通 BF16/FP32 与 Float8Tensor/FSDP2
+    双输入形态的前反向一致。"""
 
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
     def test_plain_bf16_and_float8_tensor_fwd_bwd_parity_on_cpu(self, dtype: torch.dtype) -> None:
@@ -263,7 +266,8 @@ def _make_fp8_gg_gpu_inputs(dtype: torch.dtype, device: str) -> tuple[torch.Tens
 
 @pytest.mark.gpu
 class TestAdaptiveGemmFP8GroupGemmConformance(OpConformanceSuite):
-    """GPU 上验证 AdaptiveGemmFloat8GroupGemmOp 的 OpConformanceSuite 门禁与双输入/兼容别名一致。"""
+    """GPU 上验证 AdaptiveGemmFloat8GroupGemmOp 的 OpConformanceSuite
+    门禁与双输入/兼容别名一致。"""
 
     SPEC = OpConformanceSpec(
         name="adaptive_gemm_fp8_group_gemm_cuda",

@@ -18,7 +18,8 @@ from xtuner.v1.module.decoder_layer import LayerForwardOutput
 
 
 class Qwen3VLDeepStackHooks(StackHooks[DeepStackExtra, None, None]):
-    """Inject DeepStack visual embeddings after the corresponding text decoder layers."""
+    """Inject DeepStack visual embeddings after the corresponding text decoder
+    layers."""
 
     def before_stack(
         self, hidden_states: torch.Tensor, seq_ctx: SequenceContext

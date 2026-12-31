@@ -24,7 +24,8 @@ def npu_dropout(input: Tensor, p: float = 0.5, training: bool = True, inplace: b
 
 
 def dropout(input: Tensor, p: float = 0.5, training: bool = True, inplace: bool = False) -> Tensor:
-    """Pure functional dropout dispatching by tensor device without import-time locking."""
+    """Pure functional dropout dispatching by tensor device without import-time
+    locking."""
     if input.device.type == "npu":
         return npu_dropout(input, p=p, training=training, inplace=inplace)
     return native_dropout(input, p=p, training=training, inplace=inplace)

@@ -502,7 +502,8 @@ def write_resume_config_files(
     trainer_cfg: TrainerConfig | None,
     model_cfg: XTunerBaseModelConfig | None,
 ) -> None:
-    """Write ``trainer_config.json`` (+ pickle backup) or fallback ``model_config.json`` into a checkpoint dir."""
+    """Write ``trainer_config.json`` (+ pickle backup) or fallback
+    ``model_config.json`` into a checkpoint dir."""
     checkpoint_path.mkdir(parents=True, exist_ok=True)
     if trainer_cfg is not None:
         config_path = checkpoint_path / "trainer_config.json"
@@ -521,7 +522,8 @@ def write_resume_config_files(
 def validate_resume_model_config(
     resume_from: Path | str, model_cfg: XTunerBaseModelConfig | None
 ) -> Mapping[str, Any] | None:
-    """Validate ``model_cfg`` against saved checkpoint config before any DCP I/O and return the saved mapping.
+    """Validate ``model_cfg`` against saved checkpoint config before any DCP
+    I/O and return the saved mapping.
 
     Reads ``trainer_config.json['model_cfg']`` first, falling back to ``model_config.json``; when either side is
     missing, logs the legacy-checkpoint warning and returns ``None`` without side effects.

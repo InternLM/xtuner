@@ -90,9 +90,10 @@ def _build_xtuner_kda(hidden_size=64, num_heads=4, head_dim=16, conv_kernel_size
 
 
 def _copy_hf_weights_into_xtuner(hf_module, xtuner_module) -> None:
-    """Bridge HF's fused ``conv1d``/``forget_gate`` layout into XTuner's published-checkpoint
-    layout (separate q/k/v_conv1d, flat A_log/dt_bias), matching the mapping documented in
-    doc/xtuner_glm5p3flash_design.md section 3.1."""
+    """Bridge HF's fused ``conv1d``/``forget_gate`` layout into XTuner's
+    published-checkpoint layout (separate q/k/v_conv1d, flat A_log/dt_bias),
+    matching the mapping documented in doc/xtuner_glm5p3flash_design.md section
+    3.1."""
     with torch.no_grad():
         xtuner_module.q_proj.weight.copy_(hf_module.q_proj.weight)
         xtuner_module.k_proj.weight.copy_(hf_module.k_proj.weight)
@@ -118,11 +119,15 @@ def _copy_hf_weights_into_xtuner(hf_module, xtuner_module) -> None:
 
 class TestKDAGate:
     def test_chunk_kda_signature_has_no_hf_style_gate_kwargs(self):
-        """Reverse guard for design doc section 3.5.1: the installed fla's ``chunk_kda`` must
-        NOT accept ``A_log``/``dt_bias``/``use_beta_sigmoid_in_kernel`` -- if a future fla
-        upgrade adds them back, passing the externally-precomputed gate through ``g=`` would
-        silently double-apply the gate transform instead of raising. Catch that regression by
-        asserting these names stay absent from the kernel's signature."""
+        """Reverse guard for design doc section 3.5.1: the installed fla's
+        ``chunk_kda`` must NOT accept
+        ``A_log``/``dt_bias``/``use_beta_sigmoid_in_kernel`` -- if a future fla
+        upgrade adds them back, passing the externally-precomputed gate through
+        ``g=`` would silently double-apply the gate transform instead of
+        raising.
+
+        Catch that regression by asserting these names stay absent from the kernel's signature.
+        """
         # 钉住 fla 的 chunk_kda 签名：它不接受 A_log/dt_bias，传进去会被静默吞掉。
         from fla.ops.kda import chunk_kda as fla_chunk_kda
 
@@ -299,8 +304,9 @@ class TestKDAModuleParity:
 
     @pytest.mark.gpu
     def test_kda_module_packed_multi_document_matches_concatenated_single_document_forwards(self):
-        """Packed multi-document forward must equal the per-document forwards concatenated
-        (design doc F3 test item 3: no cross-document leakage through the conv/recurrent state)."""
+        """Packed multi-document forward must equal the per-document forwards
+        concatenated (design doc F3 test item 3: no cross-document leakage
+        through the conv/recurrent state)."""
         # packed 多文档必须等价于逐文档单独前向再拼接，文档间不能串状态。
         torch.manual_seed(0)
         xtuner_module = _build_xtuner_kda().cuda()
@@ -658,9 +664,8 @@ def test_fla_sp_norm_matches_existing_norm(head_dim, dtype):
 def _assert_fla_sp_parity(actual, expected, dtype, name, limit=None):
     """Relative budgets cover FLA TF32 transfers and BF16 chunk retiling.
 
-    A tensor norm check avoids an absolute floor hiding small boundary gradients
-    or rejecting cancellation elements near zero. The maximum error is also
-    bounded relative to the tensor maximum. Missing state gradients fail both.
+    A tensor norm check avoids an absolute floor hiding small boundary gradients or rejecting cancellation elements
+    near zero. The maximum error is also bounded relative to the tensor maximum. Missing state gradients fail both.
     """
     actual, expected = actual.detach().float(), expected.detach().float()
     difference = actual - expected
@@ -704,10 +709,11 @@ class TestKDAFLASequenceParallel(DistributedTestBase):
 
     @pytest.mark.gpu
     def test_packed_forward_and_backward_match_non_sp(self, device="cuda"):
-        """Late-rank losses must differentiate through earlier conv and recurrent state.
+        """Late-rank losses must differentiate through earlier conv and
+        recurrent state.
 
-        Packed cases include a document beginning two tokens before a rank boundary,
-        an exact boundary, and padding introduced by SequenceContext.split().
+        Packed cases include a document beginning two tokens before a rank boundary, an exact boundary, and padding
+        introduced by SequenceContext.split().
         """
         self.create_pg(device)
         sp_mesh = init_data_mesh(device, self.world_size)["sp"]
@@ -795,7 +801,8 @@ class TestKDAFLASequenceParallel(DistributedTestBase):
 
     @pytest.mark.gpu
     def test_checkpointed_forward_and_backward(self, device="cuda"):
-        """Checkpoint replay preserves compiled boundary communication and all gradients."""
+        """Checkpoint replay preserves compiled boundary communication and all
+        gradients."""
         self.create_pg(device)
         sp_mesh = init_data_mesh(device, self.world_size)["sp"]
         rank = sp_mesh.get_local_rank()
@@ -852,7 +859,8 @@ class TestKDAFLASequenceParallel(DistributedTestBase):
 
     @pytest.mark.gpu
     def test_compiled_forward_and_backward(self, device="cuda"):
-        """Fullgraph compilation must keep boundary communication in the custom ops."""
+        """Fullgraph compilation must keep boundary communication in the custom
+        ops."""
         self.create_pg(device)
         sp_mesh = init_data_mesh(device, self.world_size)["sp"]
         torch.manual_seed(1234)
@@ -894,7 +902,8 @@ class TestKDAFLASequenceParallel8(TestKDAFLASequenceParallel4):
 class TestKDADTensorParameters(DistributedTestBase):
     @pytest.mark.gpu
     def test_replicated_kernel_parameters_preserve_outputs_and_gradients(self, device="cuda"):
-        """F6's EP-replicated kernel parameters work in eager and compiled KDA."""
+        """F6's EP-replicated kernel parameters work in eager and compiled
+        KDA."""
         self.create_pg(device)
         mesh = init_data_mesh(device, self.world_size)["sp"]
         for implementation, compiled in (("ulysses", False), ("ulysses", True), ("fla", False), ("fla", True)):
@@ -953,7 +962,8 @@ class TestKDADTensorParameters(DistributedTestBase):
 class TestKDAInitWeights:
     @pytest.mark.parametrize("lower_bound", [-5.0, None])
     def test_meta_gate_initialization(self, lower_bound):
-        """Meta construction retains F6's explicit initialization of gate parameters."""
+        """Meta construction retains F6's explicit initialization of gate
+        parameters."""
         with torch.device("meta"):
             module = KDAConfig(num_heads=4, head_dim=16, gate_lower_bound=lower_bound).build(hidden_size=64)
         module.to_empty(device="cpu")

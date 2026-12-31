@@ -449,8 +449,8 @@ def _check_released_table_is_loaded_by_rows(mesh: DeviceMesh, checkpoint: Path):
 
 def _check_a_table_split_by_something_else_is_refused(mesh: DeviceMesh):
     """A table whose weight was split over the ranks by something else than
-    ``apply_routing_policy``, as FSDP splits a parameter, is refused at its lookup
-    instead of read wrong."""
+    ``apply_routing_policy``, as FSDP splits a parameter, is refused at its
+    lookup instead of read wrong."""
     rank, world_size = mesh.get_local_rank(), mesh.size()
     torch.manual_seed(0)
     rows = torch.arange(12)

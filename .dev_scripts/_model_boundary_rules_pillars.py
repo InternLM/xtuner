@@ -472,7 +472,8 @@ def _registered_model_families(root: Path, repo: _RepoIndex | None = None) -> se
 
 
 def _is_moe_conformance_spec(family: str, call: ast.Call) -> bool:
-    """Classify one ModelConformanceSpec call as MoE or Dense without flagging mixed-family Dense specs."""
+    """Classify one ModelConformanceSpec call as MoE or Dense without flagging
+    mixed-family Dense specs."""
     name = ""
     for kw in call.keywords:
         if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
@@ -912,7 +913,8 @@ def _check_r12_model_init_pep562(
 
 
 def _extract_dict_literal(node: ast.expr) -> dict[str, Any] | None:
-    """Extract a static ``{str: literal}`` dict from a limited AST expression (dicts/tuples/floats)."""
+    """Extract a static ``{str: literal}`` dict from a limited AST expression
+    (dicts/tuples/floats)."""
     if not isinstance(node, ast.Dict):
         return None
     result: dict[str, Any] = {}
@@ -986,7 +988,8 @@ def _extract_op_tolerance_dict(node: ast.expr) -> dict[str, dict[str, float]] | 
 def _check_r14_m2_bounds_sync(
     root: Path, rel: str, approved_m2_bounds: dict[str, tuple[float, float]], index: _RepoIndex
 ) -> list[str]:
-    """R14：xtuner/_testing/model_conformance.py 的 APPROVED_M2_BOUNDS 必须与常量表完全一致。"""
+    """R14：xtuner/_testing/model_conformance.py 的 APPROVED_M2_BOUNDS
+    必须与常量表完全一致。"""
     path = root / rel
     if not path.is_file():
         return []
@@ -1007,7 +1010,8 @@ def _check_r14_m2_bounds_sync(
 def _check_r14_m1_exempt_sync(
     root: Path, rel: str, approved_m1_exempt: dict[str, frozenset[str]], index: _RepoIndex
 ) -> list[str]:
-    """R14：xtuner/_testing/model_conformance.py 的 APPROVED_M1_EXEMPT_KEYS 必须与常量表逐键一致。"""
+    """R14：xtuner/_testing/model_conformance.py 的 APPROVED_M1_EXEMPT_KEYS
+    必须与常量表逐键一致。"""
     path = root / rel
     if not path.is_file():
         return []
@@ -1028,7 +1032,8 @@ def _check_r14_m1_exempt_sync(
 def _check_r14_op_tolerance_bounds_sync(
     root: Path, rel: str, approved_op_tolerances: dict[str, dict[str, float]], index: _RepoIndex
 ) -> list[str]:
-    """R14：xtuner/_testing/op_conformance.py 的 APPROVED_OP_TOLERANCE_BOUNDS 必须与常量表逐键一致。"""
+    """R14：xtuner/_testing/op_conformance.py 的 APPROVED_OP_TOLERANCE_BOUNDS
+    必须与常量表逐键一致。"""
     path = root / rel
     if not path.is_file():
         return []
@@ -1052,7 +1057,8 @@ def _check_r14_model_spec_hygiene(
     approved_m1_exempt: dict[str, frozenset[str]],
     nodes: Any,
 ) -> list[str]:
-    """R14：拦截写区 ModelConformanceSpec 逃生口参数，并强校验 m1_source_conversion_exempt_keys 白名单。"""
+    """R14：拦截写区 ModelConformanceSpec 逃生口参数，并强校验
+    m1_source_conversion_exempt_keys 白名单。"""
     out: list[str] = []
     bindings = _module_expr_bindings(tree)
     approved_keys = approved_m1_exempt.get(family, frozenset())

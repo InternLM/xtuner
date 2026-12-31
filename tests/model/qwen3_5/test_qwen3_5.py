@@ -28,7 +28,8 @@ VIDEO_ROOT = os.environ["VIDEO_ROOT"]
 
 
 def clear_fp32_declarations(model: torch.nn.Module) -> None:
-    """Drop every `fp32_param_names` declaration so the model computes all weights in its runtime dtype."""
+    """Drop every `fp32_param_names` declaration so the model computes all
+    weights in its runtime dtype."""
     for module in model.modules():
         if getattr(module, "fp32_param_names", ()):
             module.fp32_param_names = ()  # type: ignore[assignment]
@@ -430,9 +431,9 @@ class TestQwen3_5_VL(DeterministicDDPTestCase):
             saved_index_path = tmpdir / "model.safetensors.index.json"
 
             if dist.get_rank() == 0:
-                with open(origin_index_path, "r") as f:
+                with open(origin_index_path) as f:
                     origin_index = json.load(f)
-                with open(saved_index_path, "r") as f:
+                with open(saved_index_path) as f:
                     saved_index = json.load(f)
 
                 cache_save_fh: dict = {}

@@ -1,4 +1,5 @@
 """``get_cpu_world_group`` 与 ``MoERuntime`` CPU Gloo EP 负载统计契约测试。
+
 - TestCPUWorldGroup
   - test_reuses_world_with_cpu_backend_and_resets_on_reinit: WORLD 含 CPU 后端时直接复用并在重建后自动失效旧缓存
   - test_creates_and_caches_gloo_group_when_world_lacks_cpu_backend: WORLD 缺少 CPU 后端时仅惰性创建一个 Gloo 组并缓存复用
@@ -12,7 +13,7 @@ from __future__ import annotations
 import os
 import socket
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -22,6 +23,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from xtuner.v1.model.core.moe_runtime import MoERuntime
+from xtuner.v1.model.core.outputs import BatchForwardInfo
 from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFNConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 from xtuner.v1.utils.dist_utils import get_cpu_world_group, get_device_mesh
@@ -62,7 +64,7 @@ _DISPATCH_ROWS_BY_RANK: dict[int, tuple[int, int]] = {
 }
 
 
-def _build_tiny_moe_root(ep_mesh: Any) -> nn.Module:
+def _build_tiny_moe_root(ep_mesh: Any) -> Any:
     ffn = MoEFFNConfig(
         hidden_size=8,
         moe_intermediate_size=16,
@@ -95,7 +97,7 @@ def _ep_load_4rank_worker(rank: int, world_size: int, port: int, result_queue: A
         # 刻意传入 cuda:0 设备对象，验证 _ep_load_info 全程在 CPU Gloo 上执行且零 GPU 张量分配
         out = runtime.finalize_step_metrics(
             [],
-            {"logs_info": {}},
+            cast(BatchForwardInfo, {"logs_info": {}}),
             root=root,
             layers=nn.ModuleDict(),
             draft_head=None,
@@ -208,7 +210,7 @@ class TestMoERuntimeEPLoadCPU:
                 assert root.mlp.recv_tokens_hook is None
                 out = runtime.finalize_step_metrics(
                     [],
-                    {"logs_info": {}},
+                    cast(BatchForwardInfo, {"logs_info": {}}),
                     root=root,
                     layers=nn.ModuleDict(),
                     draft_head=None,

@@ -9,7 +9,8 @@ from .protocol import RMSNormOp
 
 
 class TorchRMSNormOp(RMSNormOp):
-    """Standard Llama RMSNorm preserving 2D `F.rms_norm` fold and mixed-dtype `out_dtype`."""
+    """Standard Llama RMSNorm preserving 2D `F.rms_norm` fold and mixed-dtype
+    `out_dtype`."""
 
     name = "torch"
 
@@ -50,7 +51,8 @@ class TorchRMSNormOp(RMSNormOp):
 
 
 class ZeroCenteredRMSNormOp(RMSNormOp):
-    """Zero-centered `(1 + w)` RMSNorm preserving FP32 multiplication and single cast order."""
+    """Zero-centered `(1 + w)` RMSNorm preserving FP32 multiplication and
+    single cast order."""
 
     name = "zero_centered"
 

@@ -64,7 +64,8 @@ NORM2FN = {"layer_norm": nn.LayerNorm, "rms_norm": RMSNorm}
 
 
 class _Dropout(nn.Dropout):
-    """Thin nn.Dropout wrapper delegating to pure functional ``xtuner.v1.ops.others.dropout``."""
+    """Thin nn.Dropout wrapper delegating to pure functional
+    ``xtuner.v1.ops.others.dropout``."""
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         return functional_dropout(input, p=self.p, training=self.training, inplace=self.inplace)

@@ -55,7 +55,8 @@ def get_attn_rowwise_parallel() -> AttnRowwiseParallelProtocol:
 
 
 def attn_row_parallel(attn_output: torch.Tensor, o_proj: nn.Linear, tp_mesh: DeviceMesh) -> torch.Tensor:
-    """Resolve the rowwise TP backend on first call and cache it for subsequent calls."""
+    """Resolve the rowwise TP backend on first call and cache it for subsequent
+    calls."""
     global _ATTN_ROW_BACKEND
     if _ATTN_ROW_BACKEND is None:
         _ATTN_ROW_BACKEND = get_attn_rowwise_parallel()
@@ -65,7 +66,8 @@ def attn_row_parallel(attn_output: torch.Tensor, o_proj: nn.Linear, tp_mesh: Dev
 def attn_column_parallel(
     hidden_states: torch.Tensor, q_proj: nn.Linear, k_proj: nn.Linear, v_proj: nn.Linear, tp_mesh: DeviceMesh
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Resolve the colwise TP backend on first call and cache it for subsequent calls."""
+    """Resolve the colwise TP backend on first call and cache it for subsequent
+    calls."""
     global _ATTN_COL_BACKEND
     if _ATTN_COL_BACKEND is None:
         _ATTN_COL_BACKEND = get_attn_colwise_parallel()

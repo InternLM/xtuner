@@ -1,4 +1,5 @@
-"""Qwen3-VL family-local HF RoPE/vision patch helper (migrated out of ``xtuner/_testing/patch_hf.py``)."""
+"""Qwen3-VL family-local HF RoPE/vision patch helper (migrated out of
+``xtuner/_testing/patch_hf.py``)."""
 
 from __future__ import annotations
 
@@ -13,7 +14,8 @@ from xtuner.v1.module.rope.rope import RopeParametersConfig
 
 
 def patch_hf_rope(module: nn.Module) -> None:
-    """Replace HF Qwen3-VL RoPE and patch vision pos-embed interpolation for numerical parity tests."""
+    """Replace HF Qwen3-VL RoPE and patch vision pos-embed interpolation for
+    numerical parity tests."""
 
     class FakeXTunerConfig(BaseModel):
         rope_parameters_cfg: RopeParametersConfig

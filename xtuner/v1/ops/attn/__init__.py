@@ -40,7 +40,8 @@ def resolve_attn_op(
     device: str | torch.device | None = "auto",
     respect_hf_oracle: bool = True,
 ) -> AttnOp:
-    """Static `match` resolver for attention backends; pre-warms optional deps outside compiled forward."""
+    """Static `match` resolver for attention backends; pre-warms optional deps
+    outside compiled forward."""
     dev = resolve_device_type(device)
     hf_oracle = respect_hf_oracle and use_hf_oracle()
     if not isinstance(backend, str):

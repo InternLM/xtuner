@@ -81,7 +81,8 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def _resolve_imported_modules(path: Path, tree: ast.AST) -> list[str]:
-    """Resolve every absolute/relative import target (including function-body imports) to dotted names."""
+    """Resolve every absolute/relative import target (including function-body
+    imports) to dotted names."""
     rel = path.relative_to(ROOT).with_suffix("").parts
     pkg_parts = list(rel[:-1] if rel[-1] != "__init__" else rel[:-1])
     targets: list[str] = []

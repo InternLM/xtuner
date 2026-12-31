@@ -167,7 +167,7 @@ class TestBF16ProductionFusedDispatch:
 
 
 class TestModuleD5ABCInheritance:
-    """module/ 具体配置与模块继承 Rank-3 ABC 的契约测试。"""
+    """Module/ 具体配置与模块继承 Rank-3 ABC 的契约测试。"""
 
     def test_config_and_module_abc_inheritance(self) -> None:
         # 验证所有迁移后的 module/ Config/Module 满足 issubclass/isinstance 且具体配置可构建
@@ -364,6 +364,7 @@ class TestModuleD5ABCInheritance:
         assert not hasattr(rope_pkg, "Qwen3VLTextRotaryEmbedding")
         assert not hasattr(module_pkg, "Qwen3VLTextRotaryEmbedding")
         hf_params = mrope_cfg.to_rope_parameters_dict()
+        assert hf_params is not None
         assert hf_params["rope_type"] == "default" and hf_params["mrope_section"] == [2, 1, 1]
         hf_scaling = mrope_cfg.to_rope_scaling_dict()
         assert hf_scaling is not None and hf_scaling["type"] == "default" and hf_scaling["mrope_section"] == [2, 1, 1]

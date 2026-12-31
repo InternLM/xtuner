@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Sharded Engram embedding table, adaptive routing topology, and stream-managed prefetch."""
+"""Sharded Engram embedding table, adaptive routing topology, and stream-
+managed prefetch."""
 
 from __future__ import annotations
 
@@ -47,7 +48,8 @@ _ROWS_PER_BLOCK = 1 << 16
 
 
 def shard_row_range(rank: int, num_embeddings: int, world_size: int) -> tuple[int, int]:
-    """Rows of an embedding table that one rank owns once split by ``Shard(0)`` (ceiling chunks).
+    """Rows of an embedding table that one rank owns once split by ``Shard(0)``
+    (ceiling chunks).
 
     Args:
         rank (int): Rank inside the group that splits the table.
@@ -70,7 +72,8 @@ def shard_row_range(rank: int, num_embeddings: int, world_size: int) -> tuple[in
 
 @dataclass
 class LookupPrefetchHandle:
-    """In-flight Engram lookup handle awaiting synchronization on the compute stream."""
+    """In-flight Engram lookup handle awaiting synchronization on the compute
+    stream."""
 
     target_layer_idx: int
     embeddings: torch.Tensor
@@ -78,7 +81,8 @@ class LookupPrefetchHandle:
     consumed: bool = False
 
     def wait_and_consume(self) -> torch.Tensor:
-        """Synchronize the compute stream with ``ready_event`` (if CUDA) and return embeddings."""
+        """Synchronize the compute stream with ``ready_event`` (if CUDA) and
+        return embeddings."""
         if self.ready_event is not None and self.embeddings.is_cuda:
             compute_stream = torch.cuda.current_stream(self.embeddings.device)
             compute_stream.wait_event(self.ready_event)
@@ -89,7 +93,8 @@ class LookupPrefetchHandle:
 
 
 class _TableStreamManager:
-    """Manages a single shared CUDA stream for Engram forward prefetch and backward gradient accumulation.
+    """Manages a single shared CUDA stream for Engram forward prefetch and
+    backward gradient accumulation.
 
     Forward lookup and backward gradient share the same NCCL process groups and are strictly serialized
     by FIFO order on one stream, avoiding duplicate per-stream caching-allocator pools under
@@ -121,7 +126,8 @@ class _TableStreamManager:
                 pass
 
     def wait_grad_stream(self) -> None:
-        """Join the shared Engram stream back onto the active compute stream before norm/clip/step."""
+        """Join the shared Engram stream back onto the active compute stream
+        before norm/clip/step."""
         self._join_callback_queued = False
         if self.stream is not None and torch.cuda.is_available():
             compute_stream = torch.cuda.current_stream(self.stream.device)
@@ -136,7 +142,8 @@ class _TableStreamManager:
         self._touched_grad_params.clear()
 
     def destroy(self) -> None:
-        """Flush and release the owned CUDA stream without touching cached process groups."""
+        """Flush and release the owned CUDA stream without touching cached
+        process groups."""
         self.wait_grad_stream()
         self.stream = None
 
@@ -161,7 +168,8 @@ def _init_row_slice_deterministic(
     seed: int,
     generator: torch.Generator,
 ) -> None:
-    """Fill valid rows ``[global_start, valid_end)`` deterministically in blocks and zero padding tail."""
+    """Fill valid rows ``[global_start, valid_end)`` deterministically in
+    blocks and zero padding tail."""
     row = global_start
     while row < valid_end:
         block_first = row - row % _ROWS_PER_BLOCK
@@ -181,7 +189,8 @@ def _init_row_slice_deterministic(
 
 
 class EngramTable(nn.Module):
-    """One Engram embedding table supporting replicated, 1-hop, 2-hop coalesced, and intra-group FSDP2 routing.
+    """One Engram embedding table supporting replicated, 1-hop, 2-hop
+    coalesced, and intra-group FSDP2 routing.
 
     Implements ``HasLogicalRows`` (``dcp_logical_rows``) so DCP strips alignment padding and reshards
     cleanly across world sizes and routing policies.
@@ -224,17 +233,20 @@ class EngramTable(nn.Module):
 
     @property
     def lookup_count(self) -> int:
-        """Total number of ``EngramTable.forward`` executions (read-only diagnostic)."""
+        """Total number of ``EngramTable.forward`` executions (read-only
+        diagnostic)."""
         return self._lookup_count
 
     @property
     def lookup_comm_count(self) -> int:
-        """Total number of distributed lookup executions (read-only diagnostic)."""
+        """Total number of distributed lookup executions (read-only
+        diagnostic)."""
         return self._lookup_comm_count
 
     @property
     def inter_node_lookup_elems(self) -> int:
-        """Cumulative off-node Hop-2 row IDs transmitted by ``hierarchical_all2all`` (read-only diagnostic)."""
+        """Cumulative off-node Hop-2 row IDs transmitted by
+        ``hierarchical_all2all`` (read-only diagnostic)."""
         return self._inter_node_lookup_elems[0]
 
     def reset_diagnostics(self) -> None:
@@ -244,7 +256,8 @@ class EngramTable(nn.Module):
         self._inter_node_lookup_elems[0] = 0
 
     def dcp_logical_rows(self) -> Mapping[str, int]:
-        """Implement ``HasLogicalRows``: return logical row count for sharded or padded tables."""
+        """Implement ``HasLogicalRows``: return logical row count for sharded
+        or padded tables."""
         if self.is_sharded or self.weight.shape[0] != self.num_embeddings:
             return {"weight": self.num_embeddings}
         return {}
@@ -256,7 +269,8 @@ class EngramTable(nn.Module):
         return isinstance(weight, DTensor) and any(is_sharded_placement(p) for p in weight.placements)
 
     def init_weights(self) -> None:
-        """Deterministically initialize owned rows in blocks without gathering the full table.
+        """Deterministically initialize owned rows in blocks without gathering
+        the full table.
 
         Works identically across unsharded, 1D ``Shard(0)``, and padded 2D ``(_StridedShard, Shard)`` layouts,
         always zeroing alignment padding rows ``[num_embeddings, storage_rows)``.
@@ -306,9 +320,9 @@ class EngramTable(nn.Module):
         fsdp_config: FSDPConfig | None = None,
         frozen_dtype: torch.dtype | None = None,
     ) -> None:
-        """Apply one concrete routing topology (``replicated``, ``direct_all2all``, ``hierarchical_all2all``,
-        or ``intra_group_fsdp``) using cached meshes from ``get_device_mesh``.
-        """
+        """Apply one concrete routing topology (``replicated``,
+        ``direct_all2all``, ``hierarchical_all2all``, or ``intra_group_fsdp``)
+        using cached meshes from ``get_device_mesh``."""
         if policy == "replicated":
             if self.split_by_rows:
                 raise RuntimeError("This Engram table is already sharded and cannot be reset to 'replicated'.")
@@ -546,7 +560,8 @@ class EngramTable(nn.Module):
         stream_manager: _TableStreamManager | None = None,
         rows_ready_event: torch.cuda.Event | None = None,
     ) -> LookupPrefetchHandle:
-        """Launch a table lookup (asynchronously on the shared Engram stream for CUDA sparse tables)."""
+        """Launch a table lookup (asynchronously on the shared Engram stream
+        for CUDA sparse tables)."""
         use_async_stream = (
             stream_manager is not None
             and self.routing_policy in ("direct_all2all", "hierarchical_all2all")
@@ -575,7 +590,8 @@ class EngramTable(nn.Module):
         return LookupPrefetchHandle(target_layer_idx=layer_idx, embeddings=embeddings, ready_event=None)
 
     def forward(self, rows: torch.Tensor, *, dtype: torch.dtype | None = None) -> torch.Tensor:
-        """Look up logical table rows ``rows`` and return ``[..., embedding_dim]`` in ``dtype``."""
+        """Look up logical table rows ``rows`` and return ``[...,
+        embedding_dim]`` in ``dtype``."""
         self._lookup_count += 1
         weight = self.weight
         out_dtype = dtype or weight.dtype

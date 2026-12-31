@@ -55,7 +55,7 @@ class TestGptOss(DeterministicDDPTestCase):
             GPT_OSS_MINI_PATH, dtype=torch.bfloat16, config=hf_config, device_map="cuda"
         )
         hf_model.train()
-        patch_hf_rms_norm((hf_model))
+        patch_hf_rms_norm(hf_model)
         tokenizer = AutoTokenizer.from_pretrained(GPT_OSS_MINI_PATH)
         input_ids = tokenizer("吃葡萄不吐葡萄皮", return_tensors="pt").input_ids.to("cuda")
         # assert input_ids.size(1) > 128
@@ -109,7 +109,7 @@ class TestGptOss(DeterministicDDPTestCase):
         hf_model = AutoModelForCausalLM.from_pretrained(
             GPT_OSS_MINI_PATH, dtype=torch.bfloat16, config=hf_config, device_map="cuda"
         )
-        patch_hf_rms_norm((hf_model))
+        patch_hf_rms_norm(hf_model)
         hf_model.train()
         tokenizer = AutoTokenizer.from_pretrained(GPT_OSS_MINI_PATH)
         input_ids = tokenizer("吃葡萄不吐葡萄皮", return_tensors="pt").input_ids.to("cuda")
@@ -195,9 +195,9 @@ class TestGptOss(DeterministicDDPTestCase):
 
             # Test saved hf tensor value match the origin hf tensor value
             if dist.get_rank() == 0:
-                with open(origin_index_path, "r") as f:
+                with open(origin_index_path) as f:
                     origin_index = json.load(f)
-                with open(saved_index_path, "r") as f:
+                with open(saved_index_path) as f:
                     saved_index = json.load(f)
 
                 for key in origin_index["weight_map"].keys():
@@ -372,7 +372,8 @@ class TestGptOssL2AdapterAndOps:
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 CUDA devices")
 class TestGptOssSPSinkParity(DeterministicDDPTestCase):
-    """GPT-OSS with_sink=True 在 L2 Triton sink 核下 SP=2 与 SP=1 的 logits 与 sinks.grad 一致性。"""
+    """GPT-OSS with_sink=True 在 L2 Triton sink 核下 SP=2 与 SP=1 的 logits 与
+    sinks.grad 一致性。"""
 
     def test_sp2_matches_sp1_logits_and_sinks_grad(self):
         self.create_pg("cuda")

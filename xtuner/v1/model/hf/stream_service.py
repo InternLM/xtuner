@@ -1,4 +1,5 @@
-"""Rank-6 HF weight streaming service contract and shared save dtype allowlist (D1/D3)."""
+"""Rank-6 HF weight streaming service contract and shared save dtype allowlist
+(D1/D3)."""
 
 from __future__ import annotations
 
@@ -18,7 +19,8 @@ _SUPPORTED_HF_SAVE_DTYPES = (torch.float8_e4m3fn, torch.bfloat16, torch.float32)
 
 
 class HFWeightStreamService(CheckpointService):
-    """Rank-6 extension of ``CheckpointService`` for HF bucket/layer streaming and key queries."""
+    """Rank-6 extension of ``CheckpointService`` for HF bucket/layer streaming
+    and key queries."""
 
     @abstractmethod
     def export_hf_config_dict(

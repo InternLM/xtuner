@@ -1,17 +1,18 @@
-"""Unified ``TransformerBackbone`` over ``BaseModel[ConfigT]``, ``StackHooks``, ``MoERuntime`` and ``DraftHead``."""
+"""Unified ``TransformerBackbone`` over ``BaseModel[ConfigT]``, ``StackHooks``,
+``MoERuntime`` and ``DraftHead``."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from typing import Any, Literal, cast
+from typing import Any, Generic, Literal, cast
 
 import torch
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
-from typing_extensions import Generic, Self, TypeVar
+from typing_extensions import Self, TypeVar
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
@@ -72,7 +73,8 @@ AccT = TypeVar("AccT", default=Any)
 
 
 class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, CarryT, AccT]):
-    """Unified Dense / MoE transformer backbone with StackHooks, MoERuntime and DraftHead."""
+    """Unified Dense / MoE transformer backbone with StackHooks, MoERuntime and
+    DraftHead."""
 
     config: ConfigT
     mtp_layer_cls: type[nn.Module] | None = None
@@ -127,7 +129,8 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
 
     @property
     def is_moe(self) -> bool:
-        """True for MoE configs/layers (even when aux_loss is None) or models with MoE aux_loss attached."""
+        """True for MoE configs/layers (even when aux_loss is None) or models
+        with MoE aux_loss attached."""
         return self._is_moe_arch or self.aux_loss is not None
 
     def _init_parallel_meshes(self, config: ConfigT) -> None:
@@ -538,7 +541,8 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
         return hs, pos_list, pos_caches
 
     def _backbone_no_grad_ctx(self, seq_ctx: SequenceContext | list[SequenceContext]) -> AbstractContextManager[Any]:
-        """Disable gradients on the frozen backbone unless external inputs require them."""
+        """Disable gradients on the frozen backbone unless external inputs
+        require them."""
         if not self.config.freeze_backbone or any(
             p.requires_grad for m in (self.embed_tokens, self.layers, self.norm, self.lm_head) for p in m.parameters()
         ):
@@ -571,7 +575,10 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
     ) -> tuple[list[torch.Tensor], list[StaticMetaT | None], list[CarryT | None], list[AccT | None]]:
         hooks = self.stack_hooks
         before = [hooks.before_stack(h, ctx) for h, ctx in zip(hidden_states_list, seq_ctx_list)]
-        hidden_states_list, metas, carries, accs = ([b[i] for b in before] for i in range(4))
+        hidden_states_list = [b[0] for b in before]
+        metas = [b[1] for b in before]
+        carries = [b[2] for b in before]
+        accs = [b[3] for b in before]
         offload_block_idx, activation_offload = 0, self.activation_offload_enabled
         first_k_dense = getattr(self.config, "first_k_dense_replace", 0)
         layers_type = getattr(self.config, "layers_type", None)
@@ -746,7 +753,8 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
                 )
                 assert layer_h_list, "XTuner Internal Error, found empty hidden states for domino EP"
             else:
-                h0, pos_cache = self._embed_inputs(seq_list[0]), {}
+                h0 = self._embed_inputs(seq_list[0])
+                pos_cache: dict[str, PositionEmbeddings | None] = {}
                 lt, first_l = getattr(self.config, "layers_type", None), next(iter(self.layers.values()), None)
                 pos_emb = resolve_rotary_pos_emb(
                     self.rotary_emb, lt, 0, h0, seq_list[0].position_ids, pos_cache, first_l
@@ -795,7 +803,7 @@ class TransformerBackbone(BaseModel[ConfigT], Generic[ConfigT, StaticMetaT, Carr
                 if isinstance(self.rotary_emb, nn.Module) and not isinstance(self.rotary_emb, nn.ModuleDict)
                 else None
             )
-            extra_kw = (
+            extra_kw: dict[str, Any] = (
                 {"target_norm": self.norm, "aux_loss": self.aux_loss} if isinstance(draft_head, DraftHead) else {}
             )
             draft_out = draft_head.forward_draft(

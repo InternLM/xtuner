@@ -55,7 +55,8 @@ class BaseComposeConfig(XTunerBaseModelConfig):
     freeze_language: bool = False
 
     def validate_resume_compatibility(self, saved_model_cfg: Mapping[str, Any]) -> None:
-        """Delegate resume compatibility validation to each configured sub-tower config."""
+        """Delegate resume compatibility validation to each configured sub-
+        tower config."""
         for field in ("text_config", "vision_config", "projector_config"):
             sub_cfg = getattr(self, field, None)
             saved_sub = saved_model_cfg.get(field)
@@ -65,7 +66,8 @@ class BaseComposeConfig(XTunerBaseModelConfig):
 
 @dataclass(frozen=True)
 class TowerSpec:
-    """Declarative tower entry shared by FSDP, HF save/load and RL WeightIterator."""
+    """Declarative tower entry shared by FSDP, HF save/load and RL
+    WeightIterator."""
 
     name: str
     module: BaseModel[Any] | None
@@ -79,7 +81,8 @@ def init_world_mesh() -> DeviceMesh:
 
 
 class BaseComposeModel(BaseModel):
-    """Infrastructure-only multi-tower container delegating all HF persistence to ``ComposeCheckpointService``."""
+    """Infrastructure-only multi-tower container delegating all HF persistence
+    to ``ComposeCheckpointService``."""
 
     language_model: BaseModel[Any]
     vision_tower: BaseModel[Any] | None
@@ -111,7 +114,8 @@ class BaseComposeModel(BaseModel):
         self._freeze_modules()
 
     def named_towers(self) -> tuple[TowerSpec, ...]:
-        """Default 3-tower order; subclasses extend/reorder to declare extra (e.g. audio) or ``None`` towers."""
+        """Default 3-tower order; subclasses extend/reorder to declare extra
+        (e.g. audio) or ``None`` towers."""
         return (
             TowerSpec(
                 "language_model", self.language_model, "model-language", is_language=True, config_scope="text_config"
@@ -121,7 +125,8 @@ class BaseComposeModel(BaseModel):
         )
 
     def prefetch_chain(self) -> list[tuple[nn.Module, list[nn.Module]]]:
-        """Derive cross-tower FSDP2 prefetch edges from ``named_towers()`` and ``fsdp_block_groups()``."""
+        """Derive cross-tower FSDP2 prefetch edges from ``named_towers()`` and
+        ``fsdp_block_groups()``."""
         # 预留跨塔前向预取契约：按 named_towers() 顺序衔接各塔首末 FSDP 单元，新增塔只需声明 TowerSpec 与 fsdp_block_groups()
         lang = next((s.module for s in self.named_towers() if s.is_language and s.module is not None), None)
         if lang is None:
@@ -151,7 +156,8 @@ class BaseComposeModel(BaseModel):
         return edges
 
     def iter_weight_sync_towers(self, *, language_only: bool = False) -> list[tuple[str, BaseModel[Any]]]:
-        """Return ``(name, module)`` towers for RL HF-bucket weight sync, skipping ``None`` towers."""
+        """Return ``(name, module)`` towers for RL HF-bucket weight sync,
+        skipping ``None`` towers."""
         return [
             (spec.name, spec.module)
             for spec in self.named_towers()
@@ -161,7 +167,8 @@ class BaseComposeModel(BaseModel):
     def attach_zero_dummy_visual(
         self, inputs_embeds: torch.Tensor, dummy_fn: Callable[[], torch.Tensor]
     ) -> torch.Tensor:
-        """Attach ``dummy_fn() * 0`` so vision FSDP all-gathers stay rank-symmetric on empty-media packs."""
+        """Attach ``dummy_fn() * 0`` so vision FSDP all-gathers stay rank-
+        symmetric on empty-media packs."""
         if self.only_llm_forward:
             return inputs_embeds
         return inputs_embeds + (dummy_fn().sum() * 0.0).to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
@@ -277,7 +284,8 @@ class BaseComposeModel(BaseModel):
         return self._require_checkpoint_io().save_hf(hf_dir, save_dtype, safetensors_prefix)
 
     def collect_optim_param_roles(self) -> dict[str, str]:
-        """Aggregate tower roles with ``{tower_name}.`` prefixes and AC-cleaned FQNs (F5)."""
+        """Aggregate tower roles with ``{tower_name}.`` prefixes and AC-cleaned
+        FQNs (F5)."""
         merged = {clean_checkpoint_fqn(k): v for k, v in super().collect_optim_param_roles().items()}
         for spec in self.named_towers():
             if spec.module is None:
@@ -288,7 +296,8 @@ class BaseComposeModel(BaseModel):
         return merged
 
     def collect_merged_hf_keys(self) -> dict[str, str]:
-        """Return HF key -> owning tower name, rejecting cross-tower duplicate HF keys (F2)."""
+        """Return HF key -> owning tower name, rejecting cross-tower duplicate
+        HF keys (F2)."""
         if isinstance(self._checkpoint_io, ComposeCheckpointService):
             return self._checkpoint_io.collect_merged_hf_keys()
         # 未绑 ComposeCheckpointService 时严格保持纯 Rank-5：只按清洗后的 state_dict 参数名合并查重。
@@ -339,7 +348,8 @@ class BaseComposeModel(BaseModel):
 
 
 class ImageFrameSharder:
-    """Whole-image / frame SP sharding across SP ranks (InternS1, DeepSeek-V4.1); 0 intra-ViT collectives."""
+    """Whole-image / frame SP sharding across SP ranks (InternS1,
+    DeepSeek-V4.1); 0 intra-ViT collectives."""
 
     @staticmethod
     def partition_images(
@@ -347,7 +357,8 @@ class ImageFrameSharder:
         *,
         sp_size: int,
     ) -> list[list[int]]:
-        """Pack whole images onto ``sp_size`` ranks by descending patch count (LPT greedy, pure CPU)."""
+        """Pack whole images onto ``sp_size`` ranks by descending patch count
+        (LPT greedy, pure CPU)."""
         if sp_size < 1:
             raise ValueError(f"sp_size must be >= 1, got {sp_size}")
         grids = _normalize_grids(image_grids_cpu)
@@ -371,7 +382,8 @@ class ImageFrameSharder:
         dummy_fn: Callable[[], torch.Tensor],
         sp_mesh: DeviceMesh | None = None,
     ) -> torch.Tensor:
-        """Encode images sharded by whole-image cost and return global-order features on every SP rank."""
+        """Encode images sharded by whole-image cost and return global-order
+        features on every SP rank."""
         grids = _normalize_grids(image_grids_cpu)
         num_images = len(grids)
         patch_counts = [t * h * w for t, h, w in grids]
@@ -454,7 +466,8 @@ class ImageFrameSharder:
 
 
 class PatchSequenceSharder:
-    """Merge-aligned patch sequence SP sharding for Qwen3-VL / GLM-5.3 (runs ViT+projector locally per shard)."""
+    """Merge-aligned patch sequence SP sharding for Qwen3-VL / GLM-5.3 (runs
+    ViT+projector locally per shard)."""
 
     @staticmethod
     def shard_patches(
@@ -465,7 +478,8 @@ class PatchSequenceSharder:
         sp_rank: int | None = None,
         sp_size: int | None = None,
     ) -> tuple[torch.Tensor, int]:
-        """Shard 1D patches on ``merge_unit``-aligned boundaries, padding the tail to equal shard length."""
+        """Shard 1D patches on ``merge_unit``-aligned boundaries, padding the
+        tail to equal shard length."""
         if merge_unit < 1:
             raise ValueError(f"merge_unit must be >= 1, got {merge_unit}")
         if sp_size is None:
@@ -499,7 +513,8 @@ class PatchSequenceSharder:
         total_tokens: int,
         sp_mesh: DeviceMesh | None = None,
     ) -> torch.Tensor:
-        """All-gather per-rank merged features differentiably and trim trailing SP padding rows."""
+        """All-gather per-rank merged features differentiably and trim trailing
+        SP padding rows."""
         if sp_mesh is None or sp_mesh.size() <= 1:
             return local_features[:total_tokens]
         gathered = distF.all_gather(local_features.contiguous(), group=sp_mesh.get_group())
@@ -513,7 +528,8 @@ def splice_visual_features(
     *,
     expected_count: int | None = None,
 ) -> torch.Tensor:
-    """Vectorized differentiable splice of visual features into placeholder positions (no ``.item()`` sync)."""
+    """Vectorized differentiable splice of visual features into placeholder
+    positions (no ``.item()`` sync)."""
     if mask.dtype != torch.bool:
         raise TypeError(f"mask must be torch.bool, got {mask.dtype}")
     out = inputs_embeds.clone()
@@ -534,7 +550,8 @@ def splice_sharded_visual_features(
     shard_start: int = 0,
     expected_count: int | None = None,
 ) -> torch.Tensor:
-    """Fixed-shape, zero-sync SP visual splice using ``cumsum`` + ``torch.where``."""
+    """Fixed-shape, zero-sync SP visual splice using ``cumsum`` +
+    ``torch.where``."""
     if local_mask.dtype != torch.bool or global_mask.dtype != torch.bool:
         raise TypeError(f"local_mask and global_mask must be torch.bool, got {local_mask.dtype} / {global_mask.dtype}")
     if shard_start < 0:
@@ -580,7 +597,8 @@ def _normalize_grids(image_grids_cpu: Sequence[tuple[int, int, int]] | torch.Ten
 
 
 def _dummy_empty_rows(dummy_out: torch.Tensor) -> torch.Tensor:
-    """Build a ``[0, C]`` tensor attached to the dummy graph (safe for 0-D/1-D/ND dummy outputs)."""
+    """Build a ``[0, C]`` tensor attached to the dummy graph (safe for
+    0-D/1-D/ND dummy outputs)."""
     zero_out = dummy_out * 0.0
     if zero_out.ndim == 0:
         return zero_out.reshape(1, 1)[:0]
@@ -592,7 +610,8 @@ def _flatten_to_2d_chunks(
     local_grids: list[tuple[int, int, int]],
     local_patch_counts: list[int],
 ) -> list[torch.Tensor]:
-    """Normalize ``encode_fn`` output into one 2D ``[tokens_i, C]`` tensor per local image."""
+    """Normalize ``encode_fn`` output into one 2D ``[tokens_i, C]`` tensor per
+    local image."""
     if isinstance(encoded, torch.Tensor):
         if encoded.ndim == 2:
             if len(local_grids) == 1:

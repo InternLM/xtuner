@@ -55,7 +55,9 @@ _CPU_MOE_OP_CFG = OpBackendConfig(moe_permute="torch", group_gemm="torch")
 
 
 def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
-    """仅在系统内核边界替换 CPU 未实现的 permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock 全走真实路径。"""
+    """仅在系统内核边界替换 CPU 未实现的
+    permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock
+    全走真实路径。"""
     orig_histc = torch.histc
 
     def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
@@ -547,7 +549,8 @@ class TestMoEFFNSeams:
             torch.testing.assert_close(o.hidden_states, r_ref + s_ref, atol=1e-5, rtol=1e-5)
 
         class _AsyncFailFastDispatcher:
-            """模拟 TorchAll2All RWA 等非 Naive dispatcher 在 async_op=True 下的显式 fail-fast（系统通信边界）。"""
+            """模拟 TorchAll2All RWA 等非 Naive dispatcher 在 async_op=True 下的显式
+            fail-fast（系统通信边界）。"""
 
             def dispatch_preprocess(self, *, hidden_states: torch.Tensor, **kwargs: Any) -> Any:
                 assert kwargs.get("async_op") is True
@@ -731,7 +734,8 @@ class TestMoEFFNSeams:
 
         # 异步 Domino Loop C/D（_run_tickets async_op=True, return_split=False）：Loop C 先算 shared_experts，Loop D 于 combine_postprocess 后调 _combine_epilogue
         class _CpuAsyncDispatcher:
-            """仅把外部 dispatcher 的 async_op=True 落到同步 NaiveDispatcher（隔离 CUDA Event/流边界），Loop B/C/D 仍走真实 MoEFFN。"""
+            """仅把外部 dispatcher 的 async_op=True 落到同步 NaiveDispatcher（隔离 CUDA
+            Event/流边界），Loop B/C/D 仍走真实 MoEFFN。"""
 
             def __init__(self, inner: NaiveDispatcher) -> None:
                 self._inner = inner

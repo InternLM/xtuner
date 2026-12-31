@@ -199,7 +199,8 @@ class ModelItem(TypedDict):
 
 
 def merge_draft_output(output: dict[str, Any], draft_out: DraftHeadOutput, *, is_moe: bool) -> None:
-    """Merge a draft head's loss/router/log fields into the backbone output dict."""
+    """Merge a draft head's loss/router/log fields into the backbone output
+    dict."""
     if draft_out.loss is not None:
         if is_moe:
             output["mtp_loss"] = draft_out.loss
@@ -233,7 +234,8 @@ def assemble_backbone_outputs(
     is_domino: bool,
     keep_router: bool,
 ) -> ModelOutputs:
-    """Assemble ``ModelOutputs`` / ``MoEModelOutputs`` after lm_head and draft head execution."""
+    """Assemble ``ModelOutputs`` / ``MoEModelOutputs`` after lm_head and draft
+    head execution."""
     if is_moe and is_domino and keep_router:
         rls = router_logits_list or []
         names = list(rls[0].keys()) if rls and rls[0] else []

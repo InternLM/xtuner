@@ -122,7 +122,8 @@ def resolve_rope_op(
     device: str | torch.device | None = "auto",
     respect_hf_oracle: bool = True,
 ) -> RoPEOp:
-    """Static `match` resolver for RoPE styles; oracle switch honors self-owned `oracle_op()`."""
+    """Static `match` resolver for RoPE styles; oracle switch honors self-owned
+    `oracle_op()`."""
     dev = resolve_device_type(device)
     hf_oracle = respect_hf_oracle and use_hf_oracle()
     if not isinstance(style, str):

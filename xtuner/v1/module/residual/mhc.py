@@ -48,7 +48,8 @@ def resolve_mhc_backend(
     *,
     device: str | torch.device | None = None,
 ) -> Literal["torch", "triton_post"]:
-    """Resolve and statically validate the mHC ``hc_post`` backend at build time."""
+    """Resolve and statically validate the mHC ``hc_post`` backend at build
+    time."""
     dev = resolve_device_type(device)
     if backend == "tile_kernels":
         raise RuntimeError(
@@ -305,7 +306,8 @@ def hc_post(
 
 @maybe_compile
 def _hc_post_eager(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
-    """FP32-coefficient fallback with one final output cast (same matmul form as HF)."""
+    """FP32-coefficient fallback with one final output cast (same matmul form
+    as HF)."""
     out = post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + torch.matmul(
         comb.float().transpose(-1, -2), residual.float()
     )

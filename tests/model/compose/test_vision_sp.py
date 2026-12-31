@@ -1,4 +1,5 @@
-"""Vision SP 原语（ImageFrameSharder / PatchSequenceSharder / splice_visual_features）行为测试。
+"""Vision SP 原语（ImageFrameSharder / PatchSequenceSharder /
+splice_visual_features）行为测试。
 
 TestImageFrameSharderCPU
     test_partition_images_balances_and_covers_all  按整图 patch 数在 CPU 贪心均衡分配，索引不重复不遗漏且确定性

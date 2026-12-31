@@ -17,12 +17,14 @@ _TRUTHY = frozenset({"true", "1", "yes", "on"})
 
 
 def use_hf_oracle() -> bool:
-    """Live oracle switch unifying `attn_imp`/`rms_norm` ('true') and `kda`/`gdn` ('1')."""
+    """Live oracle switch unifying `attn_imp`/`rms_norm` ('true') and
+    `kda`/`gdn` ('1')."""
     return os.getenv("XTUNER_HF_IMPL", "").strip().lower() in _TRUTHY
 
 
 def resolve_device_type(device: str | torch.device | None = None) -> str:
-    """Normalize device specifier; `'auto'` / `None` defers to `xtuner.v1.utils.get_device()`."""
+    """Normalize device specifier; `'auto'` / `None` defers to
+    `xtuner.v1.utils.get_device()`."""
     if device is None or device == "auto":
         from xtuner.v1.utils.device import get_device
 
@@ -33,7 +35,8 @@ def resolve_device_type(device: str | torch.device | None = None) -> str:
 
 
 class OptionalDep:
-    """Lazy, import-safe wrapper isolating optional third-party extension imports inside leaf op files.
+    """Lazy, import-safe wrapper isolating optional third-party extension
+    imports inside leaf op files.
 
     Dynamo / `torch.compile(fullgraph=True)` contract:
       - Cold `importlib.import_module` inside `fullgraph=True` fails on Dynamo skipping `_gcd_import`.
@@ -103,14 +106,16 @@ class OptionalDep:
         return self._module
 
     def reset_cache(self) -> None:
-        """Testing hook to reset cached load state when mocking missing deps."""
+        """Testing hook to reset cached load state when mocking missing
+        deps."""
         self._loaded = False
         self._module = None
         self._error = None
 
 
 class OpBackend(ABC):
-    """Minimal capability contract shared by every L1 (`xtuner/v1/ops/`) and L2 (`model/<family>/ops/`) op."""
+    """Minimal capability contract shared by every L1 (`xtuner/v1/ops/`) and L2
+    (`model/<family>/ops/`) op."""
 
     name: str
     supports_fullgraph_compile: ClassVar[bool] = True
@@ -172,7 +177,8 @@ _OP_BACKEND_SCALAR_FIELDS = frozenset(
 
 
 class OpBackendConfig(PydanticBaseModel):
-    """Tri-state (`None` = unspecified) Pydantic per-model / per-layer_type op backend selector."""
+    """Tri-state (`None` = unspecified) Pydantic per-model / per-layer_type op
+    backend selector."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -222,7 +228,8 @@ def resolve_backend_choice(
     module_local_choice: str | None = None,
     fallback: str = "auto",
 ) -> Any:
-    """Resolve four-tier backend choice for an `OpBackendConfig` field (`'attn'` honors `attn_by_layer_type`)."""
+    """Resolve four-tier backend choice for an `OpBackendConfig` field
+    (`'attn'` honors `attn_by_layer_type`)."""
     if field not in _OP_BACKEND_SCALAR_FIELDS:
         raise ValueError(
             f"Unknown OpBackendConfig backend field {field!r}; expected one of {sorted(_OP_BACKEND_SCALAR_FIELDS)}"
@@ -247,7 +254,8 @@ def resolve_backend_choice(
 
 # 预留流式 get_tensor 伴生 scale 解量化协议以扩展 MXFP8/NVFP4；当前仅内置默认 FP8-128 解量化器
 class WeightDequantizer(ABC):
-    """Streaming checkpoint weight dequantizer contract shared by `model.core` and L1 quant backends."""
+    """Streaming checkpoint weight dequantizer contract shared by `model.core`
+    and L1 quant backends."""
 
     name: str
 

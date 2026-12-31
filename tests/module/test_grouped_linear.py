@@ -83,7 +83,7 @@ class TestGroupedLinearFactory:
             def __init__(self) -> None:
                 self.calls = 0
 
-            def oracle_op(self) -> "_CountingOracleOp":
+            def oracle_op(self) -> _CountingOracleOp:
                 return self
 
             def __call__(

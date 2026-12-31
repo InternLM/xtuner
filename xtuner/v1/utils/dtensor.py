@@ -60,7 +60,8 @@ def chunked_l2_norm(
     *,
     limit: int | None = None,
 ) -> torch.Tensor:
-    """Compute a local tensor's L2 norm in chunks bounded by ``limit`` elements."""
+    """Compute a local tensor's L2 norm in chunks bounded by ``limit``
+    elements."""
     effective_limit = SAFE_FOREACH_NUMEL if limit is None else limit
     if effective_limit <= 0:
         raise ValueError(f"limit must be positive, got {effective_limit}")
@@ -100,7 +101,8 @@ def scale_local_tensors_(
     *,
     limit: int | None = None,
 ) -> None:
-    """Scale tensors (unwrapping ``DTensor`` locals) in-place with chunked fallback above ``limit``."""
+    """Scale tensors (unwrapping ``DTensor`` locals) in-place with chunked
+    fallback above ``limit``."""
     if not tensors:
         return
     effective_limit = SAFE_FOREACH_NUMEL if limit is None else limit

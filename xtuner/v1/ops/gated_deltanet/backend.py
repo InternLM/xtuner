@@ -1,4 +1,5 @@
-"""Rank-2 ``OpBackend`` classes and static resolver for GatedDeltaNet chunk rule."""
+"""Rank-2 ``OpBackend`` classes and static resolver for GatedDeltaNet chunk
+rule."""
 
 from __future__ import annotations
 
@@ -15,7 +16,8 @@ _FLA_GDN_DEP = OptionalDep("fla", install_hint="pip install flash-linear-attenti
 
 
 class ChunkGatedDeltaRuleOp(OpBackend, ABC):
-    """L1 GatedDeltaRule backend contract with scalar per-head log decay `g` and scalar `beta`."""
+    """L1 GatedDeltaRule backend contract with scalar per-head log decay `g`
+    and scalar `beta`."""
 
     @abstractmethod
     def oracle_op(self) -> ChunkGatedDeltaRuleOp: ...
@@ -76,7 +78,8 @@ class ChunkGatedDeltaRuleOp(OpBackend, ABC):
 
 
 class TorchChunkGatedDeltaRuleOp(ChunkGatedDeltaRuleOp):
-    """Pure-PyTorch GatedDeltaNet recurrence reference with packed `cu_seqlens` document reset."""
+    """Pure-PyTorch GatedDeltaNet recurrence reference with packed `cu_seqlens`
+    document reset."""
 
     name = "torch"
     device_types: ClassVar[tuple[str, ...]] = ("cpu", "cuda")
@@ -194,7 +197,8 @@ class TorchChunkGatedDeltaRuleOp(ChunkGatedDeltaRuleOp):
 
 
 class FLAChunkGatedDeltaRuleOp(ChunkGatedDeltaRuleOp):
-    """Production GatedDeltaNet wrapper explicitly invoking XTuner's `_chunk_gated_delta_rule.chunk_gated_delta_rule`."""
+    """Production GatedDeltaNet wrapper explicitly invoking XTuner's
+    `_chunk_gated_delta_rule.chunk_gated_delta_rule`."""
 
     name = "fla"
     device_types: ClassVar[tuple[str, ...]] = ("cuda",)
@@ -298,7 +302,8 @@ def resolve_chunk_gated_delta_rule_op(
     device: str | torch.device | None = None,
     respect_hf_oracle: bool = True,
 ) -> ChunkGatedDeltaRuleOp:
-    """Static resolver for GatedDeltaRule backends honoring `XTUNER_HF_IMPL` when enabled."""
+    """Static resolver for GatedDeltaRule backends honoring `XTUNER_HF_IMPL`
+    when enabled."""
     dev = resolve_device_type(device)
     if respect_hf_oracle and use_hf_oracle():
         return TORCH_CHUNK_GATED_DELTA_RULE

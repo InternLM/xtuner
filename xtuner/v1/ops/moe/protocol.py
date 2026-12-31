@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Protocol, Tuple
+from typing import Protocol
 
 import torch
 from torch import Tensor
@@ -37,7 +37,7 @@ class MoePermuteProtocol(Protocol):
         num_topK: int | None = None,
         num_out_tokens: int | None = None,
         num_negative_one_in_indices: int | None = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]: ...
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
 class MoeUnpermuteProtocol(Protocol):
@@ -136,7 +136,7 @@ def cpu_permute(
     num_topK: int | None = None,
     num_out_tokens: int | None = None,
     num_negative_one_in_indices: int | None = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     topk = indices.size(1) if indices.dim() == 2 else 1
     flat = indices.reshape(-1).long()
     keys = flat.clamp(min=0)

@@ -307,7 +307,9 @@ class TestModelConformanceSpecContract:
 
     def test_m1_source_parity_is_falsifiable(self) -> None:
         # 翻转 1 bit、丢弃普通键、丢弃豁免键或豁免键 shape 错位都必须让 M1 源盘一致性断言失败
-        spec = SimpleNamespace(name="M1Parity", m1_source_conversion_exempt_keys=frozenset())
+        spec = cast(
+            ModelConformanceSpec, SimpleNamespace(name="M1Parity", m1_source_conversion_exempt_keys=frozenset())
+        )
         src = {"model.weight": torch.arange(16, dtype=torch.float32).reshape(4, 4)}
         good = {"model.weight": src["model.weight"].clone()}
         _assert_m1_source_parity(spec, src, good)
@@ -319,8 +321,9 @@ class TestModelConformanceSpecContract:
         with pytest.raises(AssertionError, match="missing source keys"):
             _assert_m1_source_parity(spec, src, {})
 
-        spec_exempt = SimpleNamespace(
-            name="M1ParityExempt", m1_source_conversion_exempt_keys=frozenset({"conv.weight"})
+        spec_exempt = cast(
+            ModelConformanceSpec,
+            SimpleNamespace(name="M1ParityExempt", m1_source_conversion_exempt_keys=frozenset({"conv.weight"})),
         )
         src_exempt = {**src, "conv.weight": torch.ones(2, 3, dtype=torch.bfloat16)}
         saved_exempt = {**good, "conv.weight": torch.ones(2, 3, dtype=torch.float32)}
@@ -792,7 +795,8 @@ def _align_e2e_loss_ctx(lc: Any, dev: torch.device) -> None:
 
 
 class TestStrictF3EndToEndLocalCheckpoint:
-    """在真实本地临时 safetensors checkpoint 目录上端到端验证完整严格 ``ModelConformanceSuite``。"""
+    """在真实本地临时 safetensors checkpoint 目录上端到端验证完整严格
+    ``ModelConformanceSuite``。"""
 
     def test_full_suite_on_real_local_safetensors_checkpoint(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1096,7 +1100,7 @@ def _m3_negative_worker(rank: int, port: int) -> None:
                 return FSDPConfig(ep_size=ep_size, recompute_ratio=0.0, torch_compile=False)
 
         try:
-            _m3_twin_default_check(_NoopSpec(), Path("."))
+            _m3_twin_default_check(cast(ModelConformanceSpec, _NoopSpec()), Path("."))
         except AssertionError as exc:
             assert "FSDP2 sharded" in str(exc), str(exc)
         else:
@@ -1289,7 +1293,7 @@ class TestM3MoERouteReplayGate:
         class _FakeHFModel(nn.Module):
             def __init__(self, idx_l1: torch.Tensor, idx_l2: torch.Tensor) -> None:
                 super().__init__()
-                self.model = nn.Module()
+                self.model: Any = nn.Module()
                 layer0 = nn.Module()
                 layer0.mlp = nn.Linear(8, 8)
                 layer1 = nn.Module()
@@ -1359,7 +1363,7 @@ def _install_fake_spawn(
 ) -> Callable[[], None]:
     if gate_kind == "model":
         spec: Any = ModelConformanceSpec(name="PortRetryProbe", hf_checkpoint_env_var="XTUNER_TEST_PORT_RETRY_HF_DIR")
-        run_gate = _run_distributed_gate
+        run_gate: Callable[..., None] = _run_distributed_gate
     else:
         spec = SyntheticModelConformanceSpec(
             name="PortRetryProbe",

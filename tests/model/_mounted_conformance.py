@@ -1,4 +1,5 @@
-"""Shared Test-ACL helpers for strict mounted-disk F3 ``tests/model/<family>/test_conformance.py`` slices.
+"""Shared Test-ACL helpers for strict mounted-disk F3
+``tests/model/<family>/test_conformance.py`` slices.
 
 Kept in ``tests/model/`` (never in read-only ``xtuner/_testing/model_conformance.py``) so all HF-specific
 shard cropping, FP8/FP4 dequantization, and multimodal sample translation stay in the per-family Test ACL zone.
@@ -69,7 +70,8 @@ def _is_vision_key(key: str) -> bool:
 
 
 def load_hf_safetensors_into_memory(hf_dir: Path) -> dict[str, torch.Tensor]:
-    """Read all HF safetensors shards from disk into a CPU state dict (module-level for worker pickling)."""
+    """Read all HF safetensors shards from disk into a CPU state dict (module-
+    level for worker pickling)."""
     raw_sd: dict[str, torch.Tensor] = {}
     idx_file = hf_dir / "model.safetensors.index.json"
     if idx_file.is_file():
@@ -95,7 +97,8 @@ def materialize_reduced_hf_checkpoint(
     extra_text_config: dict[str, Any] | None = None,
     scale_dequantizer: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
 ) -> Path:
-    """Extract a verified plain-BF16 reduced HF checkpoint onto local disk from a mounted HF checkpoint."""
+    """Extract a verified plain-BF16 reduced HF checkpoint onto local disk from
+    a mounted HF checkpoint."""
     hf_dir = verify_hf_checkpoint_dir(Path(hf_dir))
     raw_cfg_bytes = (hf_dir / "config.json").read_bytes()
     src_layers_key = [int(i) for i in source_layer_ids] if source_layer_ids is not None else None
@@ -387,7 +390,8 @@ def materialize_reduced_hf_checkpoint(
 
 
 def _restore_declared_fp32_params(model: nn.Module) -> None:
-    """Keep declared fp32 params at fp32 after ``_to_device_dtype`` so source fp32 weights load/save losslessly."""
+    """Keep declared fp32 params at fp32 after ``_to_device_dtype`` so source
+    fp32 weights load/save losslessly."""
     owners = [model]
     named_towers = getattr(model, "named_towers", None)
     if callable(named_towers):
@@ -419,7 +423,8 @@ def load_xt_model_from_disk(
     expected_unloaded_keys: Iterable[str] = (),
     ep_size: int = 1,
 ) -> BaseModel:
-    """Build a fresh XTuner model from config on disk and load weights with ``strict=True`` + exact key checks.
+    """Build a fresh XTuner model from config on disk and load weights with
+    ``strict=True`` + exact key checks.
 
     Both single-tower and compose models call public ``model.from_hf(reduced_dir, strict=strict, load_device=dev)``
     directly and consume its 3-tuple ``(loaded, unloaded, missing)``, asserting exact expected key sets; internal
@@ -483,7 +488,8 @@ def _filter_call_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[
 def _capture_hf_routed_experts(
     hf_model: nn.Module, xt_model: BaseModel
 ) -> Iterator[Callable[[], torch.Tensor | None] | None]:
-    """Capture per-layer HF MoE top-k router indices aligned by physical ``layer_idx``.
+    """Capture per-layer HF MoE top-k router indices aligned by physical
+    ``layer_idx``.
 
     Yields ``None`` without registering any hooks when ``xt_model`` has no ``MoEFFN`` layers
     (Dense models) or ``hf_model`` exposes no matching ``.layers.<idx>.`` router submodules.
@@ -576,7 +582,8 @@ def move_loss_ctx_to_device(lc: Any, device: torch.device) -> Any:
 
 
 def _restore_source_fp32_params(model: nn.Module, hf_dir: Path) -> None:
-    """Restore checkpoint-FP32 tensors whose modules XTuner's precision policy pins to FP32.
+    """Restore checkpoint-FP32 tensors whose modules XTuner's precision policy
+    pins to FP32.
 
     ``from_pretrained(dtype=bf16)`` downcasts every parameter unless HF declares a keep-in-fp32 module.
     The checkpoint's small FP32 params (e.g. decay gates, norm scales, mHC base/scale) are intentionally
@@ -670,7 +677,8 @@ def make_text_twin_builders(
     seq_lens: tuple[int, int] = (18, 14),
     keep_vision: bool = False,
 ) -> tuple[Callable[[Path], BaseModel], Callable[[Path], tuple[Any, Any, Any]]]:
-    """Create ``(build_model_from_hf, build_reduced_hf_twin)`` for text LLMs using ``inputs_embeds`` grad parity."""
+    """Create ``(build_model_from_hf, build_reduced_hf_twin)`` for text LLMs
+    using ``inputs_embeds`` grad parity."""
     dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     twin_dev = torch.device(twin_device or "cpu")
     reduced_cache: dict[str, Path] = {}
@@ -790,7 +798,8 @@ def make_text_twin_builders(
 
 
 class MediaSampleBuilder(Protocol):
-    """Declarative multimodal sample protocol decoupling ``_mounted_conformance.py`` from concrete VLM families."""
+    """Declarative multimodal sample protocol decoupling
+    ``_mounted_conformance.py`` from concrete VLM families."""
 
     def build_twin_samples(
         self,
@@ -801,7 +810,8 @@ class MediaSampleBuilder(Protocol):
         device: torch.device,
         dtype: torch.dtype,
     ) -> list[tuple[SequenceContext, Any]]:
-        """Build ``>= 2`` twin ``(seq_ctx, loss_ctx)`` samples carrying ``_f3_labels``, ``_f3_hf_kwargs``, ``_f3_pv_template``."""
+        """Build ``>= 2`` twin ``(seq_ctx, loss_ctx)`` samples carrying
+        ``_f3_labels``, ``_f3_hf_kwargs``, ``_f3_pv_template``."""
         ...
 
     def build_internal_sample(
@@ -813,7 +823,8 @@ class MediaSampleBuilder(Protocol):
         vocab_size: int | None,
         seq_len: int,
     ) -> tuple[SequenceContext, Any]:
-        """Build one fresh ``(seq_ctx, loss_ctx)`` sample for internal I-gates consuming the default RNG stream."""
+        """Build one fresh ``(seq_ctx, loss_ctx)`` sample for internal I-gates
+        consuming the default RNG stream."""
         ...
 
 
@@ -831,7 +842,8 @@ def _vocab_token_range(model: BaseModel, vocab_size: int | None) -> tuple[int, i
 
 @dataclass(frozen=True)
 class PatchGridMediaBuilder:
-    """Generic 2D patch-grid VLM sample builder parameterized purely by media geometry (zero model branching).
+    """Generic 2D patch-grid VLM sample builder parameterized purely by media
+    geometry (zero model branching).
 
     Supports patch-grid vision towers using ``pixel_values`` ``[num_patches, patch_dim]`` and CPU ``image_grid_thw``
     ``[1, 3]``, with optional 3D mRoPE ``get_rope_index`` resolution, explicit ``mm_token_type_ids``, and smooth
@@ -961,7 +973,8 @@ class PatchGridMediaBuilder:
 
 @dataclass(frozen=True)
 class ImageTensorMediaBuilder:
-    """Generic 4D image-tensor VLM sample builder (``[1, C, H, W]`` pixels + contiguous image-token span)."""
+    """Generic 4D image-tensor VLM sample builder (``[1, C, H, W]`` pixels +
+    contiguous image-token span)."""
 
     pixel_std: float = 0.4
 
@@ -1067,7 +1080,8 @@ def make_vlm_twin_builders(
     hf_attn_impl: str = "eager",
     m3_hf_attn_impl: str = "",
 ) -> tuple[Callable[[Path], BaseModel], Callable[[Path], tuple[Any, Any, Any]]]:
-    """Create ``(build_model_from_hf, build_reduced_hf_twin)`` for VLMs using a declarative ``MediaSampleBuilder``."""
+    """Create ``(build_model_from_hf, build_reduced_hf_twin)`` for VLMs using a
+    declarative ``MediaSampleBuilder``."""
     dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     # M2 默认 CPU FP32 对照原生 HF（与文本套件一致）；M3 走 spawn rank 自身 GPU BF16 生产内核。
     twin_dev = torch.device(twin_device or "cpu")
@@ -1168,7 +1182,8 @@ def make_vlm_twin_builders(
 def make_internal_text_samples(
     vocab_size: int | None = None, device: torch.device | str | None = None, seq_len: int = 16
 ) -> Callable[[BaseModel], tuple[SequenceContext, Any]]:
-    """``build_sample_inputs`` factory producing fresh text-only ``(seq_ctx, loss_ctx)`` for internal I-gates."""
+    """``build_sample_inputs`` factory producing fresh text-only ``(seq_ctx,
+    loss_ctx)`` for internal I-gates."""
     fallback_dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
 
     def build_sample_inputs(model: BaseModel) -> tuple[SequenceContext, Any]:
@@ -1200,7 +1215,8 @@ def make_internal_vlm_samples(
     device: torch.device | str | None = None,
     seq_len: int = 16,
 ) -> Callable[[BaseModel], tuple[SequenceContext, Any]]:
-    """``build_sample_inputs`` factory delegating multimodal input creation to a family-supplied ``MediaSampleBuilder``."""
+    """``build_sample_inputs`` factory delegating multimodal input creation to
+    a family-supplied ``MediaSampleBuilder``."""
     fallback_dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
 
     def build_sample_inputs(model: BaseModel) -> tuple[SequenceContext, Any]:

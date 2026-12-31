@@ -1,4 +1,5 @@
-"""Causal work arithmetic and neighbor redistribution of packed indexer queries."""
+"""Causal work arithmetic and neighbor redistribution of packed indexer
+queries."""
 
 import importlib
 

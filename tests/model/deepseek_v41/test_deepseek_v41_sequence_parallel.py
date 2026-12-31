@@ -233,7 +233,8 @@ def _run_on_cpu(rank, world_size, store, output):
 
 
 def _spawn_cpu_processes(mode, world_size, store, output):
-    """Run ``world_size`` fresh interpreters of this file and wait for all of them."""
+    """Run ``world_size`` fresh interpreters of this file and wait for all of
+    them."""
     # Each process is a fresh interpreter: a process forked after earlier tests already used torch's
     # threads can be left waiting on one of their locks.
     repo_root = str(Path(__file__).resolve().parents[3])

@@ -1,4 +1,5 @@
-"""GLM-5.3 的 StandardDecoderLayer + HyperConnection / PlainResidual 行为测试（替代已删除的 GLM5.3 私有层类）。
+"""GLM-5.3 的 StandardDecoderLayer + HyperConnection / PlainResidual 行为测试（替代已删除的
+GLM5.3 私有层类）。
 
 TestGlm53StandardDenseLayer
     test_forward_finite_and_shape_preserving  mHC 四流前向保持形状且数值有限

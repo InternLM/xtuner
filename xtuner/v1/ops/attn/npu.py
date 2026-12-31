@@ -15,7 +15,8 @@ _NPU_EXT = OptionalDep(
 
 
 class NPUPromptFlashAttnOp(AttnOp):
-    """Thin wrapper around Ascend `npu_fusion_attention` via `flash_attn/npu.py`."""
+    """Thin wrapper around Ascend `npu_fusion_attention` via
+    `flash_attn/npu.py`."""
 
     name = "npu"
 

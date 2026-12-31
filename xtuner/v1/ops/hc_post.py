@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Import-safe public facade for the Triton mHC post kernel (lives in ``_hc_post.py``)."""
+"""Import-safe public facade for the Triton mHC post kernel (lives in
+``_hc_post.py``)."""
 
 from __future__ import annotations
 
@@ -23,7 +24,8 @@ def is_available() -> bool:
 
 
 def resolve_hc_post_fused() -> Callable[..., torch.Tensor]:
-    """Resolve and cache the fused ``hc_post`` implementation outside compiled forward."""
+    """Resolve and cache the fused ``hc_post`` implementation outside compiled
+    forward."""
     global _hc_post_fused_impl
     if _hc_post_fused_impl is not None:
         return _hc_post_fused_impl
@@ -44,7 +46,8 @@ def hc_post_fused(
     post: torch.Tensor,
     comb: torch.Tensor,
 ) -> torch.Tensor:
-    """Lazily delegate to the Triton ``hc_post`` kernel after compile-safe pre-warm."""
+    """Lazily delegate to the Triton ``hc_post`` kernel after compile-safe pre-
+    warm."""
     impl = _hc_post_fused_impl
     if impl is None:
         impl = resolve_hc_post_fused()

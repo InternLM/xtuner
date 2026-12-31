@@ -42,7 +42,8 @@ from .dsa_topk_sharing import dsa_topk_source_layer
 
 
 class Glm52DSACarry(NamedTuple):
-    """Tensor-only cross-layer DSA top-k carry (PyTree-safe for reentrant AC)."""
+    """Tensor-only cross-layer DSA top-k carry (PyTree-safe for reentrant
+    AC)."""
 
     dsa_topk_ids: torch.Tensor | None = None
 

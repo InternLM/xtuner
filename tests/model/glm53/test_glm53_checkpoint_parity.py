@@ -13,7 +13,8 @@ from xtuner.v1.model.glm53 import Glm53BaseConfig
 class TestGlm53CheckpointParity:
     @pytest.mark.gpu
     def test_checkpoint_loaded_text_logits_match_hf(self, tmp_path: Path) -> None:
-        """Load the same checkpoint through both public paths without overriding normalization."""
+        """Load the same checkpoint through both public paths without
+        overriding normalization."""
         torch.manual_seed(1)
         # Small weights expose normalization errors in the final logits without changing eps.
         # Keep 64 heads for the production config validator and use eager attention below.

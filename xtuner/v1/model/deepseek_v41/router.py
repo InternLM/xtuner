@@ -171,7 +171,8 @@ class DeepseekV41NoAuxRouter(NoAuxRouter):
 
 
 class DeepseekV41Gate(nn.Module):
-    """DeepSeek-V4.1 门控：``MoEGate`` 的 FP32 投影 + 模型私有 ``DeepseekV41NoAuxRouter``。
+    """DeepSeek-V4.1 门控：``MoEGate`` 的 FP32 投影 + 模型私有
+    ``DeepseekV41NoAuxRouter``。
 
     可直接作为 ``MoEFFN(..., gate_override=...)`` 的门控；``forward`` 接受可选的
     ``image_mask``（``[batch, sequence]`` 或 ``[tokens]``）和单次 ``projection_block_size`` 覆盖。

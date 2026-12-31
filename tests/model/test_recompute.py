@@ -10,10 +10,11 @@ from xtuner.v1.utils import clean_param_name
 
 
 class _KeywordOnlyBlock(nn.Module):
-    """A forward shape that requires pytree adaptation with reentrant checkpointing.
+    """A forward shape that requires pytree adaptation with reentrant
+    checkpointing.
 
-    Tensors arrive nested in a dict and behind a keyword-only argument, and the result is returned
-    as a dict rather than a tensor or a tuple of tensors.
+    Tensors arrive nested in a dict and behind a keyword-only argument, and the result is returned as a dict rather
+    than a tensor or a tuple of tensors.
     """
 
     def __init__(self) -> None:

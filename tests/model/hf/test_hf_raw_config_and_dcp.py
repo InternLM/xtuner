@@ -154,7 +154,9 @@ def _make_moe_ffn(
 
 @pytest.fixture
 def cpu_moe_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
-    """仅在系统内核边界替换 CPU 未实现的 permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock 全走真实路径。"""
+    """仅在系统内核边界替换 CPU 未实现的
+    permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock
+    全走真实路径。"""
     orig_histc = torch.histc
 
     def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""GLM-5.3-Flash text model on StandardDecoderLayer + HyperConnection + Glm53StackHooks (NoPE)."""
+"""GLM-5.3-Flash text model on StandardDecoderLayer + HyperConnection +
+Glm53StackHooks (NoPE)."""
 
 import re
 from collections.abc import Mapping
@@ -223,7 +224,8 @@ class Glm53TextMoEConfig(MoEConfig):
         return Glm53TextMoE(self)
 
     def patch_hf_config_for_export(self, raw_cfg: dict[str, Any], report: Any) -> None:
-        """Set ``num_nextn_predict_layers`` from the exported MTP layer keys."""
+        """Set ``num_nextn_predict_layers`` from the exported MTP layer
+        keys."""
         target = raw_cfg.get("text_config", raw_cfg)
         if not isinstance(target, dict):
             return

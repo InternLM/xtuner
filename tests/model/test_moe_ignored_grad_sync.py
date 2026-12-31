@@ -1,7 +1,6 @@
 """真实 FSDP ignored 参数的复制域梯度回归；不依赖 checkpoint 或 attention kernel。
 
-TestMoEIgnoredGradSync
-    test_ignored_replica_mean_and_two_updates  EP/SP 下梯度尺度及两步更新保持副本一致，保留分片语义
+TestMoEIgnoredGradSync     test_ignored_replica_mean_and_two_updates  EP/SP 下梯度尺度及两步更新保持副本一致，保留分片语义
 """
 
 import unittest

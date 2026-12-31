@@ -11,6 +11,7 @@ TestQwen3VLVisionInitAndOffload
 """
 
 import os
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -158,7 +159,7 @@ class TestQwen3VLVisionInitAndOffload:
         # 且前向层循环不再逐层调用 os.getenv("VL_XTUNER_ACTIVATION_OFFLOAD")。
         monkeypatch.delenv("VL_XTUNER_ACTIVATION_OFFLOAD", raising=False)
         with patch("torch.cuda.Stream", side_effect=AssertionError("must not eagerly create CUDA Stream")):
-            cpu_vision = _tiny_vision_cfg().build().eval()
+            cpu_vision: Any = _tiny_vision_cfg().build().eval()
             with torch.device("meta"):
                 meta_vision = _tiny_vision_cfg().build()
         assert cpu_vision.offload_stream is None

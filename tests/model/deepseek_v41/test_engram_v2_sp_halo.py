@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Engram v2 SP 局部 n-1 前驱 Halo 哈希 0-bit 一致性测试（含 V41ImageMarkersExtra 零 AllGather 与回退路径）。
+"""Engram v2 SP 局部 n-1 前驱 Halo 哈希 0-bit 一致性测试（含 V41ImageMarkersExtra 零
+AllGather 与回退路径）。
 
 - TestEngramV2SPLocalHalo
   - test_sp_halo_zero_allgather_with_v41_image_markers_bitwise_parity
@@ -117,7 +118,8 @@ def _build_vl_text_model() -> Any:
 
 
 def _packed_multimodal_rows() -> list[SequenceContext]:
-    """Build multi-document packed rows with image spans crossing SP boundaries and varying tail padding."""
+    """Build multi-document packed rows with image spans crossing SP boundaries
+    and varying tail padding."""
     rows: list[SequenceContext] = []
     # 文档 1 (len 11, 含中间图像 span [3..7]) + 文档 2 (len 9, 含首尾图像 span [0..3]) + 文档 3 (len 7) + padding 0/3/5
     doc1_markers = [TEXT, TEXT, TEXT, IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE, IMAGE_END, TEXT, TEXT, TEXT]

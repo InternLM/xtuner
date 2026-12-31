@@ -26,7 +26,7 @@ def _set_hf_for_compose_submodules(model, hf_path: str | Path) -> None:
 
 
 def _load_weight_map(hf_dir: Path) -> dict[str, str]:
-    with open(hf_dir / "model.safetensors.index.json", "r") as f:
+    with open(hf_dir / "model.safetensors.index.json") as f:
         return json.load(f)["weight_map"]
 
 

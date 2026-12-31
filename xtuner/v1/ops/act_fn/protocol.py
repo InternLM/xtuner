@@ -9,7 +9,8 @@ from xtuner.v1.ops.base import OpBackend
 
 
 class ActFnOp(OpBackend, ABC):
-    """L1 activation backend contract (``OpBackend`` + fused/split callable)."""
+    """L1 activation backend contract (``OpBackend`` + fused/split
+    callable)."""
 
     is_gated: ClassVar[bool]
     takes_router_weights: ClassVar[bool]

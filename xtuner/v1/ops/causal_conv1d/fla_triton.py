@@ -1,6 +1,7 @@
 # modified from fla/modules/conv/causal_conv1d.py (fla-org/flash-linear-attention v0.4.2)
 # to support torch.compile and preserve FP32 master parameter gradients.
-"""Compile-friendly KDA/FLA causal short convolution (zero kernel math rewrite)."""
+"""Compile-friendly KDA/FLA causal short convolution (zero kernel math
+rewrite)."""
 
 from __future__ import annotations
 
@@ -153,7 +154,8 @@ def causal_conv1d(
     output_final_state: bool | None = False,
     cp_context: Any | None = None,
 ) -> tuple[torch.Tensor, None]:
-    """Causal depthwise short convolution, traceable by `torch.compile` (legacy KDA signature)."""
+    """Causal depthwise short convolution, traceable by `torch.compile` (legacy
+    KDA signature)."""
     if backend != "triton":
         raise NotImplementedError("xtuner's causal_conv1d supports only backend='triton'.")
     if activation not in (None, "silu", "swish"):
@@ -173,7 +175,8 @@ def causal_conv1d(
 
 
 class FLACausalConv1dOp(CausalConv1dOp):
-    """FLA Triton `CausalConv1dOp` wrapper supporting `k=7`, `activation` and SP `halo_prefix`."""
+    """FLA Triton `CausalConv1dOp` wrapper supporting `k=7`, `activation` and
+    SP `halo_prefix`."""
 
     name = "fla_triton"
 

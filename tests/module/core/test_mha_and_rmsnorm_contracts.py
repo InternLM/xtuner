@@ -435,16 +435,16 @@ class TestMHASeamsAndSPSink:
                 self.impl_calls += 1
                 return q * 2.0, (k * 2.0) if k is not None else None
 
-        ro = _RopeOverride()
+        rope_override = _RopeOverride()
         monkeypatch.delenv("XTUNER_HF_IMPL", raising=False)
-        m_rope = _make_mha(32, attn_impl="torch", rope_style="split_half", rope_op_override=ro)
-        assert m_rope.rope_op is ro
+        m_rope = _make_mha(32, attn_impl="torch", rope_style="split_half", rope_op_override=rope_override)
+        assert m_rope.rope_op is rope_override
         pos = (torch.ones(1, 4, 8), torch.ones(1, 4, 8))
         m_rope(x, pos, _make_seq_ctx(4))
-        assert ro.impl_calls == 1 and ro.oracle_calls == 0
+        assert rope_override.impl_calls == 1 and rope_override.oracle_calls == 0
         monkeypatch.setenv("XTUNER_HF_IMPL", "true")
         m_rope(x, pos, _make_seq_ctx(4))
-        assert ro.impl_calls == 1 and ro.oracle_calls == 1
+        assert rope_override.impl_calls == 1 and rope_override.oracle_calls == 1
 
     def test_sink_op_cfg_torch_and_cpu_bridge_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证临时 legacy sink 桥属性已删除；with_sink=True 在 torch eager 或 HF oracle 路径正常前向

@@ -15,7 +15,8 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 class TorchEagerAttnOp(AttnOp):
-    """Pure-PyTorch HF-aligned attention oracle preserving BF16 matmul + FP32 softmax bitwise."""
+    """Pure-PyTorch HF-aligned attention oracle preserving BF16 matmul + FP32
+    softmax bitwise."""
 
     name = "torch"
 

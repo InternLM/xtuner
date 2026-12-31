@@ -42,7 +42,8 @@ logger = get_logger()
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """Expand ``(batch, num_kv_heads, seqlen, head_dim)`` KV heads by ``n_rep`` repetitions."""
+    """Expand ``(batch, num_kv_heads, seqlen, head_dim)`` KV heads by ``n_rep``
+    repetitions."""
     batch, num_key_value_heads, slen, head_dim = hidden_states.shape
     if n_rep == 1:
         return hidden_states

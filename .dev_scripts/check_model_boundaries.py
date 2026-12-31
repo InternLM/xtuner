@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Stage 2 model & L1/L2 ops 7-pillar architecture boundary checker (stdlib-only, single-pass AST index).
+"""Stage 2 model & L1/L2 ops 7-pillar architecture boundary checker (stdlib-
+only, single-pass AST index).
 
 Usage:
     python .dev_scripts/check_model_boundaries.py [--skip-subprocess]
@@ -85,7 +86,7 @@ def check_ops_r6_conformance_coverage_and_subprocess(
 
 
 def check_r14_conformance_hygiene(root: Path, repo: Any = None) -> list[str]:
-    # Read overrideable constants from this module at call time so monkeypatch stays effective.
+    # Read overridable constants from this module at call time so monkeypatch stays effective.
     return _pillars.check_r14_conformance_hygiene(
         root,
         repo,

@@ -92,9 +92,13 @@ class TestGlm53VisionMetaBuild:
 
 class TestGlm53VisionFp32Params:
     def test_vision_side_pins_nothing_to_fp32(self):
-        """The vision tower and projector need no fp32 compute, so they declare nothing. Pinning
+        """The vision tower and projector need no fp32 compute, so they declare
+        nothing.
+
+        Pinning
         would now be safe (`BaseComposeModel.scale_and_reduce_grad` forwards to every sub-model),
-        but it would still cost one replicated copy per rank for no numerical gain."""
+        but it would still cost one replicated copy per rank for no numerical gain.
+        """
         # 视觉侧 pin fp32 没有精度收益，只会多付一份完整副本。
         with torch.device("meta"):
             vision = Glm53VisionConfig(attn_impl="eager_attention", fully_shard=False).build()
@@ -325,8 +329,8 @@ class TestGlm53VisionForwardParity:
 
 
 class TestGlm53VisionProductionAttention:
-    """生产路径下的视觉塔注意力与输入设备契约：flash 与 eager 数值对齐、
-    `max_seqlen` 驻留 CPU 且兼容 CUDA/CPU `grid_thw`，以及 CPU `pixel_values` 自动搬运。"""
+    """生产路径下的视觉塔注意力与输入设备契约：flash 与 eager 数值对齐、 `max_seqlen` 驻留 CPU 且兼容 CUDA/CPU
+    `grid_thw`，以及 CPU `pixel_values` 自动搬运。"""
 
     @pytest.mark.gpu
     def test_flash_attention_matches_eager(self, monkeypatch):
@@ -447,8 +451,8 @@ class TestGlm53VisionProductionAttention:
 
 
 class TestGlm53Bf16CastParity:
-    """collator 把媒体提前在 CPU 上 cast 成 bf16 后，patch_embed 实收值必须与旧路径
-    （fp32 进塔、GPU 上 cast）逐位一致——两侧同为 RNE 舍入，包括恰好卡在 tie 上的值。"""
+    """Collator 把媒体提前在 CPU 上 cast 成 bf16 后，patch_embed 实收值必须与旧路径 （fp32 进塔、GPU 上
+    cast）逐位一致——两侧同为 RNE 舍入，包括恰好卡在 tie 上的值。"""
 
     @pytest.mark.gpu
     def test_cpu_cast_matches_gpu_cast_bitwise(self):

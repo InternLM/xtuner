@@ -15,7 +15,8 @@ def build_sp_causal_halos(
     *,
     kernel_size: int,
 ) -> list[torch.Tensor | None]:
-    """Local differentiable multi-shard halo builder with cross-document zeroing."""
+    """Local differentiable multi-shard halo builder with cross-document
+    zeroing."""
     pad_len = kernel_size - 1
     if len(shards) <= 1 or pad_len <= 0:
         return [None for _ in shards]
@@ -59,7 +60,8 @@ def causal_halo_exchange(
     sp_mesh: DeviceMesh,
     shard_start: int,
 ) -> torch.Tensor | None:
-    """Distributed differentiable P2P halo exchange across `sp_mesh` using `all_to_all_single_autograd`.
+    """Distributed differentiable P2P halo exchange across `sp_mesh` using
+    `all_to_all_single_autograd`.
 
     Rank `r` sends its last `K-1` tokens to rank `r+1` and receives from rank `r-1`; `shard_start`
     is the global token index of `x_local[:, 0, :]`. Cross-document halo tokens are zeroed.

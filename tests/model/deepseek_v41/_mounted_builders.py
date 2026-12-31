@@ -40,7 +40,8 @@ from xtuner.v1.utils import IGNORE_INDEX
 
 
 def _load_automodel_without_shadowing_tests() -> Any:
-    """Append ``XTUNER_TEST_AUTOMODEL_DIR`` to the tail of ``sys.path`` before loading AutoModel.
+    """Append ``XTUNER_TEST_AUTOMODEL_DIR`` to the tail of ``sys.path`` before
+    loading AutoModel.
 
     ``deepseek_v41_automodel._import_reference`` prepends ``automodel_dir`` at ``sys.path[0]`` if absent;
     because AutoModel ships its own top-level ``tests/`` package, prepending it would shadow XTuner's
@@ -54,7 +55,8 @@ def _load_automodel_without_shadowing_tests() -> Any:
 
 
 def build_v41_hygiene_samples() -> tuple[Any, ...]:
-    """Build DeepSeek-V4.1 StaticMeta / Carry / Extras samples for the FSDP2 non-dataclass hygiene gate."""
+    """Build DeepSeek-V4.1 StaticMeta / Carry / Extras samples for the FSDP2
+    non-dataclass hygiene gate."""
     base_meta = CSA2StaticMeta(doc_offsets=(0, 4), doc_spans=((0, 4),))
     csa2_carry = CSA2Carry(
         compressed_kv=torch.zeros(1, 2, 4),
@@ -75,14 +77,16 @@ def _dequantize_v41_scale(weight: torch.Tensor, scale: torch.Tensor) -> torch.Te
 
 
 def dsv41_torch_moe_forward(model: Any, seq_ctx: Any, loss_ctx: Any) -> Any:
-    """``forward_fn`` for DeepSeek-V4.1 reduced gates: pure-torch expert loop replaces grouped GEMM."""
+    """``forward_fn`` for DeepSeek-V4.1 reduced gates: pure-torch expert loop
+    replaces grouped GEMM."""
     with torch_moe_path():
         return model(seq_ctx, loss_ctx)
 
 
 @dataclass(frozen=True)
 class DeepSeekV41MediaSampleBuilder:
-    """``MediaSampleBuilder`` implementation for DeepSeek-V4.1 VLM internal I-gates (CPU ``image_grid_thw``)."""
+    """``MediaSampleBuilder`` implementation for DeepSeek-V4.1 VLM internal
+    I-gates (CPU ``image_grid_thw``)."""
 
     rows: int = 4
     cols: int = 6
@@ -236,7 +240,8 @@ def make_dsv41_text_twin_builders(
     source_layer_ids: Sequence[int] | None = None,
     num_experts: int = 16,
 ) -> tuple[Callable[[Path], BaseModel], Callable[[Path], tuple[Any, Any, Any]]]:
-    """DeepSeek-V4.1 text reduced twin: XT ``DeepseekV41Config`` vs AutoModel ``DeepseekV41ForCausalLM`` from disk."""
+    """DeepSeek-V4.1 text reduced twin: XT ``DeepseekV41Config`` vs AutoModel
+    ``DeepseekV41ForCausalLM`` from disk."""
     dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     m2_dev = torch.device(m2_device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     reduced_cache: dict[str, Path] = {}
@@ -384,7 +389,8 @@ def make_dsv41_vl_twin_builders(
     num_experts: int = 16,
     sample_builder: DeepSeekV41MediaSampleBuilder | None = None,
 ) -> tuple[Callable[[Path], BaseModel], Callable[[Path], tuple[Any, Any, Any]]]:
-    """DeepSeek-V4.1 full-VLM reduced twin: XT ``DeepseekV41BaseConfig`` vs AutoModel ``DeepseekV41ForCausalLM``.
+    """DeepSeek-V4.1 full-VLM reduced twin: XT ``DeepseekV41BaseConfig`` vs
+    AutoModel ``DeepseekV41ForCausalLM``.
 
     Builds the SigLIP-style vision tower (``vision_tower``), aligner (``multi_modal_projector``) and reduced
     MoE ``language_model`` with ``router.vision_bias=True`` from the verified on-disk checkpoint crop, and

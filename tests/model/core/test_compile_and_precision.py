@@ -1,4 +1,5 @@
 """``model_core`` 编译解析器、精度策略、CheckpointIO 严格加载与 D4 嵌套层配置契约测试。
+
 - TestCompileResolverF4
   - test_callable_keys_json_safe_and_residual_hook, test_legacy_aliases_dict_options_and_keyerror
   - test_alias_values_resolve_and_flattened_matcher, test_per_instance_binding_downgrade_and_maybe_compile
@@ -122,7 +123,8 @@ class _LayerTypesConfig(TransformerConfig):
 
 # fmt: off
 class _ToyLayerHolder(BaseModel):
-    """BaseModel container holding StandardDecoderLayer instances in nn.ModuleDict."""
+    """BaseModel container holding StandardDecoderLayer instances in
+    nn.ModuleDict."""
 
     def __init__(self, config: TransformerConfig, n_layers: int = 2):
         super().__init__(config)
@@ -652,7 +654,8 @@ class TestCompileResolver:
 
 
 class _SelectiveReuseProbeModule(nn.Module):
-    """Records ``is_checkpoint_replay`` and reuses a non-grad index permutation inside checkpoint."""
+    """Records ``is_checkpoint_replay`` and reuses a non-grad index permutation
+    inside checkpoint."""
 
     def __init__(self, producer: Any, replay_flags: list[bool], raise_stage: str | None = None) -> None:
         super().__init__()
@@ -671,7 +674,8 @@ class _SelectiveReuseProbeModule(nn.Module):
 
 
 class _MatmulSACProbeModule(nn.Module):
-    """Runs a mm-based reuse producer next to trainable ``nn.Linear`` and ``F.silu``."""
+    """Runs a mm-based reuse producer next to trainable ``nn.Linear`` and
+    ``F.silu``."""
 
     def __init__(self, producer: Any) -> None:
         super().__init__()
@@ -686,7 +690,8 @@ class _MatmulSACProbeModule(nn.Module):
 
 
 class _SinReuseProbeModule(nn.Module):
-    """Uses ``torch.sin`` in the trainable path and an index permutation from ``producer``."""
+    """Uses ``torch.sin`` in the trainable path and an index permutation from
+    ``producer``."""
 
     def __init__(self, producer: Any) -> None:
         super().__init__()
@@ -726,9 +731,11 @@ class TestSelectiveCheckpointReuse:
             out = wrapped(x)
             out.sum().backward()
             assert mod.scale.grad is not None and mod.scale.grad.norm() > 0
+            assert x.grad is not None
             return out.detach(), x.grad.detach(), counter[0], flags, mod.scale.grad.detach().clone()
 
-        eager_counter, eager_flags = [0], []
+        eager_counter = [0]
+        eager_flags: list[bool] = []
         eager_mod = _SelectiveReuseProbeModule(make_producer(eager_counter), eager_flags)
         x_eager = x_init.clone().requires_grad_(True)
         out_eager = eager_mod(x_eager)

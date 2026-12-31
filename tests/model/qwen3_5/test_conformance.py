@@ -1,4 +1,6 @@
-"""Tier 2 严格挂载盘 F3 ``ModelConformanceSuite``（``@pytest.mark.mounted_conformance``，零 SkipTest/pytest.skip）。
+"""Tier 2 严格挂载盘 F3
+``ModelConformanceSuite``（``@pytest.mark.mounted_conformance``，零
+SkipTest/pytest.skip）。
 
 - TestQwen35MountedConformance
   - test_hf_save_load_byte_equal_roundtrip / test_rl_weight_iterator_hf_parity / test_decoder_layer_fwd_bwd_bitwise_parity_with_hf

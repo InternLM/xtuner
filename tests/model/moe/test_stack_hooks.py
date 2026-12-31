@@ -110,7 +110,8 @@ class _SyncNaiveDispatcher(NaiveDispatcher):
 
 
 def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
-    """隔离 CPU 设备边界并仅在 CUDA 算子内核边界打桩，MoE 主干、decoder layer、gate、MoEBlock 与 NaiveDispatcher 全走真实代码。"""
+    """隔离 CPU 设备边界并仅在 CUDA 算子内核边界打桩，MoE 主干、decoder layer、gate、MoEBlock 与
+    NaiveDispatcher 全走真实代码。"""
     # GPU 宿主机上 get_device() 与导入期 DEVICE 常量为 "cuda"，会把 loss 标签/权重、RoPE inv_freq、
     # NoAuxRouter e_score_correction_bias 放到 CUDA；CPU 用例须统一收口到 "cpu"。
     monkeypatch.setattr("xtuner.v1.utils.device._DEVICE", "cpu", raising=False)
@@ -430,6 +431,7 @@ class TestStackHooksContract:
         h0 = torch.randn(1, 4, 32)
         h1 = torch.randn(1, 4, 32)
         sctx = _cpu_seq_ctx(torch.ones(1, 4, dtype=torch.long))
+        assert model.rotary_emb is not None
         pos = model.rotary_emb(h0, sctx.position_ids)
 
         def run_mb() -> None:
@@ -471,6 +473,7 @@ class TestCheckpointHelpersAndRouterRecording:
         ids = torch.arange(16, dtype=torch.long).view(1, 16)
         sctx = _cpu_seq_ctx(ids)
         h = model.embed_tokens(ids)
+        assert model.rotary_emb is not None
         pos = model.rotary_emb(h, sctx.position_ids)
         out: dict[str, Any] = {"router_logits": {}}
         h_out, _, _, _ = model._decoder_stack(
@@ -601,6 +604,7 @@ class TestStackHooksACAndCarry:
 
         def run_stack():
             emb = model.embed_tokens(seq_ctx.input_ids).detach()
+            assert model.rotary_emb is not None
             pos = model.rotary_emb(model.embed_tokens(seq_ctx.input_ids), seq_ctx.position_ids)
             return model._decoder_stack(
                 hidden_states=emb,
@@ -737,7 +741,8 @@ class _DenseCarryLayer(nn.Module):
 
 
 class _LastConsumerOffloadHooks(StackHooks[None, Any, None]):
-    """Carry is consumed by layers 0..2 (last consumer = 2); extra buffer offloaded at layer 3 creates a following window."""
+    """Carry is consumed by layers 0..2 (last consumer = 2); extra buffer
+    offloaded at layer 3 creates a following window."""
 
     def __init__(self, carry: torch.Tensor, extra3: torch.Tensor, enabled: bool = True) -> None:
         self.carry = carry
@@ -789,6 +794,7 @@ class TestStackHooksOffload:
 
         input_ids = cast("torch.LongTensor", torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long, device="cuda"))
         seq_ctx = SequenceContext.from_input_ids((input_ids,), device="cuda")
+        assert model.rotary_emb is not None
         pos = model.rotary_emb(model.embed_tokens(seq_ctx.input_ids), seq_ctx.position_ids)
 
         def run_stack(offload: bool, carry_leaf: torch.Tensor):
@@ -840,7 +846,8 @@ class TestStackHooksOffload:
 
 
 class _MoEFFNWrapperLayer(BaseMoEDecoderLayer[Any, Any, torch.Tensor]):
-    """Minimal custom frontier-style layer hosting ``self.mlp = MoEFFN(...)``."""
+    """Minimal custom frontier-style layer hosting ``self.mlp =
+    MoEFFN(...)``."""
 
     def __init__(self, mlp: MoEFFN, hidden_size: int) -> None:
         super().__init__()
@@ -981,7 +988,8 @@ class TestMoEBackboneInputsEmbedsAndDiscovery:
         ).to(device="cpu", dtype=torch.bfloat16)
         for p in mlp_layer.parameters():
             torch.nn.init.normal_(p, std=0.02)
-        cast(NoAuxRouter, mlp_layer.mlp.gate.router).e_score_correction_bias.zero_()
+        mlp: Any = mlp_layer.mlp
+        cast(NoAuxRouter, mlp.gate.router).e_score_correction_bias.zero_()
         model.layers["2"] = mlp_layer
 
         blocks = dict(model.iter_moe_blocks())
@@ -1056,7 +1064,8 @@ class TestMoEBackboneInputsEmbedsAndDiscovery:
 
 
 class TestMigratedModelsStackHooks:
-    """已迁移模型（Glm52MoE / Glm53TextMoE / Qwen3VLTextMoE）经 StandardDecoderLayer + StackHooks 的行为测试。"""
+    """已迁移模型（Glm52MoE / Glm53TextMoE / Qwen3VLTextMoE）经 StandardDecoderLayer +
+    StackHooks 的行为测试。"""
 
     def _run_single_and_micro_backward(self, model: MoE, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         s0 = _cpu_seq_ctx(ids)

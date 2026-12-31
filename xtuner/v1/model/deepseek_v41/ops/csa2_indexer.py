@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""L2 DeepSeek-V4.1 CSA² indexer MQA scoring contract (bound to ``OpBackendConfig.sparse_indexer``)."""
+"""L2 DeepSeek-V4.1 CSA² indexer MQA scoring contract (bound to
+``OpBackendConfig.sparse_indexer``)."""
 
 from __future__ import annotations
 
@@ -21,7 +22,8 @@ _triton_bf16_mqa_logits_impl: Callable[..., Tensor] | None = None
 
 
 def resolve_triton_bf16_mqa_logits() -> Callable[..., Tensor]:
-    """Pre-warm and cache the Triton ``bf16_mqa_logits`` launcher outside ``torch.compile``."""
+    """Pre-warm and cache the Triton ``bf16_mqa_logits`` launcher outside
+    ``torch.compile``."""
     global _triton_bf16_mqa_logits_impl
     _TRITON_DEP.require()
     if _triton_bf16_mqa_logits_impl is not None:
@@ -72,7 +74,8 @@ def _reference_indexer_scores(
 
 
 class CSA2IndexerScoreOp(OpBackend, ABC):
-    """L2 DeepSeek-V4.1 CSA² MQA logits scorer contract (bound to ``OpBackendConfig.sparse_indexer``)."""
+    """L2 DeepSeek-V4.1 CSA² MQA logits scorer contract (bound to
+    ``OpBackendConfig.sparse_indexer``)."""
 
     supports_fullgraph_compile: ClassVar[bool] = False
     is_non_differentiable_selection: ClassVar[bool] = True
@@ -156,7 +159,8 @@ TORCH_CSA2_INDEXER_SCORE = TorchCSA2IndexerScoreOp()
 
 
 class TritonCSA2IndexerScoreOp(CSA2IndexerScoreOp):
-    """Single-pass fused Triton ``bf16_mqa_logits`` scorer with live oracle fallback."""
+    """Single-pass fused Triton ``bf16_mqa_logits`` scorer with live oracle
+    fallback."""
 
     name = "triton_csa2_indexer_score"
 
@@ -241,7 +245,8 @@ def resolve_csa2_indexer_score_op(
     device: str = "cuda",
     respect_hf_oracle: bool = True,
 ) -> CSA2IndexerScoreOp:
-    """Static ``match`` resolver bound to ``OpBackendConfig.sparse_indexer`` (Stage 3 reserved names fail fast)."""
+    """Static ``match`` resolver bound to ``OpBackendConfig.sparse_indexer``
+    (Stage 3 reserved names fail fast)."""
     hf_oracle = respect_hf_oracle and use_hf_oracle()
     if not isinstance(backend, str):
         backend.require_available(device)

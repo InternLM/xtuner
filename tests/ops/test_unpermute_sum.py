@@ -1,4 +1,5 @@
-"""FP32 expert-output combine primitives (``router_weight_in_activation`` local reduction).
+"""FP32 expert-output combine primitives (``router_weight_in_activation`` local
+reduction).
 
 TestTokenUnpermuteSumFP32:
   - test_sums_in_float32_and_rounds_once: 逐次舍入到 BF16 会丢的和在 FP32 求和一次后不丢
@@ -350,9 +351,7 @@ print("OK")
 """
         env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
         env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
-        result = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300
-        )
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "OK" in result.stdout
 

@@ -1,4 +1,5 @@
-"""Rank-3 draft head contracts shared by sequential MTPBlock and parallel DSpark (Rank 4/5)."""
+"""Rank-3 draft head contracts shared by sequential MTPBlock and parallel
+DSpark (Rank 4/5)."""
 
 from __future__ import annotations
 
@@ -18,7 +19,8 @@ from .contract import PositionEmbeddings
 
 @dataclass(frozen=True)
 class DraftFSDPGroupSpec:
-    """Rank-3 declarative FSDP2 block-group descriptor returned by ``DraftHead.fsdp_block_group``."""
+    """Rank-3 declarative FSDP2 block-group descriptor returned by
+    ``DraftHead.fsdp_block_group``."""
 
     blocks: nn.ModuleList | nn.ModuleDict | Sequence[nn.Module]
     recompute_block_indices: frozenset[int] = frozenset()
@@ -32,7 +34,8 @@ class DraftFSDPGroupSpec:
 
 
 class DraftHeadOutput(NamedTuple):
-    """Uniform output returned by any draft / MTP head attached to the backbone."""
+    """Uniform output returned by any draft / MTP head attached to the
+    backbone."""
 
     loss: torch.Tensor | None = None
     router_logits: dict[str, torch.Tensor] | None = None
@@ -41,7 +44,8 @@ class DraftHeadOutput(NamedTuple):
 
 
 class DraftHead(nn.Module, ABC):
-    """Explicit nn.Module base contract for sequential MTPBlock and parallel DSpark."""
+    """Explicit nn.Module base contract for sequential MTPBlock and parallel
+    DSpark."""
 
     @abstractmethod
     def iter_stages(self) -> Sequence[nn.Module]: ...
@@ -56,7 +60,8 @@ class DraftHead(nn.Module, ABC):
         compile_ac: bool,
         preserve_rng: bool,
     ) -> DraftFSDPGroupSpec | None:
-        """Return declarative FSDP block-group spec for this draft head, or ``None`` if empty."""
+        """Return declarative FSDP block-group spec for this draft head, or
+        ``None`` if empty."""
         del is_moe
         stages = tuple(self.iter_stages())
         if not stages:
@@ -97,7 +102,8 @@ class DraftHeadConfig(BaseModel, ABC):
     model_config = ConfigDict(extra="forbid")
 
     def validate_with_backbone(self, backbone_cfg: Any) -> None:
-        """Validate draft head compatibility against the owning backbone config (default no-op)."""
+        """Validate draft head compatibility against the owning backbone config
+        (default no-op)."""
         return None
 
     @abstractmethod

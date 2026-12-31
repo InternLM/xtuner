@@ -10,7 +10,8 @@ from .torch_eager import TORCH_EAGER_ATTN, TorchEagerAttnOp
 
 
 class FlashAttnV3Op(AttnOp):
-    """Thin static wrapper around XTuner's existing FA3 custom-op varlen entrypoint."""
+    """Thin static wrapper around XTuner's existing FA3 custom-op varlen
+    entrypoint."""
 
     name = "flash_v3"
 

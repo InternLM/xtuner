@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Flattened DeepSeek-V4.1 family package: top-level configs and models only."""
+"""Flattened DeepSeek-V4.1 family package: top-level configs and models
+only."""
 
 from .config import DeepseekV41AlignerConfig, DeepseekV41BaseConfig, DeepseekV41VisionConfig
 from .dspark import DeepseekV41DSparkConfig, DeepseekV41MTPConfig

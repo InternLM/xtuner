@@ -34,7 +34,8 @@ __all__ = [
 
 
 class TorchMoEPermuteOp(MoEPermuteOp):
-    """Reference `MoEPermuteOp` oracle using `[T, K]` `dst -> src` map with `-1` EP drop filtering."""
+    """Reference `MoEPermuteOp` oracle using `[T, K]` `dst -> src` map with
+    `-1` EP drop filtering."""
 
     name = "torch"
 
@@ -99,7 +100,8 @@ class TorchMoEPermuteOp(MoEPermuteOp):
 
 
 class CudaGroupedGemmPermuteOp(MoEPermuteOp):
-    """Thin wrapper over `grouped_gemm` C++ permute/unpermute (`[K, T]` `src -> dst` opaque map)."""
+    """Thin wrapper over `grouped_gemm` C++ permute/unpermute (`[K, T]` `src ->
+    dst` opaque map)."""
 
     name = "cuda_grouped_gemm"
 

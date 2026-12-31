@@ -1,9 +1,7 @@
 """GPU tests for XTuner's DeepGEMM-backed FP8 Indexer path.
 
-The public XTuner adapter test uses the contiguous DeepGEMM MQA API used
-by the training/prefill path.  Quantization and top-k selector tests
-exercise the surrounding contracts without invoking a Triton score
-fallback.
+The public XTuner adapter test uses the contiguous DeepGEMM MQA API used by the training/prefill path.  Quantization
+and top-k selector tests exercise the surrounding contracts without invoking a Triton score fallback.
 """
 
 from __future__ import annotations

@@ -58,7 +58,8 @@ class MaybeCompile(Generic[P, T]):
         _ENABLED_MAYBE_COMPILE.discard(self)
 
     def reset(self) -> None:
-        """Silently restore the original function without logging (for bulk cache reset)."""
+        """Silently restore the original function without logging (for bulk
+        cache reset)."""
         self.func = self.origin_func
 
 
@@ -66,7 +67,8 @@ _ENABLED_MAYBE_COMPILE: weakref.WeakSet[MaybeCompile] = weakref.WeakSet()
 
 
 def reset_all_maybe_compile() -> None:
-    """Restore every ``MaybeCompile`` instance that had ``enable_compile`` called and clear tracking."""
+    """Restore every ``MaybeCompile`` instance that had ``enable_compile``
+    called and clear tracking."""
     for instance in list(_ENABLED_MAYBE_COMPILE):
         instance.reset()
     _ENABLED_MAYBE_COMPILE.clear()

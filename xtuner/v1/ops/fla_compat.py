@@ -165,7 +165,8 @@ def _kda_bwd_wy_dqkg_block(
     dv_c: torch.Tensor,
     scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact IEEE FP32 block math matching ``chunk_kda_bwd_kernel_wy_dqkg_fused``."""
+    """Exact IEEE FP32 block math matching
+    ``chunk_kda_bwd_kernel_wy_dqkg_fused``."""
     chunk_len = q_c.shape[-2]
     b_dgk = (h_vk * dh_vk).sum(dim=-2)
     b_dq = torch.matmul(do_c, h_vk)
@@ -221,7 +222,8 @@ def _pytorch_chunk_kda_bwd_wy_dqkg_fused(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pure-PyTorch IEEE FP32 implementation of FLA's ``chunk_kda_bwd_wy_dqkg_fused``."""
+    """Pure-PyTorch IEEE FP32 implementation of FLA's
+    ``chunk_kda_bwd_wy_dqkg_fused``."""
     B, T, H, K = k.shape
     HV, V = v.shape[2], v.shape[-1]
     BT = chunk_size
@@ -439,12 +441,17 @@ def _pytorch_chunk_bwd_dqkwg(
 
     dq_hv = torch.empty((B, T, HV, K), dtype=torch.float32, device=q.device)
     dk_hv = torch.empty((B, T, HV, K), dtype=torch.float32, device=k.device)
-    dw = torch.empty_like(w, dtype=torch.float32) if compute_dw else None
+    dw = torch.empty_like(w, dtype=torch.float32) if w is not None else None
     dg = torch.empty(g.shape, dtype=torch.float32, device=g.device) if g is not None else None
     if T == 0:
         dq_out = dq_hv.view(B, T, H, HV // H, K).sum(dim=3) if H != HV else dq_hv
         dk_out = dk_hv.view(B, T, H, HV // H, K).sum(dim=3) if H != HV else dk_hv
-        return dq_out.to(q.dtype), dk_out.to(k.dtype), (dw.to(w.dtype) if dw is not None else None), dg
+        return (
+            dq_out.to(q.dtype),
+            dk_out.to(k.dtype),
+            (dw.to(w.dtype) if (dw is not None and w is not None) else None),
+            dg,
+        )
 
     group = HV // H
     q_f = q.float() if group == 1 else q.float().repeat_interleave(group, dim=2)
@@ -556,7 +563,7 @@ def _pytorch_chunk_bwd_dqkwg(
     return dq_out.to(q.dtype), dk_out.to(k.dtype), dw_out, dg
 
 
-def _wrap_kda_tilelang_verifier(kda_tilelang_cls: type) -> None:
+def _wrap_kda_tilelang_verifier(kda_tilelang_cls: type[Any]) -> None:
     orig_verifier = getattr(kda_tilelang_cls, "chunk_kda_bwd_wy_dqkg_fused_verifier", None)
     if orig_verifier is None or getattr(orig_verifier, "_xtuner_tilelang_guarded", False):
         return
@@ -591,7 +598,7 @@ def _wrap_kda_tilelang_verifier(kda_tilelang_cls: type) -> None:
     kda_tilelang_cls.chunk_kda_bwd_wy_dqkg_fused_verifier = _guarded_kda_verifier
 
 
-def _wrap_common_tilelang_verifier(common_tilelang_cls: type) -> None:
+def _wrap_common_tilelang_verifier(common_tilelang_cls: type[Any]) -> None:
     orig_verifier = getattr(common_tilelang_cls, "chunk_bwd_dqkwg_verifier", None)
     if orig_verifier is None or getattr(orig_verifier, "_xtuner_tilelang_guarded", False):
         return
@@ -732,7 +739,8 @@ def _make_ieee_fp32_common_backend(base_backend_cls: type) -> Any:
 
 
 def install_fla_tilelang_guards() -> None:
-    """Idempotently guard FLA 0.5.2 TileLang backends and register exact IEEE FP32 fallbacks.
+    """Idempotently guard FLA 0.5.2 TileLang backends and register exact IEEE
+    FP32 fallbacks.
 
     Guards two real hardware/math contracts while keeping production 16-bit ``K, V > 16`` kernels
     100% on TileLang:

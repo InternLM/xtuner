@@ -68,7 +68,8 @@ def native_clamped_swiglu_fp32(
     limit: float = 10.0,
     router_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Clamped SwiGLU computed in float32 and rounded once (DeepSeek-V4 reference)."""
+    """Clamped SwiGLU computed in float32 and rounded once (DeepSeek-V4
+    reference)."""
     if fused_x.is_cuda and not use_hf_oracle() and TRITON_CLAMPED_SWIGLU_FP32_ACT.is_available("cuda"):
         return TritonClampedSwiGLUFP32Op(limit=limit)(fused_x, split_dim=split_dim, router_weights=router_weights)
     return ClampedSwiGLUFP32Op(limit=limit)(fused_x, split_dim=split_dim, router_weights=router_weights)
@@ -126,7 +127,8 @@ act_fn_type_map_npu: dict[str, Callable[..., torch.Tensor]] = {
 def get_gated_act_fn(
     hidden_act: str, swiglu_limit: float | None = None, act_in_fp32: bool = False
 ) -> Callable[..., torch.Tensor]:
-    """Build the gated activation for MLPs that keep gate/up in separate projections."""
+    """Build the gated activation for MLPs that keep gate/up in separate
+    projections."""
     act_fn = get_act_fn(hidden_act)
     if swiglu_limit is None:
         if act_in_fp32:
@@ -160,7 +162,8 @@ def resolve_act_op(
     linear_beta: float | None = None,
     respect_hf_oracle: bool = True,
 ) -> ActFnOp:
-    """Static `match` resolver for activation backends (supports parameterized overrides)."""
+    """Static `match` resolver for activation backends (supports parameterized
+    overrides)."""
     dev = resolve_device_type(device)
     hf_oracle = respect_hf_oracle and use_hf_oracle()
     if not isinstance(act, str):

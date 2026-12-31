@@ -197,7 +197,8 @@ __all__ = [
 
 @dataclass(frozen=True)
 class ModelConformanceSpec:
-    """Declarative strict F3 spec for ``tests/model/<family>/test_conformance.py``.
+    """Declarative strict F3 spec for
+    ``tests/model/<family>/test_conformance.py``.
 
     Args:
         name: Model family label for error/waiver messages.
@@ -319,7 +320,8 @@ class ModelConformanceSuite:
             torch.cuda.empty_cache()
 
     def test_hf_save_load_byte_equal_roundtrip(self) -> None:
-        """M1：挂载盘真实权重加载 -> save_hf -> 独立扰动新实例 from_hf -> save_hf 字节级一致，并逐键对齐源盘。"""
+        """M1：挂载盘真实权重加载 -> save_hf -> 独立扰动新实例 from_hf -> save_hf
+        字节级一致，并逐键对齐源盘。"""
         spec = self.SPEC
         hf_dir = resolve_hf_checkpoint_dir(spec)
 
@@ -418,7 +420,8 @@ class ModelConformanceSuite:
                 torch.testing.assert_close(ta.float(), tb.float(), rtol=M1_RTOL, atol=M1_ATOL)
 
     def test_rl_weight_iterator_hf_parity(self) -> None:
-        """I2（RL 权重同步）：WeightIterator HF-bucket 导出的 key/shape/dtype/数值与 save_hf 完全一致。"""
+        """I2（RL 权重同步）：WeightIterator HF-bucket 导出的 key/shape/dtype/数值与 save_hf
+        完全一致。"""
         spec = self.SPEC
         hf_dir = resolve_hf_checkpoint_dir(spec)
         if _waived(spec, "RL_WEIGHT_SYNC"):
@@ -496,7 +499,8 @@ class ModelConformanceSuite:
             assert lang_batches[-1].finished and lang_batches[-1].state_dict == {}
 
     def test_decoder_layer_fwd_bwd_bitwise_parity_with_hf(self) -> None:
-        """单层 oracle 二分门禁：配置 build_hf_reference_layer 时逐位比对，未配置时显式不适用通过（零 SkipTest）。"""
+        """单层 oracle 二分门禁：配置 build_hf_reference_layer 时逐位比对，未配置时显式不适用通过（零
+        SkipTest）。"""
         spec = self.SPEC
         hf_dir = resolve_hf_checkpoint_dir(spec)
         if _waived(spec, "HF_LAYER"):
@@ -688,7 +692,8 @@ class ModelConformanceSuite:
         assert compared > 0 and nonzero, f"{spec.name}: AC gate produced no non-zero gradients"
 
     def test_fsdp2_non_dataclass_hygiene(self) -> None:
-        """FSDP2 卫生：SequenceContext 与普通 StaticMeta 非 dataclass 普通 __dict__，Carry 为含 Tensor 的 NamedTuple。"""
+        """FSDP2 卫生：SequenceContext 与普通 StaticMeta 非 dataclass 普通
+        __dict__，Carry 为含 Tensor 的 NamedTuple。"""
         spec = self.SPEC
         hf_dir = resolve_hf_checkpoint_dir(spec)
 
@@ -746,7 +751,8 @@ class ModelConformanceSuite:
         _run_distributed_gate(spec, "ep")
 
     def test_dp2ep_parity(self) -> None:
-        """I4（dp2ep）：开启时跑 hook/默认 DP×EP 门禁；关闭时断言模型无 EP/dp2ep 声明或 EP MoE 运行时（零 SkipTest）。"""
+        """I4（dp2ep）：开启时跑 hook/默认 DP×EP 门禁；关闭时断言模型无 EP/dp2ep 声明或 EP MoE 运行时（零
+        SkipTest）。"""
         spec = self.SPEC
         hf_dir = resolve_hf_checkpoint_dir(spec)
         if _waived(spec, "DP2EP"):
@@ -774,7 +780,8 @@ class ModelConformanceSuite:
         _torch_compile_default_check(spec, hf_dir)
 
     def test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd(self) -> None:
-        """M2：XTUNER_HF_IMPL=true 下双侧独立磁盘加载 HF Twin 与 XT 裁层 Twin，锁定容差对齐且 VLM 媒体梯度非零。"""
+        """M2：XTUNER_HF_IMPL=true 下双侧独立磁盘加载 HF Twin 与 XT 裁层 Twin，锁定容差对齐且 VLM
+        媒体梯度非零。"""
         spec = self.SPEC
         hf_dir = resolve_hf_checkpoint_dir(spec)
         m2_waived = _waived(spec, "M2")
@@ -802,7 +809,8 @@ class ModelConformanceSuite:
                 os.environ["XTUNER_HF_IMPL"] = prev
 
     def test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf(self) -> None:
-        """M3：2-rank FSDP2 + train() + XTUNER_HF_IMPL=false 生产路径多样本 token 加权 loss/logits/探针梯度对齐 HF Twin。"""
+        """M3：2-rank FSDP2 + train() + XTUNER_HF_IMPL=false 生产路径多样本 token 加权
+        loss/logits/探针梯度对齐 HF Twin。"""
         spec = self.SPEC
         hf_dir = resolve_hf_checkpoint_dir(spec)
         if _waived(spec, "M3"):
@@ -837,7 +845,8 @@ def _waived(spec: ModelConformanceSpec, gate_id: str) -> bool:
 
 
 def _resolve_m2_waiver_family(spec: ModelConformanceSpec) -> str:
-    """Resolve the approved M2 bounds family key (explicit ``family`` first, unambiguous ``name`` fallback)."""
+    """Resolve the approved M2 bounds family key (explicit ``family`` first,
+    unambiguous ``name`` fallback)."""
     if spec.family is not None:
         if spec.family not in APPROVED_M2_BOUNDS:
             raise AssertionError(f"{spec.name}: waived M2 family {spec.family!r} missing from APPROVED_M2_BOUNDS")
@@ -851,7 +860,8 @@ def _resolve_m2_waiver_family(spec: ModelConformanceSpec) -> str:
 
 @contextmanager
 def _hf_save_device_compat() -> Iterator[None]:
-    """CPU 上 save_hf / WeightIterator 仍调用加速器显存统计与清缓存接口；无 CUDA 时给 torch.cpu 补空操作钩子。"""
+    """CPU 上 save_hf / WeightIterator 仍调用加速器显存统计与清缓存接口；无 CUDA 时给 torch.cpu
+    补空操作钩子。"""
     if torch.cuda.is_available():
         with nullcontext():
             yield

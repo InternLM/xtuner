@@ -1,4 +1,5 @@
-"""Import-safe L2 GPT-OSS Flash Sink attention op with lazy Triton kernel loading."""
+"""Import-safe L2 GPT-OSS Flash Sink attention op with lazy Triton kernel
+loading."""
 
 from __future__ import annotations
 
@@ -28,7 +29,8 @@ def flash_sink_attn_varlen_func(
 
 
 class GptOssFlashSinkAttnOp(AttnOp):
-    """GPT-OSS L2 Flash Sink attention backend injected via ``MHA(attn_op_override=...)``."""
+    """GPT-OSS L2 Flash Sink attention backend injected via
+    ``MHA(attn_op_override=...)``."""
 
     name = "gpt_oss_flash_sink"
     supports_fullgraph_compile = False

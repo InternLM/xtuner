@@ -233,7 +233,8 @@ class CSA2Config(SelfAttentionConfig):
 
 
 def resolve_csa2_sparse_mla_op(config: CSA2Config, *, op_cfg: OpBackendConfig | None = None) -> Any:
-    """Resolve and validate the CSA² ``SparseMLAOp`` under shape, sink, and determinism contracts."""
+    """Resolve and validate the CSA² ``SparseMLAOp`` under shape, sink, and
+    determinism contracts."""
     from xtuner.v1.ops.sparse_mla import (
         FLASH_MLA_CUDNN_SPARSE_MLA,
         TORCH_SPARSE_MLA,

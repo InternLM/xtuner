@@ -1,11 +1,11 @@
-"""F5 ``MuonConfig.build`` 消费 ``collect_optim_param_roles`` 的 CPU 真实优化器行为测试（零内部 mock）。
+"""F5 ``MuonConfig.build`` 消费 ``collect_optim_param_roles`` 的 CPU 真实优化器行为测试（零内部
+mock）。
 
-TestMuonRoleGroupingF5
-    test_compose_3lr_roles_with_ac_wrapped_towers      多塔 AC 包装下 embedding/lm_head/adamw/muon_matrix 进入各自参数组
-    test_tied_weights_never_duplicated_across_groups   跨槽位与跨塔 tied 权重去重且真实 Muon 优化器不报重复参数
-    test_tied_embedding_priority_independent_of_order  tied embed/lm_head 无论注册先后与塔顺序均优先走 embed_lr
-    test_tied_dedup_when_named_parameters_yields_dups  named_parameters 显式产出重复别名时仍去重
-    test_orig_mod_segment_stripped_in_role_lookup      含 _orig_mod. 段参数名匹配清洗后的 adamw 与 muon_matrix 角色
+TestMuonRoleGroupingF5     test_compose_3lr_roles_with_ac_wrapped_towers      多塔 AC 包装下
+embedding/lm_head/adamw/muon_matrix 进入各自参数组     test_tied_weights_never_duplicated_across_groups   跨槽位与跨塔 tied 权重去重且真实
+Muon 优化器不报重复参数     test_tied_embedding_priority_independent_of_order  tied embed/lm_head 无论注册先后与塔顺序均优先走 embed_lr
+test_tied_dedup_when_named_parameters_yields_dups  named_parameters 显式产出重复别名时仍去重
+test_orig_mod_segment_stripped_in_role_lookup      含 _orig_mod. 段参数名匹配清洗后的 adamw 与 muon_matrix 角色
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ class _MatrixBlock(nn.Module):
 
 
 class _RoleTowerConfig(XTunerBaseModelConfig):
-    def build(self) -> "_RoleTower":
+    def build(self) -> _RoleTower:
         return _RoleTower(self)
 
 

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Native DeepSeek-V4.1-Flash DSpark parallel draft module (``mtp.0`` .. ``mtp.2``).
+"""Native DeepSeek-V4.1-Flash DSpark parallel draft module (``mtp.0`` ..
+``mtp.2``).
 
 Three-stage parallel five-token drafter: ``mtp.0`` projects multi-layer target features
 (``main_proj`` + ``main_norm``), every stage attends ``[anchor, noise, ...]`` blocks over a
@@ -76,7 +77,8 @@ DEVICE = get_device()
 
 
 class DeepseekV41MTPConfig(BaseModel):
-    """Configuration of the DeepSeek-V4.1-Flash native DSpark drafter (``mtp.*``)."""
+    """Configuration of the DeepSeek-V4.1-Flash native DSpark drafter
+    (``mtp.*``)."""
 
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
@@ -125,7 +127,8 @@ class DeepseekV41MTPConfig(BaseModel):
         ep_size: int,
         vocab_size: int,
     ) -> None:
-        """Validate draft schedule, target capture layers, and expert parallelism."""
+        """Validate draft schedule, target capture layers, and expert
+        parallelism."""
         validate_dspark_target_layer_ids(self.target_layer_ids, num_hidden_layers)
         if self.noise_token_id >= vocab_size:
             raise ValueError(f"dspark.noise_token_id ({self.noise_token_id}) must be < vocab_size ({vocab_size})")
@@ -191,7 +194,8 @@ class DeepseekV41DSparkBackboneOutput:
 
 
 class DeepseekV41MTPStageOutput(NamedTuple):
-    """Per-stage state kept PyTree-compatible across FSDP2 & activation checkpointing."""
+    """Per-stage state kept PyTree-compatible across FSDP2 & activation
+    checkpointing."""
 
     streams: torch.Tensor
     pre_mix: torch.Tensor
@@ -203,7 +207,8 @@ class DeepseekV41MTPStageOutput(NamedTuple):
 
 
 class DeepseekV41DSparkAttention(CSA2Attention):
-    """Cache-free SWA-only MLA attention over concatenated ``[target_kv, draft_kv]``."""
+    """Cache-free SWA-only MLA attention over concatenated ``[target_kv,
+    draft_kv]``."""
 
     def __init__(
         self,
@@ -232,7 +237,8 @@ class DeepseekV41DSparkAttention(CSA2Attention):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Attend draft queries ``[B, D, H]`` to target context ``[B, C, H]`` and their own draft block."""
+        """Attend draft queries ``[B, D, H]`` to target context ``[B, C, H]``
+        and their own draft block."""
         batch, draft_seq, _ = hidden_states.shape
         ctx_seq = target_hidden_states.shape[1]
         if target_hidden_states.shape[0] != batch:
@@ -277,7 +283,8 @@ class DeepseekV41DSparkAttention(CSA2Attention):
 
 
 class _NormalInitEmbedding(DTensorEmbedding):
-    """Leaf embedding with explicit ``init_weights`` so ``default_init_weights`` uses ``initializer_range`` once."""
+    """Leaf embedding with explicit ``init_weights`` so
+    ``default_init_weights`` uses ``initializer_range`` once."""
 
     def __init__(self, num_embeddings: int, embedding_dim: int, *, initializer_range: float) -> None:
         super().__init__(num_embeddings, embedding_dim)
@@ -288,7 +295,8 @@ class _NormalInitEmbedding(DTensorEmbedding):
 
 
 class _NormalInitLinear(nn.Linear):
-    """Leaf linear with explicit ``init_weights`` so ``default_init_weights`` uses ``initializer_range`` once."""
+    """Leaf linear with explicit ``init_weights`` so ``default_init_weights``
+    uses ``initializer_range`` once."""
 
     def __init__(
         self,
@@ -314,7 +322,8 @@ class _NormalInitLinear(nn.Linear):
 
 
 class DeepseekV41MarkovHead(nn.Module):
-    """Rank-factorized first-order token-transition bias ``mtp.2.markov_head``."""
+    """Rank-factorized first-order token-transition bias
+    ``mtp.2.markov_head``."""
 
     def __init__(self, vocab_size: int, markov_rank: int, initializer_range: float = 0.02) -> None:
         super().__init__()
@@ -349,7 +358,8 @@ class DeepseekV41ConfidenceHead(nn.Module):
 
 
 class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
-    """One native DeepSeek-V4.1 DSpark stage (``mtp.{stage_idx}``) on Layer 4's composed decoder layer."""
+    """One native DeepSeek-V4.1 DSpark stage (``mtp.{stage_idx}``) on Layer 4's
+    composed decoder layer."""
 
     fsdp_cast_forward_inputs: ClassVar[bool] = False
 
@@ -407,7 +417,8 @@ class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
             self.confidence_head.requires_grad_(False)
 
     def get_muon_param_roles(self) -> dict[torch.Tensor, Literal["embedding", "lm_head", "adamw", "matrix"]]:
-        """Match NeMo's embedding group, vocab head, and scalar confidence projection."""
+        """Match NeMo's embedding group, vocab head, and scalar confidence
+        projection."""
         if self.markov_head is None or self.confidence_head is None:
             return {}
         return {
@@ -475,7 +486,8 @@ class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
 
 
 class DeepseekV41DSpark(nn.ModuleList, DraftHead):
-    """Native DSpark draft head registered at ``DeepseekV41.mtp`` (inherits ``nn.ModuleList`` for ``mtp.*`` keys)."""
+    """Native DSpark draft head registered at ``DeepseekV41.mtp`` (inherits
+    ``nn.ModuleList`` for ``mtp.*`` keys)."""
 
     def __init__(
         self,
@@ -543,7 +555,10 @@ class DeepseekV41DSpark(nn.ModuleList, DraftHead):
         confidence_head_stop_gradient: bool | None = None,
         keep_router: bool = False,
     ) -> DeepseekV41DSparkBackboneOutput:
-        """Run ``mtp.0`` .. ``mtp.{N-1}`` sequentially on prepared draft & target tensors."""
+        """Run ``mtp.0`` ..
+
+        ``mtp.{N-1}`` sequentially on prepared draft & target tensors.
+        """
         dspark = self.dspark_cfg
         enable_conf = dspark.enable_confidence_head if enable_confidence_head is None else enable_confidence_head
         stop_grad = (
@@ -598,7 +613,8 @@ class DeepseekV41DSpark(nn.ModuleList, DraftHead):
         *,
         keep_router: bool = False,
     ) -> tuple[Any, ...]:
-        """Embed anchors, build positions/mask, run stages and reshape outputs to ``[B, A, K, ...]``."""
+        """Embed anchors, build positions/mask, run stages and reshape outputs
+        to ``[B, A, K, ...]``."""
         dspark = self.dspark_cfg
         batch, ctx_seq = schedule.input_ids.shape
         num_blocks, block_size = schedule.anchor_positions.shape[1], dspark.block_size
@@ -657,7 +673,8 @@ class DeepseekV41DSpark(nn.ModuleList, DraftHead):
         block_keep_mask: torch.Tensor | None = None,
         global_row_index: int | None = None,
     ) -> DeepseekV41DSparkForwardOutput:
-        """Standalone DSpark forward aligned with AutoModel's ``DeepseekV41DSparkModel.forward``."""
+        """Standalone DSpark forward aligned with AutoModel's
+        ``DeepseekV41DSparkModel.forward``."""
         dspark = self.dspark_cfg
         if target_hidden_states.shape[:2] != input_ids.shape:
             raise ValueError("target_hidden_states must match input_ids [batch, sequence]")

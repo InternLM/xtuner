@@ -1,6 +1,5 @@
 import os
 import time
-from threading import local
 
 import parametrize
 import torch

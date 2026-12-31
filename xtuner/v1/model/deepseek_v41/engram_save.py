@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Save a 1D or 2D/padded sharded Engram table in one standard safetensors file."""
+"""Save a 1D or 2D/padded sharded Engram table in one standard safetensors
+file."""
 
 from __future__ import annotations
 
@@ -53,9 +54,7 @@ def save_engram_rows(
         with _check_ranks(key, "create"):
             if not isinstance(weight, DTensor) or weight.ndim != 2:
                 raise ValueError("Expected a 2D sharded Engram DTensor")
-            if not weight.placements or not all(
-                is_sharded_placement(p) and p.dim == 0 for p in weight.placements
-            ):
+            if not weight.placements or not all(is_sharded_placement(p) and p.dim == 0 for p in weight.placements):
                 raise ValueError(f"Expected dim-0 sharded Engram DTensor placements, got {weight.placements}")
             mesh = weight.device_mesh
             if mesh.size() != dist.get_world_size():

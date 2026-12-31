@@ -1,8 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 vision tower and aligner: the 2D rotary embedding, the images
 of a pack, the merge of the aligner, the checkpoint names and the loading, FSDP
-sharding through ``FSDPBlockGroup`` / ``FSDPSharder`` and sequence-parallel image encoding
-through ``ImageFrameSharder``.
+sharding through ``FSDPBlockGroup`` / ``FSDPSharder`` and sequence-parallel
+image encoding through ``ImageFrameSharder``.
 
 The comparison with the official inference code and the loading of the released weights need
 ``XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`` (a checkpoint directory); the comparison with the vision tower
@@ -230,9 +230,10 @@ def _automodel_aligner_pack(aligner, features: torch.Tensor, grids: tuple[tuple[
 
 
 class _TowerUnderAShardingParent(BaseModel):
-    """A model that shards itself over a tower, as a compose model does: the tower is
-    sharded by its own ``fully_shard`` only if its configuration says so, and whatever it
-    leaves unsharded belongs to the model's own FSDP unit."""
+    """A model that shards itself over a tower, as a compose model does: the
+    tower is sharded by its own ``fully_shard`` only if its configuration says
+    so, and whatever it leaves unsharded belongs to the model's own FSDP
+    unit."""
 
     def __init__(self, tower: DeepseekV41VisionModel) -> None:
         super().__init__(XTunerBaseModelConfig(compile_cfg=False))  # type: ignore[arg-type]
@@ -300,10 +301,13 @@ class _VisionAlignerComposeConfig(BaseComposeConfig):
 
 
 def load_on_cpu(model, source, strict: bool = False):
-    """Load a checkpoint into a model that lives on the CPU. Nothing is
+    """Load a checkpoint into a model that lives on the CPU.
+
+    Nothing is
     patched: without an accelerator the base class takes its own CPU path,
     and with one its profiling and its wait for the accelerator run as they
-    are."""
+    are.
+    """
     return model.from_hf(source, strict=strict)
 
 
@@ -470,7 +474,8 @@ class TestVisionRotary:
 
 
 class TestVisionNorm:
-    """The RMSNorm computes in float32 and refuses a weight that is not float32 in training."""
+    """The RMSNorm computes in float32 and refuses a weight that is not float32
+    in training."""
 
     def test_a_norm_that_lost_its_float32_weight_refuses_to_run_in_training(self):
         # 父模型接管没自己切分的视觉塔时，会把声明为 fp32 的权重转成 bf16：塔处于训练模式时报错而不是静默舍入；
@@ -519,7 +524,8 @@ class TestImageGrid:
 
 
 class TestEncodeAlignedImages:
-    """Single-rank behavior of ``encode_aligned_images`` delegating to ``ImageFrameSharder``."""
+    """Single-rank behavior of ``encode_aligned_images`` delegating to
+    ``ImageFrameSharder``."""
 
     def test_single_rank_encoding_matches_tower_then_aligner(self):
         # 单卡 encode_aligned_images 的 features 与 delimiters 等于 tower 后接 aligner。
@@ -795,8 +801,8 @@ class TestTheTowerOnGpu:
     @pytest.mark.gpu
     @needs_gpu
     def test_the_largest_image_is_named_to_the_attention_from_the_host(self):
-        """Pass the largest image length as a plain Python int computed on the host
-        so no block triggers a device->host `.item()` sync."""
+        """Pass the largest image length as a plain Python int computed on the
+        host so no block triggers a device->host `.item()` sync."""
         # max_seqlen 在主机侧作为纯 Python int 传入避免每层 .item() 同步，cu_seqlens 在 GPU 供 flash attention 读取。
         torch.manual_seed(0)
         tower = initialized(vision_config(compile_cfg=False).build()).to("cuda")
@@ -883,10 +889,12 @@ class TestTheNormsOnGpus(DeterministicDDPTestCase):
         assert len(reached) == 2 * VISION["num_hidden_layers"] + 1
 
     def test_a_tower_that_a_sharding_parent_took_over_is_refused(self):
-        """A parent that shards itself takes the parameters of a tower that is not sharded on
-        its own into its own FSDP unit, and casts the fp32 norms like any other parameter: the
-        forward is refused. Sharded on its own, the tower keeps its float32 weights under the
-        same parent."""
+        """A parent that shards itself takes the parameters of a tower that is
+        not sharded on its own into its own FSDP unit, and casts the fp32 norms
+        like any other parameter: the forward is refused.
+
+        Sharded on its own, the tower keeps its float32 weights under the same parent.
+        """
         # 未自切分的塔被父模型 FSDP 接管后 norm 变 bf16 报错；自切分后保持 fp32 norm 正常前向。
         torch.cuda.set_device(self.rank)
         self.create_pg("cuda")
@@ -943,7 +951,8 @@ class TestTheNormsOnGpus(DeterministicDDPTestCase):
     "needs the GPUs of XTUNER_TEST_WORLD_SIZE",
 )
 class TestAlignerOnGpus(DeterministicDDPTestCase):
-    """``DeepseekV41Aligner.fully_shard`` load spec and HF weight reconstruction."""
+    """``DeepseekV41Aligner.fully_shard`` load spec and HF weight
+    reconstruction."""
 
     @property
     def world_size(self) -> int:
@@ -982,7 +991,8 @@ class TestAlignerOnGpus(DeterministicDDPTestCase):
     "needs the GPUs of XTUNER_TEST_WORLD_SIZE",
 )
 class TestShardVisionTowerOnGpus(DeterministicDDPTestCase):
-    """``DeepseekV41VisionModel.fully_shard`` via declarative ``FSDPBlockGroup`` and ``FSDPSharder``."""
+    """``DeepseekV41VisionModel.fully_shard`` via declarative
+    ``FSDPBlockGroup`` and ``FSDPSharder``."""
 
     @property
     def world_size(self) -> int:
@@ -1039,7 +1049,8 @@ class TestShardVisionTowerOnGpus(DeterministicDDPTestCase):
     "needs the GPUs of XTUNER_TEST_WORLD_SIZE",
 )
 class TestVisionSequenceParallelOnGpus(DeterministicDDPTestCase):
-    """2-GPU ``encode_aligned_images`` over ``ImageFrameSharder`` with FSDP-sharded tower and aligner."""
+    """2-GPU ``encode_aligned_images`` over ``ImageFrameSharder`` with FSDP-
+    sharded tower and aligner."""
 
     @property
     def world_size(self) -> int:

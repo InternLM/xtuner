@@ -92,7 +92,8 @@ def sparse_attention(
     backend: CSA2SparseAttnBackend = "torch",
     op: SparseMLAOp | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run the sparse attention with a pre-resolved op or the requested backend.
+    """Run the sparse attention with a pre-resolved op or the requested
+    backend.
 
     Args:
         query (torch.Tensor): Queries of shape ``[batch, sequence, heads, head_dim]``.

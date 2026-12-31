@@ -1,4 +1,5 @@
-"""Regression tests for FP32-ignored param remesh inside ``FSDPSharder.shard_module``.
+"""Regression tests for FP32-ignored param remesh inside
+``FSDPSharder.shard_module``.
 
 Contract: parameters declared in ``fp32_param_names`` must end as
 ``DTensor(world_mesh, all Replicate)`` so grad reduce / norm stay consistent
@@ -96,7 +97,8 @@ class TestFP32IgnoredRemesh(DeterministicDDPTestCase):
         )
 
     def test_remesh_ep_replicate_onto_world(self) -> None:
-        """MoE ``replicate_other_params`` then layer ``shard_module`` remeshes gate to world."""
+        """MoE ``replicate_other_params`` then layer ``shard_module`` remeshes
+        gate to world."""
         self.create_pg("cuda")
         model = self._build_moe()
         layer = model.layers["0"]
@@ -123,7 +125,8 @@ class TestFP32IgnoredRemesh(DeterministicDDPTestCase):
         torch.testing.assert_close(remeshed.to_local(), expected)
 
     def test_remesh_is_idempotent_across_layer_and_root(self) -> None:
-        """Layer then root ``shard_module`` must not rebuild an already-correct replica."""
+        """Layer then root ``shard_module`` must not rebuild an already-correct
+        replica."""
         self.create_pg("cuda")
         model = self._build_moe()
         layer = model.layers["0"]

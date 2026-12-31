@@ -90,7 +90,8 @@ def get_backward_hook(backward_finished_event: torch.cuda.Event, name: str | Non
 
 
 class _WeightsAllToAll(Function):
-    """Differentiable equal-split ``all_to_all_single`` for 1D ``topk_weights`` payloads."""
+    """Differentiable equal-split ``all_to_all_single`` for 1D ``topk_weights``
+    payloads."""
 
     @staticmethod
     def forward(ctx: Any, weights: torch.Tensor, process_group: dist.ProcessGroup) -> torch.Tensor:

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Tests for the fused Triton CSA² indexer ``bf16_mqa_logits`` kernel and L2 dispatch.
+"""Tests for the fused Triton CSA² indexer ``bf16_mqa_logits`` kernel and L2
+dispatch.
 
 - TestCSA2IndexerTritonKernel
   - test_leaf_validation_and_empty_slices  验证私有叶子入参校验与空 Q/K 早退（无需 GPU）
@@ -112,7 +113,8 @@ def _indexer_cfg(**overrides: Any) -> CSA2Config:
 
 
 class TestCSA2IndexerTritonKernel:
-    """CSA² Triton bf16_mqa_logits 核、CSA2IndexerScoreOp 门面与 sparse_indexer 分派行为测试。"""
+    """CSA² Triton bf16_mqa_logits 核、CSA2IndexerScoreOp 门面与 sparse_indexer
+    分派行为测试。"""
 
     def test_leaf_validation_and_empty_slices(self) -> None:
         # 验证私有叶子对非法形状/dtype/几何/掩码长度抛 ValueError，对空 Q 或空 K 直接早退返回合法空张量

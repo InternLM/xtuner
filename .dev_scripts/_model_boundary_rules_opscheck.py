@@ -119,7 +119,8 @@ def _op_expr_modules(
 def _discover_concrete_op_backends(
     root: Path, l2_pkgs: list[str], index: _RepoIndex
 ) -> tuple[dict[str, tuple[str, int]], dict[tuple[str, str], str], dict[str, str]]:
-    """Return (concrete OpBackend cls -> (rel, lineno), (module, symbol) -> cls, unambiguous bare symbol -> cls)."""
+    """Return (concrete OpBackend cls -> (rel, lineno), (module, symbol) ->
+    cls, unambiguous bare symbol -> cls)."""
     scan_dirs = [root / "xtuner" / "v1" / "ops"]
     for pkg in l2_pkgs:
         scan_dirs.append(root / Path(*pkg.split(".")))

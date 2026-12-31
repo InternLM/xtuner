@@ -305,7 +305,8 @@ class TestNaiveCPUAndGPUActivationWeights:
 
 
 class _GroupAlignedGate(nn.Module):
-    """Two-group router producing expert ids from disjoint expert groups per top-k column (AGRS layout)."""
+    """Two-group router producing expert ids from disjoint expert groups per
+    top-k column (AGRS layout)."""
 
     def __init__(self, hidden_size: int, n_routed_experts: int) -> None:
         super().__init__()

@@ -1,4 +1,5 @@
-"""L2 模型私有算子（DeepSeek-V4.1 ``ops/`` CacheQuantOp）``OpConformanceSuite`` 外部 Gold 锚定与 Gate 1~7 Good Tests。
+"""L2 模型私有算子（DeepSeek-V4.1 ``ops/`` CacheQuantOp）``OpConformanceSuite`` 外部 Gold
+锚定与 Gate 1~7 Good Tests。
 
 - TestDeepSeekV41CacheQuantContract
   - test_cache_quant_is_op_backend_and_supports_all_formats  验证 CacheQuantOp 继承 OpBackend 且 fp8/mxfp4/nvfp4 与非法入参契约完整
@@ -54,7 +55,8 @@ def _kv_quant_call(op: CacheQuantOp, ins: tuple[torch.Tensor, ...]) -> torch.Ten
 
 
 def _kv_quant_fp64_gold(values: torch.Tensor) -> torch.Tensor:
-    """Independent FP64 FP4-E2M1 block rounder with straight-through gradient."""
+    """Independent FP64 FP4-E2M1 block rounder with straight-through
+    gradient."""
     fp4_levels = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
     magnitude = values.detach().to(device="cpu", dtype=torch.float64)
     channels = magnitude.shape[-1]
@@ -115,7 +117,8 @@ class TestDeepSeekV41CacheQuantContract:
 
 
 class TestDeepSeekV41CacheQuantConformance(OpConformanceSuite):
-    """CPU 上验证 DeepSeek-V4.1 KV/索引缓存量化（CacheQuantOp）的 FP64 参考锚点与 Gate 1~7 契约。"""
+    """CPU 上验证 DeepSeek-V4.1 KV/索引缓存量化（CacheQuantOp）的 FP64 参考锚点与 Gate 1~7
+    契约。"""
 
     SPEC = OpConformanceSpec(
         name="deepseek_v41_kv_cache_quant_cpu",
@@ -140,7 +143,8 @@ def _kv_quant_triton_edge_inputs(device: str) -> list[tuple[str, tuple[torch.Ten
 
 
 class TestDeepSeekV41TritonCacheQuantConformance(OpConformanceSuite):
-    """CUDA 上验证 TritonCacheQuantOp 与纯 Torch KV_CACHE_QUANT oracle 0-bit 一致并通过 FP64 Gold 与 Gate 1~7。"""
+    """CUDA 上验证 TritonCacheQuantOp 与纯 Torch KV_CACHE_QUANT oracle 0-bit 一致并通过
+    FP64 Gold 与 Gate 1~7。"""
 
     SPEC = OpConformanceSpec(
         name="triton_kv_cache_quant_cuda",
@@ -274,7 +278,8 @@ def _indexer_score_ac_check(spec: OpConformanceSpec) -> None:
 
 
 class TestDeepSeekV41CSA2IndexerScoreContract:
-    """验证 CSA2IndexerScoreOp 静态解析、can_score 门控矩阵与 Torch oracle 打分逐位对齐 indexer_scores。"""
+    """验证 CSA2IndexerScoreOp 静态解析、can_score 门控矩阵与 Torch oracle 打分逐位对齐
+    indexer_scores。"""
 
     def test_sparse_indexer_static_resolution_and_stage3_fail_fast(self) -> None:
         # 验证 sparse_indexer 各静态分支返回对应单例、Stage 3 预留名抛 NotImplementedError、HF oracle 实时回切 Torch
@@ -377,7 +382,8 @@ class TestDeepSeekV41TorchCSA2IndexerScoreConformance(OpConformanceSuite):
 
 
 class TestDeepSeekV41TritonCSA2IndexerScoreConformance(OpConformanceSuite):
-    """CUDA 上验证 TritonCSA2IndexerScoreOp 在默认锁定容差下对齐 FP64 Gold / Torch oracle 与 Gate 1~7。"""
+    """CUDA 上验证 TritonCSA2IndexerScoreOp 在默认锁定容差下对齐 FP64 Gold / Torch oracle 与
+    Gate 1~7。"""
 
     SPEC = OpConformanceSpec(
         name="triton_csa2_indexer_score_gpu",

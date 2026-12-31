@@ -188,7 +188,8 @@ def _gate_times_up_limited(
 
 
 class _SoftmaxTopKRouter(Router):
-    """Default softmax top-k router when ``MoEFFNConfig.router_config`` is omitted."""
+    """Default softmax top-k router when ``MoEFFNConfig.router_config`` is
+    omitted."""
 
     def __init__(self, n_routed_experts: int, num_experts_per_tok: int) -> None:
         super().__init__()

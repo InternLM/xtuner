@@ -53,7 +53,8 @@ def run_causal_conv1d(
     shard_start: int = 0,
     halo_prefix: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run the resolved causal conv op on a full sequence or a local SP shard."""
+    """Run the resolved causal conv op on a full sequence or a local SP
+    shard."""
     if sp_mesh is not None and sp_mesh.size() > 1:
         if halo_prefix is None:
             halo_prefix = causal_halo_exchange(

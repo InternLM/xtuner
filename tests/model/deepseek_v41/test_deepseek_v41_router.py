@@ -33,7 +33,9 @@ from xtuner.v1.ops.fp32_linear import fp32_linear
 
 
 def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
-    """仅在 CPU 下替换系统内核边界的 permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock 走真实路径。"""
+    """仅在 CPU 下替换系统内核边界的
+    permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock
+    走真实路径。"""
     if torch.cuda.is_available():
         return
 

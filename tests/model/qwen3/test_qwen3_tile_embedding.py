@@ -2,12 +2,10 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from unittest import skipIf
 
 import parametrize
 import torch
 import torch.distributed as dist
-from packaging import version
 from safetensors import safe_open
 from torch.optim.lr_scheduler import LambdaLR
 from torch.testing._internal.common_distributed import DistributedTestBase
@@ -92,7 +90,7 @@ class TestQwen3Dense4B(DistributedTestBase):
         torch.cuda.empty_cache()
         try:
             dist.destroy_process_group(pg)
-        except:
+        except Exception:
             pass
 
     @parametrize.parametrize(
@@ -164,7 +162,7 @@ class TestQwen3Dense4B(DistributedTestBase):
         torch.cuda.empty_cache()
         try:
             dist.destroy_process_group(pg)
-        except:
+        except Exception:
             pass
 
     @parametrize.parametrize(
@@ -199,9 +197,9 @@ class TestQwen3Dense4B(DistributedTestBase):
 
             # Test saved hf tensor value match the origin hf tensor value
             if dist.get_rank() == 0:
-                with open(origin_index_path, "r") as f:
+                with open(origin_index_path) as f:
                     origin_index = json.load(f)
-                with open(saved_index_path, "r") as f:
+                with open(saved_index_path) as f:
                     saved_index = json.load(f)
 
                 for key in origin_index["weight_map"].keys():

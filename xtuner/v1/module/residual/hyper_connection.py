@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Horizontal mHC residual connectors (HyperConnection, SinglePassHC) built on Rank-3 module contracts."""
+"""Horizontal mHC residual connectors (HyperConnection, SinglePassHC) built on
+Rank-3 module contracts."""
 
 from __future__ import annotations
 
@@ -63,7 +64,8 @@ class HCMix(NamedTuple):
 
 
 class HyperConnection(ResidualConnector):
-    """GLM-5.3 mHC residual connector built on :mod:`.mhc` ``hc_pre`` / ``hc_post`` math.
+    """GLM-5.3 mHC residual connector built on :mod:`.mhc` ``hc_pre`` /
+    ``hc_post`` math.
 
     Args:
         hidden_size (int): Hidden dimension of a single residual stream.
@@ -152,7 +154,8 @@ class HyperConnection(ResidualConnector):
 
 
 class SinglePassHC(ResidualConnector):
-    """DeepSeek-V4.1 single-pass mHC residual connector (site-local self-contained module).
+    """DeepSeek-V4.1 single-pass mHC residual connector (site-local self-
+    contained module).
 
     ``pre`` predicts this site's ``(pre, post, comb)`` once: ``post``/``comb`` stay in ``state``
     for this site's write-back, while ``state.next_pre`` is handed to the next site to collapse
@@ -264,8 +267,7 @@ def hc_coefficients(
 ) -> HCMix:
     """Predict one site's residual-mixing coefficients in FP32.
 
-    DeepSeek-V4.1 单遍系数算术顺序：先投影再做 RMS 缩放，随后 addcmul，最后对 comb 做 Sinkhorn，
-    与参考实现逐位对齐。
+    DeepSeek-V4.1 单遍系数算术顺序：先投影再做 RMS 缩放，随后 addcmul，最后对 comb 做 Sinkhorn， 与参考实现逐位对齐。
     """
     flat = streams.flatten(2).float()
     projected = fp32_linear(flat, fn.float(), block_size=projection_block_size)
@@ -280,12 +282,14 @@ def hc_coefficients(
 
 @maybe_compile
 def hc_collapse(streams: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
-    """Collapse ``[..., hc_mult, hidden]`` streams with FP32 weights ``pre`` into one stream."""
+    """Collapse ``[..., hc_mult, hidden]`` streams with FP32 weights ``pre``
+    into one stream."""
     return (pre.unsqueeze(-1) * streams.float()).sum(2).to(streams.dtype)
 
 
 class _HCState(NamedTuple):
-    """Tensor-only residual payload passed from ``pre`` to ``post`` (PyTree-safe)."""
+    """Tensor-only residual payload passed from ``pre`` to ``post`` (PyTree-
+    safe)."""
 
     streams: torch.Tensor
     post: torch.Tensor
@@ -293,7 +297,8 @@ class _HCState(NamedTuple):
 
 
 class _SinglePassHCState(NamedTuple):
-    """Tensor-only single-pass residual payload passed from ``pre`` to ``post``."""
+    """Tensor-only single-pass residual payload passed from ``pre`` to
+    ``post``."""
 
     streams: torch.Tensor
     post: torch.Tensor

@@ -12,11 +12,13 @@ TestPresetNestedConfigDefaults
 import json
 import tempfile
 from pathlib import Path
+from typing import cast
 
 import pytest
 import torch
 
 from xtuner.v1.loss.ce_loss import CELossConfig
+from xtuner.v1.model.hf.checkpoint_io import CheckpointIO
 from xtuner.v1.model.qwen2 import Qwen2DenseConfig
 from xtuner.v1.model.qwen3 import Qwen3DenseConfig, Qwen3MoE30BA3Config, Qwen3MoEConfig
 from xtuner.v1.model.qwen3_5.config import Qwen3_5_VLMoE35BA3SplitConfig, Qwen3_5_VLMoE397BA17SplitConfig
@@ -32,7 +34,7 @@ def test_hf_config_has_torch_dtype():
     with tempfile.TemporaryDirectory() as tmpdir:
         cfg.save_hf(tmpdir)
         hf_path = Path(tmpdir)
-        hf_dict = json.load(open(hf_path / "config.json", "r"))
+        hf_dict = json.load(open(hf_path / "config.json"))
         assert hf_dict["dtype"] == "bfloat16"
 
 
@@ -164,7 +166,9 @@ class TestQwen35SplitPrefix:
         config = _qwen3_5_split_text_config()
         with torch.device("meta"):
             model = config.build()
-        keys = {key for spec in model.checkpoint_io.load_spec_mapping.values() for key in spec.global_hf_keys}
+        cio = cast(CheckpointIO, model.checkpoint_io)
+        assert cio is not None
+        keys = {key for spec in cio.load_spec_mapping.values() for key in spec.global_hf_keys}
 
         assert "model.language_model.layers.0.mlp.experts.0.gate_proj.weight" in keys
         assert "model.language_model.norm.weight" in keys

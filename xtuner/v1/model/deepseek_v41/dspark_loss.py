@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Loss configuration, context, L1 probability-distance kernel and logits projection for DeepSeek-V4.1 DSpark."""
+"""Loss configuration, context, L1 probability-distance kernel and logits
+projection for DeepSeek-V4.1 DSpark."""
 
 from __future__ import annotations
 
@@ -36,7 +37,8 @@ DEVICE = get_device()
 
 @dataclass
 class DeepseekV41DSparkForwardOutput:
-    """Aligned DSpark forward tensors consumed by :func:`compute_dspark_loss_terms`."""
+    """Aligned DSpark forward tensors consumed by
+    :func:`compute_dspark_loss_terms`."""
 
     draft_logits: torch.Tensor  # [batch, num_anchors, block_size, vocab_size]
     target_ids: torch.Tensor  # [batch, num_anchors, block_size]
@@ -63,7 +65,8 @@ def project_dspark_stage_logits(
     detach_head: bool,
     aligned_target_hidden_states: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Project final DSpark draft states and optional aligned target states into FP32 vocab logits."""
+    """Project final DSpark draft states and optional aligned target states
+    into FP32 vocab logits."""
     draft_head_weight = head_weight.detach() if detach_head else head_weight
     with torch.autocast(device_type=normalized_hidden_states.device.type, enabled=False):
         base_logits = F.linear(normalized_hidden_states.float(), draft_head_weight.float())
@@ -104,7 +107,8 @@ def compute_l1_dist_per_token(
     aligned_target_logits: torch.Tensor,
     chunk_size: int = 128,
 ) -> torch.Tensor:
-    """Compute exact FP32 probability L1 distances in chunks without full-vocab temporaries."""
+    """Compute exact FP32 probability L1 distances in chunks without full-vocab
+    temporaries."""
     output_shape = draft_logits.shape[:-1]
     vocab_size = draft_logits.shape[-1]
     flat_draft = draft_logits.reshape(-1, vocab_size)
@@ -137,7 +141,8 @@ def compute_dspark_loss_terms(
     global_denominator: torch.Tensor | None = None,
     probability_chunk_tokens: int = 128,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute local DSpark loss numerators, normalized scalar loss, and acceptance diagnostics."""
+    """Compute local DSpark loss numerators, normalized scalar loss, and
+    acceptance diagnostics."""
     draft_logits = outputs.draft_logits
     target_ids = outputs.target_ids
     eval_mask = outputs.eval_mask
@@ -211,7 +216,8 @@ def compute_dspark_loss_terms(
 
 
 class DeepseekV41DSparkLossKwargs(BaseLossKwargs):
-    """Prepared per-microbatch anchor & supervision tensors on the full unsplit sequence."""
+    """Prepared per-microbatch anchor & supervision tensors on the full unsplit
+    sequence."""
 
     input_ids: torch.Tensor
     position_ids: torch.Tensor
@@ -235,7 +241,8 @@ class DeepseekV41DSparkLossKwargs(BaseLossKwargs):
 
 
 class DeepseekV41DSparkLossConfig(BaseLossConfig):
-    """Loss configuration building :class:`DeepseekV41DSparkLossContext` from unsplit microbatches.
+    """Loss configuration building :class:`DeepseekV41DSparkLossContext` from
+    unsplit microbatches.
 
     With ``XTUNER_HF_IMPL=true`` (``use_hf_oracle()``), normalize each microbatch separately
     and then weight it by its share of the step, as in a single-process replay.
@@ -356,7 +363,8 @@ class DeepseekV41DSparkLossConfig(BaseLossConfig):
 
 
 class DeepseekV41DSparkLossContext(BaseLossContext):
-    """Loss context consumed via ``self.lm_head(dspark_head_inputs, dspark_loss_ctx)``."""
+    """Loss context consumed via ``self.lm_head(dspark_head_inputs,
+    dspark_loss_ctx)``."""
 
     loss_cfg: DeepseekV41DSparkLossConfig
     loss_kwargs: DeepseekV41DSparkLossKwargs
@@ -367,7 +375,8 @@ class DeepseekV41DSparkLossContext(BaseLossContext):
         cu_seq_lens_list: Sequence[torch.IntTensor] | None = None,
         sp_mesh: DeviceMesh | None = None,
     ) -> list[DeepseekV41DSparkLossContext]:
-        """Calibrate global token denominator across all microbatches of one step and all ranks."""
+        """Calibrate global token denominator across all microbatches of one
+        step and all ranks."""
         del cu_seq_lens_list, sp_mesh
         assert len(loss_ctx_list) > 0, "loss_ctx_list cannot be empty"
         rank_den = sum(ctx.loss_kwargs.loss_weight_mask.sum() for ctx in loss_ctx_list)

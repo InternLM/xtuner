@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Private Triton leaf for single-pass FP32 clamped SwiGLU (fused and unfused)."""
+"""Private Triton leaf for single-pass FP32 clamped SwiGLU (fused and
+unfused)."""
 
 from __future__ import annotations
 

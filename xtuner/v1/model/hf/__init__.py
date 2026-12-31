@@ -1,4 +1,5 @@
-"""Shared HuggingFace anti-corruption layer (Rank 6) — 100% static public exports."""
+"""Shared HuggingFace anti-corruption layer (Rank 6) — 100% static public
+exports."""
 
 import os as _os
 from collections.abc import Mapping as _Mapping

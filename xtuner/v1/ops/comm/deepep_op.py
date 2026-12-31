@@ -4,7 +4,7 @@ from __future__ import annotations
 from functools import lru_cache
 
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import Any, Dict, List, Optional, Tuple, Union, cast
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -17,9 +17,9 @@ from ..base import OptionalDep
 logger = get_logger()
 
 # Communication buffer (will allocate at runtime)
-_buffer: Optional["Buffer"] = None
+_buffer: Buffer | None = None
 
-_low_latency_buffer: Optional["Buffer"] = None
+_low_latency_buffer: Buffer | None = None
 
 _DEEP_EP_EXT = OptionalDep(
     "deep_ep",
@@ -30,7 +30,7 @@ _DEEP_EP_CPP_EXT = OptionalDep(
     install_hint="pip install deep_ep (bundles deep_ep_cpp)",
 )
 
-global_event_dict: Dict[str, EventOverlap] = dict()
+global_event_dict: dict[str, EventOverlap] = dict()
 
 
 def get_deepep_buffer(group: dist.ProcessGroup, hidden_bytes: int) -> Buffer:
@@ -164,9 +164,9 @@ def deep_ep_dispatch(
     topk_weights: torch.Tensor,
     num_routed_experts: int,
     group: dist.ProcessGroup,
-    previous_event: Optional[EventOverlap] = None,
+    previous_event: EventOverlap | None = None,
     fwd_comm_dtype_fp8: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List, Tuple, EventOverlap]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list, tuple, EventOverlap]:
     return DeepEPDispatch.apply(
         x,
         topk_idx,
@@ -181,18 +181,18 @@ def deep_ep_dispatch(
 def deep_ep_combine(
     x: torch.Tensor,
     num_experts: int,
-    deepep_comm_handle: Tuple,
+    deepep_comm_handle: tuple,
     group: dist.ProcessGroup,
-    previous_event: Optional[EventOverlap] = None,
+    previous_event: EventOverlap | None = None,
     bwd_comm_dtype_fp8: bool = False,
-) -> Tuple[torch.Tensor, EventOverlap]:
+) -> tuple[torch.Tensor, EventOverlap]:
     return DeepEPCombine.apply(x, num_experts, deepep_comm_handle, group, previous_event, bwd_comm_dtype_fp8)  # type: ignore[return-value]
 
 
 # TODO: (yehaochen) Forward and backward logic should be decoupled
 def deep_ep_dispatch_fwd_bwd_only(  # type: ignore
     x: torch.Tensor,
-    topk_idx: Optional[torch.Tensor],
+    topk_idx: torch.Tensor | None,
     topk_weights: torch.Tensor,
     num_routed_experts: int,
     group: dist.ProcessGroup,
@@ -201,13 +201,10 @@ def deep_ep_dispatch_fwd_bwd_only(  # type: ignore
     fwd_comm_dtype_fp8: bool = False,
     is_forward: bool = True,
     # bwd only param
-    deepep_comm_handle: Optional[Tuple] = None,
-    recv_x: Optional[torch.Tensor] = None,
-    recv_topk_weights: Optional[torch.Tensor] = None,
-) -> Union[
-    Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List, Tuple],
-    Tuple[torch.Tensor, torch.Tensor],
-]:
+    deepep_comm_handle: tuple | None = None,
+    recv_x: torch.Tensor | None = None,
+    recv_topk_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list, tuple] | tuple[torch.Tensor, torch.Tensor]:
     if is_forward:
         global global_event_dict
         if fwd_comm_dtype_fp8:
@@ -259,14 +256,14 @@ def deep_ep_dispatch_fwd_bwd_only(  # type: ignore
 def deep_ep_combine_fwd_bwd_only(
     x: torch.Tensor,
     num_experts: int,
-    deepep_comm_handle: Tuple,
+    deepep_comm_handle: tuple,
     group: dist.ProcessGroup,
     previous_event_key: str,
     finish_event_key: str,
     bwd_comm_dtype_fp8: bool = False,
     is_forward: bool = True,
     # bwd only param
-    combined_x: Optional[torch.Tensor] = None,
+    combined_x: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if is_forward:
         global global_event_dict
@@ -319,10 +316,10 @@ class DeepEPDispatch(torch.autograd.Function):
         topk_weights: torch.Tensor,
         num_experts: int,
         group: dist.ProcessGroup,
-        previous_event: Optional[EventOverlap] = None,
+        previous_event: EventOverlap | None = None,
         fwd_comm_dtype_fp8: bool = False,
-    ) -> Tuple[
-        torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor, List, Tuple, EventOverlap
+    ) -> tuple[
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor, list, tuple, EventOverlap
     ]:
         if fwd_comm_dtype_fp8:
             # TODO(chenchiyu): quant fp8 for x
@@ -358,7 +355,7 @@ class DeepEPDispatch(torch.autograd.Function):
         grad_recv_topk_idx: torch.Tensor,
         grad_recv_topk_weights: torch.Tensor,
         *args,
-    ) -> Tuple[torch.Tensor, None, torch.Tensor | None, None, None, None, None]:
+    ) -> tuple[torch.Tensor, None, torch.Tensor | None, None, None, None, None]:
         # load saved comm handle
         handle = ctx.saved_tensors
         combined_grad_x, combined_grad_recv_topk_weights, event = dispatch_backward(
@@ -382,11 +379,11 @@ class DeepEPCombine(torch.autograd.Function):
         ctx,
         x: torch.Tensor,
         num_experts: int,
-        handle: Tuple,
+        handle: tuple,
         group: dist.ProcessGroup,
-        previous_event: Optional[EventOverlap] = None,
+        previous_event: EventOverlap | None = None,
         bwd_comm_dtype_fp8: bool = False,
-    ) -> Tuple[torch.Tensor, EventOverlap]:
+    ) -> tuple[torch.Tensor, EventOverlap]:
         combined_x, event = combine_forward(x, num_experts, handle, group, previous_event)
         # save deep comm handle
         ctx.save_for_backward(*handle)
@@ -398,7 +395,7 @@ class DeepEPCombine(torch.autograd.Function):
     @staticmethod
     def backward(  # type: ignore[invalid-override]
         ctx, grad_combined_x: torch.Tensor, *args
-    ) -> Tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], None, None, None, None]:
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], None, None, None, None]:
         bwd_comm_dtype_fp8 = ctx.bwd_comm_dtype_fp8
         if bwd_comm_dtype_fp8:
             # TODO(chenchiyu): quant fp8 for grad_combined_x
@@ -422,11 +419,11 @@ class DeepEPDispatchBwdOnly(torch.autograd.Function):
         recv_x: torch.Tensor,
         recv_topk_weights: torch.Tensor,
         num_experts: int,
-        comm_handle: Tuple,
+        comm_handle: tuple,
         group: dist.ProcessGroup,
         previous_event_key: str,
         finish_event_key: str,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # save deep comm handle
         ctx.save_for_backward(*comm_handle)
         ctx.previous_event_key = previous_event_key
@@ -438,7 +435,7 @@ class DeepEPDispatchBwdOnly(torch.autograd.Function):
     @staticmethod
     def backward(  # type: ignore[invalid-override]
         ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor | None, None, None, None, None, None, None]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, None, None, None, None, None, None]:
         global global_event_dict
         # load saved comm handle
         comm_handle = ctx.saved_tensors
@@ -467,7 +464,7 @@ class DeepEPCombineBwdOnly(torch.autograd.Function):
         x: torch.Tensor,
         combined_x: torch.Tensor,
         num_experts: int,
-        comm_handle: Tuple,
+        comm_handle: tuple,
         group: dist.ProcessGroup,
         previous_event_key: str,
         finish_event_key: str,
@@ -485,7 +482,7 @@ class DeepEPCombineBwdOnly(torch.autograd.Function):
     @staticmethod
     def backward(  # type: ignore[invalid-override]
         ctx, grad_combined_x: torch.Tensor
-    ) -> Tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], None, None, None, None, None, None]:
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], None, None, None, None, None, None]:
         global global_event_dict
         bwd_comm_dtype_fp8 = ctx.bwd_comm_dtype_fp8
         if bwd_comm_dtype_fp8:
@@ -510,7 +507,7 @@ class WaitEventBwdOnly(torch.autograd.Function):
         return input_
 
     @staticmethod
-    def backward(ctx, grad_output) -> Tuple[torch.Tensor, None]:  # type: ignore[invalid-override]
+    def backward(ctx, grad_output) -> tuple[torch.Tensor, None]:  # type: ignore[invalid-override]
         global global_event_dict
         event = global_event_dict.pop(ctx.event_key)
         event.current_stream_wait()
@@ -524,7 +521,7 @@ class CaptureEventBwdOnly(torch.autograd.Function):
         return input_
 
     @staticmethod
-    def backward(ctx, grad_output) -> Tuple[torch.Tensor, None]:  # type: ignore[invalid-override]
+    def backward(ctx, grad_output) -> tuple[torch.Tensor, None]:  # type: ignore[invalid-override]
         global global_event_dict
         assert ctx.event_key not in global_event_dict
         global_event_dict[ctx.event_key] = buffer_capture()
@@ -532,19 +529,19 @@ class CaptureEventBwdOnly(torch.autograd.Function):
 
 
 def dispatch_forward(
-    x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     topk_idx: torch.Tensor,
     topk_weights: torch.Tensor | None,
     num_experts: int,
     group: dist.ProcessGroup,
-    previous_event: Optional[EventOverlap] = None,
+    previous_event: EventOverlap | None = None,
     async_finish: bool = True,
-) -> Tuple[
-    Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+) -> tuple[
+    torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     torch.Tensor,
     torch.Tensor,
-    List,
-    Tuple,
+    list,
+    tuple,
     EventOverlap,
 ]:
     # NOTES: an optional `previous_event` means a CUDA event captured that you want to make it as a dependency
@@ -623,11 +620,11 @@ def dispatch_backward(
     grad_recv_x: torch.Tensor,
     grad_recv_topk_weights: torch.Tensor,
     num_experts: int,
-    handle: Tuple,
+    handle: tuple,
     group: dist.ProcessGroup,
-    previous_event: Optional[EventOverlap] = None,
+    previous_event: EventOverlap | None = None,
     async_finish: bool = True,
-) -> Tuple[torch.Tensor, torch.Tensor | None, EventOverlap]:
+) -> tuple[torch.Tensor, torch.Tensor | None, EventOverlap]:
     hidden_size = grad_recv_x.shape[-1]
     _buffer = get_low_latency_buffer(group, hidden=hidden_size, num_experts=num_experts)
 
@@ -649,11 +646,11 @@ def dispatch_backward(
 def combine_forward(
     x: torch.Tensor,
     num_experts: int,
-    handle: Tuple,
+    handle: tuple,
     group: dist.ProcessGroup,
-    previous_event: Optional[EventOverlap] = None,
+    previous_event: EventOverlap | None = None,
     async_finish: bool = True,
-) -> Tuple[torch.Tensor, EventOverlap]:
+) -> tuple[torch.Tensor, EventOverlap]:
     hidden_size = x.shape[-1]
     _buffer = get_low_latency_buffer(group, hidden=hidden_size, num_experts=num_experts)
 
@@ -672,13 +669,13 @@ def combine_forward(
 
 
 def combine_backward(
-    grad_combined_x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    grad_combined_x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     num_experts: int,
-    handle: Tuple,
+    handle: tuple,
     group: dist.ProcessGroup,
-    previous_event: Optional[EventOverlap] = None,
+    previous_event: EventOverlap | None = None,
     async_finish: bool = True,
-) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]], EventOverlap]:
+) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], EventOverlap]:
     hidden_size = grad_combined_x[0].shape[-1] if isinstance(grad_combined_x, tuple) else grad_combined_x.shape[-1]
     _buffer = get_low_latency_buffer(group, num_experts=num_experts, hidden=hidden_size)
 
@@ -697,7 +694,8 @@ def combine_backward(
 
 
 class _LazySymbol:
-    """Lazy proxy for a class/symbol inside an OptionalDep module (resolved on first attribute or call)."""
+    """Lazy proxy for a class/symbol inside an OptionalDep module (resolved on
+    first attribute or call)."""
 
     def __init__(self, dep: OptionalDep, attr: str, on_first_load: Any = None) -> None:
         self._dep = dep

@@ -1,10 +1,9 @@
 """FP32 declaration contract for `PrecisionPolicy`.
 
-TestPrecisionPolicyDeclarations
-    declarations resolve to runtime names, drive the checkpoint dtype, and are validated
+TestPrecisionPolicyDeclarations     declarations resolve to runtime names, drive the checkpoint dtype, and are
+validated
 
-TestPinnedGradReduction
-    pinned parameters are reduced exactly once, on every model family that can own them
+TestPinnedGradReduction     pinned parameters are reduced exactly once, on every model family that can own them
 """
 
 from __future__ import annotations
@@ -84,11 +83,11 @@ class TestPrecisionPolicyDeclarations:
 
     def test_unknown_declaration_fails_loudly(self):
         model = _WeightOnlyModel()
-        model.fp32_param_names = ("wieght",)
+        model.fp32_param_names = ("unknown_param",)
         try:
             model.sync_precision()
         except ValueError as exc:
-            assert "wieght" in str(exc)
+            assert "unknown_param" in str(exc)
         else:
             raise AssertionError("a misspelt declaration must not resolve silently")
 

@@ -146,7 +146,8 @@ def _mla_apply_rotary_pos_emb(
     unsqueeze_dim: int = 1,
     rope_op: RoPEOp | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """HF MLA interleaved-pair RoPE expressed through the resolved ``split_half`` RoPEOp."""
+    """HF MLA interleaved-pair RoPE expressed through the resolved
+    ``split_half`` RoPEOp."""
     b, h, s, d = q.shape
     q_perm = q.view(b, h, s, d // 2, 2).transpose(4, 3).reshape(b, h, s, d)
     bk, hk, sk, dk = k.shape

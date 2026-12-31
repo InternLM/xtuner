@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DeepSeek-V4.1 vision-language compose model on Layer 1 BaseComposeModel, Layer 6 markers and Layer 7 vision.
+"""DeepSeek-V4.1 vision-language compose model on Layer 1 BaseComposeModel,
+Layer 6 markers and Layer 7 vision.
 
 Covers image-span splicing via ``V41ImageMarkersExtra`` (native ``-1..3`` markers, ``TEXT=-1``) + ``ModalityId`` ``mm_token_type_ids``,
 empty-rank dummy zero-linking, router ``vision_bias``, checkpoint load/save/async_save round-trips,
@@ -134,7 +135,8 @@ def vision_language_config(
     compile_cfg: Any = None,
     **vision: Any,
 ) -> DeepseekV41BaseConfig:
-    """The small vision tower and aligner of the vision tests on a tiny text backbone."""
+    """The small vision tower and aligner of the vision tests on a tiny text
+    backbone."""
     text = tiny_xtuner_config() if text is None else text
     return DeepseekV41BaseConfig(
         vision_config=vision_config(fully_shard=fully_shard, compile_cfg=compile_cfg, **vision),
@@ -206,7 +208,8 @@ def _seq_context(
 
 
 def image_row(documents, *, with_engram=False, seed=0, padding=0) -> SequenceContext:
-    """One packed row of ``("text", n)`` and ``("image", rows, cols)`` pieces with Layer 6 markers."""
+    """One packed row of ``("text", n)`` and ``("image", rows, cols)`` pieces
+    with Layer 6 markers."""
     image_id = IMAGE_TOKENS[with_engram]
     generator = torch.Generator().manual_seed(seed)
     ids: list[int] = []
@@ -250,7 +253,8 @@ def _local_markers(ctx: SequenceContext) -> torch.Tensor:
 
 
 def crafted_images(ctx: SequenceContext, width: int) -> AlignedImages:
-    """Deterministic features and delimiter vectors for testing ``_merge_images`` alone."""
+    """Deterministic features and delimiter vectors for testing
+    ``_merge_images`` alone."""
     markers = _local_markers(ctx)[0]
     tokens = int((markers == IMAGE).sum())
     delimiters = {name: torch.full((width,), value) for name, value in DELIMITER_VALUES.items()}
@@ -307,11 +311,11 @@ def write_checkpoint(model, directory, without=()):
 def eager_vision_blocks():
     """Compare the eager blocks of the vision tower, whatever was built before.
 
-    torch.compile is process-wide: a model built by another module of the test session may have
-    replaced the eager forward with a compiled one on the class. A compiled block rounds differently
-    from the eager one (1e-7 to 2e-7 relative on the features), which is nothing in a forward and
-    can be more than the rule allows in a gradient that cancels. No model built in this module
-    turns torch.compile on, and the forward is put back should another module have compiled it.
+    torch.compile is process-wide: a model built by another module of the test session may have replaced the eager
+    forward with a compiled one on the class. A compiled block rounds differently from the eager one (1e-7 to 2e-7
+    relative on the features), which is nothing in a forward and can be more than the rule allows in a gradient that
+    cancels. No model built in this module turns torch.compile on, and the forward is put back should another module
+    have compiled it.
     """
     assert not is_compiled_function(EAGER_BLOCK_FORWARD), "a vision block was compiled before this module was imported"
     with pytest.MonkeyPatch.context() as monkeypatch:
@@ -323,7 +327,8 @@ def eager_vision_blocks():
 
 
 class TestImageSpans:
-    """Merging aligned features and span delimiters into local token embeddings."""
+    """Merging aligned features and span delimiters into local token
+    embeddings."""
 
     def test_the_features_are_written_over_the_image_tokens_and_the_markers(self):
         model = build()
@@ -813,7 +818,8 @@ class _CheckedModel:
 
 
 class _CheckedReference:
-    """The reference side of the check, with the identity state-dict adapter."""
+    """The reference side of the check, with the identity state-dict
+    adapter."""
 
     def __init__(self, parameters):
         self._parameters = parameters
@@ -832,8 +838,8 @@ class TestCheckVisionGradients:
 
     @staticmethod
     def _sides(deviation):
-        """A model of two vision parameters against its reference, ``deviation`` away on the
-        second one."""
+        """A model of two vision parameters against its reference,
+        ``deviation`` away on the second one."""
         reference = {
             "model.vision.weight": torch.nn.Parameter(torch.ones(3)),
             "model.aligner.bias": torch.nn.Parameter(torch.ones(3)),
@@ -860,7 +866,8 @@ class TestCheckVisionGradients:
 
 
 def reference_vision_logits(reference_model, ctx, pixel_values=None):
-    """Reference logits of one XTuner row with images on the local AutoModel checkout.
+    """Reference logits of one XTuner row with images on the local AutoModel
+    checkout.
 
     Single unpadded documents run directly. Packed or padded rows are aligned with AutoModel's
     ``packed_layout`` on both ``input_ids`` and ``vision_token_types`` (inserted alignment slots get
@@ -1194,7 +1201,8 @@ def test_one_process_of_the_sequence_parallel_comparison():
     "with_engram", list(SEQUENCE_PARALLEL_BACKBONES.values()), ids=list(SEQUENCE_PARALLEL_BACKBONES)
 )
 def test_a_row_with_images_under_sequence_parallelism_matches_the_whole_row(tmp_path: Path, with_engram: bool):
-    """SP=2 Gloo parity of loss, gathered logits, averaged parameter grads and patch grads (shared vs replicated vision)."""
+    """SP=2 Gloo parity of loss, gathered logits, averaged parameter grads and
+    patch grads (shared vs replicated vision)."""
     world_size = 2
     store, output = tmp_path / "store", tmp_path / "output"
     environment = {
@@ -1262,7 +1270,8 @@ def local_shard(value):
     "needs the GPUs of XTUNER_TEST_WORLD_SIZE",
 )
 class TestTheModelOnGpus(DeterministicDDPTestCase):
-    """The model with images on GPUs in bfloat16 under FSDP and expert parallelism."""
+    """The model with images on GPUs in bfloat16 under FSDP and expert
+    parallelism."""
 
     @property
     def world_size(self) -> int:
@@ -1442,7 +1451,8 @@ class TestCollatorIntegration:
 
 
 class TestZeroHostSyncAndReplayCompat:
-    """DeepSeek-V4.1 视觉拼接热路径零主机同步（无 .item()/.tolist()/nonzero）及 vl_replay_stage2 构造路径兼容。"""
+    """DeepSeek-V4.1 视觉拼接热路径零主机同步（无 .item()/.tolist()/nonzero）及
+    vl_replay_stage2 构造路径兼容。"""
 
     def test_merge_images_zero_host_sync_and_sp_bitwise_equivalence(self, monkeypatch):
         # SP=1 多图/纯文本与 SP=2 分片热路径执行 _merge_images 时零 .item()/.tolist()/nonzero 同步，且 SP=2 与 SP=1 数值和梯度逐位一致

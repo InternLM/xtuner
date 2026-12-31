@@ -20,6 +20,7 @@ import torch
 
 from xtuner.v1.data_proto import DeepStackExtra, SequenceContext
 from xtuner.v1.model.deepseek_v3 import DeepSeekV3, DeepSeekV3Config
+from xtuner.v1.model.hf.checkpoint_io import CheckpointIO
 from xtuner.v1.model.qwen2 import Qwen2Dense, Qwen2DenseConfig
 from xtuner.v1.model.qwen3 import (
     Qwen3Dense,
@@ -202,7 +203,8 @@ def _qwen3vl_text_dense_cfg() -> Qwen3VLTextDense2BConfig:
 
 
 def _install_torch_compile_spy(monkeypatch: pytest.MonkeyPatch, *, passthrough: bool = False) -> dict[int, bool]:
-    """Patch torch.compile to record fullgraph per wrapper, optionally delegating to real torch.compile."""
+    """Patch torch.compile to record fullgraph per wrapper, optionally
+    delegating to real torch.compile."""
     from xtuner.v1.model.core.runtime_compile import clear_compiled_method_cache
 
     clear_compiled_method_cache()
@@ -487,12 +489,12 @@ class TestPost3BLayerAndWeightMapping:
         assert isinstance(d35, Qwen3_5_VLTextDense)
         assert type(d35.layers["0"].self_attn).__name__ == "GatedDeltaNet"
         assert type(d35.layers["3"].self_attn).__name__ == "MultiHeadAttention"
-        assert d35.checkpoint_io.to_hf_key_list("layers.0.self_attn.in_proj_qkv.weight") == [
+        cio = cast(CheckpointIO, d35.checkpoint_io)
+        assert cio is not None
+        assert cio.to_hf_key_list("layers.0.self_attn.in_proj_qkv.weight") == [
             "model.layers.0.linear_attn.in_proj_qkv.weight"
         ]
-        assert d35.checkpoint_io.to_hf_key_list("layers.3.self_attn.q_proj.weight") == [
-            "model.layers.3.self_attn.q_proj.weight"
-        ]
+        assert cio.to_hf_key_list("layers.3.self_attn.q_proj.weight") == ["model.layers.3.self_attn.q_proj.weight"]
         assert set(d35.default_compile_cfg).isdisjoint(
             {
                 "xtuner.v1.module.attention.gated_deltanet.GatedDeltaNet.forward",

@@ -136,7 +136,8 @@ def _csa2_select_indices(
     projection_rows: int | None = None,
     match_fused_indexer: bool = False,
 ) -> torch.Tensor:
-    """Compute frozen CSA² top-k positions and publish keys/candidates outside the AC replay cache.
+    """Compute frozen CSA² top-k positions and publish keys/candidates outside
+    the AC replay cache.
 
     Module-level stable callable passed to ``reuse_during_recompute`` so reentrant activation
     checkpointing matches the same bucket key on replay and pins **only** ``int64`` ``topk_indices``

@@ -15,7 +15,8 @@ _FLEX_EXT = OptionalDep(
 
 
 class FlexAttnOp(AttnOp):
-    """Thin wrapper over XTuner's compiled FlexAttention helper (graph-break isolated)."""
+    """Thin wrapper over XTuner's compiled FlexAttention helper (graph-break
+    isolated)."""
 
     name = "flex"
     supports_fullgraph_compile = False

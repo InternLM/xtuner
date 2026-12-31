@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Lazy Triton grouped-GEMM kernel namespace (kernels resolve once into ``_KERNEL_CACHE``)."""
+"""Lazy Triton grouped-GEMM kernel namespace (kernels resolve once into
+``_KERNEL_CACHE``)."""
 
 from typing import Any
 
@@ -46,7 +47,8 @@ def _resolve_kernels() -> None:
 
 
 def warmup_triton_kernels() -> None:
-    """Resolve and cache the Triton grouped-GEMM kernels before any ``torch.compile`` graph."""
+    """Resolve and cache the Triton grouped-GEMM kernels before any
+    ``torch.compile`` graph."""
     _resolve_kernels()
 
 

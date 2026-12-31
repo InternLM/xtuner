@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Lazy Float8 Triton kernel namespace (kernels resolve once into ``_KERNEL_CACHE``)."""
+"""Lazy Float8 Triton kernel namespace (kernels resolve once into
+``_KERNEL_CACHE``)."""
 
 import sys
 import types
@@ -57,7 +58,8 @@ def _resolve_kernels() -> None:
 
 
 def warmup_triton_kernels() -> None:
-    """Resolve and cache the Float8 Triton kernels before any ``torch.compile`` graph."""
+    """Resolve and cache the Float8 Triton kernels before any ``torch.compile``
+    graph."""
     _resolve_kernels()
 
 
@@ -116,7 +118,8 @@ __all__ = [
 
 
 class _TritonKernelsModule(types.ModuleType):
-    """Module subclass ignoring submodule attribute writes that would shadow same-named kernel callables."""
+    """Module subclass ignoring submodule attribute writes that would shadow
+    same-named kernel callables."""
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name in _KERNEL_NAMES and isinstance(value, types.ModuleType):

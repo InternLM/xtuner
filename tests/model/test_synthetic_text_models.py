@@ -259,7 +259,8 @@ def _check_stacked_and_split_mapping() -> None:
 
 
 class TestQwen3_5MoEConformance(SyntheticModelConformanceSuite):
-    """Qwen3.5 3D stacked MoE（含 stacked bias 与 mtp.*）：GDN 前向门禁 GPU 执行，布局契约 CPU 执行。"""
+    """Qwen3.5 3D stacked MoE（含 stacked bias 与 mtp.*）：GDN 前向门禁 GPU 执行，布局契约 CPU
+    执行。"""
 
     SPEC = _make_spec(
         key="qwen3_5_moe",
@@ -287,7 +288,8 @@ class TestQwen3_5MoEConformance(SyntheticModelConformanceSuite):
 
 
 class TestQwen3_5SplitMoEConformance(SyntheticModelConformanceSuite):
-    """Qwen3.5 Split MoE（per_expert_split）：GDN 前向门禁 GPU 执行、M1/I2/I6 CPU/GPU 均执行。"""
+    """Qwen3.5 Split MoE（per_expert_split）：GDN 前向门禁 GPU 执行、M1/I2/I6 CPU/GPU
+    均执行。"""
 
     SPEC = _make_spec(
         key="qwen3_5_split",
@@ -319,7 +321,8 @@ class TestQwen3_5SplitMoEConformance(SyntheticModelConformanceSuite):
 
 
 class TestGlm52MoEConformance(SyntheticModelConformanceSuite):
-    """GLM-5.2：M1、I2、I3 Domino、I4、I5 编译、I6 与跨层 dsa_topk_sharing 门禁（tiny DSA 下 supports_ep=False）。"""
+    """GLM-5.2：M1、I2、I3 Domino、I4、I5 编译、I6 与跨层 dsa_topk_sharing 门禁（tiny DSA 下
+    supports_ep=False）。"""
 
     SPEC = _make_spec(
         key="glm52",

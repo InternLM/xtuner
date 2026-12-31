@@ -1,4 +1,5 @@
 """``TransformerBackbone`` 核心、``DraftHead`` 与 ``MoERuntime``/AuxLoss 异构扩展契约测试。
+
 - TestBackboneCoreContracts
   - test_dense_moe_thin_shells_and_config_composers, test_unified_mtp_draft_head_protocol_single_and_domino
 - TestBackboneDraftHeadAndMoERuntime
@@ -746,7 +747,8 @@ class TestBackboneDraftHeadAndMoERuntime:
 
 
 class TestIsMoEDecouplingAndCastPolicy:
-    """self.is_moe 与 aux_loss 解耦、纯 TransformerConfig 混插 MoE 层及 FSDPCastPolicyModule 契约测试。"""
+    """self.is_moe 与 aux_loss 解耦、纯 TransformerConfig 混插 MoE 层及
+    FSDPCastPolicyModule 契约测试。"""
 
     def test_moe_without_aux_loss_returns_moe_outputs_and_router_logits(self) -> None:
         # 回归：aux_loss_cfg=None 的 MoE 模型在单批与 Domino 下均返回 MoEModelOutputs 与 router_logits（改前会静默退化并丢路由）
@@ -858,7 +860,8 @@ class TestIsMoEDecouplingAndCastPolicy:
         mixed.precision.set_default_mp_policy(
             MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
         )
-        assert mixed.precision.mp_policy(mixed.layers["0"]).cast_forward_inputs is True
+        layer0 = cast(nn.Module, mixed.layers["0"])
+        assert mixed.precision.mp_policy(layer0).cast_forward_inputs is True
         assert mixed.precision.mp_policy(no_cast).cast_forward_inputs is False
         assert mixed.precision.mp_policy(plain_linear).cast_forward_inputs is True
         mixed.precision.pin_unit(no_cast)

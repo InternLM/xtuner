@@ -172,7 +172,8 @@ _flash_mla_cudnn_forward.register_autograd(
 
 
 def flash_mla_supports_attn_sink() -> bool:
-    """Return whether installed `flash_mla.flash_mla_sparse_fwd` accepts `attn_sink`."""
+    """Return whether installed `flash_mla.flash_mla_sparse_fwd` accepts
+    `attn_sink`."""
     try:
         from flash_mla import flash_mla_sparse_fwd
 

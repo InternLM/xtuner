@@ -99,7 +99,8 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
         origin_pixel_len: int,
         sequence_parallel_mesh: DeviceMesh | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]:
-        """Splice visual & DeepStack embeddings into ``inputs_embeds`` without hot-path ``.item()`` syncs."""
+        """Splice visual & DeepStack embeddings into ``inputs_embeds`` without
+        hot-path ``.item()`` syncs."""
         assert origin_pixel_len % 4 == 0, (
             f"origin_pixel_len must be divisible by 4, but got {origin_pixel_len}. Please check dataset setting."
         )

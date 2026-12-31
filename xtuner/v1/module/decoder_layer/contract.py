@@ -37,7 +37,8 @@ class RouterResults(TypedDict):
 
 
 class LayerForwardOutput(NamedTuple):
-    """PyTree-native decoder-layer output (``next_carry`` flows across layers; ``tap_feature`` exits AC)."""
+    """PyTree-native decoder-layer output (``next_carry`` flows across layers;
+    ``tap_feature`` exits AC)."""
 
     hidden_states: torch.Tensor
     router_results: RouterResults | None = None
@@ -46,7 +47,8 @@ class LayerForwardOutput(NamedTuple):
 
 
 class MoEInput(NamedTuple):
-    """Optional structured FFN input envelope carrying ``shared_input``, ``route_step_idx``, or ``router_kwargs``."""
+    """Optional structured FFN input envelope carrying ``shared_input``,
+    ``route_step_idx``, or ``router_kwargs``."""
 
     ffn_input: torch.Tensor
     shared_input: torch.Tensor | None = None
@@ -62,7 +64,8 @@ class AttentionModule(Protocol):
 
 
 class AttentionConfig(BaseModel, ABC):
-    """Rank-3 contract for all attention configs (self-attention and linear attention)."""
+    """Rank-3 contract for all attention configs (self-attention and linear
+    attention)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -88,10 +91,12 @@ class SelfAttentionConfig(AttentionConfig):
 
 
 class Router(nn.Module, ABC):
-    """Explicit router module contract shared by Greedy/NoAux/custom routers."""
+    """Explicit router module contract shared by Greedy/NoAux/custom
+    routers."""
 
     def reset_router_buffers(self) -> None:
-        """Hook called by Backbone.init_weights(); NoAuxRouter overrides to zero e_score_correction_bias."""
+        """Hook called by Backbone.init_weights(); NoAuxRouter overrides to
+        zero e_score_correction_bias."""
 
     def update_bias(self, *args: Any, **kwargs: Any) -> None:
         """Optional aux-loss-free router bias update hook."""

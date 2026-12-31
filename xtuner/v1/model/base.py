@@ -1,4 +1,5 @@
-"""Compatibility re-export shim for canonical ``xtuner.v1.model.core.base`` / ``model.core.types`` symbols."""
+"""Compatibility re-export shim for canonical ``xtuner.v1.model.core.base`` /
+``model.core.types`` symbols."""
 
 from xtuner.v1.model.core.base import (
     DEFAULT_FLOAT8_CFG,

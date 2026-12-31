@@ -17,7 +17,8 @@ from xtuner.v1.model.deepseek_v3 import DeepSeekV3Config
 
 
 def _tiny_deepseek_v3_cfg(**overrides: object) -> DeepSeekV3Config:
-    """Construct a small DeepSeekV3Config for fast pure-CPU config export checks."""
+    """Construct a small DeepSeekV3Config for fast pure-CPU config export
+    checks."""
     kwargs: dict[str, object] = {
         "vocab_size": 1024,
         "max_position_embeddings": 2048,

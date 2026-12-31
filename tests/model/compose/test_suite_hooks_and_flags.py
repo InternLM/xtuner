@@ -26,7 +26,7 @@ import torch.nn.functional as F
 from model._mounted_conformance import make_internal_text_samples
 from torch.distributed.tensor import DTensor
 
-from xtuner._testing.model_conformance import _assert_rel_l2_close, _sample_inputs_with_seed
+from xtuner._testing.model_conformance import ModelConformanceSpec, _assert_rel_l2_close, _sample_inputs_with_seed
 from xtuner._testing.synthetic_conformance import (
     SyntheticModelConformanceSpec,
     SyntheticModelConformanceSuite,
@@ -39,10 +39,12 @@ from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
 from xtuner.v1.model.core.compose import BaseComposeConfig, BaseComposeModel
 from xtuner.v1.model.core.precision import PrecisionPolicy
 from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
+from xtuner.v1.model.hf.checkpoint_io import CheckpointIO
 
 
 class _TinyMoELayer(nn.Module):
-    """Compile-friendly tiny attention + top-2 routed MoE layer (row-wise experts)."""
+    """Compile-friendly tiny attention + top-2 routed MoE layer (row-wise
+    experts)."""
 
     def __init__(self, d: int, n_experts: int) -> None:
         super().__init__()
@@ -106,7 +108,7 @@ class _TinyMoEConfig(XTunerBaseModelConfig):
     n_experts: int = 4
     hf_prefix: str = "model."
 
-    def build(self) -> "_TinyMoEModel":
+    def build(self) -> _TinyMoEModel:
         return _TinyMoEModel(self)
 
 
@@ -263,7 +265,8 @@ class _ComposeTinyConfig(BaseComposeConfig):
 
 
 class TestTinyMoEModelConformance(SyntheticModelConformanceSuite):
-    """纯继承 SyntheticModelConformanceSuite 并在 tiny MoE 模型上执行全部继承门禁（仅声明 SPEC，零覆写）。"""
+    """纯继承 SyntheticModelConformanceSuite 并在 tiny MoE 模型上执行全部继承门禁（仅声明
+    SPEC，零覆写）。"""
 
     SPEC = _FULL_CONFORMANCE_SPEC
 
@@ -456,7 +459,7 @@ class TestSuiteHooksAndFlags:
         # 前置确认映射确实改变导出键（使旧 to_hf_key_list 算法在本用例必然失败）
         probe_model = BaseComposeModel(make_cfg())
         probe_model.language_model._notify_weights_rematerialized()
-        lang_cio = probe_model.language_model.checkpoint_io
+        lang_cio = cast(CheckpointIO, probe_model.language_model.checkpoint_io)
         assert lang_cio is not None
         ls_keys = {k for s in lang_cio.load_spec_mapping.values() for k in s.global_hf_keys}
         raw_keys = {
@@ -595,7 +598,7 @@ class TestSuiteHooksAndFlags:
         # 101/102 两个 seed 经 _sample_inputs_with_seed 产出不同 input_ids，证明 Domino 微批不是克隆数据
         model = _TinyMoEConfig(compile_cfg=False).build()
         builder = make_internal_text_samples(vocab_size=64, device="cpu", seq_len=16)
-        spec = SimpleNamespace(build_sample_inputs=builder, device="cpu")
+        spec = cast(ModelConformanceSpec, SimpleNamespace(build_sample_inputs=builder, device="cpu"))
         ctx0, _ = _sample_inputs_with_seed(spec, model, seed=101)
         ctx1, _ = _sample_inputs_with_seed(spec, model, seed=102)
         assert ctx0.input_ids is not None and ctx1.input_ids is not None

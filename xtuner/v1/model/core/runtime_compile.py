@@ -1,4 +1,5 @@
-"""Activation checkpointing and zero-backpointer instance-scoped ``torch.compile`` runtime (F4/D4/D5)."""
+"""Activation checkpointing and zero-backpointer instance-scoped
+``torch.compile`` runtime (F4/D4/D5)."""
 
 from __future__ import annotations
 
@@ -48,7 +49,8 @@ _LAYER_ATTN_SENSITIVE_METHODS = frozenset(
 
 
 class ModuleCompiler:
-    """Stateless, zero-backpointer compiler binding compiled methods per module instance (never mutating classes)."""
+    """Stateless, zero-backpointer compiler binding compiled methods per module
+    instance (never mutating classes)."""
 
     LEGACY_COMPILE_TARGET_ALIASES = LEGACY_COMPILE_TARGET_ALIASES
     _COMPILED_METHOD_CACHE = _COMPILED_METHOD_CACHE
@@ -57,7 +59,8 @@ class ModuleCompiler:
     def normalize_compile_cfg(
         compile_cfg: Mapping[Any, Any] | None,
     ) -> dict[str, TorchCompileOption]:
-        """Canonicalize callable keys to dotted strings and options to plain dicts for JSON serialization."""
+        """Canonicalize callable keys to dotted strings and options to plain
+        dicts for JSON serialization."""
         if not compile_cfg:
             return {}
         normalized: dict[str, TorchCompileOption] = {}
@@ -73,7 +76,8 @@ class ModuleCompiler:
         config: Any,
         default_compile_cfg: Mapping[Any, Any] | None = None,
     ) -> dict[str, TorchCompileOption]:
-        """Resolve effective normalized compile targets from ``config.compile_cfg`` and ``default_compile_cfg``."""
+        """Resolve effective normalized compile targets from
+        ``config.compile_cfg`` and ``default_compile_cfg``."""
         if not hasattr(config, "compile_cfg"):
             return {}
         custom_cfg = config.compile_cfg
@@ -87,7 +91,8 @@ class ModuleCompiler:
         return cls.normalize_compile_cfg(custom_cfg)
 
     def apply(self, root: nn.Module, compile_cfg: Mapping[Any, Any] | None) -> None:
-        """Apply every target in ``compile_cfg`` onto matching module instances under ``root``."""
+        """Apply every target in ``compile_cfg`` onto matching module instances
+        under ``root``."""
         if compile_cfg and DEVICE == "npu":
             log_rank0.warning("torch.compile is not supported on NPU, disabling torch.compile.")
             return
@@ -102,7 +107,8 @@ class ModuleCompiler:
         func_name: str | Callable[..., Any],
         compile_options: Mapping[str, Any] | None = None,
     ) -> None:
-        """Bind a compiled version of ``func_name`` onto matching module instances under ``root``."""
+        """Bind a compiled version of ``func_name`` onto matching module
+        instances under ``root``."""
         located = self._locate_string_target(root, func_name) if isinstance(func_name, str) else func_name
         if located is None:
             raise KeyError(f"Compiling Error! Cannot locate the function: {func_name}")
@@ -152,7 +158,8 @@ class ModuleCompiler:
 
     @staticmethod
     def wrap_checkpoint_wrapper_for_compile(layer: nn.Module, compile_cfg: Any = None) -> nn.Module:
-        """Bind a cached ``fullgraph=False`` compiled ``forward`` on a ``CheckpointWrapper`` instance."""
+        """Bind a cached ``fullgraph=False`` compiled ``forward`` on a
+        ``CheckpointWrapper`` instance."""
         if compile_cfg and isinstance(layer, CheckpointWrapper):
             compiled_fwd = _get_compiled_method(type(layer).forward, {"fullgraph": False})
             existing = layer.__dict__.get("forward")
@@ -192,7 +199,8 @@ class ModuleCompiler:
 
 
 def clear_compiled_method_cache() -> None:
-    """Clear cached compiled methods and restore all enabled ``@maybe_compile`` functions to their originals."""
+    """Clear cached compiled methods and restore all enabled ``@maybe_compile``
+    functions to their originals."""
     _COMPILED_METHOD_CACHE.clear()
     reset_all_maybe_compile()
 
@@ -244,19 +252,22 @@ def _get_compiled_method(unbound_fn: Callable[..., Any], opt: Mapping[str, Any])
 
 
 def unwrap_checkpoint(module: nn.Module) -> nn.Module:
-    """Unwrap nested PyTorch ``CheckpointWrapper`` layers to the underlying module, or return ``module`` as-is."""
+    """Unwrap nested PyTorch ``CheckpointWrapper`` layers to the underlying
+    module, or return ``module`` as-is."""
     while isinstance(module, CheckpointWrapper):
         module = module._checkpoint_wrapped_module
     return module
 
 
 def clean_checkpoint_fqn(fqn: str) -> str:
-    """Strip all PyTorch ``CheckpointWrapper`` internal segments from a module/parameter FQN."""
+    """Strip all PyTorch ``CheckpointWrapper`` internal segments from a
+    module/parameter FQN."""
     return ".".join(part for part in fqn.split(".") if part != "_checkpoint_wrapped_module")
 
 
 def is_checkpoint_replay() -> bool:
-    """Return True while activation checkpoint (reentrant or selective) is replaying forward."""
+    """Return True while activation checkpoint (reentrant or selective) is
+    replaying forward."""
     state = _CURRENT_ACTIVATION_CHECKPOINT.get()
     return state is not None and state[1]
 
@@ -294,7 +305,8 @@ _IN_REUSE_PRODUCER: ContextVar[bool] = ContextVar("xtuner_in_reuse_producer", de
 
 @torch.compiler.disable(recursive=False)
 def reuse_during_recompute(function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-    """Run a no-grad callable once and reuse its output during checkpoint replay.
+    """Run a no-grad callable once and reuse its output during checkpoint
+    replay.
 
     Outside :func:`apply_activation_checkpointing`, this is a direct call. Inside a
     checkpoint invocation, the forward call runs under ``torch.no_grad()`` and calls to
@@ -327,7 +339,8 @@ _SAC_OPS_INITIALIZED = False
 
 
 def _ensure_fsdp_and_profiler_ops_sac_ignored() -> None:
-    """Exclude FSDP2 unshard and PyTorch 2.13+ profiler ops from SAC op counting."""
+    """Exclude FSDP2 unshard and PyTorch 2.13+ profiler ops from SAC op
+    counting."""
     global _SAC_OPS_INITIALIZED
     if _SAC_OPS_INITIALIZED:
         return
@@ -366,7 +379,8 @@ def apply_activation_checkpointing(
     preserve_rng_state: bool = True,
     policy_fn: Callable[..., Any] | None = None,
 ) -> nn.Module:
-    """Wrap ``module`` in reentrant AC (default) or PyTorch Selective AC (``policy_fn``)."""
+    """Wrap ``module`` in reentrant AC (default) or PyTorch Selective AC
+    (``policy_fn``)."""
     # 预留 policy_fn 接缝：支持未来对可微算子启用 PyTorch Selective AC（use_reentrant=False）；默认 None 走现网重入式 AC
     module_has_trainable_parameters = any(parameter.requires_grad for parameter in module.parameters())
 
@@ -452,7 +466,8 @@ def _checkpoint_pytree(
     preserve_rng_state: bool,
     module_has_trainable_parameters: bool,
 ) -> Any:
-    """Adapt a structured module call to reentrant checkpoint's flat boundary."""
+    """Adapt a structured module call to reentrant checkpoint's flat
+    boundary."""
     flat_inputs, input_spec = tree_flatten((call_args, call_kwargs))
     has_grad_input = any(isinstance(value, torch.Tensor) and value.requires_grad for value in flat_inputs)
     checkpoint_inputs = flat_inputs

@@ -1,4 +1,5 @@
-"""Zero-backpointer parallel topology, declarative ``FSDPBlockGroup``, and ``FSDPSharder`` service."""
+"""Zero-backpointer parallel topology, declarative ``FSDPBlockGroup``, and
+``FSDPSharder`` service."""
 
 from __future__ import annotations
 
@@ -39,7 +40,8 @@ DEVICE = get_device()
 
 @dataclass(frozen=True)
 class ParallelTopology:
-    """Immutable single-source parallel ``DeviceMesh`` slice built via process-cached ``get_device_mesh``."""
+    """Immutable single-source parallel ``DeviceMesh`` slice built via process-
+    cached ``get_device_mesh``."""
 
     world_mesh: DeviceMesh | None
     fsdp_mesh: DeviceMesh | None
@@ -100,7 +102,8 @@ class ParallelTopology:
         world_size: int | None = None,
         simple_1d: bool = False,
     ) -> ParallelTopology:
-        """Build a canonical parallel mesh topology in a single pass via ``get_device_mesh``."""
+        """Build a canonical parallel mesh topology in a single pass via
+        ``get_device_mesh``."""
         dev = DEVICE if device is None else device
         ws = dist.get_world_size() if world_size is None else world_size
         ep = max(int(ep_size or 1), 1)
@@ -183,7 +186,8 @@ class ParallelTopology:
 
 @dataclass(frozen=True)
 class FSDPBlockGroup:
-    """Declarative FSDP2 block-group sharding, activation checkpointing, and prefetch specification."""
+    """Declarative FSDP2 block-group sharding, activation checkpointing, and
+    prefetch specification."""
 
     blocks: nn.ModuleList | nn.ModuleDict | Sequence[nn.Module]
     recompute_ratio: float = 0.0
@@ -204,7 +208,8 @@ class FSDPBlockGroup:
 
 @dataclass(frozen=True)
 class FSDPShardPlan:
-    """Immutable sharding plan consumed by ``FSDPSharder.shard(root, plan)``."""
+    """Immutable sharding plan consumed by ``FSDPSharder.shard(root,
+    plan)``."""
 
     fsdp_config: FSDPConfig
     topology: ParallelTopology
@@ -229,7 +234,8 @@ class FSDPShardPlan:
 
 
 def iter_block_group_modules(group: FSDPBlockGroup) -> list[nn.Module]:
-    """Return the current modules inside ``group.blocks`` in declaration order."""
+    """Return the current modules inside ``group.blocks`` in declaration
+    order."""
     if isinstance(group.blocks, nn.ModuleDict):
         return list(group.blocks.values())
     return list(group.blocks)
@@ -242,7 +248,8 @@ def ordered_moe_blocks(
     layer_schedule: Sequence[str] | None = None,
     draft_stages: Sequence[nn.Module] = (),
 ) -> list[tuple[str, MoEBlock]]:
-    """Return non-deduplicated ``(fqn, MoEBlock)`` pairs ordered by ``layer_schedule`` then ``draft_stages``."""
+    """Return non-deduplicated ``(fqn, MoEBlock)`` pairs ordered by
+    ``layer_schedule`` then ``draft_stages``."""
     fqn_by_id = {id(m): clean_checkpoint_fqn(fqn) for fqn, m in root.named_modules() if isinstance(m, MoEBlock)}
     if layers is None:
         return [(fqn, m) for fqn, m in root.named_modules() if isinstance(m, MoEBlock)]
@@ -289,14 +296,16 @@ def _replace_submodule_ref(root: nn.Module, old: nn.Module, new: nn.Module) -> b
 
 
 class FSDPSharder:
-    """Stateless, zero-backpointer FSDP2 sharding, AC wrapping, prefetch, and grad reduction service."""
+    """Stateless, zero-backpointer FSDP2 sharding, AC wrapping, prefetch, and
+    grad reduction service."""
 
     _cast_trainable_params_to_fp32_preserving_ties = staticmethod(cast_trainable_params_to_fp32_preserving_ties)
     cast_trainable_params_to_fp32 = staticmethod(cast_trainable_params_to_fp32_preserving_ties)
 
     @staticmethod
     def materialize_meta(root: nn.Module, device: torch.device | str | None = None) -> None:
-        """Materialize remaining meta tensors on ``device`` while preserving tied weights."""
+        """Materialize remaining meta tensors on ``device`` while preserving
+        tied weights."""
         target = torch.device(device) if device is not None else torch.device(getattr(root, "device", DEVICE))
         if target.type == "meta":
             return
@@ -315,7 +324,8 @@ class FSDPSharder:
         activation_checkpoint_override: Callable[[int, nn.Module], Any] | None = None,
         compile_ac_fullgraph_false: bool = False,
     ) -> nn.Module:
-        """Apply AC honoring ``activation_checkpoint_override``, per-layer flag, and ``policy_fn``."""
+        """Apply AC honoring ``activation_checkpoint_override``, per-layer
+        flag, and ``policy_fn``."""
         # 预留接缝：Selective AC / 自定义重计算扩展点（当前仅整层 checkpoint；支持按层传入 policy_fn 或通过 activation_checkpoint_override 覆写为 SAC，切勿绕过此入口直接包 checkpoint_wrapper）
         should_ac = should_recompute
         if callable(activation_checkpoint_override) and layer_idx is not None:
@@ -357,7 +367,8 @@ class FSDPSharder:
         ignored_params_fn: Callable[[nn.Module], set[nn.Parameter]] | None = None,
         cast_forward_inputs: bool | None = None,
     ) -> None:
-        """Shard one FSDP2 unit, remeshing declared FP32 params to world-wide Replicate outside FSDP."""
+        """Shard one FSDP2 unit, remeshing declared FP32 params to world-wide
+        Replicate outside FSDP."""
         ignored_params: set[nn.Parameter] = set()
         pinned = set(precision.param_names)
         if target is root:
@@ -410,7 +421,8 @@ class FSDPSharder:
         *,
         ignored_params_fn: Callable[[nn.Module], set[nn.Parameter]] | None = None,
     ) -> None:
-        """Replicate non-MoEBlock, non-DTensor, non-ignored parameters across EP(/ETP) dimensions."""
+        """Replicate non-MoEBlock, non-DTensor, non-ignored parameters across
+        EP(/ETP) dimensions."""
         memo: dict[int, nn.Parameter] = {}
         ignored_ids = {id(p) for p in ignored_params_fn(root)} if ignored_params_fn is not None else set()
 
@@ -440,7 +452,8 @@ class FSDPSharder:
             _shard_unit(root)
 
     def shard(self, root: nn.Module, plan: FSDPShardPlan) -> None:
-        """Execute the canonical FSDP2 sharding pipeline on ``root`` according to ``plan``."""
+        """Execute the canonical FSDP2 sharding pipeline on ``root`` according
+        to ``plan``."""
         cfg = plan.fsdp_config
         topo = plan.topology
         precision = plan.precision
@@ -653,7 +666,8 @@ class FSDPSharder:
         replica_reduce_dtype: torch.dtype | None = None,
         ep_size_override: int | None = None,
     ) -> None:
-        """Single-hop linear gradient scaling (expert params) and replicated-grad all-reduce."""
+        """Single-hop linear gradient scaling (expert params) and replicated-
+        grad all-reduce."""
         if ep_runtime is not None:
             ep_runtime.scale_and_reduce_grad(root)
         if not is_moe:
@@ -690,7 +704,8 @@ class FSDPSharder:
 
     @staticmethod
     def cal_grad_norm_expert_tp(root: nn.Module, grads: list[DTensor], dtype: torch.dtype = torch.float32) -> Any:
-        """Compute global L2 grad norm when Expert TP interleaved placements are present."""
+        """Compute global L2 grad norm when Expert TP interleaved placements
+        are present."""
         from xtuner.v1.utils.grad_norm import group_tensors_by_device_mesh_and_placements
 
         grouped_grads = group_tensors_by_device_mesh_and_placements(grads)
@@ -719,7 +734,8 @@ class FSDPSharder:
 
 
 def materialize_meta_preserving_ties(root: nn.Module, device: torch.device | str) -> bool:
-    """Materialize remaining meta parameters/buffers on ``device`` while preserving tied weights."""
+    """Materialize remaining meta parameters/buffers on ``device`` while
+    preserving tied weights."""
     target_device = torch.device(device)
     if target_device.type == "meta":
         return False
@@ -771,7 +787,8 @@ def build_backbone_block_groups(
     preserve_rng: bool,
     schedule_keys: tuple[str, ...],
 ) -> tuple[FSDPBlockGroup, ...]:
-    """Build declarative FSDPBlockGroup sequence for transformer layers and optional draft/MTP stages."""
+    """Build declarative FSDPBlockGroup sequence for transformer layers and
+    optional draft/MTP stages."""
     num_layers, total_layers = len(layers), len(layers) + len(stages)
     num_recompute = int(total_layers * fsdp_config.recompute_ratio)
     skip_last = (is_moe or bool(stages)) and not fsdp_config.recompute_last_layer

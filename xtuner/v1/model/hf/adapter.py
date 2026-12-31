@@ -1,4 +1,5 @@
-"""HF checkpoint weight adapter, MTP key rules and output-head policy (Rank 6)."""
+"""HF checkpoint weight adapter, MTP key rules and output-head policy (Rank
+6)."""
 
 from __future__ import annotations
 
@@ -30,7 +31,8 @@ ExpertLayout = Literal[
 
 
 class HFWeightAdapter(ABC):
-    """Abstract contract mapping runtime parameter names and tensors to HF format."""
+    """Abstract contract mapping runtime parameter names and tensors to HF
+    format."""
 
     @abstractmethod
     def to_hf_key_list(self, key: str) -> list[str]: ...
@@ -67,7 +69,8 @@ class PreparedHFParams:
 
 
 class HFHeadPolicy:
-    """HF checkpoint head policy derived from pure ``model.core.types.HeadConfig`` (D3)."""
+    """HF checkpoint head policy derived from pure
+    ``model.core.types.HeadConfig`` (D3)."""
 
     def __init__(self, head_config: HeadConfig | None = None) -> None:
         self.head_config = head_config or HeadConfig()
@@ -142,7 +145,8 @@ class MTPKeyRule:
             )
 
     def rewrite_key(self, key: str) -> tuple[str, bool]:
-        """Return ``(rewritten_runtime_key, is_mtp)`` before prefixing and expert expansion."""
+        """Return ``(rewritten_runtime_key, is_mtp)`` before prefixing and
+        expert expansion."""
         if self.mode == "direct_mtp_stages":
             if not key.startswith("mtp."):
                 return key, False
@@ -196,7 +200,8 @@ class MTPKeyRule:
 
 @dataclass(frozen=True)
 class StandardHFWeightAdapter(HFWeightAdapter):
-    """Declarative HF <-> runtime adapter for post-3B keys (``.mlp.experts`` / ``.mlp.gate``)."""
+    """Declarative HF <-> runtime adapter for post-3B keys (``.mlp.experts`` /
+    ``.mlp.gate``)."""
 
     # 预留声明式 StandardHFWeightAdapter 与 MTPKeyRule 接缝（自定义投影命名、非门控单投影、按层异构专家数与三类 MTP 映射）；默认 gate/up/down + 门控 + 同构专家 + 主干后追加 MTP
     prefix: str = "model."

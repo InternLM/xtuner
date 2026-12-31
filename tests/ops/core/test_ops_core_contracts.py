@@ -1,4 +1,5 @@
-"""Rank-1 ``ops`` 底座（``base.py``/``comm/``/``tensor_parallel/``）与静态 ``ops`` 包架构契约测试。
+"""Rank-1 ``ops`` 底座（``base.py``/``comm/``/``tensor_parallel/``）与静态 ``ops``
+包架构契约测试。
 
 覆盖行为（两级）：
 - TestOpsCorePurity
@@ -394,7 +395,7 @@ class TestHfOracleEnvHygiene:
             supports_fullgraph_compile = True
             is_non_differentiable_selection = False
 
-            def __init__(self, oracle: "_RecordingRMSNormOp | None" = None) -> None:
+            def __init__(self, oracle: _RecordingRMSNormOp | None = None) -> None:
                 self._oracle = oracle
 
             def is_available(self, device: str = "cuda") -> bool:
@@ -403,7 +404,7 @@ class TestHfOracleEnvHygiene:
             def require_available(self, device: str = "cuda") -> None:
                 seen_env.append(os.environ.get("XTUNER_HF_IMPL"))
 
-            def oracle_op(self) -> "_RecordingRMSNormOp":
+            def oracle_op(self) -> _RecordingRMSNormOp:
                 return self._oracle if self._oracle is not None else self
 
             def __call__(self, x: torch.Tensor, weight: torch.Tensor, epsilon: float = 1e-6) -> torch.Tensor:
@@ -415,7 +416,7 @@ class TestHfOracleEnvHygiene:
             supports_fullgraph_compile = True
             is_non_differentiable_selection = False
 
-            def __init__(self, oracle: "_RecordingAttnOp | None" = None) -> None:
+            def __init__(self, oracle: _RecordingAttnOp | None = None) -> None:
                 self._oracle = oracle
 
             def is_available(self, device: str = "cuda") -> bool:
@@ -424,7 +425,7 @@ class TestHfOracleEnvHygiene:
             def require_available(self, device: str = "cuda") -> None:
                 seen_env.append(os.environ.get("XTUNER_HF_IMPL"))
 
-            def oracle_op(self) -> "_RecordingAttnOp":
+            def oracle_op(self) -> _RecordingAttnOp:
                 return self._oracle if self._oracle is not None else self
 
             def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
@@ -551,7 +552,8 @@ def _probe_op_spec(op: _ProbeOp) -> OpConformanceSpec:
 
 
 class _Sin2ProbeOp(OpBackend):
-    """最小 ``OpBackend`` 探针：计算 ``(x * 2.0).sin()``，可配置是否 ``.detach()`` 切断 autograd 图。"""
+    """最小 ``OpBackend`` 探针：计算 ``(x * 2.0).sin()``，可配置是否 ``.detach()`` 切断
+    autograd 图。"""
 
     name = "sin2_fp64_anchor_probe"
 

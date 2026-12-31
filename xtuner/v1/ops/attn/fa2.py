@@ -16,7 +16,8 @@ _FA2_EXT = OptionalDep(
 
 
 class FlashAttnV2Op(AttnOp):
-    """Thin static wrapper around XTuner's existing FA2 custom-op varlen entrypoint."""
+    """Thin static wrapper around XTuner's existing FA2 custom-op varlen
+    entrypoint."""
 
     name = "flash_v2"
 

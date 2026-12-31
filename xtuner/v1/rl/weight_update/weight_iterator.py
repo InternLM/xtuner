@@ -87,7 +87,8 @@ class WeightIterator:
 
     @torch.no_grad()
     def iter_hf_batches(self, submodule=None, final_update=False):
-        """Update the model weights through the Rank-6 HFWeightStreamService streaming API."""
+        """Update the model weights through the Rank-6 HFWeightStreamService
+        streaming API."""
 
         model = self._engine.model
         if submodule:
@@ -117,7 +118,8 @@ class WeightIterator:
 
     @torch.no_grad()
     def iter_layer_batches(self):
-        """Update model weights layer-by-layer through HFWeightStreamService."""
+        """Update model weights layer-by-layer through
+        HFWeightStreamService."""
 
         model = self._engine.model
         if hasattr(DEVICE_MODULE, "empty_cache"):

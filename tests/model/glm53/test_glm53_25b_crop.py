@@ -1,12 +1,9 @@
 """F0 的 25B 裁剪 checkpoint 构造器，见 doc/xtuner_glm5p3flash_design.md 3.2。
 
-TestDequantizeFp8Block
-    test_matches_naive_per_block_multiply        逐块反量化与朴素实现一致
-TestCropLayout
-    test_keeps_5_main_layers_and_remaps_mtp      保留 5 层主栈并把 MTP 层重编号
-TestCropWeightDtypes
-    test_dequantizes_fp8_weights_to_bf16         FP8 权重被反量化成 bf16
-    test_passes_through_native_bf16_weights_unchanged  原生 bf16 权重逐位不变
+TestDequantizeFp8Block     test_matches_naive_per_block_multiply        逐块反量化与朴素实现一致 TestCropLayout
+test_keeps_5_main_layers_and_remaps_mtp      保留 5 层主栈并把 MTP 层重编号 TestCropWeightDtypes
+test_dequantizes_fp8_weights_to_bf16         FP8 权重被反量化成 bf16     test_passes_through_native_bf16_weights_unchanged  原生
+bf16 权重逐位不变
 """
 
 import json
@@ -39,9 +36,10 @@ ORIGINAL_MAIN_LAYERS = 6  # layers 0..5 are the main stack; layer 6 is the origi
 
 
 def _write_fake_glm53_hf_checkpoint(path: Path, *, quantize: bool = True) -> None:
-    """``quantize=False`` mirrors the official native-BF16 GLM-5.3-Flash release (no
-    ``quantization_config`` / ``*_scale_inv`` tensors): the crop script must pass such weights
-    through untouched rather than attempting to dequantize them."""
+    """``quantize=False`` mirrors the official native-BF16 GLM-5.3-Flash
+    release (no ``quantization_config`` / ``*_scale_inv`` tensors): the crop
+    script must pass such weights through untouched rather than attempting to
+    dequantize them."""
     path.mkdir()
     config = {
         "text_config": {
@@ -193,8 +191,9 @@ class TestCropWeightDtypes:
 
     def test_passes_through_native_bf16_weights_unchanged(self, tmp_path):
         # 已经是 bf16 的权重必须逐位透传，不做多余转换。
-        """Official native-BF16 GLM-5.3-Flash release has no FP8 tensors; the crop must copy
-        weights through byte-identical rather than attempting a (nonexistent) dequant step."""
+        """Official native-BF16 GLM-5.3-Flash release has no FP8 tensors; the
+        crop must copy weights through byte-identical rather than attempting a
+        (nonexistent) dequant step."""
         source = tmp_path / "source"
         save = tmp_path / "glm53-25b"
         _write_fake_glm53_hf_checkpoint(source, quantize=False)

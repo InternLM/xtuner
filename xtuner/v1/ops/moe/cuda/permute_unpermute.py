@@ -27,7 +27,8 @@ def resolve_triton_unpermute_sum() -> tuple[
     Callable[[Tensor, Tensor, int, int], Tensor],
     Callable[[Tensor, Tensor, int, int], Tensor],
 ]:
-    """Pre-warm and cache the Triton FP32 unpermute-sum custom ops outside ``torch.compile``."""
+    """Pre-warm and cache the Triton FP32 unpermute-sum custom ops outside
+    ``torch.compile``."""
     global _unpermute_sum_triton_impl, _unpermute_from_map_triton_impl
     _TRITON_DEP.require()
     if _unpermute_sum_triton_impl is not None and _unpermute_from_map_triton_impl is not None:
@@ -53,7 +54,8 @@ def try_triton_unpermute_sum_fp32(
     *,
     k_major: bool = True,
 ) -> Tensor | None:
-    """Run the single-pass Triton FP32 unpermute-sum kernel when eligible, else return ``None``."""
+    """Run the single-pass Triton FP32 unpermute-sum kernel when eligible, else
+    return ``None``."""
     if (
         use_hf_oracle()
         or not input_act.is_cuda
@@ -259,7 +261,8 @@ def token_unpermute_sum_fp32_from_map(
     *,
     is_cuda_permute: bool,
 ) -> Tensor:
-    """FP32 top-k sum for weights already applied in activation, from ``permute``'s ``row_ids_map``.
+    """FP32 top-k sum for weights already applied in activation, from
+    ``permute``'s ``row_ids_map``.
 
     Handles ``-1`` dropped/remote slots and empty local outputs without data-dependent control flow.
     """

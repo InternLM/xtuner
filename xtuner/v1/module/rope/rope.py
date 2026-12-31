@@ -59,7 +59,8 @@ class RopeScalingConfig(BaseModel):
         return self.fope_init_factor is not None or self.fope_sep_head is not None or self.num_inv_freq is not None
 
     def to_rope_config(self, rope_theta: float | None = None) -> "RopeParametersConfig":
-        """Convert legacy ``RopeScalingConfig`` into the unified ``RopeParametersConfig``."""
+        """Convert legacy ``RopeScalingConfig`` into the unified
+        ``RopeParametersConfig``."""
         return RopeParametersConfig.from_legacy_cfg(rope_theta=rope_theta, rope_scaling_cfg=self)
 
 
@@ -290,7 +291,8 @@ def compute_default_rope_parameters(
 
 
 def _rope_init_parameters(config: Any) -> dict[str, Any]:
-    """Read standardized ``rope_parameters`` from XTuner or HF config without importing transformers."""
+    """Read standardized ``rope_parameters`` from XTuner or HF config without
+    importing transformers."""
     standardize = getattr(config, "standardize_rope_params", None)
     if callable(standardize):
         standardize()
@@ -308,7 +310,8 @@ def _compute_linear_rope_parameters(
     device: Optional["torch.device"] = None,
     seq_len: int | None = None,
 ) -> tuple["torch.Tensor", float]:
-    """Linear-scaling inverse frequencies (formula identical to HF linear scaling)."""
+    """Linear-scaling inverse frequencies (formula identical to HF linear
+    scaling)."""
     params = _rope_init_parameters(config)
     factor = params["factor"]
     base = params.get("rope_theta", 10000.0)
@@ -325,7 +328,8 @@ def _compute_yarn_rope_parameters(
     device: Optional["torch.device"] = None,
     seq_len: int | None = None,
 ) -> tuple["torch.Tensor", float]:
-    """YaRN inverse frequencies and attention scaling (formula identical to HF YaRN)."""
+    """YaRN inverse frequencies and attention scaling (formula identical to HF
+    YaRN)."""
     params = _rope_init_parameters(config)
     base = params.get("rope_theta", 10000.0)
     partial_rotary_factor = params.get("partial_rotary_factor", 1.0)
@@ -389,7 +393,8 @@ def _compute_llama3_rope_parameters(
     device: Optional["torch.device"] = None,
     seq_len: int | None = None,
 ) -> tuple["torch.Tensor", float]:
-    """Llama-3.1 wavelength-scaling inverse frequencies (formula identical to HF llama3)."""
+    """Llama-3.1 wavelength-scaling inverse frequencies (formula identical to
+    HF llama3)."""
     params = _rope_init_parameters(config)
     base = params.get("rope_theta", 10000.0)
     partial_rotary_factor = params.get("partial_rotary_factor", 1.0)
@@ -722,7 +727,8 @@ def apply_rotary_pos_emb(
     position_ids: torch.Tensor | None = None,
     unsqueeze_dim: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Apply rotary embeddings through the statically resolved L1 ``RoPEOp``."""
+    """Apply rotary embeddings through the statically resolved L1
+    ``RoPEOp``."""
     op = resolve_rope_op(rope_style)
     return op(q, k, cos, sin, position_ids=position_ids, unsqueeze_dim=unsqueeze_dim)
 

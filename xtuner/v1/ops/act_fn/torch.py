@@ -152,7 +152,8 @@ class ClampedSwiGLUOp(ActFnOp):
 
 
 class ClampedSwiGLUFP32Op(ActFnOp):
-    """Clamped SwiGLU in FP32 with optional router weights, rounded back ONCE."""
+    """Clamped SwiGLU in FP32 with optional router weights, rounded back
+    ONCE."""
 
     name = "clamped_swiglu_fp32"
     is_gated = True

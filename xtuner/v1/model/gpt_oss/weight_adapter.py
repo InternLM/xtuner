@@ -1,4 +1,5 @@
-"""Model-private HF weight adapter for GPT-OSS interleaved/transposed expert tensors."""
+"""Model-private HF weight adapter for GPT-OSS interleaved/transposed expert
+tensors."""
 
 from dataclasses import dataclass, field
 
@@ -13,7 +14,8 @@ __all__ = ["GptOssWeightAdapter"]
 
 @dataclass(frozen=True)
 class GptOssWeightAdapter(HFWeightAdapter):
-    """Maps post-3B ``mlp.*`` MoEFFN runtime keys and tensors to HF GPT-OSS stacked layout."""
+    """Maps post-3B ``mlp.*`` MoEFFN runtime keys and tensors to HF GPT-OSS
+    stacked layout."""
 
     n_routed_experts: int
     tie_word_embeddings: bool = False

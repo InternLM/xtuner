@@ -1,4 +1,5 @@
-"""Unified post-3B ``BaseMoEDecoderLayer`` and ``StandardDecoderLayer`` built on ``DecoderLayerContract`` and ``MoEFFN``."""
+"""Unified post-3B ``BaseMoEDecoderLayer`` and ``StandardDecoderLayer`` built
+on ``DecoderLayerContract`` and ``MoEFFN``."""
 
 from __future__ import annotations
 
@@ -37,7 +38,8 @@ StateT = TypeVar("StateT")
 
 
 class BaseMoEDecoderLayer(DecoderLayerContract, Generic[MetaT, CarryT, StateT]):
-    """L2 DeepClass owning single-batch and callback-free Domino orchestration over ``MoEFFN``."""
+    """L2 DeepClass owning single-batch and callback-free Domino orchestration
+    over ``MoEFFN``."""
 
     mlp: nn.Module | None
     _domino_return_split: ClassVar[bool] = False
@@ -217,7 +219,8 @@ class BaseMoEDecoderLayer(DecoderLayerContract, Generic[MetaT, CarryT, StateT]):
 
 
 class StandardDecoderLayerConfig(BaseModel):
-    """Declarative config for :class:`StandardDecoderLayer` (single source of layer composition)."""
+    """Declarative config for :class:`StandardDecoderLayer` (single source of
+    layer composition)."""
 
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
@@ -332,7 +335,8 @@ class StandardDecoderLayerConfig(BaseModel):
 
 
 class StandardDecoderLayer(BaseMoEDecoderLayer[Any, Any, Any]):
-    """Unified Layer-1 decoder block composing Norm, Attention, ResidualConnector, and DenseMLP/MoEFFN."""
+    """Unified Layer-1 decoder block composing Norm, Attention,
+    ResidualConnector, and DenseMLP/MoEFFN."""
 
     # 预留 4-Norm Sandwich 槽位与单算子模式（None 时不注册对应子模块与残差，保证 state_dict 无悬空键）
     def __init__(

@@ -1,4 +1,5 @@
-"""CUDA MoE kernel namespace (lazy wrappers without module-level __getattr__)."""
+"""CUDA MoE kernel namespace (lazy wrappers without module-level
+__getattr__)."""
 
 from __future__ import annotations
 

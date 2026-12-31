@@ -31,6 +31,7 @@ import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
 from xtuner._testing.model_conformance import (
+    ModelConformanceSpec,
     _assert_m1_source_parity,
     _dist_worker_entry,
     _run_distributed_gate,
@@ -79,7 +80,8 @@ def _cpu_safe_histc(input: torch.Tensor, bins: int = 100, min: float = 0, max: f
 
 @pytest.fixture
 def cpu_moe_runtime_patch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Scoped CPU-only MoE runtime shims (never mutate torch at module import time)."""
+    """Scoped CPU-only MoE runtime shims (never mutate torch at module import
+    time)."""
     if torch.cuda.is_available():
         return
     monkeypatch.setattr(torch.cuda, "Stream", _DummyStream)
@@ -97,7 +99,8 @@ def _cpu_forward_compat() -> Any:
 
 
 class _DeepStackSPExtra(DeepStackExtra):
-    """Allow SP split for local DeepStack inputs (DeepStackExtra default forbids SP>1 pass-through)."""
+    """Allow SP split for local DeepStack inputs (DeepStackExtra default
+    forbids SP>1 pass-through)."""
 
     def split_sp(self, sp_mesh: DeviceMesh, *, pad_len: int) -> _DeepStackSPExtra:
         seq_len = self.visual_pos_masks.shape[-1]
@@ -117,7 +120,8 @@ class _DeepStackSPExtra(DeepStackExtra):
 
 
 class _ComposeMoEMoEFFNLayer(BaseMoEDecoderLayer[Any, Any, torch.Tensor]):
-    """Minimal attention + layer.mlp=MoEFFN(router_weight_in_activation=True) decoder layer."""
+    """Minimal attention + layer.mlp=MoEFFN(router_weight_in_activation=True)
+    decoder layer."""
 
     def __init__(self, config: MoEConfig, layer_idx: int) -> None:
         super().__init__()
@@ -204,7 +208,8 @@ class _ComposeMoETextConfig(Qwen3MoEConfig):
 
 
 class _ComposeMoETextMoE(Qwen3MoE):
-    """Qwen3MoE with MoEFFN layers and local _TestDeepStackHooks reading extras["deepstack"]."""
+    """Qwen3MoE with MoEFFN layers and local _TestDeepStackHooks reading
+    extras["deepstack"]."""
 
     def build_layers(self, config: MoEConfig) -> nn.ModuleDict:  # type: ignore[override]
         return nn.ModuleDict({str(i): _ComposeMoEMoEFFNLayer(config, i) for i in range(config.num_hidden_layers)})
@@ -232,7 +237,7 @@ class _ComposeMoEProjectorConfig(_ComposeMoETowerConfig):
 
 
 class _ComposeMoETower(BaseModel):
-    """vision/projector 塔复用两层线性前向，并由配置声明各自 HF 键前缀与 tanh 嵌套层数。"""
+    """Vision/projector 塔复用两层线性前向，并由配置声明各自 HF 键前缀与 tanh 嵌套层数。"""
 
     config: _ComposeMoETowerConfig
 
@@ -261,7 +266,8 @@ class _ComposeMoEComposeConfig(BaseComposeConfig):
 
 
 class _ComposeMoEComposeModel(BaseComposeModel):
-    """Compose VLM wiring vision/projector into inputs_embeds and DeepStack extras into language_model."""
+    """Compose VLM wiring vision/projector into inputs_embeds and DeepStack
+    extras into language_model."""
 
     def _merge_inputs_embeds(self, seq_ctx: SequenceContext) -> torch.Tensor:
         lang: Any = self.language_model
@@ -405,7 +411,8 @@ _COMPOSE_MOE_SPEC = SyntheticModelConformanceSpec(
 
 
 class TestComposeMoEConformance(SyntheticModelConformanceSuite):
-    """SyntheticModelConformanceSuite 直接继承门禁在 1A+1B+1C 合成小模型上的端到端验证（仅声明 SPEC）。"""
+    """SyntheticModelConformanceSuite 直接继承门禁在 1A+1B+1C 合成小模型上的端到端验证（仅声明
+    SPEC）。"""
 
     SPEC = _COMPOSE_MOE_SPEC
 
@@ -531,7 +538,8 @@ class TestCrossStreamSeams:
 
 
 class TestConformanceHarnessHardening:
-    """Core Verification #3（RED -> GREEN）：种子区分、导入零副作用、M1 豁免数值与 Tier-2 无 CUDA 即时报错。"""
+    """Core Verification #3（RED -> GREEN）：种子区分、导入零副作用、M1 豁免数值与 Tier-2 无 CUDA
+    即时报错。"""
 
     def test_module_import_does_not_mutate_cuda_stream_or_histc(self) -> None:
         # 子进程模拟无卡环境导入模块后，torch.cuda.Stream 与 torch.histc 保持原始对象（零导入期全局篡改）
@@ -560,7 +568,10 @@ class TestConformanceHarnessHardening:
 
     def test_m1_exempt_key_enforces_finite_and_close_values(self) -> None:
         # M1 豁免键必须通过 isfinite + allclose(1e-2)：接近有限值通过，NaN 与大偏差均 AssertionError
-        spec = SimpleNamespace(name="M1ExemptBounds", m1_source_conversion_exempt_keys=frozenset({"conv.weight"}))
+        spec = cast(
+            ModelConformanceSpec,
+            SimpleNamespace(name="M1ExemptBounds", m1_source_conversion_exempt_keys=frozenset({"conv.weight"})),
+        )
         source = {
             "model.weight": torch.ones(4, 4, dtype=torch.float32),
             "conv.weight": torch.ones(2, 3, dtype=torch.bfloat16),
@@ -588,7 +599,7 @@ class TestConformanceHarnessHardening:
 
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
         monkeypatch.setattr(conformance_mod.mp, "spawn", _fail_spawn)
-        spec = SimpleNamespace(name="NoCudaTier2", world_size=2)
+        spec = cast(ModelConformanceSpec, SimpleNamespace(name="NoCudaTier2", world_size=2))
         with pytest.raises(RuntimeError, match="CUDA"):
             _run_distributed_gate(spec, "sp")
         with pytest.raises(RuntimeError, match="CUDA"):

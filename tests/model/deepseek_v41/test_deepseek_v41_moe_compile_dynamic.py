@@ -110,9 +110,7 @@ def _assert_tensors_close(actual: torch.Tensor, expected: torch.Tensor, *, exact
         torch.testing.assert_close(actual, expected)
 
 
-def _assert_step_parity(
-    run_a: dict, run_b: dict, i: int, *, exact: bool, require_pos_norm: bool = True
-) -> None:
+def _assert_step_parity(run_a: dict, run_b: dict, i: int, *, exact: bool, require_pos_norm: bool = True) -> None:
     # run_b 作为参考基准；比较前先断言参考梯度范数 > 0
     ref_grads_b = list(run_b["grads"][i]["params"].values()) + list(run_b["grads"][i]["inputs"].values())
     if require_pos_norm:
@@ -184,7 +182,7 @@ def _moe_block_inputs() -> list[tuple[torch.Tensor, ...]]:
         [12, 400, 8, 96, 20, 4, 56, 14],
     ]
     generator = torch.Generator().manual_seed(2026)
-    steps = []
+    steps: list[tuple[torch.Tensor, ...]] = []
     for row in tpe_rows:
         total = sum(row)
         x = (torch.randn(total, 128, generator=generator) * 0.5).to(torch.bfloat16)
@@ -335,9 +333,7 @@ class TestMoERegionsCompileDynamic:
         ("hidden_act", "swiglu_limit", "act_in_fp32"),
         [("silu", 10.0, True), ("swiglu", None, False)],
     )
-    def test_moe_mlp_dynamic_eliminates_recompiles_and_matches_eager(
-        self, hidden_act, swiglu_limit, act_in_fp32
-    ):
+    def test_moe_mlp_dynamic_eliminates_recompiles_and_matches_eager(self, hidden_act, swiglu_limit, act_in_fp32):
         # MoEMLP 在变 S_aligned（含非 64 倍数序列长）下 dynamic=True 零重编译且数值与对照基准一致
         # 示例:
         #   x 形状 [1, S_aligned, 128]，S_aligned 取 256/389/208/517/320/645/128/773
@@ -398,9 +394,7 @@ class TestMoERegionsCompileDynamic:
             (True, 1.5, torch.float32),
         ],
     )
-    def test_combine_epilogue_dynamic_eliminates_recompiles_and_matches_eager(
-        self, use_shared, hidden_factor, dtype
-    ):
+    def test_combine_epilogue_dynamic_eliminates_recompiles_and_matches_eager(self, use_shared, hidden_factor, dtype):
         # MoEFFN._combine_epilogue 在变 S_aligned 下对 shared/无 shared 与不同 hidden_factor 均零重编译且数值一致
         # 示例:
         #   routed/shared 形状 [1, S, 128]，hidden_factor=1.5 时计算 (routed + shared) * 1.5
@@ -600,7 +594,7 @@ def _tiny_engram_config() -> EngramConfig:
 
 
 def _cast_like_fsdp(model: torch.nn.Module) -> None:
-    pinned = set()
+    pinned: set[str] = set()
     for module_name, module in model.named_modules():
         prefix = f"{module_name}." if module_name else ""
         pinned.update(prefix + name for name in getattr(module, "fp32_param_names", ()))
@@ -761,17 +755,13 @@ class TestDeepseekV41EndToEndCompileDynamic:
         assert all(u == step0_ug for u in dyn_ug), dyn_ug
 
         moe_recompile_markers = ("moe_block.py", "moe_components.py", "moe_ffn.py")
-        before_moe_step1 = [
-            msg for msg in before_recompiles[1] if any(m in msg for m in moe_recompile_markers)
-        ]
+        before_moe_step1 = [msg for msg in before_recompiles[1] if any(m in msg for m in moe_recompile_markers)]
         assert len(before_moe_step1) > 0, before_recompiles
         for step_msgs in dyn_recompiles[1:]:
             for msg in step_msgs:
                 assert not any(marker in msg for marker in moe_recompile_markers), msg
 
-        expected_trainable = {
-            clean_checkpoint_fqn(n) for n, p in eager_model.named_parameters() if p.requires_grad
-        }
+        expected_trainable = {clean_checkpoint_fqn(n) for n, p in eager_model.named_parameters() if p.requires_grad}
         assert len(expected_trainable) > 0
         for i in range(len(cpu_ctxs)):
             ref_step_norm = _total_grad_norm(list(ref_grads[i].values()))

@@ -1,4 +1,5 @@
 """``check_model_boundaries.py`` 核心与 ops 规则（R1-R10 / OPS-R3-R6 / F12）正反例单元测试。
+
 - TestModelBoundaryCheckerCoreRules
   - test_r1_strict_7_rank_dag_edges_and_d11, test_r1_zero_rope_allowlist_and_verified_shim_exemption
   - test_r1_except_match_try_star_ast_traversal, test_r1_r2_testing_and_module_expansion_with_d15_shim

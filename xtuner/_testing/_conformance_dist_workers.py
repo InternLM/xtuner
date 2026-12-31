@@ -1,4 +1,5 @@
-"""Distributed M3 / SP / EP / DP2EP multi-GPU workers and spawn / weight-sync helpers.
+"""Distributed M3 / SP / EP / DP2EP multi-GPU workers and spawn / weight-sync
+helpers.
 
 Split out of ``model_conformance.py``; worker entry points are top-level functions in this module so
 ``torch.multiprocessing.spawn`` can pickle them by qualified module reference.
@@ -56,6 +57,7 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model.core.base import BaseModel
 from xtuner.v1.model.core.compose import BaseComposeModel
 from xtuner.v1.model.core.runtime_compile import clean_checkpoint_fqn
+from xtuner.v1.model.hf.checkpoint_io import CheckpointIO
 from xtuner.v1.rl.weight_update.data import (
     RolloutWeightUpdateInfo,
     RolloutWeightUpdateTarget,
@@ -107,9 +109,10 @@ def _m3_default_worker(spec: ModelConformanceSpec, hf_dir: Path | None = None) -
     assert spec.build_reduced_hf_twin is not None
     hf_twin_runner, xt_model, make_samples = spec.build_reduced_hf_twin(hf_dir)
     assert callable(getattr(xt_model, "fully_shard", None)), f"{spec.name}: M3 requires xt_model.fully_shard(fsdp_cfg)"
+    fsdp_builder = spec.build_fsdp_config
     fsdp_cfg = (
-        spec.build_fsdp_config(1)
-        if getattr(spec, "build_fsdp_config", None) is not None
+        fsdp_builder(1)
+        if fsdp_builder is not None
         else FSDPConfig(ep_size=1, recompute_ratio=0.0, torch_compile=False)
     )
     sharded = xt_model.fully_shard(fsdp_cfg)
@@ -361,14 +364,14 @@ def _auto_key_probes(xt_model: Any, hf_grads: Mapping[str, torch.Tensor]) -> tup
                 continue
             tower._notify_weights_rematerialized()
             prefix = f"{ts.name}."
-            for local_name, load_spec in tower.checkpoint_io.load_spec_mapping.items():
+            for local_name, load_spec in cast("CheckpointIO", tower.checkpoint_io).load_spec_mapping.items():
                 full = prefix + local_name
                 if full in named and len(load_spec.global_hf_keys) == 1:
                     raw_pairs.append((full, load_spec.global_hf_keys[0]))
     else:
         root._notify_weights_rematerialized()
         assert root.checkpoint_io is not None
-        for local_name, load_spec in root.checkpoint_io.load_spec_mapping.items():
+        for local_name, load_spec in cast("CheckpointIO", root.checkpoint_io).load_spec_mapping.items():
             if local_name in named and len(load_spec.global_hf_keys) == 1:
                 raw_pairs.append((local_name, load_spec.global_hf_keys[0]))
 
@@ -423,7 +426,10 @@ def _auto_key_probes(xt_model: Any, hf_grads: Mapping[str, torch.Tensor]) -> tup
 
 
 def _resolve_hf_grad_key(hf_name: str, hf_grads: Mapping[str, torch.Tensor]) -> str | None:
-    """在 HF 参数梯度表中解析对应键（兼容 named_parameters 多一层 model. 包装或 safetensors 键命名）。"""
+    """在 HF 参数梯度表中解析对应键（兼容 named_parameters 多一层 model.
+
+    包装或 safetensors 键命名）。
+    """
     if hf_name in hf_grads:
         return hf_name
     stripped = hf_name.removeprefix("model.")
@@ -627,7 +633,8 @@ def _ep_default_worker(spec: ModelConformanceSpec, hf_dir: Path | None = None) -
 
 
 def _dp2ep_default_worker(spec: ModelConformanceSpec, hf_dir: Path | None = None) -> None:
-    """2-rank DP×EP parity: every rank feeds its own distinct sample through EP-sharded FSDP2.
+    """2-rank DP×EP parity: every rank feeds its own distinct sample through
+    EP-sharded FSDP2.
 
     Ranks form DP replicas over the EP mesh (``ep_size=world_size``, FSDP size 1), so each rank sees a
     distinct micro-batch while tokens route across all ranks' experts. The single-rank reference averages
@@ -715,7 +722,7 @@ def _collect_fp32_pinned_params(model: BaseModel) -> tuple[set[str], set[str]]:
         pinned_names = owner.precision.param_names
         if not pinned_names:
             continue
-        cio = owner.checkpoint_io
+        cio = cast(CheckpointIO, owner.checkpoint_io)
         assert cio is not None
         for pname in pinned_names:
             load_spec = cio.load_spec_mapping.get(pname)
@@ -730,7 +737,7 @@ def _collect_fp32_pinned_params(model: BaseModel) -> tuple[set[str], set[str]]:
 def _expected_hf_keys(tower: nn.Module) -> set[str]:
     assert isinstance(tower, BaseModel)
     tower._notify_weights_rematerialized()
-    cio = tower.checkpoint_io
+    cio = cast(CheckpointIO, tower.checkpoint_io)
     assert cio is not None
     return {k for s in cio.load_spec_mapping.values() for k in s.global_hf_keys}
 

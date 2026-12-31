@@ -1,4 +1,5 @@
-"""Shared tiny config factories and generic hooks for Tier 1 synthetic model suites.
+"""Shared tiny config factories and generic hooks for Tier 1 synthetic model
+suites.
 
 Pure helper module (not collected by pytest) shared by ``test_synthetic_text_models.py`` and
 ``test_synthetic_vlm_models.py``.

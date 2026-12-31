@@ -33,7 +33,8 @@ from .vision_utils import encode_aligned_images
 
 
 def _linked(embedded: torch.Tensor, images: AlignedImages) -> torch.Tensor:
-    """Add every vision-side tensor as ``* 0.0`` so all ranks' vision/aligner params stay in backward."""
+    """Add every vision-side tensor as ``* 0.0`` so all ranks' vision/aligner
+    params stay in backward."""
     added = images.features.sum() + images.image_start.sum() + images.image_end.sum() + images.image_newline.sum()
     return embedded + added.to(embedded.dtype) * 0.0
 
@@ -97,7 +98,8 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         )
 
     def get_visual_features(self, pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> torch.Tensor:
-        """Encode and merge image patches into ``[tokens, hidden_size]`` features in global order."""
+        """Encode and merge image patches into ``[tokens, hidden_size]``
+        features in global order."""
         return encode_aligned_images(
             self.vision_tower,
             self.multi_modal_projector,
@@ -107,7 +109,8 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         ).features
 
     def _merge_images(self, embedded: torch.Tensor, seq_ctx: SequenceContext, images: AlignedImages) -> torch.Tensor:
-        """Splice global aligned image features and span delimiters into this rank's token embeddings.
+        """Splice global aligned image features and span delimiters into this
+        rank's token embeddings.
 
         ``extra.markers`` holds this rank's local native ``-1..3`` span markers (``TEXT=-1``,
         ``IMAGE_START..IMAGE_END=0..3``); ``extra.unsharded_markers`` holds the whole padded row's
@@ -174,7 +177,8 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         seq_ctx: SequenceContext | list[SequenceContext],
         loss_ctx: MoELossContextDict | None = None,
     ) -> MoEModelOutputs:
-        """Encode images, write them into ``inputs_embeds``, and run the text backbone."""
+        """Encode images, write them into ``inputs_embeds``, and run the text
+        backbone."""
         if isinstance(seq_ctx, list):
             lang_seq_ctx: SequenceContext | list[SequenceContext] = [
                 single.copy(inputs_embeds=self._prepare_llm_inputs(single)) for single in seq_ctx

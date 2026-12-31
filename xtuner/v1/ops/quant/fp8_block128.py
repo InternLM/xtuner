@@ -9,7 +9,8 @@ from xtuner.v1.ops.base import OpBackend, OptionalDep, WeightDequantizer, use_hf
 
 
 class FP8Block128Dequantizer(OpBackend, WeightDequantizer):
-    """Streaming `*_scale_inv` 128x128 FP8 dequantizer: Triton CUDA fast path + pure-Torch CPU/Oracle path."""
+    """Streaming `*_scale_inv` 128x128 FP8 dequantizer: Triton CUDA fast path +
+    pure-Torch CPU/Oracle path."""
 
     name = "fp8_block128"
     is_non_differentiable_selection = True

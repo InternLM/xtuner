@@ -86,7 +86,8 @@ class weight_to_per_block_float8_dynamic(torch.autograd.Function):
 
 
 class fp8_gmm_weight_per_block_act_per_tile(torch.autograd.Function):
-    """Backward-compatible autograd alias delegating directly to `_AdaptiveGemmFP8GroupGemmFn`."""
+    """Backward-compatible autograd alias delegating directly to
+    `_AdaptiveGemmFP8GroupGemmFn`."""
 
     @staticmethod
     def forward(ctx, x, w_fp8, tokens_per_expert):

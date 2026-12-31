@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DeepSeek-V4.1 private L2 ops: cache quantization and CSA² indexer scoring."""
+"""DeepSeek-V4.1 private L2 ops: cache quantization and CSA² indexer
+scoring."""
 
 from .csa2_indexer import (
     TORCH_CSA2_INDEXER_SCORE,

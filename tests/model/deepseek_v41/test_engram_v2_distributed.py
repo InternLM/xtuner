@@ -57,6 +57,14 @@ TABLE_KEY = "layers.1.engram.embed.weight"
 TOKENS = {"[UNK]": 0, " The": 1, "the": 2, "THE": 3, "é": 4, "E": 5, " ": 6, "x": 7, "\ufffd": 8}
 
 
+def _get_fsdp_state(mod: Any) -> Any:
+    from torch.distributed.fsdp._fully_shard._fsdp_state import _get_module_fsdp_state
+
+    state = _get_module_fsdp_state(mod)
+    assert state is not None
+    return state._fsdp_param_group
+
+
 def _token_map() -> list[int]:
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer(models.WordLevel(TOKENS, unk_token="[UNK]")), unk_token="[UNK]"
@@ -122,7 +130,8 @@ def _tiny_model_config(*, num_embeddings: int = 115, **engram_overrides: Any) ->
 
 
 def _reconstruct_logical_rows(tensor: torch.Tensor, logical_rows: int) -> torch.Tensor:
-    """Gather logical ``[0, logical_rows)`` rows from a 1D or 2D DTensor across world."""
+    """Gather logical ``[0, logical_rows)`` rows from a 1D or 2D DTensor across
+    world."""
     if not isinstance(tensor, DTensor):
         return tensor[:logical_rows].detach().clone()
     runs = RuntimeLayout.from_dtensor(tensor).owned_runs()
@@ -138,7 +147,8 @@ def _reconstruct_logical_rows(tensor: torch.Tensor, logical_rows: int) -> torch.
 
 
 def _assert_padding_zero(tensor: torch.Tensor, logical_rows: int) -> None:
-    """Verify every owned runtime alignment padding row ``>= logical_rows`` is strictly zero."""
+    """Verify every owned runtime alignment padding row ``>= logical_rows`` is
+    strictly zero."""
     if not isinstance(tensor, DTensor):
         return
     local = tensor.to_local().detach()
@@ -292,8 +302,6 @@ def _worker_routing_parity(rank: int, world_size: int, store: Path) -> None:
         assert bool(torch.isfinite(_reconstruct_logical_rows(t_table.weight.grad, logical_rows)).all())
 
         # 3) 冻结 intra_group_fsdp 表（requires_grad=False）前向无梯度、结果与整表一致且单次前向后立刻 reshard。
-        from torch.distributed.fsdp._fully_shard._fsdp_state import _get_module_fsdp_state
-
         t_frozen = EngramTable(logical_rows, width)
         with torch.no_grad():
             t_frozen.weight.copy_(base_fp32)
@@ -308,7 +316,7 @@ def _worker_routing_parity(rank: int, world_size: int, store: Path) -> None:
         frozen_out = t_frozen(rows, dtype=torch.bfloat16)
         assert not frozen_out.requires_grad and frozen_out.dtype == torch.bfloat16
         assert torch.equal(frozen_out, F.embedding(rows, bf16_base))
-        frozen_pg = _get_module_fsdp_state(t_frozen)._fsdp_param_group
+        frozen_pg = _get_fsdp_state(t_frozen)
         assert frozen_pg is not None and all(p.sharded_state.name == "SHARDED" for p in frozen_pg.fsdp_params)
         dist.barrier()
     finally:
@@ -316,7 +324,8 @@ def _worker_routing_parity(rank: int, world_size: int, store: Path) -> None:
 
 
 def _worker_mixed_precision_empty_buckets(rank: int, world_size: int, store: Path) -> None:
-    """回归 F1：FP32 权重 + BF16 前向 + coalesce_requests=True 下空代理 lane 与空 rank 反向线宽一致。"""
+    """回归 F1：FP32 权重 + BF16 前向 + coalesce_requests=True 下空代理 lane 与空 rank
+    反向线宽一致。"""
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=f"file://{store}", rank=rank, world_size=world_size, timeout=timedelta(seconds=180)
@@ -399,7 +408,8 @@ def _worker_mixed_precision_empty_buckets(rank: int, world_size: int, store: Pat
 
 
 def _worker_replicated_outer_fsdp(rank: int, world_size: int, store: Path) -> None:
-    """回归 F2：replicated 策略在外层 fully_shard 下（1 卡与 2 卡，含默认 bypass/prefetch 与 AC）留在层内查表。"""
+    """回归 F2：replicated 策略在外层 fully_shard 下（1 卡与 2 卡，含默认 bypass/prefetch 与
+    AC）留在层内查表。"""
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=f"file://{store}", rank=rank, world_size=world_size, timeout=timedelta(seconds=180)
@@ -535,8 +545,8 @@ def _worker_dcp_save_4rank(rank: int, world_size: int, store: Path, workdir: Pat
                 table_mod = model._engram_tables()[0]
                 table_param = table_mod.weight
                 assert isinstance(table_mod, FSDPModule)
-                assert table_mod.storage_rows == 116
-                assert table_mod.dcp_logical_rows() == {"weight": logical_rows}
+                assert cast(Any, table_mod).storage_rows == 116
+                assert cast(Any, table_mod).dcp_logical_rows() == {"weight": logical_rows}
 
                 # 先跑 1 步产生非零优化器一二阶矩，再蓄意污染尾部 padding 行（行 115），验证 save 时剥离。
                 _deterministic_step(engine, 0.25)
@@ -717,8 +727,6 @@ def _worker_dcp_load_6rank(rank: int, world_size: int, store: Path, workdir: Pat
 
 
 def _worker_microbatch_cache(rank: int, world_size: int, store: Path) -> None:
-    from torch.distributed.fsdp._fully_shard._fsdp_state import _get_module_fsdp_state
-
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=f"file://{store}", rank=rank, world_size=world_size, timeout=timedelta(seconds=180)
@@ -766,7 +774,7 @@ def _worker_microbatch_cache(rank: int, world_size: int, store: Path) -> None:
             table = model._engram_tables()[0]
             assert isinstance(table, FSDPModule)
             assert table.weight.dtype == torch.float32
-            pg = _get_module_fsdp_state(table)._fsdp_param_group
+            pg = _get_fsdp_state(table)
             assert pg is not None and any(p.sharded_param is table.weight for p in pg.fsdp_params)
             orig_unshard = pg.unshard
             real_unshards = [0]
@@ -786,7 +794,7 @@ def _worker_microbatch_cache(rank: int, world_size: int, store: Path) -> None:
             sharded_after_mb0_fwd = False
             outputs = []
             with torch_moe_path():
-                model.pre_micro_batch_forward([{"seq_ctx": b["seq_ctx"]} for b in batches])
+                model.pre_micro_batch_forward(cast(Any, [{"seq_ctx": b["seq_ctx"]} for b in batches]))
                 for mb_idx, b in enumerate(batches):
                     out = model(b["seq_ctx"], None)
                     reduce_flags.append(bool(pg.reduce_grads))
@@ -878,7 +886,7 @@ def _worker_microbatch_cache(rank: int, world_size: int, store: Path) -> None:
 
         dom_model = _build_domino_model("dom_train", freeze_engram=False)
         dom_table = dom_model._engram_tables()[0]
-        dom_pg = _get_module_fsdp_state(dom_table)._fsdp_param_group
+        dom_pg = _get_fsdp_state(dom_table)
         assert dom_pg is not None
         dom_reduce_flags: list[bool] = []
         dom_seen_steps: list[int] = []
@@ -924,7 +932,7 @@ def _worker_microbatch_cache(rank: int, world_size: int, store: Path) -> None:
         frozen_dom = _build_domino_model("dom_frozen", freeze_engram=True)
         frozen_table = frozen_dom._engram_tables()[0]
         assert not frozen_table.weight.requires_grad
-        frozen_pg = _get_module_fsdp_state(frozen_table)._fsdp_param_group
+        frozen_pg = _get_fsdp_state(frozen_table)
         assert frozen_pg is not None
         orig_frozen_unshard = frozen_pg.unshard
         frozen_unshards = [0]
@@ -976,10 +984,10 @@ def _worker_microbatch_cache(rank: int, world_size: int, store: Path) -> None:
             model_err.init_weights()
 
         table_err = model_err._engram_tables()[0]
-        pg_err = _get_module_fsdp_state(table_err)._fsdp_param_group
+        pg_err = _get_fsdp_state(table_err)
         assert pg_err is not None
         with torch_moe_path():
-            model_err.pre_micro_batch_forward([{"seq_ctx": b["seq_ctx"]} for b in batches])
+            model_err.pre_micro_batch_forward(cast(Any, [{"seq_ctx": b["seq_ctx"]} for b in batches]))
             out0 = model_err(batches[0]["seq_ctx"], None)
             out0.logits.float().mean().backward()
             # MB 0 结束后表仍保持 unsharded 缓存态
@@ -1021,7 +1029,8 @@ class TestEngramV2RoutingParity:
 
 
 class TestEngramV2ReplicatedOuterFSDP:
-    """Engram v2 ``routing_policy='replicated'`` 叠加外层 ``fully_shard`` 保持层内查表行为测试。"""
+    """Engram v2 ``routing_policy='replicated'`` 叠加外层 ``fully_shard``
+    保持层内查表行为测试。"""
 
     def test_replicated_policy_under_outer_fsdp_1rank_and_2rank(self, tmp_path: Path) -> None:
         # 验证 replicated 策略在外层 fully_shard 下（1 卡与 2 卡，含默认 bypass/prefetch 与 AC）留在层内等待外层 unshard。

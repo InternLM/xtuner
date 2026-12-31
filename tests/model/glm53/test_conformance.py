@@ -1,4 +1,4 @@
-"""Tier 2 严格挂载盘 F3 ``ModelConformanceSuite``（``@pytest.mark.mounted_conformance``，零 SkipTest/pytest.skip）。
+"""Glm53 Tier 2 严格挂载盘 F3 一致性门禁 (zero SkipTest/pytest.skip).
 
 - TestGlm53MountedConformance
   - test_hf_save_load_byte_equal_roundtrip / test_rl_weight_iterator_hf_parity / test_decoder_layer_fwd_bwd_bitwise_parity_with_hf
@@ -83,7 +83,7 @@ _SPEC = ModelConformanceSpec(
 
 @pytest.mark.mounted_conformance
 class TestGlm53MountedConformance(ModelConformanceSuite):
-    """glm53 挂载盘严格 F3 门禁（环境变量 ``GLM_5_3_FLASH_PATH``，全部 13 个继承门禁零跳过执行）。
+    """Glm53 挂载盘严格 F3 门禁 (GLM_5_3_FLASH_PATH, 13 gates zero skip).
 
     M2 原生未修改 HF FP32 1e-5 对齐、M3 生产路径与其余门禁全部真实执行（零 waiver）。
     """

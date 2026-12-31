@@ -30,7 +30,8 @@ _DELIMITERS = ("image_start", "image_end", "image_newline")
 
 
 class AlignerHFWeightAdapter(HFWeightAdapter):
-    """Prefix aligner MLP weights with ``aligner.`` while keeping the 3 image delimiters unprefixed."""
+    """Prefix aligner MLP weights with ``aligner.`` while keeping the 3 image
+    delimiters unprefixed."""
 
     def to_hf_key_list(self, key: str) -> list[str]:
         return [key] if key in _DELIMITERS else [f"aligner.{key}"]

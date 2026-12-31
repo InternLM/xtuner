@@ -45,7 +45,7 @@ __all__ = [
 class GptOss(MoE):
     def __init__(
         self,
-        config: "GptOssConfig",
+        config: GptOssConfig,
         *,
         hf_weight_adapter: HFWeightAdapter | None = None,
         weight_dequantizer: WeightDequantizer | None = None,

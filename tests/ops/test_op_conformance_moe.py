@@ -1,4 +1,5 @@
-"""MoE Permute/Unpermute 与 GroupGemm L1 算子族一致性 Good Tests（含不透明 row_id_map 与 -1 EP 丢弃）。
+"""MoE Permute/Unpermute 与 GroupGemm L1 算子族一致性 Good Tests（含不透明 row_id_map 与 -1
+EP 丢弃）。
 
 - TestMoEBehaviorAndLegacy
   - test_torch_permute_opaque_map_and_drop_minus_one  TorchMoEPermuteOp 过滤 -1 且 row_id_map 为后端私有 dst->src 句柄
@@ -29,6 +30,7 @@ from __future__ import annotations
 
 import io
 from contextlib import redirect_stdout
+from typing import Literal, cast
 
 import pytest
 import torch
@@ -386,7 +388,7 @@ class TestCudaUnpermuteFastPath:
         permute_mod = importlib.import_module("xtuner.v1.ops.moe.permute")
 
         class _StubGroupedGemmBackend:
-            def require(self) -> "_StubGroupedGemmBackend":
+            def require(self) -> _StubGroupedGemmBackend:
                 return self
 
             def unpermute(self, input, row_id_map, prob, max_tokens, num_topK):
@@ -525,7 +527,7 @@ class TestMoEPermuteTopKWeightsAndFastPaths:
             def is_available(self) -> bool:
                 return True
 
-            def require(self) -> "_StubGroupedGemmBackend":
+            def require(self) -> _StubGroupedGemmBackend:
                 return self
 
             def permute(self, input_act, indices, num_out_tokens, workspace_fw, input_max_expanded_token_num, num_neg):
@@ -921,7 +923,7 @@ class TestGpuMoEBackends:
         for name, candidate in (("triton", TRITON_GROUP_GEMM), ("cutlass", CUTLASS_GROUP_GEMM)):
             if not candidate.is_available("cuda"):
                 continue
-            op = resolve_group_gemm_op(name, device="cuda")
+            op = resolve_group_gemm_op(cast(Literal["triton", "cutlass"], name), device="cuda")
             buf = io.StringIO()
             with redirect_stdout(buf):
                 out = op(x, w, sp)

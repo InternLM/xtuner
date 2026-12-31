@@ -1,8 +1,8 @@
 """EP load-imbalance metrics reported by ``MoE.post_micro_batch_forward``.
 
-Routing is pinned per layer through the NoAux router's selection bias, so every rank's received rows are known
-exactly. World = 4 GPUs = 2 independent EP groups of size 2 (experts 0,1 on ep_rank 0; experts 2,3 on ep_rank 1).
-Layer 0 is activation-checkpointed and replayed in backward, so a double count shows up in the expected values.
+Routing is pinned per layer through the NoAux router's selection bias, so every rank's received rows are known exactly.
+World = 4 GPUs = 2 independent EP groups of size 2 (experts 0,1 on ep_rank 0; experts 2,3 on ep_rank 1). Layer 0 is
+activation-checkpointed and replayed in backward, so a double count shows up in the expected values.
 """
 
 import parametrize

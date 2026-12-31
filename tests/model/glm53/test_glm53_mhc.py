@@ -1,15 +1,11 @@
 """GLM-5.3-Flash 的 mHC 四流残差原语，见 doc/xtuner_glm5p3flash_design.md F4。
 
-TestHCSplitSinkhorn
-    test_sinkhorn_doubly_stochastic              comb 迭代后行列和均为 1
-    test_comb_is_not_symmetric                   comb 非对称，故 hc_post 的转置是语义需要
-    test_hc_mult_1_degenerates_to_identity_comb  hc_mult=1 退化成普通残差
-    test_deterministic                           同输入两次调用逐位一致
-TestHCPreHCPostMatchesHF
-    test_hc_pre_hc_post_matches_hf_hyper_connection  fp32 下与 HF 实现逐值一致
-    test_hc_pre_hc_post_matches_hf_bf16              bf16 下与 HF 容差内一致，不要求逐位相同
-    test_zero_init_produces_uniform_stream_collapse  零初始化时四流等权塌缩
-    test_grad_flows_through_hc_pre_and_hc_post       梯度能穿过 hc_pre/hc_post
+TestHCSplitSinkhorn     test_sinkhorn_doubly_stochastic              comb 迭代后行列和均为 1     test_comb_is_not_symmetric
+comb 非对称，故 hc_post 的转置是语义需要     test_hc_mult_1_degenerates_to_identity_comb  hc_mult=1 退化成普通残差     test_deterministic
+同输入两次调用逐位一致 TestHCPreHCPostMatchesHF     test_hc_pre_hc_post_matches_hf_hyper_connection  fp32 下与 HF 实现逐值一致
+test_hc_pre_hc_post_matches_hf_bf16              bf16 下与 HF 容差内一致，不要求逐位相同
+test_zero_init_produces_uniform_stream_collapse  零初始化时四流等权塌缩     test_grad_flows_through_hc_pre_and_hc_post       梯度能穿过
+hc_pre/hc_post
 """
 
 import pytest
@@ -72,8 +68,9 @@ class TestHCSplitSinkhorn:
         assert not torch.allclose(comb, comb.transpose(-1, -2), atol=1e-4)
 
     def test_hc_mult_1_degenerates_to_identity_comb(self):
-        """hc_mult=1 makes comb a 1x1 doubly-stochastic matrix, i.e. exactly 1.0 -- the mHC
-        math then degenerates to a plain pre-norm residual (pre/post act as pure scalars)."""
+        """hc_mult=1 makes comb a 1x1 doubly-stochastic matrix, i.e. exactly
+        1.0 -- the mHC math then degenerates to a plain pre-norm residual
+        (pre/post act as pure scalars)."""
         # hc_mult=1 时 mHC 必须退化成普通 pre-norm 残差，作为结构正确性锚点。
         mixes, hc_scale, hc_base = self._make_inputs(hc_mult=1, seed=3)
         pre, post, comb = hc_split_sinkhorn(mixes, hc_scale, hc_base, hc_mult=1, iters=20, eps=1e-6)
@@ -91,8 +88,9 @@ class TestHCSplitSinkhorn:
 class TestHCPreHCPostMatchesHF:
     def test_hc_pre_hc_post_matches_hf_hyper_connection(self):
         """hc_pre + sub_block + hc_post, run in fp32, must match HF's
-        Glm5NextTextHyperConnection + Glm5NextTextDecoderLayer's residual expression
-        closely, exercising the same arithmetic as HF's reference."""
+        Glm5NextTextHyperConnection + Glm5NextTextDecoderLayer's residual
+        expression closely, exercising the same arithmetic as HF's
+        reference."""
         # fp32 下 hc_pre/hc_post 组合必须与 HF Glm5NextTextHyperConnection 逐值一致。
         torch.manual_seed(0)
         hf_hc = _hf_glm53_hyper_connection(HIDDEN, HC_MULT, hc_eps=1e-6, hc_sinkhorn_iters=20)
@@ -179,8 +177,9 @@ class TestHCPreHCPostMatchesHF:
                 torch.testing.assert_close(value, expected, atol=2e-5, rtol=2e-5)
 
     def test_zero_init_produces_uniform_stream_collapse(self):
-        """With hc_fn=0/hc_base=0/hc_scale=[1,0,0] (the documented degenerate init), hc_pre
-        collapses to a uniform mean-like weighting and hc_post's comb is uniform 1/H."""
+        """With hc_fn=0/hc_base=0/hc_scale=[1,0,0] (the documented degenerate
+        init), hc_pre collapses to a uniform mean-like weighting and hc_post's
+        comb is uniform 1/H."""
         # 零初始化时四条流应等权塌缩，等价于未训练时的普通残差。
         hc_mult = HC_MULT
         mix_dim = (2 + hc_mult) * hc_mult

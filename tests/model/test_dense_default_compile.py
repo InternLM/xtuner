@@ -1,4 +1,5 @@
-"""A Qwen3.5-architecture dense model runs with its default compile configuration.
+"""A Qwen3.5-architecture dense model runs with its default compile
+configuration.
 
 ``TransformerBackbone.default_compile_cfg`` asks for ``fullgraph=True`` on ``StandardDecoderLayer`` sub-methods. With FLA >= 0.5.2
 that graph used to break at ``l2norm_fwd`` / ``l2norm_bwd`` (``torch.compiler.disable``-ed by FLA's

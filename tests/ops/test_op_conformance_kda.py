@@ -54,7 +54,8 @@ def _kda_fp64_gold(
     beta: torch.Tensor,
     cu_seqlens: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Independent textbook per-timestep FP64 KDA recurrence (zero `fla` calls).
+    """Independent textbook per-timestep FP64 KDA recurrence (zero `fla`
+    calls).
 
     For each document/head, state `S` is a `[K, V]` matrix updated as:
       `S <- diag(exp(g_t)) S`, `delta_t = beta_t (v_t - k_t^T S)`, `S <- S + k_t delta_t^T`,
@@ -340,7 +341,8 @@ class TestTorchChunkKDAConformance(OpConformanceSuite):
 
 @pytest.mark.gpu
 class TestFLAChunkKDAConformance(OpConformanceSuite):
-    """生产 FLA_CHUNK_KDA 的 GPU BF16 OpConformance 门禁与独立 FP32 严格核验（allow_tf32=False）。"""
+    """生产 FLA_CHUNK_KDA 的 GPU BF16 OpConformance 门禁与独立 FP32
+    严格核验（allow_tf32=False）。"""
 
     SPEC = OpConformanceSpec(
         name="fla_chunk_kda_gpu",
@@ -513,7 +515,8 @@ def _kda_wy_block_fp64_loss(q, k, v, v_new, g_nat, beta, raw_vars, h_var, do, dh
 
 
 class TestKDABackwardMathTruth:
-    """`_pytorch_chunk_kda_bwd_wy_dqkg_fused` 对独立 FP64 块级 WY 目标 autograd 的数学真值测试。"""
+    """`_pytorch_chunk_kda_bwd_wy_dqkg_fused` 对独立 FP64 块级 WY 目标 autograd
+    的数学真值测试。"""
 
     @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
     @pytest.mark.parametrize("varlen", [False, True])

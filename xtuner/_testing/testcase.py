@@ -115,9 +115,11 @@ class DeterministicDDPTestCase(DistributedTestBase):
     # ------------------------------------------------------------------ #
     @contextlib.contextmanager
     def hf_impl(self):
-        """Force XTuner ops onto the HF-exact eager path (``XTUNER_HF_IMPL``) for the duration of the
-        block, restoring the previous value on exit. Build models *inside* the block so their
-        attention modules pick the eager op at construction time."""
+        """Force XTuner ops onto the HF-exact eager path (``XTUNER_HF_IMPL``)
+        for the duration of the block, restoring the previous value on exit.
+
+        Build models *inside* the block so their attention modules pick the eager op at construction time.
+        """
         prev = os.environ.get("XTUNER_HF_IMPL")
         os.environ["XTUNER_HF_IMPL"] = "true"
         try:
@@ -142,7 +144,8 @@ class DeterministicDDPTestCase(DistributedTestBase):
         * ``Callable[[str], str]``: arbitrary mapping (used internally to apply ``hf_key_mapping``).
 
         ``loader`` (``HFCheckpointLoader``) reads only the safetensors shard holding each key, so a
-        single layer can be loaded without materializing the full model."""
+        single layer can be loaded without materializing the full model.
+        """
         if key_for is None:
             cio = getattr(module, "checkpoint_io", None)
             if cio is None:
@@ -180,8 +183,9 @@ class DeterministicDDPTestCase(DistributedTestBase):
         return key
 
     def materialize_submodule(self, model, submodule, loader, dtype=torch.bfloat16) -> None:
-        """Materialize a single submodule of a meta-built model on CUDA and load its weights from
-        the checkpoint. Works uniformly for XTuner ``BaseModel`` and HF ``PreTrainedModel``:
+        """Materialize a single submodule of a meta-built model on CUDA and
+        load its weights from the checkpoint. Works uniformly for XTuner
+        ``BaseModel`` and HF ``PreTrainedModel``:
 
         * The submodule's path inside ``model`` is recovered by identity match against
           ``model.named_modules()``.
@@ -192,7 +196,8 @@ class DeterministicDDPTestCase(DistributedTestBase):
 
         Lets a single-layer test scale to any model size on both sides: build the parent model
         under ``torch.device("meta")``, then materialize only the submodules you actually touch
-        (the tested layer, ``norm``, ``lm_head``)."""
+        (the tested layer, ``norm``, ``lm_head``).
+        """
         path = next((name for name, mod in model.named_modules() if mod is submodule), None)
         if path is None:
             raise ValueError(f"submodule of type {type(submodule).__name__} not found in model")

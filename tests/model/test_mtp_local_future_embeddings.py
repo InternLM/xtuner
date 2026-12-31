@@ -1,4 +1,5 @@
-"""Local MTP buffers must preserve packed rolling values, gradients and lifetimes."""
+"""Local MTP buffers must preserve packed rolling values, gradients and
+lifetimes."""
 
 from datetime import timedelta
 from unittest.mock import patch

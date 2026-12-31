@@ -1,4 +1,5 @@
-"""CPU coverage of one physical GLM5.3 MTP layer reused at seven logical depths."""
+"""CPU coverage of one physical GLM5.3 MTP layer reused at seven logical
+depths."""
 
 from unittest.mock import patch
 

@@ -29,7 +29,8 @@ from .protocol import KPoolIndexerBackend, KPoolOp, KPoolTopKIndicesProtocol
 
 
 def resolve_kpool_op(backend: KPoolIndexerBackend, *, device: str = "cuda") -> KPoolOp:
-    """Static ``match`` resolver for KPool backends, replacing hand-written ``ensure_*`` helpers.
+    """Static ``match`` resolver for KPool backends, replacing hand-written
+    ``ensure_*`` helpers.
 
     返回具体后端算子并预热可用性；``XTUNER_HF_IMPL`` 的实时 oracle 切换由调用点（KPoolIndexer.forward）查询 ``oracle_op()``。
     """
@@ -53,7 +54,8 @@ def resolve_kpool_op(backend: KPoolIndexerBackend, *, device: str = "cuda") -> K
 
 
 def get_kpool_topk_indices(backend: KPoolIndexerBackend) -> KPoolTopKIndicesProtocol:
-    """Thin callable selector without eager hardware probing (callable ``KPoolOp``)."""
+    """Thin callable selector without eager hardware probing (callable
+    ``KPoolOp``)."""
     match backend:
         case "torch":
             return TORCH_KPOOL

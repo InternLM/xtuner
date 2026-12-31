@@ -1,10 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """KDA gate prefix 的 head 切分精度与实际前反向。
 
-TestKDAForwardPrecision
-    test_prefix_matches_reference_and_head_slices  短序列、尾块及 packed 文档的独立参考
-    test_chunk_output_is_stable_across_head_slices  2K 下完整 heads 与 SP=2/4 head 切片一致
-    test_compiled_forward_and_gradients            fullgraph 编译保持输出及全部输入梯度
+TestKDAForwardPrecision     test_prefix_matches_reference_and_head_slices  短序列、尾块及 packed 文档的独立参考
+test_chunk_output_is_stable_across_head_slices  2K 下完整 heads 与 SP=2/4 head 切片一致     test_compiled_forward_and_gradients
+fullgraph 编译保持输出及全部输入梯度
 """
 
 from typing import Any
@@ -56,7 +55,7 @@ class TestKDAForwardPrecision:
         # 固定 q/k/v/g/beta，模拟 Ulysses 只切 heads；覆盖 2K 和非整块文档边界。
         torch.manual_seed(180)
         shape = (1, 2048, 64, 128)
-        q, k, v = [torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+        q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3))
         gate = -5 * torch.rand(shape, device="cuda")
         beta = torch.rand(shape[:-1], device="cuda")
         cu = torch.tensor([0, 769, 2048], device="cuda", dtype=torch.int32)
@@ -88,7 +87,8 @@ class TestKDAForwardPrecision:
     def test_forward_and_gradients_match_recurrent_reference(
         self, dtype, batch, packed, safe_gate, transpose, scale, lower_bound
     ) -> None:
-        """Check supported options against an independent token-by-token recurrence."""
+        """Check supported options against an independent token-by-token
+        recurrence."""
         torch.manual_seed(182)
         shape = (batch, 65, 4, 16)
         # Rectangular states expose layout mistakes hidden by K == V.

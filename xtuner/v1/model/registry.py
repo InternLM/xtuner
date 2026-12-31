@@ -160,7 +160,8 @@ def get_model_config_from_hf(
     enable_mtp: bool = False,
     **kwargs: Any,
 ) -> Any:
-    """Convert HF ``config.json`` (dir/file Path、str、JSON 文本或 Mapping) to its XTuner Config via static ``match``."""
+    """Convert HF ``config.json`` (dir/file Path、str、JSON 文本或 Mapping) to its
+    XTuner Config via static ``match``."""
     return _default_registry.get_model_config_from_hf(model_path, enable_mtp=enable_mtp, **kwargs)
 
 

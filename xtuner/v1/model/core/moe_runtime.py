@@ -1,4 +1,5 @@
-"""Zero-backpointer ``MoERuntime`` and 5-stage ``EPExecutionRuntime`` lifecycle seam."""
+"""Zero-backpointer ``MoERuntime`` and 5-stage ``EPExecutionRuntime`` lifecycle
+seam."""
 
 from __future__ import annotations
 
@@ -102,12 +103,14 @@ class EPExecutionRuntime:
         raise NotImplementedError
 
     def destroy(self) -> None:
-        """Release EP runtime-owned buffers/handles (never destroy cached ``DeviceMesh`` process groups)."""
+        """Release EP runtime-owned buffers/handles (never destroy cached
+        ``DeviceMesh`` process groups)."""
         return None
 
 
 class DefaultEPExecutionRuntime(EPExecutionRuntime):
-    """Default EP lifecycle preserving current XTuner EP/ETP setup and grad reduction."""
+    """Default EP lifecycle preserving current XTuner EP/ETP setup and grad
+    reduction."""
 
     def __init__(self) -> None:
         self.blocks: list[tuple[str, MoEBlock]] = []
@@ -139,7 +142,8 @@ class DefaultEPExecutionRuntime(EPExecutionRuntime):
 
 # 预留接缝：异构 MoE 层扩展点——按 MoEBlock 独立校验 n_experts % ep_size == 0，并按层动态 (n_experts, top_k) 分桶累计跨微批 AuxLoss（支持主干 384 专家与草稿 128 专家共存）
 class MoERuntime:
-    """Zero-backpointer MoE block discovery, EP validation, router control, and aux-loss accounting."""
+    """Zero-backpointer MoE block discovery, EP validation, router control, and
+    aux-loss accounting."""
 
     def __init__(
         self,
@@ -190,7 +194,8 @@ class MoERuntime:
                 module.recv_tokens_hook = hook
 
     def begin_step_load_tracking(self, root: nn.Module, *, ep_mesh: DeviceMesh | None) -> None:
-        """Start collecting per-dispatch local token rows for one training step."""
+        """Start collecting per-dispatch local token rows for one training
+        step."""
         if ep_mesh is None or ep_mesh.size() <= 1:
             return
         self._ep_recv_tokens = []
@@ -366,7 +371,8 @@ class MoERuntime:
         sp_mesh: DeviceMesh | None,
         mtp_training_enabled: bool,
     ) -> tuple[list[dict[str, Any]], dict[str, list[Any]]]:
-        """Build MTP loss contexts and MoE auxiliary loss contexts without calling back into the model."""
+        """Build MTP loss contexts and MoE auxiliary loss contexts without
+        calling back into the model."""
         cu_seq_lens_list = [data["seq_ctx"].cu_seq_lens_k for data in data_batch]
         aux_accum: dict[str, list[Any]] = {}
         for loss_name, cfg_attr in (("balancing", "balancing_loss_cfg"), ("z_loss", "z_loss_cfg")):
@@ -524,7 +530,8 @@ class MoERuntime:
         self.ep_runtime.scale_and_reduce_grad(root)
 
     def destroy(self, root: nn.Module | None = None) -> None:
-        """Release EP runtime resources and clear token hooks without touching cached DeviceMeshes."""
+        """Release EP runtime resources and clear token hooks without touching
+        cached DeviceMeshes."""
         self._ep_recv_tokens = None
         if root is not None:
             self.set_recv_tokens_hook(None, root)

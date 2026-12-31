@@ -1,4 +1,5 @@
-"""Rank-3 module_core ABCs、StandardDecoderLayerConfig、RMSNorm F1.3 与 Dispatcher F7.3 公开行为测试。
+"""Rank-3 module_core ABCs、StandardDecoderLayerConfig、RMSNorm F1.3 与 Dispatcher
+F7.3 公开行为测试。
 
 - TestRank3ABCContracts  Rank-3 配置与模块 ABC 基类契约测试。
     - test_config_abcs_reject_abstract_and_roundtrip_concrete  Attention/SelfAttention/Router/Residual/RoPE/DraftHead 配置 ABC 拒绝直接实例化且具体子类可 Pydantic 序列化往返
@@ -426,7 +427,9 @@ class TestRotaryEmbeddingScalingContracts:
                 }
             elif rtype == "llama3":
                 keep |= {"original_max_position_embeddings", "low_freq_factor", "high_freq_factor"}
-            rope_dict = {k: v for k, v in rparams.to_rope_parameters_dict().items() if k in keep and v is not None}
+            rope_params_dict = rparams.to_rope_parameters_dict()
+            assert rope_params_dict is not None
+            rope_dict = {k: v for k, v in rope_params_dict.items() if k in keep and v is not None}
             hf_cfg = PreTrainedConfig(
                 hidden_size=64,
                 num_attention_heads=8,

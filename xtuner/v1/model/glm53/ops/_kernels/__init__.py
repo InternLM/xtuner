@@ -1,1 +1,2 @@
-"""Isolated TileLang cooperative KPool kernels (imported lazily after OptionalDep checks)."""
+"""Isolated TileLang cooperative KPool kernels (imported lazily after
+OptionalDep checks)."""

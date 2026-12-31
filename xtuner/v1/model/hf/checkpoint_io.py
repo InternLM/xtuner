@@ -83,7 +83,8 @@ _PRE_3B_LEGACY_DCP_KEY_RE: re.Pattern[str] = re.compile(
 
 
 def assert_dcp_not_pre_3b_legacy(checkpoint_keys: Iterable[str]) -> None:
-    """Fail fast with an actionable message if a user passes a pre-3B DCP checkpoint."""
+    """Fail fast with an actionable message if a user passes a pre-3B DCP
+    checkpoint."""
     legacy_hits = sorted(k for k in checkpoint_keys if _PRE_3B_LEGACY_DCP_KEY_RE.search(k))
     if legacy_hits:
         raise RuntimeError(
@@ -93,7 +94,8 @@ def assert_dcp_not_pre_3b_legacy(checkpoint_keys: Iterable[str]) -> None:
 
 
 def assert_dcp_dir_not_pre_3b_legacy(weights_dir: str | os.PathLike[str]) -> None:
-    """Fail fast before ``dcp.load`` when ``weights_dir`` is a pre-3B flat-MoE / flat-HC DCP directory."""
+    """Fail fast before ``dcp.load`` when ``weights_dir`` is a pre-3B flat-MoE
+    / flat-HC DCP directory."""
     from torch.distributed.checkpoint import FileSystemReader
 
     metadata = FileSystemReader(str(weights_dir)).read_metadata()
@@ -106,7 +108,8 @@ def _save_file(tensors: dict[str, torch.Tensor], filename: Path | str, metadata:
 
 
 class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
-    """Service owning HF checkpoint load/save, async staging, and F1/F2 validation."""
+    """Service owning HF checkpoint load/save, async staging, and F1/F2
+    validation."""
 
     def __init__(
         self,
@@ -183,7 +186,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
     def _partition_save_params(
         self, hf_dir: Path, safetensors_prefix: str, save_dtype: torch.dtype
     ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str], dict[str, torch.dtype]]:
-        """Partition save params via ``CheckpointExtension.save_custom_param``, tracking custom keys and dtypes."""
+        """Partition save params via ``CheckpointExtension.save_custom_param``,
+        tracking custom keys and dtypes."""
         self._sync_model_precision()
         params = self._load_spec_params()
         if self.extension is None:
@@ -213,7 +217,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
         return remaining, custom_weight_map, custom_dtypes
 
     def _iter_model_entries(self) -> Iterable[tuple[str, torch.Tensor]]:
-        """Yield cleaned parameter/buffer names with tensors in module order (explicit stack, no recursion cycle)."""
+        """Yield cleaned parameter/buffer names with tensors in module order
+        (explicit stack, no recursion cycle)."""
         stack: list[tuple[str, nn.Module]] = [("", self.model)]
         while stack:
             prefix, module = stack.pop()
@@ -245,14 +250,16 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
 
     @staticmethod
     def load_raw_hf_config(source: str | os.PathLike[str] | bytes | Mapping[str, Any]) -> dict[str, Any]:
-        """Day-0 HF ``config.json`` reader supporting PathLike, dir, file, JSON text and Mapping (F4)."""
+        """Day-0 HF ``config.json`` reader supporting PathLike, dir, file, JSON
+        text and Mapping (F4)."""
         return CheckpointIO.load_raw_hf_config_with_dir(source)[0]
 
     @staticmethod
     def load_raw_hf_config_with_dir(
         source: str | os.PathLike[str] | bytes | Mapping[str, Any],
     ) -> tuple[dict[str, Any], Path | None]:
-        """Parse raw HF config once and return its persistent source directory when the input was a path."""
+        """Parse raw HF config once and return its persistent source directory
+        when the input was a path."""
         if not isinstance(source, (str, bytes, os.PathLike, Mapping)):
             raise TypeError(f"Unsupported HF config source type: {type(source).__name__}")
         source_dir: Path | None = None
@@ -289,7 +296,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
             self.init_load_spec()
 
     def exported_hf_keys(self) -> set[str]:
-        """Return exported HF keys from built ``load_spec_mapping`` or key mapping without forcing init."""
+        """Return exported HF keys from built ``load_spec_mapping`` or key
+        mapping without forcing init."""
         if self.load_spec_mapping:
             return {hk for spec in self.load_spec_mapping.values() for hk in spec.global_hf_keys}
         return {
@@ -299,7 +307,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
         }
 
     def has_fused_specs(self) -> bool:
-        """Return whether any parameter maps to multiple HF keys (fused layout)."""
+        """Return whether any parameter maps to multiple HF keys (fused
+        layout)."""
         self.ensure_load_spec_initialized()
         return any(spec.is_fused for spec in self.load_spec_mapping.values())
 
@@ -386,7 +395,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
         params: Mapping[str, torch.Tensor] | None = None,
         tie_word_embeddings: bool | None = None,
     ) -> dict[str, tuple[str, int]]:
-        """F1 per-slice bijection ``hf_key -> (runtime_name, slice_idx)`` check (0-VRAM meta-safe)."""
+        """F1 per-slice bijection ``hf_key -> (runtime_name, slice_idx)`` check
+        (0-VRAM meta-safe)."""
         specs = self.load_spec_mapping if load_specs is None else load_specs
         params_map: Mapping[str, torch.Tensor] = (
             params
@@ -437,7 +447,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
         allowed_missing: AbstractSet[str] | None = None,
         allowed_extra: AbstractSet[str] | None = None,
     ) -> dict[str, tuple[str, int]]:
-        """Validate bijection and completeness against on-disk HF index keys (F1)."""
+        """Validate bijection and completeness against on-disk HF index keys
+        (F1)."""
         bijection = self.validate_weight_mapping_bijection()
         expected = set(bijection.keys())
         present = set(checkpoint_keys)
@@ -473,7 +484,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
     ) -> tuple[
         Annotated[set[str], "loaded keys"], Annotated[set[str], "unloaded keys"], Annotated[set[str], "missing keys"]
     ]:
-        """Load checkpoint parameters with F1 bijection and strict index checks."""
+        """Load checkpoint parameters with F1 bijection and strict index
+        checks."""
         checkpoint_loader, head_load, expected_keys = self._begin_hf_load(hf_path, strict=strict)
         materialize_device = torch.device(DEVICE if load_device is None else load_device)
         missing_keys, loaded_keys = set[str](), set[str]()
@@ -504,7 +516,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
         return self._finish_head_load(head_load, loaded_keys, unloaded_keys, missing_keys)
 
     def _prepare_head_load(self, checkpoint_loader: HFCheckpointLoader) -> HeadLoadPlan:
-        """Validate checkpoint role and compute head-only strict exemptions via ``HFHeadPolicy``."""
+        """Validate checkpoint role and compute head-only strict exemptions via
+        ``HFHeadPolicy``."""
         cfg = getattr(self.model, "config", None)
         no_head = (
             self._head_policy_explicit is None
@@ -574,7 +587,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
         save_dtype: torch.dtype = torch.bfloat16,
         safetensors_prefix: str = "model",
     ) -> TowerExportReport | ExportedWeightReport:
-        """Save HF safetensors + config in a single tensor pass and return ``TowerExportReport`` (F2)."""
+        """Save HF safetensors + config in a single tensor pass and return
+        ``TowerExportReport`` (F2)."""
         self.init_load_spec()
         self._require_hf_save_source()
         hf_dir = Path(hf_dir)
@@ -604,7 +618,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
         config_scope: ConfigQuantScope | None = None,
         tower_name: str | None = None,
     ) -> tuple[dict[str, str], TowerExportReport]:
-        """Write safetensors shards only (no index/config.json) and record single-pass provenance."""
+        """Write safetensors shards only (no index/config.json) and record
+        single-pass provenance."""
         self.init_load_spec()
         return self._write_shards_and_report(
             Path(hf_dir),
@@ -715,7 +730,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
     def materialize_prepared_hf(
         self, prepared: object, *, device: torch.device | str | None = None
     ) -> tuple[set[str], set[str], set[str]] | None:
-        """Materialize prepared CPU tensors into this rank's runtime parameters."""
+        """Materialize prepared CPU tensors into this rank's runtime
+        parameters."""
         prepared_params = cast(PreparedHFParams, prepared)
         materialize_device = torch.device(DEVICE if device is None else device)
         custom_loader = (
@@ -785,7 +801,8 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
     def _read_hf_tensors(
         self, hf_keys: list[str], checkpoint_loader: HFCheckpointLoader, *, device: torch.device
     ) -> tuple[list[torch.Tensor], list[str]]:
-        """Read one plan's HF keys, dequantizing checkpoint FP8 via ``weight_dequantizer``."""
+        """Read one plan's HF keys, dequantizing checkpoint FP8 via
+        ``weight_dequantizer``."""
         loaded_tensors, missing_keys = list[torch.Tensor](), list[str]()
         present_keys: AbstractSet[str] = checkpoint_loader.weight_map.keys()
         prev_device, self._read_device = self._read_device, device
@@ -818,7 +835,8 @@ def bind_hf_checkpoint_io(
     hf_key_mapping: Mapping[str, str] | None = None,
     extension: CheckpointExtension | None = None,
 ) -> CheckpointIO:
-    """Create and bind a ``CheckpointIO`` onto ``model`` and return the bound service."""
+    """Create and bind a ``CheckpointIO`` onto ``model`` and return the bound
+    service."""
     io = CheckpointIO(
         model,
         hf_weight_adapter=adapter,

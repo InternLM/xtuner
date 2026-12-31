@@ -32,6 +32,7 @@ Rank 7 自包含家族包：文本 MoE + 视觉 Compose、CSA² + `SinglePassHC`
 ## 5. 外部只读 `dsv41-alignment-handoff` 兼容（D15）
 
 以下 5 条导入路径永久保留、零修改 harness：
+
 1. `from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41BaseConfig`（冻结纯 re-export 桥，仓内禁 import）。
 2. `from xtuner.v1.model import DeepseekV41Config, get_model_config_from_hf`。
 3. `from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path`。

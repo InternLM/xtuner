@@ -69,7 +69,7 @@ class _TowerConfig(XTunerBaseModelConfig):
     hf_prefix: str = "model.tower."
     fully_shard: bool = True
 
-    def build(self) -> "_TinyTower":
+    def build(self) -> _TinyTower:
         if self.kind == "plain":
             return _TinyTower(self)
         return _BlockTower(self)
@@ -117,7 +117,8 @@ class _BlockTower(_TinyTower):
 
 
 class _BareLangModel(BaseModel):
-    """Minimal language backbone without embed_tokens or layers for self-prefetch guard tests."""
+    """Minimal language backbone without embed_tokens or layers for self-
+    prefetch guard tests."""
 
     def __init__(self) -> None:
         super().__init__(XTunerBaseModelConfig())
@@ -647,8 +648,11 @@ class TestAttachZeroDummyVisual:
         class _VisionCompose(BaseComposeModel):
             def forward(self, ids: torch.Tensor, vis_x: torch.Tensor) -> torch.Tensor:
                 assert self.vision_tower is not None and self.multi_modal_projector is not None
-                v = self.multi_modal_projector(self.vision_tower(vis_x))
-                return self.language_model(self.language_model.embed_tokens(ids) + v)
+                vision_tower = cast(Any, self.vision_tower)
+                projector = cast(Any, self.multi_modal_projector)
+                language_model = cast(Any, self.language_model)
+                v = projector(vision_tower(vis_x))
+                return language_model(language_model.embed_tokens(ids) + v)
 
         cfg = _NoneComposeConfig(
             vision_config=_FP32VisionConfig(fully_shard=False, hf_prefix="model.vision_tower."),
@@ -684,7 +688,7 @@ class TestAttachZeroDummyVisual:
 
             ids = torch.randint(0, 32, (1, 4))
             vis_x = torch.randn(1, 4, 16, dtype=torch.bfloat16)
-            out = compose(ids, vis_x)
+            out = cast(Any, compose)(ids, vis_x)
             assert vision.fp32_norm.weight.dtype == torch.float32
             out.float().square().mean().backward()
             compose.scale_and_reduce_grad()
@@ -838,7 +842,8 @@ def _compose_none_and_dummy_fsdp_worker(rank: int, port: int) -> None:
 
 
 class TestShardVisionTowerAndFSDPSymmetry:
-    """真实 2-GPU NCCL 下验证 FSDPSharder+FSDPBlockGroup 与 None 塔/dummy 的 FSDP 集合通信对称性。"""
+    """真实 2-GPU NCCL 下验证 FSDPSharder+FSDPBlockGroup 与 None 塔/dummy 的 FSDP
+    集合通信对称性。"""
 
     def test_shard_vision_tower_fp32_ac_fsdp_forward_backward(self) -> None:
         # 2 卡执行 FSDPSharder+FSDPBlockGroup：fp32 主权重、vision_recompute_ratio=1.0/0.0 前后向数值正确

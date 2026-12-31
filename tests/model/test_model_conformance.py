@@ -1,4 +1,5 @@
-"""Tier 1 ``SyntheticModelConformanceSuite`` 核心契约与 ``default_dcp_roundtrip_check`` 公开行为测试（CPU/GPU 均可运行）。
+"""Tier 1 ``SyntheticModelConformanceSuite`` 核心契约与
+``default_dcp_roundtrip_check`` 公开行为测试（CPU/GPU 均可运行）。
 
 - TestDefaultDCPRoundtrip
   - test_default_dcp_hook_roundtrip_and_pg_lifecycle  默认 I6 hook 在单进程 gloo 下保存/扰动/恢复参数并还原进程组状态
@@ -15,7 +16,7 @@ from __future__ import annotations
 import contextlib
 import socket
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -113,9 +114,9 @@ class TestDefaultDCPRoundtrip:
             build_tiny_config=_build_qwen2,
             build_sample_inputs=_qwen2_samples,
             supports_dcp_roundtrip=True,
-            dcp_check_fn=default_dcp_roundtrip_check,
+            dcp_check_fn=lambda s: default_dcp_roundtrip_check(cast(Any, s)),
         )
-        default_dcp_roundtrip_check(spec)
+        default_dcp_roundtrip_check(cast(Any, spec))
         assert not dist.is_initialized(), "default_dcp_roundtrip_check leaked a process group"
 
     def test_default_dcp_hook_works_with_existing_process_group(self) -> None:
@@ -132,7 +133,7 @@ class TestDefaultDCPRoundtrip:
                 build_tiny_config=_build_qwen2,
                 build_sample_inputs=_qwen2_samples,
             )
-            default_dcp_roundtrip_check(spec)
+            default_dcp_roundtrip_check(cast(Any, spec))
             assert dist.is_initialized()
         finally:
             dist.destroy_process_group()
@@ -160,7 +161,9 @@ class TestDefaultDCPRoundtrip:
             (SyntheticModelConformanceSuite,),
             {
                 "SPEC": SyntheticModelConformanceSpec(
-                    **base, supports_dcp_roundtrip=True, dcp_check_fn=default_dcp_roundtrip_check
+                    **base,
+                    supports_dcp_roundtrip=True,
+                    dcp_check_fn=lambda s: default_dcp_roundtrip_check(cast(Any, s)),
                 )
             },
         )

@@ -149,7 +149,8 @@ def get_device_mesh(
 
 
 def get_cpu_world_group() -> dist.ProcessGroup:
-    """Return a cached world-spanning process group supporting CPU (Gloo) collectives.
+    """Return a cached world-spanning process group supporting CPU (Gloo)
+    collectives.
 
     When ``dist.group.WORLD`` already registers a CPU backend (e.g.
     ``backend="cpu:gloo,cuda:nccl"`` or ``backend="gloo"``), ``WORLD`` is reused
@@ -176,7 +177,7 @@ def get_cpu_world_group() -> dist.ProcessGroup:
             _CPU_WORLD_GROUP = None
             _CPU_WORLD_GROUP_WORLD = world
         if _CPU_WORLD_GROUP is None:
-            backend_map = dist.BackendConfig(dist.get_backend_config(world)).device_backend_map
+            backend_map = dist.BackendConfig(cast("dist.Backend", dist.get_backend_config(world))).device_backend_map
             if "cpu" in backend_map:
                 _CPU_WORLD_GROUP = world
             else:

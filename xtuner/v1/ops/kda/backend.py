@@ -1,4 +1,5 @@
-"""Rank-2 ``OpBackend`` classes and static resolver for chunked Kimi Delta Attention (KDA)."""
+"""Rank-2 ``OpBackend`` classes and static resolver for chunked Kimi Delta
+Attention (KDA)."""
 
 from __future__ import annotations
 
@@ -22,7 +23,8 @@ def torch_fused_kda_gate(
     lower_bound: float | None = None,
     **kwargs,
 ) -> torch.Tensor:
-    """Pure-PyTorch KDA forget gate oracle matching HF ``Glm5NextTextForgetGate`` exactly (no ``fla`` import)."""
+    """Pure-PyTorch KDA forget gate oracle matching HF
+    ``Glm5NextTextForgetGate`` exactly (no ``fla`` import)."""
     _ = kwargs
     values = g.float()
     if dt_bias is not None:
@@ -34,7 +36,8 @@ def torch_fused_kda_gate(
 
 
 class ChunkKDAOp(OpBackend, ABC):
-    """L1 KDA backend contract over `[B, T, H, K]` queries/keys/gates and `[B, T, H]` betas."""
+    """L1 KDA backend contract over `[B, T, H, K]` queries/keys/gates and `[B,
+    T, H]` betas."""
 
     @abstractmethod
     def oracle_op(self) -> ChunkKDAOp: ...
@@ -227,7 +230,8 @@ class TorchChunkKDAOp(ChunkKDAOp):
 
 
 class FLAChunkKDAOp(ChunkKDAOp):
-    """Production KDA wrapper explicitly invoking XTuner's `_chunk_kda.chunk_kda` with TileLang guards."""
+    """Production KDA wrapper explicitly invoking XTuner's
+    `_chunk_kda.chunk_kda` with TileLang guards."""
 
     name = "fla"
     device_types: ClassVar[tuple[str, ...]] = ("cuda",)
@@ -337,7 +341,8 @@ def resolve_chunk_kda_op(
     device: str | torch.device | None = None,
     respect_hf_oracle: bool = True,
 ) -> ChunkKDAOp:
-    """Static resolver for KDA backends honoring `XTUNER_HF_IMPL` when `respect_hf_oracle=True`."""
+    """Static resolver for KDA backends honoring `XTUNER_HF_IMPL` when
+    `respect_hf_oracle=True`."""
     dev = resolve_device_type(device)
     if respect_hf_oracle and use_hf_oracle():
         return TORCH_CHUNK_KDA

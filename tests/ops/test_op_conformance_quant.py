@@ -1,4 +1,5 @@
-"""WeightDequantizer 与 FP8Block128Dequantizer Good Tests（流式闭包、tail 块、CPU/Oracle 与 Triton 双路径）。
+"""WeightDequantizer 与 FP8Block128Dequantizer Good Tests（流式闭包、tail 块、CPU/Oracle
+与 Triton 双路径）。
 
 - TestQuantBehavior
   - test_protocol_companion_keys_and_alias  WeightDequantizer 运行时协议、companion_keys 与 FP8Block128DequantOp 别名

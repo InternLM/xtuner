@@ -12,7 +12,8 @@ from xtuner.v1.ops import ActFnName, ActFnOp, resolve_act_op
 
 
 class DenseMLPConfig(BaseModel):
-    """Declarative configuration of :class:`DenseMLP` static hyperparameters."""
+    """Declarative configuration of :class:`DenseMLP` static
+    hyperparameters."""
 
     model_config = ConfigDict(extra="forbid")
 

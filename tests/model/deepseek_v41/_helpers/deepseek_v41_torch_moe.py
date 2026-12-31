@@ -37,7 +37,8 @@ def _local(value: torch.Tensor) -> torch.Tensor:
 
 
 def _fused_expert_weights(experts: Any, expert: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """The gate-then-up rows and the down rows of one expert in the fused storage."""
+    """The gate-then-up rows and the down rows of one expert in the fused
+    storage."""
     intermediate, hidden = experts.intermediate_size, experts.hidden_size
     gate_up = experts.fused_w1w3.weight[expert * 2 * intermediate : (expert + 1) * 2 * intermediate]
     down = experts.fused_w2.weight[expert * hidden : (expert + 1) * hidden]
@@ -45,7 +46,8 @@ def _fused_expert_weights(experts: Any, expert: int) -> tuple[torch.Tensor, torc
 
 
 def torch_routed_experts(layer: Any, hidden_states: torch.Tensor, router_results: RouterResults) -> torch.Tensor:
-    """Apply every routed expert to the tokens its router slots selected, in plain torch.
+    """Apply every routed expert to the tokens its router slots selected, in
+    plain torch.
 
     Args:
         layer (Any): Decoder layer or ``MoEFFN`` owning ``experts``.
@@ -83,7 +85,8 @@ def _pre_dispatch_with_torch_moe(
     async_op: bool = True,
     **router_kwargs: Any,
 ) -> DispatchTicket:
-    """Route without touching dispatcher kernels; ``_run_tickets_with_torch_moe`` consumes the ticket."""
+    """Route without touching dispatcher kernels;
+    ``_run_tickets_with_torch_moe`` consumes the ticket."""
     del async_op
     rr = self.route(ffn_input, seq_ctx, route_step_idx=route_step_idx, **router_kwargs)
     return DispatchTicket(ffn_input=ffn_input, router_results=rr, pre_dispatched=None, shared_input=shared_input)
@@ -96,7 +99,8 @@ def _run_tickets_with_torch_moe(
     async_op: bool,
     return_split: bool = False,
 ) -> list[Any]:
-    """Run the pure-torch expert loop and shared expert for each ticket (single, Domino or MTP stage)."""
+    """Run the pure-torch expert loop and shared expert for each ticket
+    (single, Domino or MTP stage)."""
     del async_op
     outs: list[Any] = []
     for t in tickets:
@@ -114,7 +118,8 @@ def _run_tickets_with_torch_moe(
 
 @contextmanager
 def torch_moe_path() -> Iterator[None]:
-    """Run DeepSeek-V4.1 MoE blocks with the pure-torch expert loop instead of the CUDA kernels.
+    """Run DeepSeek-V4.1 MoE blocks with the pure-torch expert loop instead of
+    the CUDA kernels.
 
     Both single-batch ``MoEFFN.forward`` and Domino ``BaseMoEDecoderLayer.forward`` (as well as MTP
     stages calling ``MoEFFN``) go through ``pre_dispatch`` + ``_run_tickets`` and are covered unchanged.
@@ -136,7 +141,8 @@ def torch_moe_path() -> Iterator[None]:
 def plain_routed_experts(
     layer: Any, hidden_states: torch.Tensor, router_results: dict, *, reduce: bool = False
 ) -> torch.Tensor:
-    """The combined routed output by an independent plain FP32 loop over the experts of this rank.
+    """The combined routed output by an independent plain FP32 loop over the
+    experts of this rank.
 
     Args:
         layer (Any): Decoder layer or ``MoEFFN`` owning ``experts``.
@@ -172,7 +178,8 @@ def plain_routed_experts(
 
 @contextmanager
 def routed_expert_records(model: Any) -> Iterator[dict[int, list]]:
-    """Record what the router of every decoder layer of ``model`` saw and what its routed experts answered.
+    """Record what the router of every decoder layer of ``model`` saw and what
+    its routed experts answered.
 
     Args:
         model (torch.nn.Module): The model whose layers to record.

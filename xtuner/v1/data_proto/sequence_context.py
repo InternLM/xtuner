@@ -14,11 +14,12 @@ from typing_extensions import Self
 from .utils import gather_for_sequence_parallel, pad_to_multiple_of, split_for_sequence_parallel
 
 
-ExtraT = TypeVar("ExtraT")
+PayloadT = TypeVar("PayloadT")
 
 
 class ModalityId(IntEnum):
-    """Frozen repository-wide semantics for ``SequenceContext.mm_token_type_ids``."""
+    """Frozen repository-wide semantics for
+    ``SequenceContext.mm_token_type_ids``."""
 
     TEXT = 0
     IMAGE = 1
@@ -29,7 +30,8 @@ class ModalityId(IntEnum):
 
 @runtime_checkable
 class ContextExtra(Protocol):
-    """Lifecycle contract for model-private payloads stored in ``SequenceContext.extras``.
+    """Lifecycle contract for model-private payloads stored in
+    ``SequenceContext.extras``.
 
     Implementations MUST be plain ``__slots__`` classes (never ``@dataclass``) so PyTorch 2.8+ FSDP2
     ``_apply_to_tensors`` does not call ``dataclasses.replace``, and implement broadcast payload hooks so
@@ -56,7 +58,8 @@ class ContextExtra(Protocol):
 
 
 class DeepStackExtra:
-    """Qwen3-VL DeepStack private payload carried in ``SequenceContext.extras`` as a plain ``__slots__`` class.
+    """Qwen3-VL DeepStack private payload carried in ``SequenceContext.extras``
+    as a plain ``__slots__`` class.
 
     Args:
         visual_embeds (Sequence[torch.Tensor]): Per-DeepStack-layer visual embeddings.
@@ -86,7 +89,8 @@ class DeepStackExtra:
         )
 
     def split_sp(self, sp_mesh: DeviceMesh, *, pad_len: int) -> Self:
-        """Refuse pass-through on SP > 1 because DeepStack embeds are built per-rank after SP splitting.
+        """Refuse pass-through on SP > 1 because DeepStack embeds are built
+        per-rank after SP splitting.
 
         Args:
             sp_mesh (DeviceMesh): Sequence-parallel mesh.
@@ -121,7 +125,8 @@ class DeepStackExtra:
 
     @classmethod
     def cat(cls, extras: Sequence[Self], seq_ctxs: Sequence[SequenceContext]) -> Self:
-        """Concatenate visual embeddings and position masks across packed segments.
+        """Concatenate visual embeddings and position masks across packed
+        segments.
 
         Args:
             extras (Sequence[Self]): Per-segment ``DeepStackExtra`` payloads.
@@ -145,7 +150,8 @@ CatPolicy = Literal["cat1", "cat_last", "cat0", "cu", "max", "sum", "or", "mm", 
 
 
 class _FieldSpec(NamedTuple):
-    """Single-source field declaration driving ``data`` / ``copy`` / ``to`` / ``cat``."""
+    """Single-source field declaration driving ``data`` / ``copy`` / ``to`` /
+    ``cat``."""
 
     arg: str  # Constructor and copy(**overrides) keyword name
     transfer: TransferPolicy
@@ -357,7 +363,8 @@ class SequenceContext:
         device: torch.device | str = "cpu",
         sequence_parallel_mesh: DeviceMesh | None = None,
     ) -> Self:
-        """Explicit SP broadcast deserialization entry point (encapsulates raw ``__dict__`` restoration)."""
+        """Explicit SP broadcast deserialization entry point (encapsulates raw
+        ``__dict__`` restoration)."""
         ctx = cls.__new__(cls)
         # 广播恢复直接回填已广播字段，不重算 position/offset，保留张量引用共享；mesh/device 为各 rank 本地状态。
         ctx.__dict__.update(fields)
@@ -438,17 +445,20 @@ class SequenceContext:
 
     @property
     def shard_size(self) -> int:
-        """Local token count of this rank's SP shard (``0`` without sequence parallelism)."""
+        """Local token count of this rank's SP shard (``0`` without sequence
+        parallelism)."""
         return self._shard_size
 
     def slice_sp_tokens(self, unsharded: torch.Tensor, *, seq_dim: int = 1) -> torch.Tensor:
-        """Slice the local rank's SP token range from an unsharded tensor along ``seq_dim``."""
+        """Slice the local rank's SP token range from an unsharded tensor along
+        ``seq_dim``."""
         if self.sequence_parallel_mesh is None or self.sequence_parallel_mesh.size() <= 1:
             return unsharded
         return unsharded.narrow(seq_dim, self._shard_start, self._shard_size)
 
     def validate_equal_contiguous_sp_shard(self, local_seq_len: int) -> None:
-        """Fail fast unless this context carries equal contiguous SP shards produced by ``split()``."""
+        """Fail fast unless this context carries equal contiguous SP shards
+        produced by ``split()``."""
         if self._shard_start != self.sp_rank * local_seq_len or self._shard_size != local_seq_len:
             raise ValueError("Requires equal contiguous shards from SequenceContext.split().")
 
@@ -497,7 +507,8 @@ class SequenceContext:
         )
 
     def split(self, sequence_parallel_mesh: DeviceMesh | None = None) -> Self:
-        """Split sequence-aligned fields across ``sequence_parallel_mesh`` without mutating ``self``.
+        """Split sequence-aligned fields across ``sequence_parallel_mesh``
+        without mutating ``self``.
 
         Args:
             sequence_parallel_mesh (DeviceMesh | None): Target SP mesh; falls back to ``self.sequence_parallel_mesh``.
@@ -639,7 +650,7 @@ class SequenceContext:
         return sp_seq_ctx
 
     @classmethod
-    def cat(cls, sequence_context_list: Sequence["SequenceContext"]) -> Self:
+    def cat(cls, sequence_context_list: Sequence[SequenceContext]) -> Self:
         """Pack multiple sequence contexts along the sequence dimension.
 
         Args:
@@ -734,7 +745,7 @@ class SequenceContext:
         return cls(**packed)
 
     @classmethod
-    def from_list(cls, sequence_context_list: Sequence["SequenceContext"]) -> Self:
+    def from_list(cls, sequence_context_list: Sequence[SequenceContext]) -> Self:
         """Concatenate a sequence of contexts (alias entry for ``cat``).
 
         Args:
@@ -745,25 +756,27 @@ class SequenceContext:
         """
         return cls.cat(sequence_context_list)
 
-    def get_extra(self, key: str, expected_type: type[ExtraT]) -> ExtraT | None:
-        """Read a typed private payload from ``extras``, failing fast on type mismatch.
+    def get_extra(self, key: str, expected_type: type[PayloadT]) -> PayloadT | None:
+        """Read a typed private payload from ``extras``, failing fast on type
+        mismatch.
 
         Args:
             key (str): Extra key.
-            expected_type (type[ExtraT]): Expected payload class.
+            expected_type (type[PayloadT]): Expected payload class.
 
         Returns:
-            ExtraT | None: Stored payload, or ``None`` if absent.
+            PayloadT | None: Stored payload, or ``None`` if absent.
         """
         val = self.extras.get(key)
         if val is not None and not isinstance(val, expected_type):
             raise TypeError(
                 f"SequenceContext.extras[{key!r}] expected {expected_type.__name__}, got {type(val).__name__}"
             )
-        return cast(ExtraT | None, val)
+        return cast(PayloadT | None, val)
 
     def with_extra(self, key: str, value: ContextExtra) -> Self:
-        """Return a shallow copy with ``extras[key] = value`` (source context is unchanged).
+        """Return a shallow copy with ``extras[key] = value`` (source context
+        is unchanged).
 
         Args:
             key (str): Extra key.
@@ -806,7 +819,8 @@ class SequenceContext:
 
     @property
     def local_raw_input_ids(self) -> torch.LongTensor | None:
-        """Cached full ``input_ids`` already available on this rank without triggering SP communication."""
+        """Cached full ``input_ids`` already available on this rank without
+        triggering SP communication."""
         return self._raw_input_ids
 
     @property
@@ -860,7 +874,8 @@ class SequenceContext:
         return self._raw_inputs_embeds
 
     def clear_raw_inputs_embeds_cache(self) -> None:
-        """Drop the cached SP-gathered full embeddings while preserving autograd edges."""
+        """Drop the cached SP-gathered full embeddings while preserving
+        autograd edges."""
         self._raw_inputs_embeds = None
 
     @property
@@ -921,7 +936,8 @@ class SequenceContext:
         return self
 
     def copy(self, **overrides: Any) -> Self:
-        """Create a shallow copy of the SequenceContext with optional attribute overrides.
+        """Create a shallow copy of the SequenceContext with optional attribute
+        overrides.
 
         Args:
             overrides (Any): Keyword arguments overriding constructor fields. Overriding ``input_ids`` or
@@ -950,7 +966,8 @@ class SequenceContext:
         return self.__class__(**payload)
 
     def to(self, device: torch.device | str) -> Self:
-        """Move tensors to ``device`` in place according to each field's transfer policy.
+        """Move tensors to ``device`` in place according to each field's
+        transfer policy.
 
         ``pixel_values``, ``pixel_values_videos``, ``image_grid_thw``, and ``video_grid_thw`` intentionally stay on
         CPU so Vision SP sharding can slice full-batch media before paying H2D cost and vision towers/splicers can
@@ -992,7 +1009,8 @@ class SequenceContext:
 
     @property
     def data(self) -> dict[str, Any]:
-        """Export fields as a constructor-compatible dictionary (round-trips via ``SequenceContext(**ctx.data)``).
+        """Export fields as a constructor-compatible dictionary (round-trips
+        via ``SequenceContext(**ctx.data)``).
 
         Returns:
             dict[str, Any]: Mapping from constructor keyword names to current field values.
@@ -1002,7 +1020,7 @@ class SequenceContext:
         return out
 
     @classmethod
-    def _pack_mm_token_type_ids(cls, seq_ctx: "SequenceContext", mm_reference: torch.Tensor) -> torch.Tensor:
+    def _pack_mm_token_type_ids(cls, seq_ctx: SequenceContext, mm_reference: torch.Tensor) -> torch.Tensor:
         if seq_ctx.input_ids is not None:
             token_shape = seq_ctx.input_ids.shape
         elif seq_ctx.inputs_embeds is not None:

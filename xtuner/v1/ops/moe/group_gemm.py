@@ -42,7 +42,8 @@ class TorchGroupGemmOp(GroupGemmOp):
 
 
 class TritonGroupGemmOp(GroupGemmOp):
-    """Thin wrapper over existing Triton `triton_group_gemm` (lazy OptionalDep pre-warm)."""
+    """Thin wrapper over existing Triton `triton_group_gemm` (lazy OptionalDep
+    pre-warm)."""
 
     name = "triton"
 
@@ -78,7 +79,8 @@ class TritonGroupGemmOp(GroupGemmOp):
 
 
 class CutlassGroupGemmOp(GroupGemmOp):
-    """Thin wrapper over `grouped_gemm.backend` CUTLASS grouped GEMM (no noisy print)."""
+    """Thin wrapper over `grouped_gemm.backend` CUTLASS grouped GEMM (no noisy
+    print)."""
 
     name = "cutlass"
 

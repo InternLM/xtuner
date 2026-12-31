@@ -7,7 +7,6 @@ import parametrize
 import torch
 import torch.distributed as dist
 from safetensors import safe_open
-from torch.testing._internal.common_distributed import DistributedTestBase
 
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from xtuner._testing import DeterministicDDPTestCase, patch_hf_rms_norm
@@ -16,7 +15,6 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss.ce_loss import CELossConfig
 from xtuner.v1.model.qwen3 import Qwen3Dense8BConfig
 from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.utils.compile import maybe_compile
 
 
 # Qwen3 8B
@@ -34,11 +32,7 @@ class TestQwen3Dense(DeterministicDDPTestCase):
     def test_qwen3_dense_run(self, device, tp_size, compile, tol, loss_class):
         self.create_pg(device)
 
-        hf_model = AutoModelForCausalLM.from_pretrained(
-            QWEN3_PATH,
-            torch_dtype=torch.bfloat16,
-            device_map="cuda"
-        )
+        hf_model = AutoModelForCausalLM.from_pretrained(QWEN3_PATH, torch_dtype=torch.bfloat16, device_map="cuda")
         patch_hf_rms_norm(hf_model)
         tokenizer = AutoTokenizer.from_pretrained(QWEN3_PATH)
         input_ids = tokenizer("吃葡萄不吐葡萄皮", return_tensors="pt").input_ids.to("cuda")
@@ -60,7 +54,7 @@ class TestQwen3Dense(DeterministicDDPTestCase):
 
         shift_input_ids = input_ids[:, :-1]
         shifted_labels = input_ids[:, 1:]
-        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
 
         loss_cfg = CELossConfig()
         seq_ctx_list = [seq_ctx]
@@ -89,11 +83,7 @@ class TestQwen3Dense(DeterministicDDPTestCase):
     )
     def test_fsdp_accuracy(self, device, tp_size):
         self.create_pg(device)
-        hf_model = AutoModelForCausalLM.from_pretrained(
-            QWEN3_PATH,
-            torch_dtype=torch.bfloat16,
-            device_map="cuda"
-        )
+        hf_model = AutoModelForCausalLM.from_pretrained(QWEN3_PATH, torch_dtype=torch.bfloat16, device_map="cuda")
         tokenizer = AutoTokenizer.from_pretrained(QWEN3_PATH, trust_remote_code=True)
         input_ids = tokenizer("吃葡萄不吐葡萄皮", return_tensors="pt").input_ids.to("cuda")
         with torch.no_grad():
@@ -118,7 +108,7 @@ class TestQwen3Dense(DeterministicDDPTestCase):
 
         shift_input_ids = input_ids[:, :-1]
         shifted_labels = input_ids[:, 1:]
-        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
         seq_ctx_list = [seq_ctx]
         LossContext = loss_cfg.loss_ctx_cls
         loss_ctx = loss_cfg.build(data={"shifted_labels": shifted_labels}, sp_mesh=None)
@@ -146,19 +136,23 @@ class TestQwen3Dense(DeterministicDDPTestCase):
         ],
     )
     def test_sliding_windows(self, use_sliding_window, max_window_layers, sliding_window):
-        self.create_pg('cuda')
+        self.create_pg("cuda")
         # test param
         with torch.device("meta"):
             num_hidden_layers = 6
-            attention = MHAConfig(num_attention_heads=32,
-                                  num_key_value_heads=8,
-                                  head_dim=128,
-                                  qk_norm=True,
-                                  sliding_window=sliding_window)
-            cfg = Qwen3Dense8BConfig(num_hidden_layers=num_hidden_layers,
-                                 use_sliding_window=use_sliding_window,
-                                 max_window_layers=max_window_layers,
-                                 attention=attention)
+            attention = MHAConfig(
+                num_attention_heads=32,
+                num_key_value_heads=8,
+                head_dim=128,
+                qk_norm=True,
+                sliding_window=sliding_window,
+            )
+            cfg = Qwen3Dense8BConfig(
+                num_hidden_layers=num_hidden_layers,
+                use_sliding_window=use_sliding_window,
+                max_window_layers=max_window_layers,
+                attention=attention,
+            )
             qwen_model = cfg.build()._to_device_dtype(dtype=torch.bfloat16, skip_buffers_dtype=True)
         loss_cfg = CELossConfig()
 
@@ -166,7 +160,9 @@ class TestQwen3Dense(DeterministicDDPTestCase):
             expected_sliding_window_size_list = [(-1, -1) for _ in range(num_hidden_layers)]
         else:
             expected_sliding_window_size_list = [(-1, -1) for _ in range(max_window_layers)]
-            expected_sliding_window_size_list += [(sliding_window, sliding_window) for _ in range(num_hidden_layers - max_window_layers)]
+            expected_sliding_window_size_list += [
+                (sliding_window, sliding_window) for _ in range(num_hidden_layers - max_window_layers)
+            ]
 
         model_sliding_window_size_list = []
         for layer in qwen_model.layers.values():
@@ -178,15 +174,19 @@ class TestQwen3Dense(DeterministicDDPTestCase):
         if use_sliding_window is True:
             with torch.device("meta"):
                 num_hidden_layers = 6
-                attention = MHAConfig(num_attention_heads=32,
-                                      num_key_value_heads=8,
-                                      head_dim=128,
-                                      qk_norm=True,
-                                      sliding_window=sliding_window)
-                cfg = Qwen3Dense8BConfig(num_hidden_layers=num_hidden_layers,
-                                     use_sliding_window=use_sliding_window,
-                                     max_window_layers=max_window_layers,
-                                     attention=attention)
+                attention = MHAConfig(
+                    num_attention_heads=32,
+                    num_key_value_heads=8,
+                    head_dim=128,
+                    qk_norm=True,
+                    sliding_window=sliding_window,
+                )
+                cfg = Qwen3Dense8BConfig(
+                    num_hidden_layers=num_hidden_layers,
+                    use_sliding_window=use_sliding_window,
+                    max_window_layers=max_window_layers,
+                    attention=attention,
+                )
                 qwen_model = cfg.build()._to_device_dtype(dtype=torch.bfloat16, skip_buffers_dtype=True)
 
             fsdp_config = FSDPConfig()
@@ -194,7 +194,7 @@ class TestQwen3Dense(DeterministicDDPTestCase):
             input_ids = tokenizer("吃葡萄不吐葡萄皮", return_tensors="pt").input_ids.to("cuda")
             shift_input_ids = input_ids[:, :-1]
             shifted_labels = input_ids[:, 1:]
-            seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+            seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
             seq_ctx_list = [seq_ctx]
             LossContext = loss_cfg.loss_ctx_cls
             loss_ctx = loss_cfg.build(data={"shifted_labels": shifted_labels}, sp_mesh=None)
@@ -244,9 +244,9 @@ class TestQwen3Dense(DeterministicDDPTestCase):
 
             # Test saved hf tensor value match the origin hf tensor value
             if dist.get_rank() == 0:
-                with open(origin_index_path, "r") as f:
+                with open(origin_index_path) as f:
                     origin_index = json.load(f)
-                with open(saved_index_path, "r") as f:
+                with open(saved_index_path) as f:
                     saved_index = json.load(f)
 
                 for key in origin_index["weight_map"].keys():

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Import-safe public facade for the Triton clamped SwiGLU (lives in ``_clamped_swiglu_triton.py``)."""
+"""Import-safe public facade for the Triton clamped SwiGLU (lives in
+``_clamped_swiglu_triton.py``)."""
 
 from __future__ import annotations
 
@@ -22,7 +23,8 @@ _unfused_clamped_swiglu_impl: Callable[[torch.Tensor, torch.Tensor, float], torc
 
 
 def resolve_routed_clamped_swiglu() -> Callable[[torch.Tensor, torch.Tensor, float], torch.Tensor]:
-    """Pre-warm and cache the Triton clamped-SwiGLU fused/unfused custom ops outside ``torch.compile``."""
+    """Pre-warm and cache the Triton clamped-SwiGLU fused/unfused custom ops
+    outside ``torch.compile``."""
     global _routed_clamped_swiglu_impl, _fused_clamped_swiglu_impl, _unfused_clamped_swiglu_impl
     _TRITON_DEP.require()
     if (
@@ -46,7 +48,8 @@ def resolve_routed_clamped_swiglu() -> Callable[[torch.Tensor, torch.Tensor, flo
 
 
 class TritonClampedSwiGLUFP32Op(ActFnOp):
-    """Single-pass CUDA Triton FP32 clamped SwiGLU (fused + unfused ``call_split``); honors live ``XTUNER_HF_IMPL``."""
+    """Single-pass CUDA Triton FP32 clamped SwiGLU (fused + unfused
+    ``call_split``); honors live ``XTUNER_HF_IMPL``."""
 
     name = "triton_clamped_swiglu_fp32"
     is_gated = True

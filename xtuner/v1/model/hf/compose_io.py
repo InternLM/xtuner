@@ -1,4 +1,5 @@
-"""Multi-tower HuggingFace checkpoint service and merged export report coordinator (Rank 6)."""
+"""Multi-tower HuggingFace checkpoint service and merged export report
+coordinator (Rank 6)."""
 
 from __future__ import annotations
 
@@ -95,7 +96,8 @@ class ComposeCheckpointIO(CheckpointIO, ComposeCheckpointService):
         return {hk for spec in self._tower_specs() for hk in self._tower_cio(spec.module).exported_hf_keys()}
 
     def collect_merged_hf_keys(self) -> dict[str, str]:
-        """Return merged HF key -> owning tower name, rejecting cross-tower duplicate HF keys (F2)."""
+        """Return merged HF key -> owning tower name, rejecting cross-tower
+        duplicate HF keys (F2)."""
         merged: dict[str, str] = {}
         for spec in self._tower_specs():
             for hf_key in sorted(self._tower_cio(spec.module).exported_hf_keys()):
@@ -182,7 +184,8 @@ class ComposeCheckpointIO(CheckpointIO, ComposeCheckpointService):
         save_dtype: torch.dtype = torch.bfloat16,
         safetensors_prefix: str = "model",
     ) -> ExportedWeightReport:
-        """Single-pass multi-tower save merging TowerExportReport into ExportedWeightReport (F2)."""
+        """Single-pass multi-tower save merging TowerExportReport into
+        ExportedWeightReport (F2)."""
         self.init_load_spec()
         hf_dir = Path(hf_dir)
         hf_dir.mkdir(parents=True, exist_ok=True)
@@ -217,10 +220,12 @@ class ComposeCheckpointIO(CheckpointIO, ComposeCheckpointService):
         return report
 
     def _require_hf_save_source(self) -> None:
-        """Compose allows index + shards export even when no HF config source exists (F6)."""
+        """Compose allows index + shards export even when no HF config source
+        exists (F6)."""
 
     def _resolve_hf_config_base(self, source_raw_config: Mapping[str, Any] | None = None) -> Mapping[str, Any] | None:
-        """Resolve base HF config in strict root-first order shared by export and save (F6).
+        """Resolve base HF config in strict root-first order shared by export
+        and save (F6).
 
         Order: source_raw_config -> root raw_hf_config -> root config.hf_config -> root _hf_path/config.json
         -> tower raw_hf_config -> tower _hf_path/config.json. Sub-tower ``config.hf_config`` is intentionally
@@ -471,7 +476,8 @@ class ComposeCheckpointIO(CheckpointIO, ComposeCheckpointService):
 def bind_compose_checkpoint_io(
     model: BaseComposeModel, *, raw_hf_config: Mapping[str, Any] | None = None
 ) -> ComposeCheckpointIO:
-    """Create and bind a ``ComposeCheckpointIO`` onto a multi-tower ``model``."""
+    """Create and bind a ``ComposeCheckpointIO`` onto a multi-tower
+    ``model``."""
     io = ComposeCheckpointIO(model, raw_hf_config=raw_hf_config)
     model.bind_checkpoint_io(io)
     return io

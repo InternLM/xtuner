@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""L1 FP8 tilewise-activation / blockwise-weight grouped GEMM backends and static resolver."""
+"""L1 FP8 tilewise-activation / blockwise-weight grouped GEMM backends and
+static resolver."""
 
 from __future__ import annotations
 
@@ -46,7 +47,8 @@ ADAPTIVE_GEMM_DEP = OptionalDep(
 
 
 def _quant_block_weight_fp8(w: torch.Tensor, block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize `[ne, dout, din]` weight tensor into FP8 E4M3 `block_size x block_size` blocks and FP32 scales."""
+    """Quantize `[ne, dout, din]` weight tensor into FP8 E4M3 `block_size x
+    block_size` blocks and FP32 scales."""
     ne, dout, din = w.shape
     if dout % block_size != 0 or din % block_size != 0:
         raise ValueError(f"Weight shape ({dout}, {din}) must be divisible by block_size={block_size}")
@@ -69,7 +71,8 @@ def _quant_block_weight_fp8(w: torch.Tensor, block_size: int) -> tuple[torch.Ten
 
 
 def _dequant_block_weight_fp32(w_data: torch.Tensor, w_scale: torch.Tensor, block_size: int) -> torch.Tensor:
-    """Dequantize `[ne, dout, din]` FP8 weights with `[ne, dout//B, din//B]` FP32 scales into FP32."""
+    """Dequantize `[ne, dout, din]` FP8 weights with `[ne, dout//B, din//B]`
+    FP32 scales into FP32."""
     ne, dout, din = w_data.shape
     if dout % block_size != 0 or din % block_size != 0:
         raise ValueError(f"Weight shape ({dout}, {din}) must be divisible by block_size={block_size}")
@@ -79,7 +82,8 @@ def _dequant_block_weight_fp32(w_data: torch.Tensor, w_scale: torch.Tensor, bloc
 
 
 def _quant_dequant_act_tile_fp32(x: torch.Tensor, block_size: int) -> torch.Tensor:
-    """Quantize and dequantize `[seq, din]` activations in `1 x block_size` FP8 E4M3 tiles (returns FP32)."""
+    """Quantize and dequantize `[seq, din]` activations in `1 x block_size` FP8
+    E4M3 tiles (returns FP32)."""
     rows, cols = x.shape
     if cols % block_size != 0:
         raise ValueError(f"Activation din={cols} must be divisible by block_size={block_size}")
@@ -92,7 +96,8 @@ def _quant_dequant_act_tile_fp32(x: torch.Tensor, block_size: int) -> torch.Tens
 
 
 class _TorchBlockQuantSteFn(torch.autograd.Function):
-    """Differentiable STE FP8 E4M3 `1xB` / `BxB` quantize-dequantize reference (CPU & GPU safe)."""
+    """Differentiable STE FP8 E4M3 `1xB` / `BxB` quantize-dequantize reference
+    (CPU & GPU safe)."""
 
     @staticmethod
     def forward(
@@ -113,7 +118,8 @@ class _TorchBlockQuantSteFn(torch.autograd.Function):
 
 
 class _TorchFP8PreQuantGroupGemmFn(torch.autograd.Function):
-    """Pure-PyTorch autograd function supporting duck-typed `Float8Tensor` (and `(w_fp8, w_scale)`) weights.
+    """Pure-PyTorch autograd function supporting duck-typed `Float8Tensor` (and
+    `(w_fp8, w_scale)`) weights.
 
     Avoids dispatching PyTorch ops on `Float8Tensor` directly and returns plain BF16/FP32 `(dx, dw)`
     gradients compatible with FSDP2 `view_weight` / `slice_weight` and dynamic quantization backward.
@@ -189,7 +195,8 @@ class _TorchFP8PreQuantGroupGemmFn(torch.autograd.Function):
 
 
 class TorchFloat8BlockGroupGemmOp(Float8GroupGemmOp):
-    """Pure-PyTorch `1xB` act x `BxB` weight FP8 block-dequant grouped GEMM oracle (CPU & GPU)."""
+    """Pure-PyTorch `1xB` act x `BxB` weight FP8 block-dequant grouped GEMM
+    oracle (CPU & GPU)."""
 
     name = "torch"
     # tokens_per_expert.tolist() 在纯 PyTorch 参考路径中触发主机读取，如实声明不支持 fullgraph
@@ -237,7 +244,8 @@ class TorchFloat8BlockGroupGemmOp(Float8GroupGemmOp):
 
 
 class _AdaptiveGemmFP8GroupGemmFn(torch.autograd.Function):
-    """Autograd bridge wrapping AdaptiveGEMM CUDA FP8 grouped GEMM with lazy triton_kernels imports."""
+    """Autograd bridge wrapping AdaptiveGEMM CUDA FP8 grouped GEMM with lazy
+    triton_kernels imports."""
 
     @staticmethod
     def forward(
@@ -340,7 +348,8 @@ class _AdaptiveGemmFP8GroupGemmFn(torch.autograd.Function):
 
 
 class AdaptiveGemmFloat8GroupGemmOp(Float8GroupGemmOp):
-    """CUDA FP8 tilewise-act / blockwise-weight grouped GEMM backed by `adaptive_gemm`."""
+    """CUDA FP8 tilewise-act / blockwise-weight grouped GEMM backed by
+    `adaptive_gemm`."""
 
     name = "adaptive_gemm"
     # adaptive_gemm C++ 扩展尚未注册为 torch.library.custom_op，如实声明不支持 fullgraph
@@ -381,7 +390,8 @@ class AdaptiveGemmFloat8GroupGemmOp(Float8GroupGemmOp):
 
 
 class DeepGemmFloat8GroupGemmOp(Float8GroupGemmOp):
-    """Stage 2 placeholder slot for Stage 3 DeepGEMM FP8 grouped GEMM (always unavailable at build time)."""
+    """Stage 2 placeholder slot for Stage 3 DeepGEMM FP8 grouped GEMM (always
+    unavailable at build time)."""
 
     name = "deep_gemm"
 
@@ -421,7 +431,8 @@ def resolve_fp8_group_gemm_op(
     device: str | torch.device | None = "auto",
     respect_hf_oracle: bool = True,
 ) -> Float8GroupGemmOp:
-    """Static `match` resolver for FP8 grouped GEMM backends with build-time validation."""
+    """Static `match` resolver for FP8 grouped GEMM backends with build-time
+    validation."""
     global _LOGGED_AUTO_FALLBACK
     dev = resolve_device_type(device)
     hf_oracle = respect_hf_oracle and use_hf_oracle()

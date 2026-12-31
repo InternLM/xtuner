@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DeepSeek-V4.1 VL compose onboarding for Layer 1 ``SyntheticModelConformanceSuite``.
+"""DeepSeek-V4.1 VL compose onboarding for Layer 1
+``SyntheticModelConformanceSuite``.
 
 TestDeepseekV41ComposeConformance
     test_hf_save_load_byte_equal_roundtrip: 非对称权重经 save_hf -> from_hf -> save_hf 字节级一致（继承门禁）
@@ -353,7 +354,7 @@ class TestDeepseekV41ComposeConformance(SyntheticModelConformanceSuite):
         supports_compile=False,
         supports_dcp_roundtrip=True,
         dcp_check_fn=lambda spec: default_dcp_roundtrip_check(
-            dataclasses.replace(spec, build_tiny_config=lambda: _build_cpu_model(2026), device="cpu")
+            cast(Any, dataclasses.replace(spec, build_tiny_config=lambda: _build_cpu_model(2026), device="cpu"))
         ),
         device="cuda",
         save_dtype=torch.bfloat16,
@@ -720,7 +721,8 @@ def _automation_reference_and_backend() -> tuple[Any, Any]:
 
 
 def _text_next_token_labels(ctx: SequenceContext, markers: torch.Tensor) -> torch.Tensor:
-    """Next-token text labels ``[1, L]``: ``IGNORE_INDEX`` on image spans, delimiters, doc tails and padding."""
+    """Next-token text labels ``[1, L]``: ``IGNORE_INDEX`` on image spans,
+    delimiters, doc tails and padding."""
     ids = ctx.input_ids
     assert ids is not None
     labels = torch.full_like(ids, IGNORE_INDEX)
@@ -734,7 +736,8 @@ def _text_next_token_labels(ctx: SequenceContext, markers: torch.Tensor) -> torc
 
 
 def _export_fp32_vlm_checkpoint(ckpt_dir: Path, seed: int) -> None:
-    """Write the released tiny VLM layout (``config.json`` + tokenizer) with exact FP32 tensors from AutoModel Twin."""
+    """Write the released tiny VLM layout (``config.json`` + tokenizer) with
+    exact FP32 tensors from AutoModel Twin."""
     vl, _, _ = _vl_test_modules()
     reference, backend = _automation_reference_and_backend()
     theirs, mine = vl.vision_language_pair(reference, backend, with_engram=False, seed=seed)
@@ -750,7 +753,8 @@ def _export_fp32_vlm_checkpoint(ckpt_dir: Path, seed: int) -> None:
 def _load_automodel_twin_from_ckpt(
     reference: Any, backend: Any, ckpt_dir: Path, device: torch.device, dtype: torch.dtype = torch.float32
 ) -> Any:
-    """Load AutoModel VLM Twin from ``ckpt_dir`` through its own ``state_dict_adapter.from_hf``.
+    """Load AutoModel VLM Twin from ``ckpt_dir`` through its own
+    ``state_dict_adapter.from_hf``.
 
     ``dtype=torch.bfloat16`` 时由 ``initialize_weights``/``cast_model_to_dtype`` 按
     ``_keep_in_fp32_modules_strict`` 保留 lm_head、mHC、vision norm 等在 FP32，其余权重转 BF16；
@@ -797,7 +801,8 @@ def _m3_samples(vl: Any) -> list[tuple[SequenceContext, torch.Tensor]]:
 
 
 def _m3_probe_hf_keys(model: Any) -> dict[str, list[str]]:
-    """Map the 6 XTuner probe parameters to their released HF keys via ``load_spec_mapping``."""
+    """Map the 6 XTuner probe parameters to their released HF keys via
+    ``load_spec_mapping``."""
     named_params = dict(model.named_parameters())
     missing = [name for name in M3_KEY_GRAD_PROBES if name not in named_params]
     assert not missing, f"M3 probe parameters missing from named_parameters(): {missing}"
@@ -817,7 +822,8 @@ def _m3_probe_hf_keys(model: Any) -> dict[str, list[str]]:
 def _m3_xt_probe_grads_to_hf(
     model: Any, probe_hf_keys: dict[str, list[str]], full_grads: dict[str, torch.Tensor]
 ) -> dict[str, torch.Tensor]:
-    """Convert gathered full XTuner probe gradients into released HF-keyed tensors (splitting ``fused_w1w3``)."""
+    """Convert gathered full XTuner probe gradients into released HF-keyed
+    tensors (splitting ``fused_w1w3``)."""
     converted: dict[str, torch.Tensor] = {}
     for full_name, hf_keys in probe_hf_keys.items():
         tower_name, local_name = full_name.split(".", 1)

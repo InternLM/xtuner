@@ -12,7 +12,8 @@ from xtuner.v1.module.dispatcher.torch_all2all import _AsyncCombine, _AsyncDispa
 
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_record_stream_does_not_wait_for_collective(wrapped: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exercise real ACT dispatch, stubbing only the CPU stream kernel and collective wait."""
+    """Exercise real ACT dispatch, stubbing only the CPU stream kernel and
+    collective wait."""
     tensor = torch.ones(4)
     output = funcol.AsyncCollectiveTensor(tensor) if wrapped else tensor
     recorded = []
@@ -67,7 +68,8 @@ class TestAsyncAll2AllStreamLifetime:
     def test_backward_output_is_not_reused_before_compute_reads(
         self, backward: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Return a communication-stream output only after registering its compute-stream use."""
+        """Return a communication-stream output only after registering its
+        compute-stream use."""
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
 
@@ -128,7 +130,8 @@ class TestAsyncAll2AllStreamLifetime:
         torch.cuda.empty_cache()
 
     def test_combine_saved_activation_is_not_reused_during_backward(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Autograd releases saved forward storage before its queued GPU reads finish."""
+        """Autograd releases saved forward storage before its queued GPU reads
+        finish."""
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
 

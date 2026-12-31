@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Streaming row-wise Engram checkpoint IO of DeepSeek-V4.1 (1D and 2D/padded safe)."""
+"""Streaming row-wise Engram checkpoint IO of DeepSeek-V4.1 (1D and 2D/padded
+safe)."""
 
 from __future__ import annotations
 
@@ -39,7 +40,8 @@ _QUANTIZED_WEIGHT = re.compile(
 
 
 class DeepseekV41CheckpointExtension(CheckpointExtension):
-    """DeepSeek-V4.1 checkpoint extension: Engram row streaming and released FP8 scales."""
+    """DeepSeek-V4.1 checkpoint extension: Engram row streaming and released
+    FP8 scales."""
 
     def __init__(
         self,
@@ -65,7 +67,8 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
         return engram.embed if isinstance(engram, DeepseekV41Engram) else None
 
     def uses_custom_load(self, param: torch.Tensor, load_spec: LoadSpec) -> bool:
-        """Whether ``param`` is a row-split Engram table streamed by ``owned_runs`` instead of full CPU read."""
+        """Whether ``param`` is a row-split Engram table streamed by
+        ``owned_runs`` instead of full CPU read."""
         table = self._find_engram_table(load_spec.name)
         return table is not None and table.split_by_rows and table.is_sharded and isinstance(param, DTensor)
 
@@ -78,7 +81,8 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
         safetensors_prefix: str,
         save_dtype: torch.dtype,
     ) -> str | None:
-        """Stream row-split Engram tables into one single-key file each; return ``None`` otherwise."""
+        """Stream row-split Engram tables into one single-key file each; return
+        ``None`` otherwise."""
         if not spec.name.endswith(".engram.embed.weight"):
             return None
         table = self._find_engram_table(spec.name)
@@ -126,7 +130,8 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
         checkpoint_loader: HFCheckpointLoader,
         expected_keys: AbstractSet[str],
     ) -> AbstractSet[str]:
-        """Quantized ``.scale`` companions and unbuilt checkpoint keys to tolerate on strict load."""
+        """Quantized ``.scale`` companions and unbuilt checkpoint keys to
+        tolerate on strict load."""
         scales = {
             key.removesuffix(".weight") + ".scale"
             for key in expected_keys
@@ -142,7 +147,8 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
     def load_custom_param(
         self, param: torch.Tensor, load_spec: LoadSpec, checkpoint_loader: HFCheckpointLoader
     ) -> list[str] | None:
-        """Load only this rank's owned logical runs of a split Engram table; return ``None`` otherwise."""
+        """Load only this rank's owned logical runs of a split Engram table;
+        return ``None`` otherwise."""
         table = self._find_engram_table(load_spec.name)
         if table is None or not table.split_by_rows or not table.is_sharded or not isinstance(param, DTensor):
             return None
@@ -193,7 +199,8 @@ class DeepseekV41CheckpointExtension(CheckpointExtension):
 
 
 def build_hf_weight_adapter(config: Any) -> StandardHFWeightAdapter:
-    """Compose ``StandardHFWeightAdapter`` key rules with DeepSeek-V4.1's HF naming."""
+    """Compose ``StandardHFWeightAdapter`` key rules with DeepSeek-V4.1's HF
+    naming."""
     dspark = config.dspark
     return StandardHFWeightAdapter(
         prefix="",

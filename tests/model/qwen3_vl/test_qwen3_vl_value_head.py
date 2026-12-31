@@ -1,7 +1,6 @@
 """Qwen3 VL value-head behavior tests.
 
-TestQwen3VLValueHead
-    test_inference_head_supports_distributed_weight
+TestQwen3VLValueHead     test_inference_head_supports_distributed_weight
 """
 
 import tempfile
@@ -17,7 +16,8 @@ from xtuner.v1.module.attention import MHAConfig
 
 
 class TestQwen3VLValueHead:
-    """Check Qwen3 VL scalar-value inference through the public model forward."""
+    """Check Qwen3 VL scalar-value inference through the public model
+    forward."""
 
     def test_inference_head_supports_distributed_weight(self):
         # 验证 value head 使用 DTensor 权重时前向不再混用普通 Tensor 与 DTensor。

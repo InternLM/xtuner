@@ -34,7 +34,8 @@ GLM53_COMPILE_CFG: dict[str, TorchCompileOption] = {}
 
 
 def _count_grid_features(grid_thw: torch.Tensor, merge_unit: int) -> int:
-    """Count merged visual tokens from ``[N, 3]`` grids on host (0 D2H syncs for CPU grids)."""
+    """Count merged visual tokens from ``[N, 3]`` grids on host (0 D2H syncs
+    for CPU grids)."""
     grid_cpu = grid_thw if grid_thw.device.type == "cpu" else grid_thw.detach().cpu()
     return sum((int(t) * int(h) * int(w)) // merge_unit for t, h, w in grid_cpu.tolist())
 
@@ -111,7 +112,8 @@ class Glm53ForConditionalGeneration(BaseComposeModel):
         num_features: dict[int, int],
         sequence_parallel_mesh: DeviceMesh | None = None,
     ) -> torch.Tensor:
-        """Write the pack's visual features over their placeholder positions without hot-path ``.item()`` syncs.
+        """Write the pack's visual features over their placeholder positions
+        without hot-path ``.item()`` syncs.
 
         ``features`` comes from a single tower call over ``[image patches; video patches]``, so its
         rows are the modalities in that order, ``num_features`` of each. Contract boundary:

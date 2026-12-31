@@ -1,8 +1,7 @@
 """KDA forget gate 的 FP32 参数梯度与编译精度。
 
-TestKDAGatePrecision
-    test_forward_and_gradients_match_reference  前向不变，输入、衰减参数和 bias 梯度匹配独立公式
-    test_compile_preserves_forward_and_gradients  fullgraph 编译保持前向及全部梯度
+TestKDAGatePrecision     test_forward_and_gradients_match_reference  前向不变，输入、衰减参数和 bias 梯度匹配独立公式
+test_compile_preserves_forward_and_gradients  fullgraph 编译保持前向及全部梯度
 """
 
 import pytest

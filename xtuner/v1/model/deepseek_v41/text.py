@@ -96,7 +96,8 @@ _DeepseekV41Carry = V41LayerCarry
 
 
 class _V41StackAcc:
-    """Per-micro-batch mutable stack accumulator kept strictly outside ``DecoderLayer`` / ``CheckpointWrapper``."""
+    """Per-micro-batch mutable stack accumulator kept strictly outside
+    ``DecoderLayer`` / ``CheckpointWrapper``."""
 
     __slots__ = ("dspark_targets", "pending_prefetch")
 
@@ -106,7 +107,8 @@ class _V41StackAcc:
 
 
 class DeepseekV41StackHooks(StackHooks[DeepseekV41StaticMeta, V41LayerCarry, _V41StackAcc]):
-    """Drive CSA² row layout, Engram hashing/prefetch/AC-bypass, ``pre_mix`` handoff and ``CSA2Carry``.
+    """Drive CSA² row layout, Engram hashing/prefetch/AC-bypass, ``pre_mix``
+    handoff and ``CSA2Carry``.
 
     ``V41LayerCarry`` is a tensor-only ``NamedTuple`` so reentrant activation checkpointing keeps autograd
     edges for ``pre_mix`` and the shared CSA² KV/index tensors across layers. When
@@ -528,13 +530,15 @@ class DeepseekV41(MoE):
         return math.lcm(*ratios)
 
     def _image_mask(self, mm_token_type_ids: torch.Tensor | None) -> torch.Tensor | None:
-        """Bool mask of non-text (image-span) tokens when the router carries an image bias."""
+        """Bool mask of non-text (image-span) tokens when the router carries an
+        image bias."""
         if mm_token_type_ids is None or not self._router_vision_bias:
             return None
         return mm_token_type_ids > ModalityId.TEXT
 
     def build_row_state(self, seq_ctx: SequenceContext, row: AlignedRow | None = None) -> CSA2StaticMeta:
-        """Build the per-forward CSA² static metadata of the row, including Engram hash rows."""
+        """Build the per-forward CSA² static metadata of the row, including
+        Engram hash rows."""
         if row is None:
             state, input_ids = initial_state(seq_ctx), seq_ctx.input_ids
         else:
@@ -551,7 +555,8 @@ class DeepseekV41(MoE):
         return state.replace(engram_hash_ids=hash_ids, image_mask=image_mask, position_ids=position_ids)
 
     def build_shard_row_state(self, seq_ctx: SequenceContext, shard: ShardAlignedRow) -> CSA2StaticMeta:
-        """Build the CSA² static metadata of a rank's stretch of the aligned row from its split context."""
+        """Build the CSA² static metadata of a rank's stretch of the aligned
+        row from its split context."""
         maps = shard.maps
         raw_input_ids = seq_ctx.local_raw_input_ids
         caller_length = seq_ctx.shard_size * shard.sp_mesh.size()
@@ -651,7 +656,7 @@ class DeepseekV41(MoE):
     def _micro_batch_forward(
         self,
         seq_ctx_list: list[SequenceContext],
-        loss_ctx_list: list[MoELossContextDict],
+        loss_ctx_list: list[Any] | None,
         return_router_logits: bool = False,
     ) -> MoEModelOutputs:
         if self._dspark_training_enabled or self.config.freeze_backbone:
@@ -673,7 +678,10 @@ class DeepseekV41(MoE):
         confidence_head_stop_gradient: bool | None = None,
         keep_router: bool = False,
     ) -> DeepseekV41DSparkBackboneOutput:
-        """Run the cache-free DSpark stages ``mtp.0`` .. ``mtp.{N-1}``."""
+        """Run the cache-free DSpark stages ``mtp.0`` ..
+
+        ``mtp.{N-1}``.
+        """
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         return self.mtp.forward_dspark_backbone(
@@ -701,7 +709,8 @@ class DeepseekV41(MoE):
         block_keep_mask: torch.Tensor | None = None,
         global_row_index: int | None = None,
     ) -> DeepseekV41DSparkForwardOutput:
-        """Standalone DSpark forward aligned with AutoModel's ``DeepseekV41DSparkModel.forward``."""
+        """Standalone DSpark forward aligned with AutoModel's
+        ``DeepseekV41DSparkModel.forward``."""
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         return self.mtp.forward_dspark(
@@ -720,7 +729,8 @@ class DeepseekV41(MoE):
         )
 
     def _engram_table_entries(self) -> list[tuple[int, EngramTable]]:
-        """Built Engram ``(layer_hash_index, EngramTable)`` entries in layer order."""
+        """Built Engram ``(layer_hash_index, EngramTable)`` entries in layer
+        order."""
         entries: list[tuple[int, EngramTable]] = []
         for module in self.layers.values():
             layer = unwrap_checkpoint(module)
@@ -742,7 +752,8 @@ class DeepseekV41(MoE):
         ]
 
     def _shard_engram_tables(self, device: str = DEVICE) -> None:
-        """Apply Engram v2 routing policies across every built Engram table, once, outside outer FSDP."""
+        """Apply Engram v2 routing policies across every built Engram table,
+        once, outside outer FSDP."""
         if self.engram_tables_split:
             return
         config = self.config.engram
@@ -770,7 +781,8 @@ class DeepseekV41(MoE):
             self.engram_tables_split = True
 
     def _prepare_engram_microbatch(self, seq_ctx: SequenceContext | list[SequenceContext]) -> bool:
-        """Update FSDP2 reshard/grad-sync flags on ``intra_group_fsdp`` tables once per ``forward()`` step.
+        """Update FSDP2 reshard/grad-sync flags on ``intra_group_fsdp`` tables
+        once per ``forward()`` step.
 
         Returns ``True`` when frozen / ``no_grad`` tables inside a Domino multi-sequence step must be
         resharded after the whole ``forward()`` completes (rather than after the first sequence).
@@ -794,7 +806,7 @@ class DeepseekV41(MoE):
                 # cache_unsharded=False 且非 Domino 步按层 reshard_after_forward=True 释放显存，
                 # ReduceScatter 仍仅在末微批（is_last_step）触发一次。
                 fsdp_table.set_unshard_in_backward(True)
-                fsdp_table.set_reshard_after_forward(not cache_unsharded and not is_domino)
+                fsdp_table.set_reshard_after_forward(not cache_unsharded and not is_domino)  # type: ignore[attr-defined]
                 fsdp_table.set_reshard_after_backward(is_last_step or not keep_unsharded_across_mbs)
                 fsdp_table.set_requires_gradient_sync(is_last_step)
                 fsdp_table.set_is_last_backward(is_last_step)
@@ -803,13 +815,14 @@ class DeepseekV41(MoE):
                 # Domino 多序列步内先保 unsharded，整步结束后再统一 reshard。
                 fsdp_table.set_unshard_in_backward(False)
                 should_release = is_last_step or not keep_unsharded_across_mbs
-                fsdp_table.set_reshard_after_forward(should_release and not is_domino)
+                fsdp_table.set_reshard_after_forward(should_release and not is_domino)  # type: ignore[attr-defined]
                 if is_domino and should_release:
                     reshard_frozen_after_domino = True
         return reshard_frozen_after_domino
 
     def _reset_engram_fsdp_cache(self) -> None:
-        """Safely reshard any cached ``intra_group_fsdp`` tables and restore default single-batch flags."""
+        """Safely reshard any cached ``intra_group_fsdp`` tables and restore
+        default single-batch flags."""
         self._engram_mb_total = None
         self._engram_mb_seen = 0
         cache_unsharded = bool(
@@ -818,7 +831,7 @@ class DeepseekV41(MoE):
         for table in self._fsdp_engram_tables():
             fsdp_table = cast(FSDPModule, table)
             fsdp_table.reshard()
-            fsdp_table.set_reshard_after_forward(not table.weight.requires_grad or not cache_unsharded)
+            fsdp_table.set_reshard_after_forward(not table.weight.requires_grad or not cache_unsharded)  # type: ignore[attr-defined]
             fsdp_table.set_reshard_after_backward(True)
             fsdp_table.set_requires_gradient_sync(True)
             fsdp_table.set_is_last_backward(True)
@@ -890,13 +903,15 @@ class DeepseekV41(MoE):
 
     @override
     def fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
-        """Leave the row-split Engram tables out of FSDP sharding and dtype casts."""
+        """Leave the row-split Engram tables out of FSDP sharding and dtype
+        casts."""
         split = {id(table.weight) for table in self._engram_tables() if table.is_sharded}
         return {parameter for parameter in module.parameters() if id(parameter) in split}
 
     @override
     def on_weights_materialized(self) -> None:
-        """Rebuild derived Engram hash buffers after checkpoint weights are materialized."""
+        """Rebuild derived Engram hash buffers after checkpoint weights are
+        materialized."""
         if self.engram_hash is not None:
             self.engram_hash.init_weights()
 

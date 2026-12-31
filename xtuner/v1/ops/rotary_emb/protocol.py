@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Protocol, Tuple, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import torch
 
@@ -42,4 +42,4 @@ class ApplyRotaryEmbProtocol(Protocol):
         sin: torch.Tensor,
         position_ids: torch.Tensor | None = None,
         unsqueeze_dim: int = 1,
-    ) -> Tuple[torch.Tensor, torch.Tensor]: ...
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...

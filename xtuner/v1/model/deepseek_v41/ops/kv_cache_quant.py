@@ -126,7 +126,8 @@ def quantize_cache(values: torch.Tensor, *, format: CacheQuantFormat, block_size
 
 
 class CacheQuantOp(OpBackend):
-    """Static ``OpBackend`` entry point over the pure PyTorch cache quantization oracle."""
+    """Static ``OpBackend`` entry point over the pure PyTorch cache
+    quantization oracle."""
 
     name = "kv_cache_quant"
     supports_fullgraph_compile: ClassVar[bool] = False
@@ -169,7 +170,8 @@ def resolve_triton_quantize_cache() -> Callable[[torch.Tensor, int, int], torch.
 
 
 class TritonCacheQuantOp(CacheQuantOp):
-    """Single-pass CUDA Triton 0-bit cache quantizer with live ``use_hf_oracle()`` fallback."""
+    """Single-pass CUDA Triton 0-bit cache quantizer with live
+    ``use_hf_oracle()`` fallback."""
 
     name = "triton_kv_cache_quant"
     supports_fullgraph_compile: ClassVar[bool] = True
@@ -206,7 +208,8 @@ def resolve_cache_quant_op(
     device: str = "cuda",
     respect_hf_oracle: bool = True,
 ) -> CacheQuantOp:
-    """Static ``match`` resolver over :class:`CacheQuantOp` backends (zero global registry)."""
+    """Static ``match`` resolver over :class:`CacheQuantOp` backends (zero
+    global registry)."""
     hf_oracle = respect_hf_oracle and use_hf_oracle()
     if not isinstance(backend, str):
         backend.require_available(device)

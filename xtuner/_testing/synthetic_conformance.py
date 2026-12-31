@@ -124,7 +124,8 @@ class SyntheticModelConformanceSuite:
     SPEC: SyntheticModelConformanceSpec
 
     def test_hf_save_load_byte_equal_roundtrip(self) -> None:
-        """HF save/load 字节级 round-trip：非对称权重经 save->from_hf->save 后字节与运行时值完全一致。"""
+        """HF save/load 字节级 round-trip：非对称权重经 save->from_hf->save
+        后字节与运行时值完全一致。"""
         spec = self.SPEC
         if not spec.supports_hf_roundtrip:
             assert spec.supports_hf_roundtrip is False

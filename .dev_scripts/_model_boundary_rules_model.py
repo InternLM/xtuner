@@ -1,4 +1,5 @@
-"""Model-level boundary rules R5-R10, R13, R15 and new-model diff guard (single-pass indexed)."""
+"""Model-level boundary rules R5-R10, R13, R15 and new-model diff guard
+(single-pass indexed)."""
 
 import ast
 import importlib.util

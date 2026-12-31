@@ -88,7 +88,8 @@ def _real_param_roundtrip(
     *,
     runtime_prefix: str = "layers.0.mlp.experts",
 ) -> dict[str, torch.Tensor]:
-    """用真实 MoEFFN(moe_bias=True) 参数 + LoadSpec + CheckpointIO._split_hf_tensors_for_save 做双向无损往返。"""
+    """用真实 MoEFFN(moe_bias=True) 参数 + LoadSpec +
+    CheckpointIO._split_hf_tensors_for_save 做双向无损往返。"""
     param = dict(mlp.experts.named_parameters())[local_name]
     canon_name = f"{runtime_prefix}.{local_name}"
     hf_keys = adapter.to_hf_key_list(canon_name)
@@ -111,7 +112,9 @@ def _real_param_roundtrip(
 
 @pytest.fixture
 def cpu_moe_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
-    """仅在系统内核边界替换 CPU 未实现的 permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock 全走真实路径。"""
+    """仅在系统内核边界替换 CPU 未实现的
+    permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock
+    全走真实路径。"""
     orig_histc = torch.histc
 
     def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
@@ -123,7 +126,8 @@ def cpu_moe_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestStandardHFWeightAdapter:
-    """StandardHFWeightAdapter 三种专家布局、异构专家数与三类 MTP 键规则的真实 LoadSpec/CheckpointIO 测试。"""
+    """StandardHFWeightAdapter 三种专家布局、异构专家数与三类 MTP 键规则的真实 LoadSpec/CheckpointIO
+    测试。"""
 
     def test_per_expert_split_roundtrip(self) -> None:
         # 验证 per_expert_split 在真实 MoEFFN(moe_bias=True) 参数上的键展开、专家槽位顺序与往返（含 2D fused_w2.bias）

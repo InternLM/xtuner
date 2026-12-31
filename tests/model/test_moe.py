@@ -6,11 +6,10 @@ import torch
 from torch.distributed.device_mesh import init_device_mesh
 
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner.v1.loss.ce_loss import CELossConfig, CELossContext
+from xtuner.v1.loss.ce_loss import CELossConfig
 from xtuner.v1.model.core.backbone import MoE, MoEConfig, SequenceContext
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.module.router import NoAuxRouterConfig
-from xtuner.v1.utils.compile import maybe_compile
 
 
 class TestMoE:
@@ -119,7 +118,7 @@ class TestDistributedMoE(DeterministicDDPTestCase):
         model.init_weights()
         parallel_config = deepcopy(config)
         parallel_config.dispatcher = dispatcher
-        ep_mesh = init_device_mesh(device_type="cuda", mesh_shape=(8,))
+        init_device_mesh(device_type="cuda", mesh_shape=(8,))
 
         parallel_model = MoE(config=parallel_config).to(dtype).to(device)
         parallel_model.load_state_dict(model.state_dict())

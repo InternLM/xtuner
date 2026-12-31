@@ -42,7 +42,8 @@ def _varlen_for_device(device: str) -> FlashAttnVarlenProtocol:
 
 
 def get_flash_attn_varlen() -> FlashAttnVarlenProtocol:
-    """Resolve legacy varlen callable from `get_device()` and live `XTUNER_USE_FA3`."""
+    """Resolve legacy varlen callable from `get_device()` and live
+    `XTUNER_USE_FA3`."""
     from xtuner.v1.utils import get_device
 
     return _varlen_for_device(get_device())

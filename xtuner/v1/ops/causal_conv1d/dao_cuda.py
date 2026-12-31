@@ -20,7 +20,8 @@ LIBRARY_NAME = "xtuner"
 
 
 class DaoCausalConv1dOp(CausalConv1dOp):
-    """Tri Dao `causal_conv1d_cuda` wrapper (`kernel_size <= 4`, `seq_idx`, SP `halo_prefix`)."""
+    """Tri Dao `causal_conv1d_cuda` wrapper (`kernel_size <= 4`, `seq_idx`, SP
+    `halo_prefix`)."""
 
     name = "dao_cuda"
 

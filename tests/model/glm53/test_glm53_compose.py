@@ -373,8 +373,8 @@ class TestGlm53ComposeForward:
 
 @pytest.mark.gpu
 class TestGlm53ComposeSingleModalityNoCopy:
-    """单模态 pack 进视觉塔前不再做全量 cat 拷贝（复用唯一张量）；图+视频 pack 仍统一
-    cat 后一次塔调用（保持各 rank 的 FSDP all-gather 序列一致，见上面的测试）。"""
+    """单模态 pack 进视觉塔前不再做全量 cat 拷贝（复用唯一张量）；图+视频 pack 仍统一 cat 后一次塔调用（保持各 rank 的
+    FSDP all-gather 序列一致，见上面的测试）。"""
 
     def test_image_only_pack_feeds_tower_without_copy(self):
         model = _build_model()

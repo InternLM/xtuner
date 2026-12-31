@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Private Triton leaf for single-pass fused CSA² indexer ``bf16_mqa_logits``."""
+"""Private Triton leaf for single-pass fused CSA² indexer
+``bf16_mqa_logits``."""
 
 from __future__ import annotations
 

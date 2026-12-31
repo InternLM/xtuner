@@ -150,10 +150,14 @@ def _tiny_cfg(**overrides):
 
 class TestGlm53TextMoEInitWeights:
     def test_init_weights_covers_every_parameter(self):
-        """From-scratch (no HF checkpoint) init must materialize *every* parameter. mHC's
+        """From-scratch (no HF checkpoint) init must materialize *every*
+        parameter.
+
+        mHC's
         `hc_*`, KDA's `A_log`/`dt_bias` and the KPool indexer's `index_kpool_compress_*` are
         none of them named `weight`/`bias`, and `__init__`'s `torch.zeros(...)` is a no-op
-        under `init_device="meta"`, so they have to be initialized explicitly."""
+        under `init_device="meta"`, so they have to be initialized explicitly.
+        """
         # from-scratch 初始化要覆盖 hc_*/A_log/dt_bias 等非 weight/bias 命名的参数。
         model = _tiny_cfg().build()
         model.init_weights()
@@ -163,9 +167,10 @@ class TestGlm53TextMoEInitWeights:
             assert torch.isfinite(param).all(), name
 
     def test_init_weights_matches_hf_init_for_gate_and_hc_params(self):
-        """Values, not just presence: HF zeroes `A_log` whenever a safe gate lower bound is set
-        (`Glm5NextTextForgetGate._init_weights`) and zeroes the mHC mixing params while setting
-        the three per-site scales to one."""
+        """Values, not just presence: HF zeroes `A_log` whenever a safe gate
+        lower bound is set (`Glm5NextTextForgetGate._init_weights`) and zeroes
+        the mHC mixing params while setting the three per-site scales to
+        one."""
         # 不只是被初始化，初值也要与 HF 的 _init_weights 一致。
         model = _tiny_cfg().build()
         model.init_weights()
@@ -181,10 +186,11 @@ class TestGlm53TextMoEInitWeights:
 
 class TestGlm53CompileCfg:
     def test_mhc_primitives_are_compiled_with_and_without_ep(self):
-        """Keep independent compile entries when EP drops the enclosing MoE-layer boundary.
+        """Keep independent compile entries when EP drops the enclosing MoE-
+        layer boundary.
 
-        Compilation fuses hc_pre's FP32 rms-norm intermediates and the elementwise operations
-        in _hc_post_eager's stream loop; the latter no longer creates an H-by-H-by-D tensor.
+        Compilation fuses hc_pre's FP32 rms-norm intermediates and the elementwise operations in _hc_post_eager's
+        stream loop; the latter no longer creates an H-by-H-by-D tensor.
         """
         # 统一默认编译配置下 mHC 原语始终独立登记；EP 与 non-EP 配置一致。
         cfgs = []
@@ -222,8 +228,9 @@ class TestGlm53CompileCfg:
         assert not any(is_compiled_function(item.func) for item in located)
 
     def test_every_compile_target_resolves(self):
-        """`BaseModel._compile_overwrite` locates each target by name; a stale one aborts model
-        construction rather than quietly skipping compilation."""
+        """`BaseModel._compile_overwrite` locates each target by name; a stale
+        one aborts model construction rather than quietly skipping
+        compilation."""
         # 编译目标按名字解析，改名后必须在测试里先炸而不是运行期才炸。
         import pydoc
 
@@ -234,12 +241,15 @@ class TestGlm53CompileCfg:
 
 
 class TestGlm53TextMoEFp32Params:
-    """`hc_split_sinkhorn`'s 20 iterations and KDA's `fused_kda_gate` are documented as
-    bf16-unsafe, but declaring the parameters `dtype=torch.float32` buys nothing under FSDP2:
+    """`hc_split_sinkhorn`'s 20 iterations and KDA's `fused_kda_gate` are
+    documented as bf16-unsafe, but declaring the parameters
+    `dtype=torch.float32` buys nothing under FSDP2:
+
     `fully_shard` upcasts every trainable parameter to an fp32 master anyway and then casts to
     `MixedPrecisionPolicy.param_dtype` for the forward all-gather. The only lever that keeps a
     parameter in fp32 *compute* is declaring it in `fp32_param_names`, which routes it to
-    `fully_shard(ignored_params=...)` -- see `PrecisionPolicy`."""
+    `fully_shard(ignored_params=...)` -- see `PrecisionPolicy`.
+    """
 
     def test_sensitive_parameters_are_pinned_to_fp32(self):
         # Preserve sinkhorn and gate scalar precision through the HF key mapping; conv1d weights stay native bf16.
@@ -385,8 +395,9 @@ class TestGlm53TextMoEWeightMapping:
 
 
 class TestGlm53TextMoEAccuracy(DeterministicDDPTestCase):
-    """验收 1: text + image compose-model forward loss/logits vs real `transformers.Glm5NextForConditionalGeneration`
-    on the F0 25B cropped checkpoint (GLM_5_3_FLASH_PATH).
+    """验收 1: text + image compose-model forward loss/logits vs real
+    `transformers.Glm5NextForConditionalGeneration` on the F0 25B cropped
+    checkpoint (GLM_5_3_FLASH_PATH).
 
     Installed transformers (pinned 5.17.0) does not implement MTP forward for
     `Glm5NextForConditionalGeneration` (see doc/progress.md F0 记录: the checkpoint's
@@ -615,10 +626,13 @@ class TestGlm53TextMoEGradientParity(DistributedTestBase):
 
 class TestNoPEDSAMLAConfigValidatesAssignment:
     def test_backend_assignment_is_validated(self):
-        """`examples/v1/config/sft_glm53.py` sets the backend from an env var *after*
-        construction. Without `validate_assignment` the model validator does not re-run, so
+        """`examples/v1/config/sft_glm53.py` sets the backend from an env var
+        *after* construction.
+
+        Without `validate_assignment` the model validator does not re-run, so
         `SPARSE_MLA_BACKEND=tilelang` would slip past its NotImplementedError and fail much
-        later inside the kernel."""
+        later inside the kernel.
+        """
         # 构造后再赋值也要走校验，否则环境变量覆盖会绕过 NotImplementedError。
         cfg = NoPEDSAMLAConfig(
             num_attention_heads=4,
@@ -638,7 +652,8 @@ class TestNoPEDSAMLAConfigValidatesAssignment:
 
 @pytest.mark.gpu
 class TestGlm53StandardLayerHFRoundTrip:
-    """StandardDecoderLayer + HyperConnection + Glm53StackHooks 的 HF 张量与 LoadSpec 往返公开行为。"""
+    """StandardDecoderLayer + HyperConnection + Glm53StackHooks 的 HF 张量与
+    LoadSpec 往返公开行为。"""
 
     def test_tiny_model_hf_tensors_loadspec_roundtrip(self, tmp_path):
         # 全部参数/缓冲经 to_hf_key_list -> param_to_safetensor 写入真实 safetensors，再经 LoadSpec + hf_tensor_to_canonical 读回逐位一致

@@ -16,7 +16,8 @@ class AttnOpOutputs(TypedDict):
 
 
 def _doc_ids_from_cu_seqlens(cu_seqlens: torch.Tensor, total_tokens: int) -> torch.Tensor:
-    """Vectorized, compile-safe document IDs for packed tokens (1D `[total_tokens]`)."""
+    """Vectorized, compile-safe document IDs for packed tokens (1D
+    `[total_tokens]`)."""
     pos = torch.arange(total_tokens, device=cu_seqlens.device)
     # 对完整 cu_seqlens 计数减 1（首项为 0）等价于 searchsorted(cu_seqlens[1:-1], right=True)，
     # 且避免负索引切片 1:-1 在动态维下将 size(0) 特化为常量 2 触发 ConstraintViolationError。

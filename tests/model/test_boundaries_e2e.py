@@ -1,4 +1,5 @@
 """``check_model_boundaries.py`` R13/R15 shim 规则、端到端执行与运行时边界行为测试。
+
 - TestModelBoundaryCheckerR13R15Rules
   - test_r13_dense_moe_compose_pure_shims_only, test_r1_r13_non_literal_all_rejected
   - test_r13_no_model_private_dirs_in_module_core, test_r13_ops_module_model_hf_pure_cross_package_shims_banned

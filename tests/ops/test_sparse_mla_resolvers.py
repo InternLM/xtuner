@@ -76,7 +76,8 @@ _ENSURE_RUNTIME_IDS = [entry[3] for entry in _ENSURE_RUNTIME_HELPERS]
 
 
 class TestSparseMLAResolvers:
-    """验证 sparse_mla / dsa_indexer OpBackend 的 is_available 与 device/可选依赖契约一致。"""
+    """验证 sparse_mla / dsa_indexer OpBackend 的 is_available 与
+    device/可选依赖契约一致。"""
 
     def test_all_non_torch_backends_unavailable_on_cpu(self) -> None:
         # 验证全部 8 个非 torch CUDA 算子实例在 CPU 下不可用，10 个后端名解析时调用 require_available("cpu") 且伪造别名已删除

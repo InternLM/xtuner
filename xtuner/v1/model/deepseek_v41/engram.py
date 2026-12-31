@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DeepSeek-V4.1 Engram: compressed-token N-gram hashing, adaptive routing config, and gated memory."""
+"""DeepSeek-V4.1 Engram: compressed-token N-gram hashing, adaptive routing
+config, and gated memory."""
 
 from __future__ import annotations
 
@@ -82,7 +83,8 @@ class EngramConfig(BaseModel):
         table_idx: int = 0,
         param_dtype: torch.dtype = torch.bfloat16,
     ) -> ConcreteRoutingPolicy:
-        """Resolve ``routing_policy`` statically for ``world_size`` and table ``table_idx``."""
+        """Resolve ``routing_policy`` statically for ``world_size`` and table
+        ``table_idx``."""
         if world_size <= 1:
             return "replicated"
         if self.routing_policy != "auto":
@@ -114,7 +116,8 @@ class EngramConfig(BaseModel):
         return "hierarchical_all2all"
 
     def validate_resume_compatibility(self, saved_engram: Mapping[str, Any]) -> None:
-        """Fail fast before DCP load if any Engram hash-addressing invariant drifted."""
+        """Fail fast before DCP load if any Engram hash-addressing invariant
+        drifted."""
         current = self.model_dump()
         mismatched: list[str] = []
         for field in self._ADDRESSING_INVARIANT_FIELDS:
@@ -127,7 +130,8 @@ class EngramConfig(BaseModel):
 
 
 def compressed_token_map(tokenizer: Any) -> tuple[tuple[int, ...], int]:
-    """Normalize a fast tokenizer's vocabulary into the released compressed vocabulary."""
+    """Normalize a fast tokenizer's vocabulary into the released compressed
+    vocabulary."""
     import tokenizers
 
     sentinel = "\ue000"
@@ -188,7 +192,8 @@ def _next_prime(start: int, seen: set[int]) -> int:
 
 
 class EngramNgramHash(nn.Module):
-    """Hash the N-grams ending at every token into logical rows of each Engram table.
+    """Hash the N-grams ending at every token into logical rows of each Engram
+    table.
 
     Lookback never crosses a document, image, or padding boundary.
     """
@@ -248,7 +253,8 @@ class EngramNgramHash(nn.Module):
         self._register_buffers(torch.device("cpu"))
 
     def _register_buffers(self, device: torch.device) -> None:
-        """Register derived integer buffers on ``device`` (non-persistent, rebuilt from tokenizer)."""
+        """Register derived integer buffers on ``device`` (non-persistent,
+        rebuilt from tokenizer)."""
         values = {
             "token_map": self._token_map_values,
             "primes": self._prime_values,
@@ -259,7 +265,8 @@ class EngramNgramHash(nn.Module):
             self.register_buffer(name, torch.tensor(raw, dtype=torch.long, device=device), persistent=False)
 
     def init_weights(self) -> None:
-        """Restore derived integer buffers after meta-device materialization."""
+        """Restore derived integer buffers after meta-device
+        materialization."""
         self._register_buffers(self.token_map.device)
 
     @torch.no_grad()
@@ -270,7 +277,8 @@ class EngramNgramHash(nn.Module):
         token_mask: torch.Tensor | None = None,
         sequence_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Hash N-grams of an input sequence or SP halo window into logical table row IDs."""
+        """Hash N-grams of an input sequence or SP halo window into logical
+        table row IDs."""
         if input_ids.ndim != 2 or input_ids.dtype not in (torch.int32, torch.int64):
             raise ValueError("Engram input_ids must be an int32/int64 tensor of shape [batch, sequence]")
         if self.token_map.device != input_ids.device:
@@ -314,7 +322,8 @@ def _engram_gate(
     eps: float,
     token_mask: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Inject the normalized, signed-square-root-gated memory value into the FP32 streams."""
+    """Inject the normalized, signed-square-root-gated memory value into the
+    FP32 streams."""
     hc_mult, hidden_size = q_weight.shape
     key = key.float().unflatten(-1, (hc_mult, hidden_size))
     hidden = hidden_states.float()

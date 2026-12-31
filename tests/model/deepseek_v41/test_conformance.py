@@ -1,4 +1,6 @@
-"""Tier 2 严格挂载盘 F3 ``ModelConformanceSuite``（``@pytest.mark.mounted_conformance``，零 SkipTest/pytest.skip）。
+"""Tier 2 严格挂载盘 F3
+``ModelConformanceSuite``（``@pytest.mark.mounted_conformance``，零
+SkipTest/pytest.skip）。
 
 - TestDeepSeekV41MountedConformance
   - test_hf_save_load_byte_equal_roundtrip / test_rl_weight_iterator_hf_parity / test_decoder_layer_fwd_bwd_bitwise_parity_with_hf
@@ -71,7 +73,8 @@ _SPEC = ModelConformanceSpec(
 
 @pytest.mark.mounted_conformance
 class TestDeepSeekV41MountedConformance(ModelConformanceSuite):
-    """deepseek_v41 L0+L20+L21+L24 挂载盘严格 F3 门禁（环境变量 ``XTUNER_TEST_DEEPSEEK_V41_CONFORMANCE_WEIGHTS``）。
+    """deepseek_v41 L0+L20+L21+L24 挂载盘严格 F3 门禁（环境变量
+    ``XTUNER_TEST_DEEPSEEK_V41_CONFORMANCE_WEIGHTS``）。
 
     完整覆盖 SWA(L0) + Full/Candidate(L1<-L20) + Reuse(L2<-L21) + Reindex(L3<-L24) 跨层 CSA2Carry 与重入 AC 门禁。
     """

@@ -8,10 +8,10 @@ so reentrant activation checkpointing keeps autograd edges across layers), and s
 """
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Generic
 
 import torch
-from typing_extensions import Generic, TypeVar
+from typing_extensions import TypeVar
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module.decoder_layer.contract import LayerForwardOutput
@@ -23,7 +23,8 @@ AccT = TypeVar("AccT", default=Any)
 
 
 class StackHooks(Generic[MetaT, CarryT, AccT]):
-    """Declarative cross-layer dataflow hooks driven by the ``TransformerBackbone`` stack loop.
+    """Declarative cross-layer dataflow hooks driven by the
+    ``TransformerBackbone`` stack loop.
 
     Subclasses override only the hooks a model needs; the default implementation is a zero-behavior
     passthrough (identity on ``hidden_states``, ``next_carry`` direct flow, no extra offload tensors).
@@ -32,7 +33,8 @@ class StackHooks(Generic[MetaT, CarryT, AccT]):
     def before_stack(
         self, hidden_states: torch.Tensor, seq_ctx: SequenceContext
     ) -> tuple[torch.Tensor, MetaT | None, CarryT | None, AccT | None]:
-        """Prepare per-forward static metadata, initial dynamic carry, and side stack accumulator."""
+        """Prepare per-forward static metadata, initial dynamic carry, and side
+        stack accumulator."""
         return hidden_states, None, None, None
 
     def layer_schedule(self, layer_keys: Sequence[str]) -> Sequence[str]:
@@ -47,13 +49,15 @@ class StackHooks(Generic[MetaT, CarryT, AccT]):
         carry: CarryT | None,
         stack_acc: AccT | None,
     ) -> CarryT | None:
-        """Prepare per-layer ``carry`` outside ``CheckpointWrapper`` (e.g. attach hoisted lookups or filter carry)."""
+        """Prepare per-layer ``carry`` outside ``CheckpointWrapper`` (e.g.
+        attach hoisted lookups or filter carry)."""
         return carry
 
     def offload_tensors_for_layer(
         self, layer_idx: int, hidden_states: torch.Tensor, carry: CarryT | None
     ) -> list[torch.Tensor]:
-        """Extra tensors offloaded alongside ``hidden_states`` inside this layer's offload window.
+        """Extra tensors offloaded alongside ``hidden_states`` inside this
+        layer's offload window.
 
         LAST-CONSUMER INVARIANT: ``xtuner/v1/utils/activation_offload.py:106`` runs in-place
         ``tensor.storage().resize_(0)`` when the next offload window starts. Therefore a cross-layer
@@ -73,7 +77,8 @@ class StackHooks(Generic[MetaT, CarryT, AccT]):
         carry: CarryT | None,
         stack_acc: AccT | None,
     ) -> tuple[torch.Tensor, CarryT | None]:
-        """Run outside ``CheckpointWrapper``: collect ``tap_feature`` into ``stack_acc``, inject DeepStack, launch prefetch."""
+        """Run outside ``CheckpointWrapper``: collect ``tap_feature`` into
+        ``stack_acc``, inject DeepStack, launch prefetch."""
         return hidden_states, layer_out.next_carry
 
     def after_stack(
@@ -83,7 +88,8 @@ class StackHooks(Generic[MetaT, CarryT, AccT]):
         carry: CarryT | None,
         stack_acc: AccT | None = None,
     ) -> torch.Tensor:
-        """Finalize stack output (e.g. collapse mHC streams); runs BEFORE draft head and final ``norm``."""
+        """Finalize stack output (e.g. collapse mHC streams); runs BEFORE draft
+        head and final ``norm``."""
         return hidden_states
 
     def extract_draft_context(

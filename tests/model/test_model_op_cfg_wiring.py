@@ -219,7 +219,8 @@ class TestBackboneModelOpCfgWiring:
 
 
 class TestRank7SparseModelsOpCfgAndLiveOracle:
-    """验证 DeepSeek-V4.1（CSA2/DSpark）、GLM-5.2 与 GLM-5.3 的 op_cfg 接线与实时 oracle 切换。"""
+    """验证 DeepSeek-V4.1（CSA2/DSpark）、GLM-5.2 与 GLM-5.3 的 op_cfg 接线与实时 oracle
+    切换。"""
 
     def test_deepseek_v41_backbone_and_dspark_op_cfg_and_live_oracle(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证 DeepseekV41 主干与 DSpark 透传全套 op_cfg，CSA2 构建期校验 sink 且前向零重复解析并实时响应 XTUNER_HF_IMPL
@@ -315,7 +316,7 @@ class TestRank7SparseModelsOpCfgAndLiveOracle:
         assert layer1.self_attn.indexer.k_norm.rms_norm_op is TORCH_RMS_NORM
 
         assert model.mtp is not None
-        stage0 = model.mtp[0]
+        stage0: Any = model.mtp[0]
         assert stage0.main_norm is not None and stage0.main_norm.rms_norm_op is TORCH_RMS_NORM
         assert stage0.norm is not None and stage0.norm.rms_norm_op is TORCH_RMS_NORM
         assert stage0.self_attn.q_norm.rms_norm_op is TORCH_RMS_NORM
@@ -505,7 +506,8 @@ class TestRank7SparseModelsOpCfgAndLiveOracle:
 
 
 class TestPureFunctionalDropoutAndInternS1Vision:
-    """验证纯算子包 ops/others.py 零 nn.Module 子类导出与 intern_s1/vision.py 本地 _Dropout。"""
+    """验证纯算子包 ops/others.py 零 nn.Module 子类导出与 intern_s1/vision.py 本地
+    _Dropout。"""
 
     def test_ops_others_exports_zero_nn_module_subclasses_and_intern_s1_dropout_works(
         self, monkeypatch: pytest.MonkeyPatch

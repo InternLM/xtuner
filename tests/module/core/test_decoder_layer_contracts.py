@@ -1,4 +1,5 @@
 """``StandardDecoderLayer`` 公开前向、残差、跨层负载与编译契约测试。
+
 - TestStandardDecoderLayer
   - test_dense_forward_and_micro_batch_parity 验证 Dense StandardDecoderLayer 单批返回 LayerForwardOutput 且微批 list 与逐微批单批一致
   - test_moe_single_batch_inline_self_mlp_call 验证 MoE 单批内联直调 self.mlp 模块 forward 并返回 router_results

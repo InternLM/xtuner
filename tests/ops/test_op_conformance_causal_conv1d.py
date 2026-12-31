@@ -349,7 +349,8 @@ class TestFLACausalConv1dConformance(OpConformanceSuite):
 
 @pytest.mark.gpu
 class TestDaoCausalConv1dConformance(OpConformanceSuite):
-    """DaoCausalConv1dOp(k=4) 的 GPU 候选核 vs Torch Oracle 一致性门禁（含 halo_prefix 零内核拼接）。"""
+    """DaoCausalConv1dOp(k=4) 的 GPU 候选核 vs Torch Oracle 一致性门禁（含 halo_prefix
+    零内核拼接）。"""
 
     SPEC = OpConformanceSpec(
         name="dao_causal_conv1d_k4_gpu",

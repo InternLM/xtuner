@@ -52,7 +52,8 @@ from .causal_conv import active_causal_conv1d_op, run_causal_conv1d
 
 
 class FusedRMSNormGated(nn.Module):
-    """Local gated RMSNorm matching FLA's parameter layout without importing `fla` at module load."""
+    """Local gated RMSNorm matching FLA's parameter layout without importing
+    `fla` at module load."""
 
     def __init__(
         self,
@@ -123,7 +124,8 @@ class FusedRMSNormGated(nn.Module):
 
 
 class KDAShortConvolution(nn.Conv1d):
-    """Depthwise causal conv parameter holder with an explicit weight/bias override for SP."""
+    """Depthwise causal conv parameter holder with an explicit weight/bias
+    override for SP."""
 
     def __init__(
         self,

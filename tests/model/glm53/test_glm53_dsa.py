@@ -1,4 +1,5 @@
-"""GLM-5.3-Flash 的 clamped SwiGLU 与 KPool indexer，见 doc/xtuner_glm5p3flash_design.md F5。
+"""GLM-5.3-Flash 的 clamped SwiGLU 与 KPool indexer，见
+doc/xtuner_glm5p3flash_design.md F5。
 
 TestClampedSwiglu
     test_matches_hf_glm5next_text_mlp                        dense MLP 与 HF 逐值一致
@@ -77,9 +78,12 @@ class TestClampedSwiglu:
         torch.testing.assert_close(xtuner_out, hf_out, atol=1e-5, rtol=1e-5)
 
     def test_unlimited_mlp_still_honours_hidden_act(self):
-        """Clamping is GLM-5.3-Flash-specific; the elementwise activation is not. `DenseMLP`
+        """Clamping is GLM-5.3-Flash-specific; the elementwise activation is
+        not. `DenseMLP`
+
         must keep deriving it from `hidden_act` (vision towers and InternVL use gelu), so a
-        no-limit MLP is exactly `gelu(gate) * up` -- not a hardcoded silu."""
+        no-limit MLP is exactly `gelu(gate) * up` -- not a hardcoded silu.
+        """
         # 不设 limit 时激活函数仍由 hidden_act 决定，限幅是 GLM-5.3 专属而非默认。
         torch.manual_seed(2)
         mlp = DenseMLPConfig(hidden_size=4, intermediate_size=6, hidden_act="gelu").build()
@@ -88,9 +92,12 @@ class TestClampedSwiglu:
         torch.testing.assert_close(mlp(x), expected)
 
     def test_routed_experts_use_the_same_clamp_as_shared_experts(self):
-        """The 288 routed experts run the fused gate_up path (``MoEBlock.moe_act``), not
-        ``MoEMLP``. HF clamps there too (``Glm5NextTextExperts._apply_gate``); verify the
-        fused activation here, before the F6 model config wires it into the text model."""
+        """The 288 routed experts run the fused gate_up path
+        (``MoEBlock.moe_act``), not ``MoEMLP``.
+
+        HF clamps there too (``Glm5NextTextExperts._apply_gate``); verify the
+        fused activation here, before the F6 model config wires it into the text model.
+        """
         from xtuner.v1.module.decoder_layer.moe_components import MoEActFnConfig
 
         act = MoEActFnConfig(act_type="clamped_swiglu", clip_limit=10.0).build()
@@ -99,9 +106,12 @@ class TestClampedSwiglu:
         torch.testing.assert_close(act(fused, split_dim=-1), expected.reshape(1, 1))
 
     def test_clamped_swiglu_without_a_limit_is_rejected_at_config_time(self):
-        """Without `clip_limit` the activation reaches `gate.clamp(max=None)`, whose
-        `RuntimeError: At least one of 'min' or 'max' must not be None` says nothing about the
-        misconfiguration. Fail where the mistake is made instead."""
+        """Without `clip_limit` the activation reaches `gate.clamp(max=None)`,
+        whose `RuntimeError: At least one of 'min' or 'max' must not be None`
+        says nothing about the misconfiguration.
+
+        Fail where the mistake is made instead.
+        """
         # 缺 clip_limit 要在构造配置时报错，而不是到 forward 里 clamp(max=None)。
         from pydantic import ValidationError
 
@@ -145,8 +155,9 @@ def _seq_ctx(doc_lens: list[int]) -> SequenceContext:
 
 
 def _sp_seq_ctx(doc_lens: list[int], *, sp_size: int, sp_rank: int) -> SequenceContext:
-    """A shard as ``SequenceContext.split()`` produces it: **global** ``cu_seq_lens_q``, local
-    ``input_ids``, and ``shard_start``/``shard_size`` marking this rank's contiguous slice."""
+    """A shard as ``SequenceContext.split()`` produces it: **global**
+    ``cu_seq_lens_q``, local ``input_ids``, and ``shard_start``/``shard_size``
+    marking this rank's contiguous slice."""
     total = sum(doc_lens)
     assert total % sp_size == 0
     local = total // sp_size
@@ -398,9 +409,9 @@ class TestKpoolSelection:
 
 
 class TestKpoolSequenceParallel:
-    """KPool bookkeeping must live in the same *global* token coordinate system as
-    ``cu_seq_lens_q`` (which ``SequenceContext.split`` leaves unsharded), exactly like
-    ``SequenceContext.packed_causal_query_ranges``."""
+    """KPool bookkeeping must live in the same *global* token coordinate system
+    as ``cu_seq_lens_q`` (which ``SequenceContext.split`` leaves unsharded),
+    exactly like ``SequenceContext.packed_causal_query_ranges``."""
 
     def test_sharded_queries_select_the_same_tokens_as_non_sp(self):
         """Full chain on a shard: pools are built over the whole sequence, only the queries are

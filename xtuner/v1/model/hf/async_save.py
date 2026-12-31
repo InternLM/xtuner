@@ -1,4 +1,5 @@
-"""Multiprocess async HF snapshot staging, file-lock serialization, and Gloo finalize coordinator (Rank 6)."""
+"""Multiprocess async HF snapshot staging, file-lock serialization, and Gloo
+finalize coordinator (Rank 6)."""
 
 from __future__ import annotations
 
@@ -33,7 +34,8 @@ __all__ = ["_AsyncSaveMixin"]
 
 
 class _AsyncSaveMixin:
-    """Mixin coordinating forked async HF writers, pinned CPU snapshot caches, file locks, and Gloo commits."""
+    """Mixin coordinating forked async HF writers, pinned CPU snapshot caches,
+    file locks, and Gloo commits."""
 
     if TYPE_CHECKING:
         model: BaseModel[Any]
@@ -91,7 +93,7 @@ class _AsyncSaveMixin:
         safetensors_prefix: str = "model",
         device: torch.device | str = "cpu",
         skip_names: set[str] | None = None,
-    ) -> Generator[tuple[str, list[str], list[torch.Tensor]], None, None]:
+    ) -> Generator[tuple[str, list[str], list[torch.Tensor]]]:
         save_rank = dist.get_rank() if dist.is_initialized() else 0
         saved_names: set[str] = set(skip_names or ())
         safetensor_index = 0

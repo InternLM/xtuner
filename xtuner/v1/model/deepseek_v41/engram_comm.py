@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Collective lookup and backward gradient kernels for Engram v2 sharded tables.
+"""Collective lookup and backward gradient kernels for Engram v2 sharded
+tables.
 
 Implements three communication topologies with a single D2H sync per hop:
   1. Direct 1-hop global All-to-All (``_DirectAll2AllLookupFn``) with optional local request coalescing.
@@ -46,7 +47,8 @@ def _accumulate_local_rows_grad(
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Scatter-add incoming row gradients into local owner storage and divide by ``divisor``.
+    """Scatter-add incoming row gradients into local owner storage and divide
+    by ``divisor``.
 
     When ``out`` is provided, accumulates scaled gradients in-place into ``out`` without allocating
     an extra full-shard gradient buffer.
@@ -82,7 +84,8 @@ def _coalesce_row_grads_fp32(
     unique_count: int,
     wire_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Pre-aggregate duplicate row gradients in FP32 before narrowing to ``wire_dtype``."""
+    """Pre-aggregate duplicate row gradients in FP32 before narrowing to
+    ``wire_dtype``."""
     if unique_count == 0:
         return row_grads.new_empty((0, row_grads.shape[1]), dtype=wire_dtype)
     acc = torch.zeros((unique_count, row_grads.shape[1]), dtype=torch.float32, device=row_grads.device)
@@ -95,7 +98,8 @@ def _resolve_backward_wire_dtype(
     weight_dtype: torch.dtype,
     coalesce_requests: bool,
 ) -> torch.dtype:
-    """Choose a globally consistent collective gradient dtype from ``coalesce_requests``."""
+    """Choose a globally consistent collective gradient dtype from
+    ``coalesce_requests``."""
     # 通信线宽必须由跨卡一致的 coalesce_requests 决定，不能依赖本卡或代理卡局部是否命中非空行（coalesce_inv）。
     if not coalesce_requests:
         return wire_dtype
@@ -103,7 +107,8 @@ def _resolve_backward_wire_dtype(
 
 
 def _existing_local_grad(weight_param: torch.nn.Parameter) -> torch.Tensor | None:
-    """Return existing local gradient storage for in-place accumulation when already allocated."""
+    """Return existing local gradient storage for in-place accumulation when
+    already allocated."""
     grad = weight_param.grad
     if grad is None:
         return None
@@ -111,7 +116,8 @@ def _existing_local_grad(weight_param: torch.nn.Parameter) -> torch.Tensor | Non
 
 
 def _accumulate_param_grad_async(weight_param: torch.nn.Parameter, local_grad: torch.Tensor) -> None:
-    """Accumulate an async-stream local gradient shard directly onto ``weight_param.grad``."""
+    """Accumulate an async-stream local gradient shard directly onto
+    ``weight_param.grad``."""
     if weight_param.grad is None:
         if isinstance(weight_param, DTensor):
             weight_param.grad = DTensor.from_local(
@@ -144,7 +150,8 @@ def _run_async_param_grad(
     saved_tensors: tuple[torch.Tensor | None, ...],
     compute_local_grad: Callable[[torch.Tensor | None], torch.Tensor],
 ) -> None:
-    """Compute and accumulate ``async_param.grad`` on the shared Engram stream (with sync fallback)."""
+    """Compute and accumulate ``async_param.grad`` on the shared Engram stream
+    (with sync fallback)."""
     engram_stream = stream_manager.get_stream(gradient.device) if stream_manager is not None else None
     existing_grad = _existing_local_grad(async_param)
     if engram_stream is not None and gradient.is_cuda:
@@ -168,7 +175,8 @@ def _run_async_param_grad(
 
 
 class _DirectAll2AllLookupFn(torch.autograd.Function):
-    """One-hop global All-to-All lookup with optional local deduplication and FP32 owner accumulation."""
+    """One-hop global All-to-All lookup with optional local deduplication and
+    FP32 owner accumulation."""
 
     @staticmethod
     @torch.compiler.disable
@@ -261,7 +269,8 @@ class _DirectAll2AllLookupFn(torch.autograd.Function):
 
 
 class _HierarchicalAll2AllLookupFn(torch.autograd.Function):
-    """Two-hop NVLink -> proxy ``torch.unique`` -> IB lookup for multi-node giant tables."""
+    """Two-hop NVLink -> proxy ``torch.unique`` -> IB lookup for multi-node
+    giant tables."""
 
     @staticmethod
     @torch.compiler.disable
@@ -401,7 +410,8 @@ class _HierarchicalAll2AllLookupFn(torch.autograd.Function):
 
 
 class _IntraGroupFSDPLookupFn(torch.autograd.Function):
-    """One-hop intra-node NVLink lookup on FSDP2-unsharded owner shards (cross-node handled by FSDP2)."""
+    """One-hop intra-node NVLink lookup on FSDP2-unsharded owner shards (cross-
+    node handled by FSDP2)."""
 
     @staticmethod
     @torch.compiler.disable

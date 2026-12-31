@@ -139,7 +139,8 @@ def resolve_group_gemm_op(
 
 
 class _LegacyAutoPermute:
-    """Legacy `permute` proxy for external callers of `xtuner.v1.ops.permute`."""
+    """Legacy `permute` proxy for external callers of
+    `xtuner.v1.ops.permute`."""
 
     @property
     def __name__(self) -> str:

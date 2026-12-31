@@ -1,4 +1,5 @@
-"""Released model static re-exports (frozen set, D1) and lazy ``model_mapping``.
+"""Released model static re-exports (frozen set, D1) and lazy
+``model_mapping``.
 
 存量已发布模型保持可导入以兼容外部脚本；模型家族属性与 ``get_model_config_from_hf`` 在首次访问时按需导入，
 避免仅导入 ``xtuner.v1.model`` 或 ``xtuner.v1.model.core`` 时拉入 HF 依赖或其余家族。新增模型只注册到

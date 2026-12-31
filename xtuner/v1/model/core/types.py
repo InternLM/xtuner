@@ -151,11 +151,13 @@ class XTunerBaseModelConfig(PydanticBaseModel):
         self.hf_config.save_pretrained(hf_path)
 
     def patch_hf_config_for_export(self, raw_cfg: dict[str, Any], report: Any) -> None:
-        """Align an exported HF config dict in memory with the exported weights (default no-op)."""
+        """Align an exported HF config dict in memory with the exported weights
+        (default no-op)."""
         return None
 
     def validate_resume_compatibility(self, saved_model_cfg: Mapping[str, Any]) -> None:
-        """Fail fast before DCP load when incompatible model config fields drifted across resume."""
+        """Fail fast before DCP load when incompatible model config fields
+        drifted across resume."""
         return None
 
     @classmethod
@@ -279,7 +281,8 @@ def _merge_flat_updates(base: Any, updates: Mapping[str, Any]) -> Any:
 
 
 def _fold_legacy_flat_component_kwargs(cls: type[PydanticBaseModel], data: Any) -> Any:
-    """Fold legacy flat component kwargs into norm_cfg / mlp_cfg / moe_ffn_cfg at the API boundary."""
+    """Fold legacy flat component kwargs into norm_cfg / mlp_cfg / moe_ffn_cfg
+    at the API boundary."""
     if not isinstance(data, Mapping):
         return data
     d = dict(data)
@@ -385,7 +388,8 @@ class TransformerConfig(XTunerBaseModelConfig):
     @model_validator(mode="before")
     @classmethod
     def _handle_legacy_rope_params(cls, data: Any) -> Any:
-        """Handle legacy rope_theta and rope_scaling_cfg construction parameters."""
+        """Handle legacy rope_theta and rope_scaling_cfg construction
+        parameters."""
         if not isinstance(data, Mapping):
             return data
         d = dict(data)
@@ -491,7 +495,8 @@ class TransformerConfig(XTunerBaseModelConfig):
 
     @rope_theta.setter
     def rope_theta(self, value: float | None) -> None:
-        """Set rope_theta and update rope_parameters_cfg (backward compatibility)."""
+        """Set rope_theta and update rope_parameters_cfg (backward
+        compatibility)."""
         cfg = self.rope_parameters_cfg
         if cfg is None:
             if value is not None:
@@ -511,7 +516,8 @@ class TransformerConfig(XTunerBaseModelConfig):
 
     @rope_scaling_cfg.setter
     def rope_scaling_cfg(self, value: object | None) -> None:
-        """Set rope_scaling_cfg and update rope_parameters_cfg (backward compatibility)."""
+        """Set rope_scaling_cfg and update rope_parameters_cfg (backward
+        compatibility)."""
         cfg = self.rope_parameters_cfg or DefaultRoPEConfig()
         if value is None:
             updates: dict[str, Any] = {
@@ -623,7 +629,8 @@ class TransformerConfig(XTunerBaseModelConfig):
         *,
         is_moe: bool | None = None,
     ) -> StandardDecoderLayerConfig:
-        """Assemble the declarative StandardDecoderLayerConfig for one decoder layer."""
+        """Assemble the declarative StandardDecoderLayerConfig for one decoder
+        layer."""
         if is_moe is None:
             is_moe = False
         attention = self.linear_attention if layer_type == "linear_attention" else self.attention
@@ -850,7 +857,8 @@ class MoEConfig(TransformerConfig):
         return self
 
     def to_moe_ffn_config(self) -> MoEFFNConfig:
-        """Return the routed/shared expert FFN config carried by this model config."""
+        """Return the routed/shared expert FFN config carried by this model
+        config."""
         return self.moe_ffn_cfg.model_copy(update={"hidden_size": self.hidden_size})
 
     def layer_config(

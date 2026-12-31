@@ -1,4 +1,5 @@
 """``model_core`` F2 绑权参数身份、循环调度预取与 FSDPSharder/FSDPBlockGroup 契约测试。
+
 - TestF2TiedIdentityAndLoopedPrefetch
   - test_tied_dense_and_moe_preserve_param_identity_across_build_meta_and_fully_shard, test_tied_moe_fp32_lm_head_pins_both_embed_and_head, test_materialize_meta_preserving_ties_rebinds_nested_backbone, test_looped_schedule_skips_ambiguous_static_prefetch, test_fp32_cast_preserves_tied_param_identity, test_replicate_other_params_dedups_tied_params, test_looped_schedule_monotonic_step_and_unique_router_keys, test_wire_prefetch_guards_looped_schedule_end
 - TestFSDPTopologyAndSelectiveAC
@@ -138,7 +139,8 @@ class _PosLayer(DecoderLayerContract):
 
 
 class _ListDraftHead(DraftHead):
-    """Minimal DraftHead over an nn.ModuleList of stages for FSDP/AC/prefetch topology tests."""
+    """Minimal DraftHead over an nn.ModuleList of stages for FSDP/AC/prefetch
+    topology tests."""
 
     def __init__(self, stages: list[nn.Module]) -> None:
         super().__init__()
@@ -175,7 +177,8 @@ class _ListDraftHead(DraftHead):
 
 
 class _TinyBackbone(TransformerBackbone):
-    """Minimal TransformerBackbone with configurable rotary and parallel draft mtp."""
+    """Minimal TransformerBackbone with configurable rotary and parallel draft
+    mtp."""
 
     def __init__(self, config: TransformerConfig, *, rotary_kind: str = "single", n_mtp_stages: int = 0):
         self._rotary_kind = rotary_kind
@@ -210,7 +213,8 @@ class _TinyBackbone(TransformerBackbone):
 
 
 class _StackCarryHooks(StackHooks[Any, Any, Any]):
-    """Stateless StackHooks carrying per-layer inputs via immutable tuple carry."""
+    """Stateless StackHooks carrying per-layer inputs via immutable tuple
+    carry."""
 
     def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext):
         return hidden_states, None, (hidden_states.mean(dim=-2),), None
@@ -825,8 +829,10 @@ class TestFSDPTopologyAndSelectiveAC:
                     ),
                     materialize_device="cpu",
                 )
-                assert isinstance(model.mtp[0], CheckpointWrapper)
-                assert isinstance(model.mtp[1], CheckpointWrapper) is expected_last_ac
+                mtp = model.mtp
+                assert mtp is not None
+                assert isinstance(mtp[0], CheckpointWrapper)
+                assert isinstance(mtp[1], CheckpointWrapper) is expected_last_ac
                 # recompute_last_layer 只影响 AC 范围：主干末层仍全量 AC 且 reshard_after_forward 始终为 True
                 assert isinstance(model.layers["3"], CheckpointWrapper)
                 last_pg = model.layers["3"]._get_fsdp_state()._fsdp_param_group

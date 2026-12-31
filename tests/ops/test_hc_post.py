@@ -1,4 +1,4 @@
-"""mHC hc_post 的 Triton 融合实现，见 doc/xtuner_glm5p3flash_design.md F4。
+"""MHC hc_post 的 Triton 融合实现，见 doc/xtuner_glm5p3flash_design.md F4。
 
 TestHCPostFused
     test_forward_matches_reference                前向与 eager 参考一致
@@ -110,7 +110,7 @@ class TestHCPostFused:
         eager = hc_post_fused(x, residual, post, comb)
 
         compiled_fn = torch.compile(hc_post_fused, fullgraph=True)
-        x2, residual2, post2, comb2 = [t.detach().clone().requires_grad_(True) for t in (x, residual, post, comb)]
+        x2, residual2, post2, comb2 = (t.detach().clone().requires_grad_(True) for t in (x, residual, post, comb))
         compiled = compiled_fn(x2, residual2, post2, comb2)
         # custom_op is opaque to dynamo → forward must be bit-identical to eager.
         assert torch.equal(eager, compiled)
@@ -170,7 +170,7 @@ class TestHCPostFP32Precision:
         if noncontiguous:
             inputs = [t.transpose(0, 1).contiguous().transpose(0, 1) for t in inputs]
             assert all(not t.is_contiguous() for t in inputs)
-        x, residual, post, comb = [t.double() for t in inputs]
+        x, residual, post, comb = (t.double() for t in inputs)
         grad = torch.randn_like(inputs[1])
         g = grad.double()
         truth = post.unsqueeze(-1) * x.unsqueeze(-2) + torch.einsum("...ij,...id->...jd", comb, residual)

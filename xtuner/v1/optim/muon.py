@@ -289,7 +289,8 @@ def _adamw_update_chunked(
     *,
     limit: int | None = None,
 ) -> None:
-    """Apply ``adamw_update`` in bounded-memory chunks when ``X.numel()`` exceeds ``limit``."""
+    """Apply ``adamw_update`` in bounded-memory chunks when ``X.numel()``
+    exceeds ``limit``."""
     if X.numel() == 0:
         return
     effective_limit = _safe_foreach_numel() if limit is None else limit
@@ -1917,7 +1918,8 @@ def adamw_update_serial_async(
     M_host: list[Tensor] | None = None,
     V_host: list[Tensor] | None = None,
 ) -> Generator[None, None, None]:
-    """Async wrapper around serial/chunked AdamW updates for oversized shards."""
+    """Async wrapper around serial/chunked AdamW updates for oversized
+    shards."""
     assert len(X) == len(G) == len(M) == len(V)
     for idx, (x, g, m, v) in enumerate(zip(X, G, M, V, strict=True)):
         _adamw_update_chunked(x, g, m, v, lr, beta1, beta2, weight_decay, step, epsilon)

@@ -1,4 +1,5 @@
-"""HF save-bucket streaming, tensor sharding helpers, and F2 config export cleanup (Rank 6)."""
+"""HF save-bucket streaming, tensor sharding helpers, and F2 config export
+cleanup (Rank 6)."""
 
 from __future__ import annotations
 
@@ -49,7 +50,8 @@ class _HFSaveBucketItem(NamedTuple):
 
 
 def update_weight_map_from_safetensors_index(weight_map: dict[str, str], hf_dir: Path | str) -> None:
-    """Merge ``hf_dir/model.safetensors.index.json`` entries into ``weight_map``."""
+    """Merge ``hf_dir/model.safetensors.index.json`` entries into
+    ``weight_map``."""
     with open(Path(hf_dir) / "model.safetensors.index.json", encoding="utf-8") as f:
         weight_map.update(json.load(f)["weight_map"])
 
@@ -60,7 +62,8 @@ def export_hf_config_dict(
     *,
     model: BaseModel[Any] | None = None,
 ) -> dict[str, Any]:
-    """Return a deep-copied HF config dict with export patches and F2 scoped quantization cleanup applied."""
+    """Return a deep-copied HF config dict with export patches and F2 scoped
+    quantization cleanup applied."""
     cfg = copy.deepcopy(dict(raw_config))
     if model is not None:
         _apply_hf_config_export_patches(cfg, model, report)
@@ -85,7 +88,8 @@ def _normalize_export_report(report: _ReportLike) -> ExportedWeightReport | Towe
 
 
 def _apply_scoped_quantization_cleanup(cfg_dict: dict[str, Any], report: _ReportLike) -> dict[str, Any]:
-    """Strip stale ``quantization_config`` per config scope from verified export provenance (F2)."""
+    """Strip stale ``quantization_config`` per config scope from verified
+    export provenance (F2)."""
     if isinstance(report, TowerExportReport):
         towers: Sequence[TowerExportReport] = (report,)
     elif isinstance(report, ExportedWeightReport):
@@ -108,7 +112,8 @@ def _apply_scoped_quantization_cleanup(cfg_dict: dict[str, Any], report: _Report
 def _apply_hf_config_export_patches(
     cfg_dict: dict[str, Any], model: BaseModel[Any], report: _ReportLike
 ) -> dict[str, Any]:
-    """Invoke ``patch_hf_config_for_export`` on the model config and each compose tower config."""
+    """Invoke ``patch_hf_config_for_export`` on the model config and each
+    compose tower config."""
     rep = _normalize_export_report(report)
     hook = getattr(getattr(model, "config", None), "patch_hf_config_for_export", None)
     if callable(hook):
@@ -133,7 +138,8 @@ def _apply_hf_config_export_patches(
 
 
 class _SaveBucketMixin:
-    """Mixin owning HF save-bucket streaming, shard chunking, and per-layer batch export."""
+    """Mixin owning HF save-bucket streaming, shard chunking, and per-layer
+    batch export."""
 
     if TYPE_CHECKING:
         model: BaseModel[Any]
@@ -164,7 +170,8 @@ class _SaveBucketMixin:
         config_scope: ConfigQuantScope | None = None,
         tower_name: str | None = None,
     ) -> TowerExportReport:
-        """Build F2 provenance from actual exported dtypes and paired ``(base, scale)`` keys (no tensor pass)."""
+        """Build F2 provenance from actual exported dtypes and paired ``(base,
+        scale)`` keys (no tensor pass)."""
         keys_set = frozenset(exported_keys)
         dtypes_map: dict[str, torch.dtype] = dict(key_dtypes or {})
         if (
@@ -213,7 +220,8 @@ class _SaveBucketMixin:
     def export_hf_config_dict(
         self, report: _ReportLike | None = None, *, source_raw_config: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Export HF ``config.json`` dict aligned with actual export report (F2)."""
+        """Export HF ``config.json`` dict aligned with actual export report
+        (F2)."""
         self.ensure_load_spec_initialized()
         base: Mapping[str, Any] | None = source_raw_config if source_raw_config is not None else self.raw_hf_config
         if base is None and (hf_cfg := getattr(getattr(self.model, "config", None), "hf_config", None)) is not None:
@@ -266,7 +274,8 @@ class _SaveBucketMixin:
         self._write_hf_index(hf_dir, weight_map)
 
     def _copy_hf_aux_files(self, hf_dir: Path | str) -> None:
-        """Copy auxiliary non-``config.json``/non-``.safetensors`` files from source ``_hf_path`` directory."""
+        """Copy auxiliary non-``config.json``/non-``.safetensors`` files from
+        source ``_hf_path`` directory."""
         if self._hf_path is None:
             return
         if self._hf_path.is_dir():
@@ -473,7 +482,8 @@ class _SaveBucketMixin:
         preserved_fused_shard_group: dist.ProcessGroup | None = None,
         target_fused_key_partition: tuple[int, int] | None = None,
     ) -> Iterator[tuple[list[str], list[torch.Tensor]]]:
-        """Yield HF checkpoint tensors for runtime params (HF save and RL weight sync)."""
+        """Yield HF checkpoint tensors for runtime params (HF save and RL
+        weight sync)."""
         assert not (distributed_save and preserved_fused_shard_group is not None), "conflicting save policies"
         assert not (preserved_fused_shard_group is not None and target_fused_key_partition is not None), "conflict"
         if not params:
@@ -516,7 +526,8 @@ class _SaveBucketMixin:
         preserved_fused_shard_group: dist.ProcessGroup | None,
         target_fused_key_partition: tuple[int, int] | None,
     ) -> _HFSaveBucketItem:
-        """Normalize one runtime parameter and compile its checkpoint save policy."""
+        """Normalize one runtime parameter and compile its checkpoint save
+        policy."""
         # LoadSpec records both continuous and interleaved shard history, so every
         # parameter enters the same SavePlan path from its runtime-local tensor.
         runtime_tensor = param._local_tensor if isinstance(param, DTensor) else param

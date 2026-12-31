@@ -58,7 +58,8 @@ def checkpoint(tmp_path: Path) -> Path:
 
 
 class TestDSparkVisionLanguage:
-    """The composed model keeps image features and draft weights on their respective training paths."""
+    """The composed model keeps image features and draft weights on their
+    respective training paths."""
 
     @pytest.mark.parametrize(("freeze_text", "freeze_vision"), [(False, False), (True, False), (True, True)])
     def test_image_conditioned_training(self, freeze_text: bool, freeze_vision: bool) -> None:

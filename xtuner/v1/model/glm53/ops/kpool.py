@@ -574,7 +574,8 @@ class TorchKPoolOp(KPoolOp):
 
 
 class TileLangKPoolOp(KPoolOp):
-    """TileLang-scored KPool op with optional DeepSelect or cooperative scorer."""
+    """TileLang-scored KPool op with optional DeepSelect or cooperative
+    scorer."""
 
     supports_fullgraph_compile = False
     is_non_differentiable_selection = True

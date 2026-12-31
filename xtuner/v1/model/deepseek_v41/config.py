@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Configs of the DeepSeek-V4.1 vision tower, aligner and vision-language model.
+"""Configs of the DeepSeek-V4.1 vision tower, aligner and vision-language
+model.
 
 The release has no transformers implementation, so the fields are read from the checkpoint's
 ``config.json`` directly and keep the names of its ``vision_config``. The sizing fields of the same
@@ -95,8 +96,7 @@ class DeepseekV41VisionConfig(XTunerBaseModelConfig):
         source_dir: Path | None = None,
     ) -> Self:
         """Read the vision config from the ``config.json`` of a DeepSeek-V4.1
-        checkpoint.
-        """
+        checkpoint."""
         config, _ = _load_checkpoint_config(hf_path, source_dir=source_dir)
         vision = config["vision_config"]
         return cls(
@@ -148,8 +148,7 @@ class DeepseekV41AlignerConfig(XTunerBaseModelConfig):
         source_dir: Path | None = None,
     ) -> Self:
         """Read the aligner config from the ``config.json`` of a DeepSeek-V4.1
-        checkpoint.
-        """
+        checkpoint."""
         config, _ = _load_checkpoint_config(hf_path, source_dir=source_dir)
         return cls(
             vision_hidden_size=config["vision_config"]["hidden_size"],
@@ -159,7 +158,8 @@ class DeepseekV41AlignerConfig(XTunerBaseModelConfig):
 
 
 def _with_vision_router(text_config: DeepseekV41Config) -> DeepseekV41Config:
-    """Return ``text_config`` with the image-token router bias enabled (``router.vision_bias=True``)."""
+    """Return ``text_config`` with the image-token router bias enabled
+    (``router.vision_bias=True``)."""
     router = text_config.router
     if getattr(router, "vision_bias", False):
         return text_config

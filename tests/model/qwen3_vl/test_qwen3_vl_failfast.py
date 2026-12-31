@@ -302,14 +302,20 @@ class TestQwen3VLFailFast:
         assert cfg.model_dump() == before
         assert cfg.freeze_vision is False and cfg.freeze_projector is False
         assert llm_only.only_llm_forward is True
-        assert not any(p.requires_grad for p in llm_only.vision_tower.parameters())
-        assert not any(p.requires_grad for p in llm_only.multi_modal_projector.parameters())
+        llm_vision = llm_only.vision_tower
+        llm_proj = llm_only.multi_modal_projector
+        assert llm_vision is not None and llm_proj is not None
+        assert not any(p.requires_grad for p in llm_vision.parameters())
+        assert not any(p.requires_grad for p in llm_proj.parameters())
 
         cfg.only_llm_forward = False
         before_second = cfg.model_dump()
         with torch.device("meta"):
             multimodal = cfg.build()
         assert cfg.model_dump() == before_second
-        assert multimodal.vision_tower.training and multimodal.multi_modal_projector.training
-        assert all(p.requires_grad for p in multimodal.vision_tower.parameters())
-        assert all(p.requires_grad for p in multimodal.multi_modal_projector.parameters())
+        mm_vision = multimodal.vision_tower
+        mm_proj = multimodal.multi_modal_projector
+        assert mm_vision is not None and mm_proj is not None
+        assert mm_vision.training and mm_proj.training
+        assert all(p.requires_grad for p in mm_vision.parameters())
+        assert all(p.requires_grad for p in mm_proj.parameters())

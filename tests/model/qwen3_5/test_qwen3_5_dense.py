@@ -401,9 +401,9 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
             saved_index_path = tmpdir / "model.safetensors.index.json"
 
             if dist.get_rank() == 0:
-                with open(origin_index_path, "r") as f:
+                with open(origin_index_path) as f:
                     origin_index = json.load(f)
-                with open(saved_index_path, "r") as f:
+                with open(saved_index_path) as f:
                     saved_index = json.load(f)
 
                 cache_save_fh: dict = {}

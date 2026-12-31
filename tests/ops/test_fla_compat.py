@@ -44,7 +44,8 @@ _REQUIRES_FLA_052 = pytest.mark.skipif(not _has_fla_v052_backends(), reason="req
 def _make_lower_unit_a_inv(
     shape_prefix: tuple[int, ...], chunk_len: int, bt: int, gen: torch.Generator
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build random strictly lower-triangular ``A_raw`` and its inverse ``A_inv = (I + A_raw)^{-1}``."""
+    """Build random strictly lower-triangular ``A_raw`` and its inverse ``A_inv
+    = (I + A_raw)^{-1}``."""
     raw = torch.randn(*shape_prefix, chunk_len, chunk_len, generator=gen, dtype=torch.float64) * 0.15
     raw = torch.tril(raw, diagonal=-1)
     eye = torch.eye(chunk_len, dtype=torch.float64)
@@ -71,7 +72,8 @@ def _fp64_kda_wy_dqkg_autograd_ref(
     state_v_first: bool,
     chunk_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Independent FP64 autograd oracle of KDA inter-chunk + WY forward equations."""
+    """Independent FP64 autograd oracle of KDA inter-chunk + WY forward
+    equations."""
     B, T, H, _K = q.shape
     HV = v.shape[2]
     group = HV // H
@@ -145,7 +147,8 @@ def _fp64_common_dqkwg_autograd_ref(
     state_v_first: bool,
     chunk_spans: list[tuple[int, int, int]],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Independent FP64 autograd oracle of ``chunk_fwd_o`` + state update + delta-rule ``w`` term."""
+    """Independent FP64 autograd oracle of ``chunk_fwd_o`` + state update +
+    delta-rule ``w`` term."""
     H = q.shape[2]
     HV = v.shape[2]
     group = HV // H
@@ -566,7 +569,7 @@ class TestFlaIEEEFP32BackendNumericals:
         assert dq.shape == (B, T, H, K) and dq.dtype == q.dtype
         assert dk.shape == (B, T, H, K) and dk.dtype == k.dtype
         if use_w:
-            assert dw is not None and dw.shape == (B, T, HV, K) and dw.dtype == w.dtype
+            assert w is not None and dw is not None and dw.shape == (B, T, HV, K) and dw.dtype == w.dtype
         else:
             assert dw is None
         if gate_mode == "g":
@@ -664,7 +667,8 @@ class TestFlaIEEEFP32BackendNumericals:
 
 @_REQUIRES_FLA_052
 class TestFlaDispatchRouting:
-    """``BackendRegistry`` 在 ``allow_tf32`` 开关与 ``fp32``/``bf16`` 组合下的真实路由测试。"""
+    """``BackendRegistry`` 在 ``allow_tf32`` 开关与 ``fp32``/``bf16``
+    组合下的真实路由测试。"""
 
     def test_backend_registry_routes_strict_fp32_to_xtuner_and_keeps_bf16_on_tilelang(
         self, monkeypatch: pytest.MonkeyPatch

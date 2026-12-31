@@ -1,3 +1,5 @@
+from typing import Any
+
 import torch
 import torch.nn as nn
 from pydantic import BaseModel, ConfigDict
@@ -164,7 +166,8 @@ class AuxLossContext(nn.Module):
         z_ctx: list[ZLossContext] | ZLossContext | None,
         non_pad_token: int,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
-        """Finalize split auxiliary losses and expert counts from runtime state."""
+        """Finalize split auxiliary losses and expert counts from runtime
+        state."""
         balancing_list = _as_list(balancing_ctx)
         spec_list, self._spec_per_call = self._spec_per_call, []
         buckets: dict[tuple[int, int], list[int]] = {}
@@ -239,7 +242,8 @@ class AuxLossContext(nn.Module):
         return balancing_loss, z_loss, tokens_per_expert_global
 
     def _cal_tokens_per_expert(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Stack per-layer expert counts and produce both local and globally reduced views."""
+        """Stack per-layer expert counts and produce both local and globally
+        reduced views."""
         local_load_logits = self._local_load_logits_list
         self._local_load_logits_list = []
 
@@ -293,9 +297,10 @@ def _finalize_balancing_bucket(
 
 
 def extract_aux_loss_ctx(
-    loss_ctx: object,
+    loss_ctx: Any,
 ) -> tuple[list[BalancingLossContext] | BalancingLossContext | None, list[ZLossContext] | ZLossContext | None]:
-    """Extract balancing and z-loss contexts from a single mapping or list of micro-batch mappings."""
+    """Extract balancing and z-loss contexts from a single mapping or list of
+    micro-batch mappings."""
     if loss_ctx is None:
         return None, None
     if isinstance(loss_ctx, list):
@@ -311,7 +316,7 @@ def extract_aux_loss_ctx(
             if ctx_z is not None:
                 z_ctx.append(ctx_z)
         return (balancing_ctx or None), (z_ctx or None)
-    return loss_ctx.get("balancing"), loss_ctx.get("z_loss")  # type: ignore[union-attr]
+    return loss_ctx.get("balancing"), loss_ctx.get("z_loss")
 
 
 def z_loss_dist_token_count(
@@ -319,7 +324,8 @@ def z_loss_dist_token_count(
     num_tokens_local: int,
     device: torch.device | str | int,
 ) -> tuple[torch.Tensor | None, int]:
-    """Compute globally all-reduced non-pad token count when z-loss global averaging is enabled."""
+    """Compute globally all-reduced non-pad token count when z-loss global
+    averaging is enabled."""
     if z_ctx is None:
         return None, 1
     first = z_ctx[0] if isinstance(z_ctx, list) else z_ctx

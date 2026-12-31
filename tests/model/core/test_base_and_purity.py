@@ -1,4 +1,5 @@
 """Rank-5 ``model_core`` 纯执行域、端口门面、优化器角色与嵌套配置契约测试。
+
 - TestModelCorePurityBoundaries
   - test_model_core_ast_purity_and_line_budgets, test_model_core_zero_module_or_ops_imports
   - test_init_assigns_zero_hf_fields_and_pydantic_forbid, test_loss_and_log_info_reverse_edge_eliminated
@@ -221,7 +222,8 @@ class _CustomAdapter:
 
 
 class _SyntheticDenseConfig(TransformerConfig):
-    """Minimal core-only dense config subclass for mechanism tests (zero Rank-7 family dependency)."""
+    """Minimal core-only dense config subclass for mechanism tests (zero Rank-7
+    family dependency)."""
 
     bos_token_id: int | None = None
 
@@ -237,7 +239,8 @@ class _SyntheticDenseConfig(TransformerConfig):
 
 
 class _SyntheticMoEConfig(MoEConfig):
-    """Minimal core-only MoE config subclass for mechanism tests (zero Rank-7 family dependency)."""
+    """Minimal core-only MoE config subclass for mechanism tests (zero Rank-7
+    family dependency)."""
 
     bos_token_id: int | None = None
 
@@ -536,7 +539,8 @@ class TestBaseModelPureExecutionAndPorts:
 
 
 class TestOptimParamRolesAndTowerKeysF2F5:
-    """F5 collect_optim_param_roles 与 F2 TowerSpec / collect_merged_hf_keys 公开行为测试。"""
+    """F5 collect_optim_param_roles 与 F2 TowerSpec / collect_merged_hf_keys
+    公开行为测试。"""
 
     def test_single_model_roles_and_ac_cleaned_fqn(self) -> None:
         # 验证单模型 embedding/lm_head/muon/adamw 角色准确返回且 AC 包装内部 FQN 无 _checkpoint_wrapped_module
@@ -672,9 +676,10 @@ class TestBaseModelFacadeAndLinearGuard:
         dq = _ToyDQ()
         model = _MiniModel(hf_weight_adapter=adapter, weight_dequantizer=dq)
         assert model.checkpoint_io is not None
-        assert model.checkpoint_io.hf_weight_adapter is adapter
-        assert model.checkpoint_io.weight_dequantizer is dq
-        assert model.checkpoint_io.load_spec_mapping["proj.weight"].global_hf_keys == ["hf.custom.weight"]
+        cio: Any = model.checkpoint_io
+        assert cio.hf_weight_adapter is adapter
+        assert cio.weight_dequantizer is dq
+        assert cio.load_spec_mapping["proj.weight"].global_hf_keys == ["hf.custom.weight"]
         assert "proj.weight" in adapter.seen_keys
 
     def test_build_linear_tilewise_128_alignment_fail_fast(self):
@@ -798,7 +803,7 @@ class _SyncTrapTensor(torch.Tensor):
     """系统边界 D2H 同步陷阱：禁止对 device 侧 cu_seq_lens 触发 .item() / .tolist()。"""
 
     @staticmethod
-    def __new__(cls, data: torch.Tensor) -> "_SyncTrapTensor":
+    def __new__(cls, data: torch.Tensor) -> _SyncTrapTensor:
         return torch.Tensor._make_subclass(cls, data, data.requires_grad)
 
     def item(self) -> Any:
@@ -869,7 +874,8 @@ def _post_micro_batch_gloo_worker(rank: int, world_size: int, store_path: str, o
 
 
 class TestZeroSyncBatchHooksAndOffload:
-    """BaseModel 热路径零同步统计、批量 all_reduce 与 FSDPConfig.activation_offload 缓存契约测试。"""
+    """BaseModel 热路径零同步统计、批量 all_reduce 与 FSDPConfig.activation_offload
+    缓存契约测试。"""
 
     def test_pre_micro_batch_forward_zero_sync_matches_mask_across_sp_and_multibatch(
         self, monkeypatch: pytest.MonkeyPatch
@@ -915,7 +921,7 @@ class TestZeroSyncBatchHooksAndOffload:
         # 1) SP=2 rank0 (pad=0) 与 rank1 (pad=3) + 图像 token 统计
         sp_mesh = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0)
         ctx_r0 = SequenceContext(
-            input_ids=torch.zeros(1, 5, dtype=torch.long),
+            input_ids=torch.zeros(1, 5, dtype=torch.long),  # type: ignore[arg-type]
             cu_seq_lens_q=trap_cu,  # type: ignore[arg-type]
             cu_seq_lens_k=trap_cu,  # type: ignore[arg-type]
             cu_seq_lens_q_cpu=raw_cu,  # type: ignore[arg-type]
@@ -923,14 +929,14 @@ class TestZeroSyncBatchHooksAndOffload:
             max_length_k=6,
             num_padding=0,
             sequence_parallel_mesh=sp_mesh,  # type: ignore[arg-type]
-            position_ids=torch.zeros(1, 5, dtype=torch.long),
+            position_ids=torch.zeros(1, 5, dtype=torch.long),  # type: ignore[arg-type]
             num_img_tokens=[[2, 4]],
         )
         # CPU 构造时 SequenceContext.__init__ 会把 cu_seq_lens_q_cpu 别名到 cu_seq_lens_q；
         # 显式挂回独立 host 副本以复现 CUDA 态「device cu_seq_lens + host cu_seq_lens_q_cpu」布局
         ctx_r0.cu_seq_lens_q_cpu = raw_cu  # type: ignore[assignment]
         ctx_r1 = SequenceContext(
-            input_ids=torch.zeros(1, 5, dtype=torch.long),
+            input_ids=torch.zeros(1, 5, dtype=torch.long),  # type: ignore[arg-type]
             cu_seq_lens_q=trap_cu,  # type: ignore[arg-type]
             cu_seq_lens_k=trap_cu,  # type: ignore[arg-type]
             cu_seq_lens_q_cpu=raw_cu,  # type: ignore[arg-type]
@@ -938,7 +944,7 @@ class TestZeroSyncBatchHooksAndOffload:
             max_length_k=6,
             num_padding=3,
             sequence_parallel_mesh=sp_mesh,  # type: ignore[arg-type]
-            position_ids=torch.zeros(1, 5, dtype=torch.long),
+            position_ids=torch.zeros(1, 5, dtype=torch.long),  # type: ignore[arg-type]
             num_img_tokens=[[2, 4]],
         )
         ctx_r1.cu_seq_lens_q_cpu = raw_cu  # type: ignore[assignment]
@@ -957,26 +963,26 @@ class TestZeroSyncBatchHooksAndOffload:
         cu_mb = torch.tensor([0, 4], dtype=torch.int32)
         trap_mb = _SyncTrapTensor(cu_mb.clone())
         ctx_b2 = SequenceContext(
-            input_ids=torch.zeros(2, 4, dtype=torch.long),
+            input_ids=torch.zeros(2, 4, dtype=torch.long),  # type: ignore[arg-type]
             cu_seq_lens_q=trap_mb,  # type: ignore[arg-type]
             cu_seq_lens_k=trap_mb,  # type: ignore[arg-type]
             cu_seq_lens_q_cpu=cu_mb,  # type: ignore[arg-type]
             max_length_q=4,
             max_length_k=4,
             num_padding=1,
-            position_ids=torch.zeros(2, 4, dtype=torch.long),
+            position_ids=torch.zeros(2, 4, dtype=torch.long),  # type: ignore[arg-type]
         )
         ctx_b2.cu_seq_lens_q_cpu = cu_mb  # type: ignore[assignment]
         ctx_emb = SequenceContext(
             input_ids=None,
-            inputs_embeds=torch.zeros(1, 4, 8),
+            inputs_embeds=torch.zeros(1, 4, 8),  # type: ignore[arg-type]
             cu_seq_lens_q=trap_mb,  # type: ignore[arg-type]
             cu_seq_lens_k=trap_mb,  # type: ignore[arg-type]
             cu_seq_lens_q_cpu=cu_mb,  # type: ignore[arg-type]
             max_length_q=4,
             max_length_k=4,
             num_padding=6,
-            position_ids=torch.zeros(1, 4, dtype=torch.long),
+            position_ids=torch.zeros(1, 4, dtype=torch.long),  # type: ignore[arg-type]
         )
         ctx_emb.cu_seq_lens_q_cpu = cu_mb  # type: ignore[assignment]
         info_mb = model.pre_micro_batch_forward(

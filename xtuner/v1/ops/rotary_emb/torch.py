@@ -131,7 +131,8 @@ class InterleavedComplexRoPEOp(RoPEOp):
 
 
 class InverseRoPEOp(InterleavedComplexRoPEOp):
-    """Inverse adjacent-pair RoPE (`(cos, -sin)`), exact inverse of `InterleavedComplexRoPEOp`."""
+    """Inverse adjacent-pair RoPE (`(cos, -sin)`), exact inverse of
+    `InterleavedComplexRoPEOp`."""
 
     name = "inverse"
 
@@ -151,7 +152,8 @@ class InverseRoPEOp(InterleavedComplexRoPEOp):
 
 
 class SSMaxQueryScaleOp(OpBackend):
-    """Scalable-Softmax query scaling `q * (scale * log(doc_local_pos + 2))`."""
+    """Scalable-Softmax query scaling `q * (scale * log(doc_local_pos +
+    2))`."""
 
     name = "ssmax_query_scale"
 

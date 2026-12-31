@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Pure scheduling, masking, position, target-alignment and SP gather helpers for DeepSeek-V4.1 DSpark."""
+"""Pure scheduling, masking, position, target-alignment and SP gather helpers
+for DeepSeek-V4.1 DSpark."""
 
 from __future__ import annotations
 
@@ -35,7 +36,8 @@ def validate_dspark_target_layer_ids(layer_ids: Sequence[int], num_target_layers
 
 
 def context_doc_ids(seq_lens: torch.Tensor, seq_len: int, device: torch.device) -> torch.Tensor:
-    """Per-token document ID ``[batch, seq_len]`` from packed ``seq_lens`` ``[batch, max_docs]``."""
+    """Per-token document ID ``[batch, seq_len]`` from packed ``seq_lens``
+    ``[batch, max_docs]``."""
     boundaries = seq_lens.to(device=device, dtype=torch.long).cumsum(dim=1)
     positions = torch.arange(seq_len, device=device, dtype=torch.long)
     return (boundaries.unsqueeze(1) <= positions.view(1, -1, 1)).sum(dim=2)
@@ -62,7 +64,8 @@ def build_dspark_position_ids(
     block_size: int,
     context_position_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Concatenated ``[context, draft]`` position IDs ``[batch, context_sequence + num_anchors * block_size]``."""
+    """Concatenated ``[context, draft]`` position IDs ``[batch,
+    context_sequence + num_anchors * block_size]``."""
     if anchor_positions.ndim != 2:
         raise ValueError("DSpark anchor_positions must have shape [batch, num_anchors]")
     if context_position_ids is None:
@@ -123,7 +126,8 @@ def create_noise_ids(
     mask_token_id: int,
     block_size: int,
 ) -> torch.Tensor:
-    """Create ``[batch, num_anchors * block_size]`` draft input token IDs ``[anchor, noise, ...]``."""
+    """Create ``[batch, num_anchors * block_size]`` draft input token IDs
+    ``[anchor, noise, ...]``."""
     bsz, num_blocks = input_ids.shape[0], anchor_positions.shape[1]
     device = input_ids.device
     noise_ids = torch.full((bsz, num_blocks * block_size), mask_token_id, dtype=torch.long, device=device)
@@ -144,7 +148,8 @@ def create_noise_embed(
     block_size: int,
     detach_embed: bool = False,
 ) -> torch.Tensor:
-    """Embed the parallel ``[anchor, noise, ...]`` blocks using ``embed_tokens``."""
+    """Embed the parallel ``[anchor, noise, ...]`` blocks using
+    ``embed_tokens``."""
     noise_ids = create_noise_ids(
         input_ids, anchor_positions, block_keep_mask, mask_token_id=mask_token_id, block_size=block_size
     )
@@ -153,7 +158,8 @@ def create_noise_embed(
 
 
 class _GatherSPSequence(torch.autograd.Function):
-    """Gather ``[batch, local_seq, ...]`` along ``dim=1`` across ``sp_mesh`` and slice ``:total_length``."""
+    """Gather ``[batch, local_seq, ...]`` along ``dim=1`` across ``sp_mesh``
+    and slice ``:total_length``."""
 
     @staticmethod
     def forward(  # type: ignore[override]
@@ -186,7 +192,8 @@ class _GatherSPSequence(torch.autograd.Function):
 
 
 def gather_sp_sequence(tensor: torch.Tensor, sp_mesh: DeviceMesh | None, total_length: int) -> torch.Tensor:
-    """Gather sequence shards across ``sp_mesh`` back to ``[batch, total_length, ...]``."""
+    """Gather sequence shards across ``sp_mesh`` back to ``[batch,
+    total_length, ...]``."""
     if sp_mesh is None or sp_mesh.size() <= 1:
         return tensor[:, :total_length]
     return _GatherSPSequence.apply(tensor, sp_mesh.get_group(), sp_mesh.size(), total_length)
@@ -198,7 +205,8 @@ def build_anchor_candidate_mask(
     loss_mask: torch.Tensor,
     doc_remaining: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Mask of valid anchor positions whose anchor token and first target are supervised."""
+    """Mask of valid anchor positions whose anchor token and first target are
+    supervised."""
     num_candidates = max(seq_len - 1, 0)
     if num_candidates == 0:
         return loss_mask[:, :0].bool()
@@ -216,7 +224,8 @@ def _prioritize_documents(
     generator: torch.Generator | None,
     span_mask: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Give each eligible document a draw, then optionally cover distinct supervised spans."""
+    """Give each eligible document a draw, then optionally cover distinct
+    supervised spans."""
     n = order.size(1)
     rank = torch.arange(n, device=order.device).expand_as(order)
     valid_rank = rank.masked_fill(rank >= valid_counts[:, None], n)
@@ -256,7 +265,8 @@ def sample_anchor_positions(
     tokens_per_anchor: int | None = None,
     prioritize_spans: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sample sorted anchor positions without replacement (uniform, or doc/span-prioritized under a token budget).
+    """Sample sorted anchor positions without replacement (uniform, or
+    doc/span-prioritized under a token budget).
 
     Unused slots stay masked so all ranks keep the same draft shape.
     """
@@ -306,7 +316,8 @@ def build_eval_mask(
     doc_remaining: torch.Tensor | None = None,
     anchor_positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Contiguous prefix mask ``[batch, num_anchors, block_size]`` stopping at document/supervision ends."""
+    """Contiguous prefix mask ``[batch, num_anchors, block_size]`` stopping at
+    document/supervision ends."""
     target_valid = label_indices < seq_len
     target_loss_mask = torch.gather(
         loss_mask.unsqueeze(1).expand(-1, label_indices.size(1), -1), 2, safe_label_indices
@@ -329,7 +340,8 @@ def derive_packing_and_loss_mask(
     ignore_idx: int = IGNORE_INDEX,
     loss_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Derive unshifted ``(input_ids, token_loss_mask, position_ids, doc_remaining, doc_ids)`` from ``seq_ctx``."""
+    """Derive unshifted ``(input_ids, token_loss_mask, position_ids,
+    doc_remaining, doc_ids)`` from ``seq_ctx``."""
     if seq_ctx.input_ids is None:
         raise ValueError("DeepSeek-V4.1 DSpark requires token input_ids in SequenceContext")
     device = shifted_labels.device
@@ -388,7 +400,8 @@ def prepare_dspark_targets(
     *,
     block_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Derive label indices, safe gather indices, target IDs and previous tokens of every draft block."""
+    """Derive label indices, safe gather indices, target IDs and previous
+    tokens of every draft block."""
     _, sequence = input_ids.shape
     num_blocks = anchor_positions.shape[1]
     offsets = torch.arange(1, block_size + 1, device=input_ids.device, dtype=torch.long).view(1, 1, -1)
@@ -404,7 +417,8 @@ def gather_aligned_target_hidden(
     target_last_hidden_states: torch.Tensor,
     safe_label_indices: torch.Tensor,
 ) -> torch.Tensor:
-    """Gather last-layer target states aligned to each draft slot's prediction position."""
+    """Gather last-layer target states aligned to each draft slot's prediction
+    position."""
     num_blocks = safe_label_indices.shape[1]
     target_pred_indices = (safe_label_indices - 1).clamp(min=0)
     return torch.gather(
@@ -415,7 +429,8 @@ def gather_aligned_target_hidden(
 
 
 class _DSparkStandaloneSchedule(NamedTuple):
-    """Anchor/target bundle matching ``DeepseekV41DSparkLossKwargs`` attributes for shared stage execution."""
+    """Anchor/target bundle matching ``DeepseekV41DSparkLossKwargs`` attributes
+    for shared stage execution."""
 
     input_ids: torch.Tensor
     position_ids: torch.Tensor | None
@@ -440,7 +455,8 @@ def prepare_dspark_standalone_schedule(
     block_keep_mask: torch.Tensor | None,
     global_row_index: int | None,
 ) -> _DSparkStandaloneSchedule:
-    """Build anchors, targets, eval mask and packed doc IDs for standalone DSpark forward."""
+    """Build anchors, targets, eval mask and packed doc IDs for standalone
+    DSpark forward."""
     sequence = input_ids.shape[1]
     packed = seq_lens is not None
     packed_remaining = doc_remaining if packed else None

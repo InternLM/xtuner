@@ -1,6 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Compression alignment of a packed row for the DeepSeek-V4.1 CSA²
-attention.
+"""Compression alignment of a packed row for the DeepSeek-V4.1 CSA² attention.
 
 - TestCSA2Tail
   - test_incomplete_final_group
@@ -189,7 +188,8 @@ def _mask_from_doc_spans(length: int, doc_spans: tuple[tuple[int, int], ...]) ->
 
 
 class TestCSA2StaticMetaDocSpans:
-    """CSA2StaticMeta 非 dataclass 契约及单卡/对齐/空包/SP 下 doc_spans 与 row_valid 数学等价测试。"""
+    """CSA2StaticMeta 非 dataclass 契约及单卡/对齐/空包/SP 下 doc_spans 与 row_valid
+    数学等价测试。"""
 
     def test_static_meta_is_plain_slots_not_dataclass(self) -> None:
         # 验证 CSA2StaticMeta 维持纯 __slots__（非 @dataclass、无 __dict__），且 replace 正确保留与更新 doc_spans

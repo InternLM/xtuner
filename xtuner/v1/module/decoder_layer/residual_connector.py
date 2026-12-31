@@ -19,7 +19,8 @@ class ResidualConnector(nn.Module):
     fp32_param_names: tuple[str, ...] = ()
 
     def pre(self, x: torch.Tensor) -> tuple[torch.Tensor, Any]:
-        """Reduce residual input ``x`` into sub-block input and opaque ``state``.
+        """Reduce residual input ``x`` into sub-block input and opaque
+        ``state``.
 
         Args:
             x (torch.Tensor): Residual stream or single-stream hidden states.
@@ -30,7 +31,8 @@ class ResidualConnector(nn.Module):
         raise NotImplementedError
 
     def post(self, delta: torch.Tensor, state: Any) -> torch.Tensor:
-        """Combine sub-block output ``delta`` with the residual ``state`` from ``pre``.
+        """Combine sub-block output ``delta`` with the residual ``state`` from
+        ``pre``.
 
         Args:
             delta (torch.Tensor): Sub-block output.
@@ -45,12 +47,14 @@ class ResidualConnector(nn.Module):
         """Initialize locally owned parameters on materialized tensors."""
 
     def default_compile_targets(self) -> dict[Any, Any]:
-        """Compile targets contributed by this residual connector to ``default_compile_cfg``."""
+        """Compile targets contributed by this residual connector to
+        ``default_compile_cfg``."""
         return {}
 
 
 class PlainResidual(ResidualConnector):
-    """Standard pre-norm residual ``out = residual + delta`` (no parameters)."""
+    """Standard pre-norm residual ``out = residual + delta`` (no
+    parameters)."""
 
     def __init__(self) -> None:
         super().__init__()

@@ -1,4 +1,5 @@
-"""CudaGroupedGemmPermuteOp.permute 的 topk_weights 置换 Good Tests（PR #2606 纯 CPU 回归）。
+"""CudaGroupedGemmPermuteOp.permute 的 topk_weights 置换 Good Tests（PR #2606 纯 CPU
+回归）。
 
 - TestCudaGroupedGemmPermuteWeights
   - test_weights_fwd_bwd_bitwise_parity_with_torch_oracle

@@ -1,4 +1,5 @@
-"""L2 模型私有算子（GPT-OSS ``ops/`` GptOssFlashSinkAttnOp）``OpConformanceSuite`` 外部 Gold 锚定与 Gate 1~7 Good Tests。
+"""L2 模型私有算子（GPT-OSS ``ops/`` GptOssFlashSinkAttnOp）``OpConformanceSuite`` 外部
+Gold 锚定与 Gate 1~7 Good Tests。
 
 - TestGptOssFlashSinkAttnGpuConformance
   - 继承 OpConformanceSuite 全部 9 个测试（GPU 上验证 GptOssFlashSinkAttnOp 相对 HF GPT-OSS sink Gold 锚定 Oracle 的前反向/编译/SP 契约，零 skipif）
@@ -22,7 +23,8 @@ from xtuner.v1.ops.attn import TORCH_EAGER_ATTN, resolve_attn_op, slice_sinks_fo
 def _hf_gpt_oss_sink_gold(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu: torch.Tensor, s_aux: torch.Tensor
 ) -> torch.Tensor:
-    """官方 HF ``transformers.models.gpt_oss`` eager_attention_forward sink 注意力外部 Gold。"""
+    """官方 HF ``transformers.models.gpt_oss`` eager_attention_forward sink 注意力外部
+    Gold。"""
     from transformers.models.gpt_oss.modeling_gpt_oss import eager_attention_forward
 
     seq_q = q.size(2)
@@ -122,7 +124,8 @@ def _gpt_oss_sp_sink_check(spec: OpConformanceSpec) -> None:
 
 @pytest.mark.gpu
 class TestGptOssFlashSinkAttnGpuConformance(OpConformanceSuite):
-    """GPU 上验证 L2 GptOssFlashSinkAttnOp 相对 HF sink Gold 锚定 Oracle 的 O1~O3 与 Gate 1~7 契约。"""
+    """GPU 上验证 L2 GptOssFlashSinkAttnOp 相对 HF sink Gold 锚定 Oracle 的 O1~O3 与
+    Gate 1~7 契约。"""
 
     SPEC = OpConformanceSpec(
         name="gpt_oss_flash_sink_gpu",
@@ -149,7 +152,8 @@ class TestGptOssFlashSinkAttnGpuConformance(OpConformanceSuite):
 
 
 class TestGptOssFlashSinkOracleCpuConformance(OpConformanceSuite):
-    """CPU 环境下验证 GptOssFlashSinkAttnOp 的 oracle_op 与 HF sink Gold 逐位锚定及 Gate 6/7 契约。"""
+    """CPU 环境下验证 GptOssFlashSinkAttnOp 的 oracle_op 与 HF sink Gold 逐位锚定及 Gate
+    6/7 契约。"""
 
     SPEC = OpConformanceSpec(
         name="gpt_oss_flash_sink_oracle_cpu",

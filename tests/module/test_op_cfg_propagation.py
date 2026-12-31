@@ -61,7 +61,8 @@ class _DummyOverrideAttnOp(AttnOp):
 
 
 class TestOpCfgFourTierPrecedence:
-    """验证 op_override > attn_by_layer_type > op_cfg > module_local > auto 四级优先级。"""
+    """验证 op_override > attn_by_layer_type > op_cfg > module_local > auto
+    四级优先级。"""
 
     def test_mha_preserves_local_flex_when_op_cfg_only_sets_group_gemm(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证只传 OpBackendConfig(group_gemm='torch') 时 MHAConfig(attn_impl='flex_attention') 保持 flex 零误伤，并验证四级优先级与 q/k norm 透传
@@ -164,7 +165,8 @@ class TestOpCfgFourTierPrecedence:
 
 
 class TestModuleCoreAndModuleOpCfgWiring:
-    """验证 StandardDecoderLayer、GroupedLinear、KDA/GDN、MTP 与 mHC 的 op_cfg 全链路接线。"""
+    """验证 StandardDecoderLayer、GroupedLinear、KDA/GDN、MTP 与 mHC 的 op_cfg
+    全链路接线。"""
 
     def test_standard_decoder_layer_propagates_all_op_cfg_fields(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 验证 StandardDecoderLayerConfig.build 将 attn/rms_norm/group_gemm/moe_permute/mhc 全部透传至对应子模块
@@ -195,9 +197,10 @@ class TestModuleCoreAndModuleOpCfgWiring:
             residual_cfg=MHCConfig(hc_mult=2),
         )
         layer = layer_cfg.build(hidden_size=16, layer_idx=0, layer_type="full_attention", op_cfg=op_cfg)
-        assert layer.self_attn is not None and layer.self_attn.attn_op is TORCH_EAGER_ATTN
-        assert layer.self_attn.q_norm.rms_norm_op is TORCH_RMS_NORM
-        assert layer.self_attn.k_norm.rms_norm_op is TORCH_RMS_NORM
+        self_attn: Any = layer.self_attn
+        assert self_attn is not None and self_attn.attn_op is TORCH_EAGER_ATTN
+        assert self_attn.q_norm.rms_norm_op is TORCH_RMS_NORM
+        assert self_attn.k_norm.rms_norm_op is TORCH_RMS_NORM
         for norm in (
             layer.input_layernorm,
             layer.post_attention_layernorm,

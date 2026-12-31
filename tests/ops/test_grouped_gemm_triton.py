@@ -1,5 +1,7 @@
-import torch
 import random
+
+import torch
+
 from xtuner.v1.ops import group_gemm
 
 
@@ -21,6 +23,7 @@ def grouped_gemm_torch(x, w, tokens_per_expert):
         outs.append(torch.matmul(x[start:end], w[i].T))
         start = end
     return torch.cat(outs)
+
 
 def generate_random_list(length, total_sum):
     # 生成一个长度为length的列表，元素之和为total_sum
@@ -59,6 +62,8 @@ def test_grouped_gemm_triton():
         out = group_gemm(x, w, tokens_per_expert)
         out.mean().backward()
         out_ref.mean().backward()
-        assert torch.allclose(out, out_ref, rtol=1e-2, atol=1e-2), "Output mismatch between Triton and PyTorch implementations"
+        assert torch.allclose(out, out_ref, rtol=1e-2, atol=1e-2), (
+            "Output mismatch between Triton and PyTorch implementations"
+        )
         assert torch.allclose(x.grad, x_ref.grad, rtol=1e-2, atol=1e-2), "Gradient mismatch for input tensor"
         assert torch.allclose(w.grad, w_ref.grad, rtol=1e-2, atol=1e-2), "Gradient mismatch for weight tensor"

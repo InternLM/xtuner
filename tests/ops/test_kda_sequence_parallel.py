@@ -1,4 +1,5 @@
-"""Direct sequence-SP operator parity, including document and rank boundaries."""
+"""Direct sequence-SP operator parity, including document and rank
+boundaries."""
 
 import torch
 import torch.nn.functional as F
@@ -33,7 +34,8 @@ def _assert_parity(actual, expected, dtype, name, limit=None):
 
 
 def _recurrent_reference(inputs, lengths):
-    """Independent token recurrence with an explicit state reset per document."""
+    """Independent token recurrence with an explicit state reset per
+    document."""
     q, k, v, gate, beta = inputs
     q = F.normalize(q.float(), dim=-1).to(q.dtype).float()
     k = F.normalize(k.float(), dim=-1).to(k.dtype).float()

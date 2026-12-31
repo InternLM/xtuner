@@ -170,7 +170,8 @@ class _ConfigHookCompose(BaseComposeModel):
 
 @contextlib.contextmanager
 def _forbid_config_disk_reread():
-    """Assert exported config is patched in memory without reading target config.json back."""
+    """Assert exported config is patched in memory without reading target
+    config.json back."""
     original_read_text = Path.read_text
 
     def guarded_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
@@ -707,7 +708,7 @@ class TestF9StandardAdapterStacked3DInOut:
             mtp_config=None,
         )
         model = Qwen3VLTextMoE(cfg)
-        model_adapter = model._require_checkpoint_io().hf_weight_adapter
+        model_adapter = cast(CheckpointIO, model._require_checkpoint_io()).hf_weight_adapter
         assert type(model_adapter) is StandardHFWeightAdapter
         assert model_adapter.expert_layout == "stacked_3d_in_out"
         assert model_adapter.prefix == "model.language_model."
@@ -738,7 +739,8 @@ class TestAsyncSaveContract:
 
 
 class TestF4CheckpointIOAndSequenceContextContracts:
-    """F4 / F9.3 / F9.4：HasLogicalRows 裁剪、FP32 导出保真、公开异步清理与 SequenceContext 只读属性测试。"""
+    """F4 / F9.3 / F9.4：HasLogicalRows 裁剪、FP32 导出保真、公开异步清理与 SequenceContext
+    只读属性测试。"""
 
     def test_has_logical_rows_trims_padding_in_get_hf_param_and_iter_hf_buckets(self) -> None:
         # 回归 F4.1：实现 HasLogicalRows 的补零子模块在 init_load_spec 写入 origin_shape，
@@ -998,7 +1000,9 @@ class TestCheckpointServiceNarrowQueries:
             return WeightIterator(
                 config=SimpleNamespace(model_cfg=model.config, update_weight_bucket_size_in_gb=1),
                 engine=SimpleNamespace(model=model),
-                rollout_info=SimpleNamespace(transport_type="ipc", backend="pytorch", ep=1, rollout_config=None),
+                rollout_info=cast(
+                    Any, SimpleNamespace(transport_type="ipc", backend="pytorch", ep=1, rollout_config=None)
+                ),
                 global_hf_keys_mapping_cache={},
             )
 

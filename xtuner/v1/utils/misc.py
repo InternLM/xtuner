@@ -154,7 +154,8 @@ def record_git_info(staged_path: Path, unstaged_path: Path) -> Annotated[str, "C
 
 
 def is_hf_model_path(path: str | Path) -> tuple[bool, Exception | None]:
-    """Check whether ``path`` is a local HF checkpoint directory with a valid ``config.json``.
+    """Check whether ``path`` is a local HF checkpoint directory with a valid
+    ``config.json``.
 
     Pure local JSON validation (zero ``transformers``/``AutoConfig`` import) so custom Day-0
     ``model_type`` values are accepted by CLI ``--load-from``.

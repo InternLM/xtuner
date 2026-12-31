@@ -20,7 +20,7 @@ from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_compose_checkpoint_
 
 
 class _TinyTower(BaseModel):
-    def __init__(self, config: "_TinyTowerConfig") -> None:
+    def __init__(self, config: _TinyTowerConfig) -> None:
         super().__init__(config)
         self.proj = nn.Linear(config.width, config.width, bias=False)
         bind_hf_checkpoint_io(self, adapter=StandardHFWeightAdapter(prefix=config.hf_prefix, unprefixed_roots=()))

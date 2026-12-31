@@ -715,7 +715,8 @@ class TestDispatcherPermuteWiring:
 
 
 class TestChunkOpModuleWiring:
-    """F3 验证 ChunkKDAOp / ChunkGatedDeltaRuleOp 真实接入 KDA / GatedDeltaNet 且兼容无 fla CPU 路径。"""
+    """F3 验证 ChunkKDAOp / ChunkGatedDeltaRuleOp 真实接入 KDA / GatedDeltaNet 且兼容无
+    fla CPU 路径。"""
 
     def test_kda_and_gdn_cpu_forward_backward_with_fla_blocked(self, monkeypatch) -> None:
         # 验证 sys.modules 屏蔽 fla 时 KDA/GDN 在 CPU 解析 TORCH_CHUNK_* 并在默认与 HF oracle 模式下前反向且梯度非零

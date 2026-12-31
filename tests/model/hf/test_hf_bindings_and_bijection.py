@@ -609,7 +609,9 @@ print("TIED_FSDP_OK")
         assert buf_cio.load_spec_mapping["cached_buf"].global_hf_keys == []
         assert "norm.weight" in buf_cio.load_spec_mapping
 
-    def test_compose_from_hf_and_prepare_hf_strict_reject_unexpected_keys(self, tmp_path: Path) -> None:
+    def test_compose_from_hf_and_prepare_hf_strict_reject_unexpected_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # 验证 Compose 严格加载与 prepare_hf 均拒绝索引外多余键，且 from_hf 返回按塔前缀的三元组并保留加载后校验
         from shutil import copytree
 
@@ -645,13 +647,19 @@ print("TIED_FSDP_OK")
 
         # 读盘期返回缺失键时 strict=True 在塔加载后仍须报 RuntimeError，不能只依赖前置索引校验
         runtime_missing = _build_compose()
-        cast(CheckpointIO, runtime_missing.language_model.checkpoint_io)._read_hf_tensor = lambda hf_key, loader: None  # type: ignore[assignment]
+        monkeypatch.setattr(
+            cast(CheckpointIO, runtime_missing.language_model.checkpoint_io),
+            "_read_hf_tensor",
+            lambda hf_key, checkpoint_loader: None,
+        )
         with pytest.raises(RuntimeError, match="Missing keys in checkpoint"):
             runtime_missing.from_hf(clean_dir, strict=True, load_device="cpu")
 
         runtime_missing_prepare = _build_compose()
-        cast(CheckpointIO, runtime_missing_prepare.language_model.checkpoint_io)._read_hf_tensor = (  # type: ignore[assignment]
-            lambda hf_key, loader: None
+        monkeypatch.setattr(
+            cast(CheckpointIO, runtime_missing_prepare.language_model.checkpoint_io),
+            "_read_hf_tensor",
+            lambda hf_key, checkpoint_loader: None,
         )
         relaxed_prepared = runtime_missing_prepare.prepare_hf(clean_dir, strict=False)
         assert relaxed_prepared["language_model"].missing_keys

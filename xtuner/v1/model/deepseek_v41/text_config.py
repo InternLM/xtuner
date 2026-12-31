@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Configuration and released Flash schedules of the DeepSeek-V4.1-Flash text backbone."""
+"""Configuration and released Flash schedules of the DeepSeek-V4.1-Flash text
+backbone."""
 
 from __future__ import annotations
 
@@ -136,7 +137,8 @@ class DeepseekV41Config(MoEConfig):
 
     @property
     def layers_type(self) -> list[str]:  # type: ignore[override]
-        """Every backbone layer is an attention layer; the window is part of the attention."""
+        """Every backbone layer is an attention layer; the window is part of
+        the attention."""
         return ["full_attention"] * self.num_hidden_layers
 
     @override
@@ -208,7 +210,8 @@ class DeepseekV41Config(MoEConfig):
         enable_mtp: bool = False,
         tokenizer_path: str | None = None,
     ) -> Self:
-        """Read the released ``config.json`` directly (its ``model_type`` is unknown to pinned transformers).
+        """Read the released ``config.json`` directly (its ``model_type`` is
+        unknown to pinned transformers).
 
         Args:
             hf_path (str | Path | Mapping[str, Any]): Model directory, config file, JSON text or mapping.
@@ -308,7 +311,8 @@ class DeepseekV41Config(MoEConfig):
 
     @override
     def validate_resume_compatibility(self, saved_model_cfg: Mapping[str, Any]) -> None:
-        """Fail fast before DCP load when Engram hash-addressing invariants drifted across resume."""
+        """Fail fast before DCP load when Engram hash-addressing invariants
+        drifted across resume."""
         if "engram" not in saved_model_cfg:
             return
         saved_engram = saved_model_cfg.get("engram")
@@ -323,7 +327,8 @@ class DeepseekV41Config(MoEConfig):
         self.engram.validate_resume_compatibility(saved_engram)
 
     def patch_hf_config_for_export(self, raw_cfg: dict[str, Any], report: Any) -> None:
-        """Align exported draft metadata with the exported ``mtp.*`` weight keys."""
+        """Align exported draft metadata with the exported ``mtp.*`` weight
+        keys."""
         text = raw_cfg.get("text_config", raw_cfg)
         if not isinstance(text, dict):
             return
@@ -340,7 +345,8 @@ class DeepseekV41Config(MoEConfig):
 
     @property
     def hf_config(self):
-        """The source configuration is copied and aligned with the exported weights on save."""
+        """The source configuration is copied and aligned with the exported
+        weights on save."""
         return None
 
 

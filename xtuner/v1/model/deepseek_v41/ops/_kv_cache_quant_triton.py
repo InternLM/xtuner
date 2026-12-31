@@ -11,7 +11,8 @@ from torch import Tensor
 
 @triton.jit
 def _e4m3_round_f32(x):
-    """Round a float32 value to the nearest E4M3FN value (RN-even) and return it in float32.
+    """Round a float32 value to the nearest E4M3FN value (RN-even) and return
+    it in float32.
 
     Values arrive after the reference clamp/saturate step; NaNs pass through. The normal range rounds
     the 23-bit mantissa to 3 bits with RN-even bit arithmetic, the subnormal range rounds to multiples of
@@ -126,7 +127,8 @@ def _quantize_cache_kernel(
 
 
 def _quantize_cache_launch(values: Tensor, block_size: int, format_id: int) -> Tensor:
-    """Run the single-pass Triton quantize/dequantize kernel on a CUDA tensor."""
+    """Run the single-pass Triton quantize/dequantize kernel on a CUDA
+    tensor."""
     if values.numel() == 0:
         return torch.empty_like(values, memory_format=torch.contiguous_format)
     channels = values.shape[-1]
