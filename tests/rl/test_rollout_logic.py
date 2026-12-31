@@ -946,11 +946,13 @@ class TestRolloutWorker(unittest.IsolatedAsyncioTestCase):
                 worker.config = SimpleNamespace(
                     model_path=tmpdir,
                     tokenizer_path=None,
+                    rollout_backend="vllm",
                     session_server_timeout=10.0,
                     session_http_max_body_bytes=1024,
                     cross_weight_update_rollout=None,
                     worker_log_dir=Path(tmpdir),
                     model_name="test",
+                    trace_store_matcher=None,
                 )
                 actor_cls = MagicMock()
                 actor_cls.options.return_value.remote.return_value = MagicMock()
@@ -961,9 +963,9 @@ class TestRolloutWorker(unittest.IsolatedAsyncioTestCase):
                     patch("xtuner.v1.rl.rollout.worker.ray.get", return_value="http://127.0.0.1:8080"),
                 ):
                     worker._start_session_server()
-                self.assertEqual(
-                    actor_cls.options.return_value.remote.call_args.kwargs["multimodal_trace_image_token_id"], expected
-                )
+                kwargs = actor_cls.options.return_value.remote.call_args.kwargs
+                self.assertEqual(kwargs["rollout_backend"], "vllm")
+                self.assertEqual(kwargs["multimodal_trace_image_token_id"], expected)
 
     def _build_partial_rollout_worker(self, *, eos_token: list[int] | None = None):
         worker = RolloutWorker.__new__(RolloutWorker)

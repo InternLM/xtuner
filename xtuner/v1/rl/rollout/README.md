@@ -27,4 +27,5 @@ Agent RL 数据集使用 `datasets/rl_tokenize_fn/task_metadata_tokenize_fn.py` 
 
 - 修改 chat template 或多模态 token 展开逻辑必须同步覆盖 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 两条协议。
 - 真实 token / logprob / 权重版本 / MoE routed experts 不可用文本重新 tokenize 替代。
+- MoE 路由由后端编码、XTuner 通过公共接口解析：LMDeploy 回放要求 `GenerationConfig.routed_experts_start_len` 和 `lmdeploy.resolve_routed_experts` 存在，worker 与 SessionServer 都调用该公共异步解析；SessionServer 按 `rollout_backend` 区分，非 LMDeploy 后端的 inline 路由直接转成数组。
 - **验证入口**：`pytest tests/rl/test_session_server_multimodal.py tests/rl/test_session_response_payload.py`。

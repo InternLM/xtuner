@@ -82,7 +82,7 @@ from .session_routing import (
 )
 from .trace_store import get_store
 from .turn_codec import TurnCodec, resolve_stop_words
-from .utils import fetch_lmdeploy_routes, routed_expert_row_count
+from .utils import routed_expert_row_count
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,10 +155,12 @@ class SessionServer:
         client_max_size (int): Maximum incoming request body size in bytes. Defaults to 16 MiB.
         enable_return_routed_experts (bool): Whether the worker collects routing data.
         supports_routed_experts_start_len (bool): Whether the worker accepts routing offsets.
+        rollout_backend (str): Backend that encoded the routed experts in the worker response.
         trace_store_matcher (MessageMatcher | Literal["strict", "claude_code"] | None): Explicit matcher
             used to verify or initialize the shared RolloutTraceStore singleton.
     """
 
+    rollout_backend: str = "lmdeploy"
     supports_routed_experts_start_len: bool = False
     multimodal_trace_image_token_id: int | None = None
     request_gate: RequestGate | None = None
@@ -167,7 +169,6 @@ class SessionServer:
     run_id: str | None = None
     stop_word: str = ""
     stop_words: tuple[str, ...] = ()
-    _lmdeploy_actor: Optional[ray.actor.ActorHandle] = None
 
     def __init__(
         self,
@@ -184,6 +185,7 @@ class SessionServer:
         observation_dir: str | None = None,
         run_id: str | None = None,
         *,
+        rollout_backend: str = "lmdeploy",
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
         multimodal_trace_image_token_id: int | None = None,
         trace_store_matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None,
@@ -202,6 +204,7 @@ class SessionServer:
         self.port = port
         self.request_timeout = request_timeout
         self.read_bufsize = read_bufsize
+        self.rollout_backend = rollout_backend
         self.enable_return_routed_experts = enable_return_routed_experts
         self.supports_routed_experts_start_len = supports_routed_experts_start_len
         self.defer_forward_timeouts = defer_forward_timeouts
@@ -220,7 +223,6 @@ class SessionServer:
         self._app: Optional[web.Application] = None
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
-        self._lmdeploy_actor: Optional[ray.actor.ActorHandle] = None
         # 仅服务无 request_state 的直接单测 on_request->on_response 本地兜底；生产路径只走 request_state["prepared"]。
         self._pending_prepared: OrderedDict[str, PreparedTurn] = OrderedDict()
 
@@ -950,13 +952,13 @@ class SessionServer:
         *,
         require_3d: bool = False,
     ) -> np.ndarray | None:
-        if raw_routed_expert is None:
+        routes = await self._decode_routed_experts(raw_routed_expert) if raw_routed_expert is not None else None
+        if routes is None:
             if require_routed_experts:
                 raise RuntimeError(
                     "SessionServer response is missing routed_experts, but enable_return_routed_experts is True."
                 )
             return None
-        routes = await self._decode_routed_experts(raw_routed_expert)
         expected_len = routed_expert_row_count(total_tokens) - routed_experts_start_len
         if len(routes) != expected_len or (require_3d and (routes.ndim != 3 or not all(routes.shape[1:]))):
             raise ValueError(
@@ -1508,10 +1510,13 @@ class SessionServer:
 
         return web.Response(status=upstream_status, headers=resp_headers, body=final_raw_response)
 
-    async def _decode_routed_experts(self, routed_experts: Any) -> np.ndarray:
-        if isinstance(routed_experts, str):
-            return await fetch_lmdeploy_routes(self, routed_experts)
-        return np.asarray(routed_experts)
+    async def _decode_routed_experts(self, routed_experts: Any) -> np.ndarray | None:
+        if self.rollout_backend != "lmdeploy":
+            return np.asarray(routed_experts)
+
+        from lmdeploy import resolve_routed_experts
+
+        return await resolve_routed_experts(routed_experts)
 
     def _build_data_cleaner(
         self, fmt: str, *, orig_return_logprob: bool, orig_return_token_ids: bool, orig_return_routed_experts: bool
@@ -1551,6 +1556,7 @@ class SessionServerActor:
         observation_dir: str | None = None,
         run_id: str | None = None,
         *,
+        rollout_backend: str = "lmdeploy",
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
         multimodal_trace_image_token_id: int | None = None,
         trace_store_matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None,
@@ -1561,6 +1567,7 @@ class SessionServerActor:
         self.host = host
         self.port = port
         self.request_timeout = request_timeout
+        self.rollout_backend = rollout_backend
         self.enable_return_routed_experts = enable_return_routed_experts
         self.supports_routed_experts_start_len = supports_routed_experts_start_len
         self.defer_forward_timeouts = defer_forward_timeouts
@@ -1585,6 +1592,7 @@ class SessionServerActor:
             host=self.host,
             port=self.port,
             request_timeout=self.request_timeout,
+            rollout_backend=self.rollout_backend,
             enable_return_routed_experts=self.enable_return_routed_experts,
             supports_routed_experts_start_len=self.supports_routed_experts_start_len,
             cross_weight_update_rollout=self.cross_weight_update_rollout,

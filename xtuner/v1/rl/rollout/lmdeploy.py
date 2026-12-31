@@ -15,7 +15,6 @@ from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams
 from xtuner.v1.utils import get_logger
 
 from .rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
-from .utils import fetch_lmdeploy_routes
 from .worker import RolloutConfig, RolloutWorker
 
 
@@ -105,13 +104,15 @@ class LMDeployWorker(RolloutWorker):
             accelerator (str): The type of accelerator to use (e.g., "GPU").
                 Defaults to "GPU".
         """
-        from lmdeploy import GenerationConfig
+        import lmdeploy
 
         self.supports_routed_experts_start_len = any(
-            field.name == "routed_experts_start_len" for field in fields(GenerationConfig)
+            field.name == "routed_experts_start_len" for field in fields(lmdeploy.GenerationConfig)
         )
         if config.enable_return_routed_experts and not self.supports_routed_experts_start_len:
             raise ValueError("R3 collection requires LMDeploy with GenerationConfig.routed_experts_start_len support")
+        if config.enable_return_routed_experts and not callable(getattr(lmdeploy, "resolve_routed_experts", None)):
+            raise ValueError("R3 collection requires LMDeploy with resolve_routed_experts support")
         super().__init__(config, rank, master_addr, master_port, world_size, accelerator)
         self.server_func = run_lmdeploy_server_wrapper
         self.router_func_str = "lmdeploy.serve.proxy.proxy.proxy"
@@ -126,7 +127,6 @@ class LMDeployWorker(RolloutWorker):
         self.api_keys = self.config.api_key
         self.model_name = self.config.model_name
         self.enable_return_routed_experts = self.config.enable_return_routed_experts
-        self._lmdeploy_actor = None
 
     @classmethod
     def build_rollout_topology(
@@ -390,10 +390,10 @@ class LMDeployWorker(RolloutWorker):
         )
         return False
 
-    async def _decode_routed_experts(self, routed_experts: Any) -> Any:
-        if isinstance(routed_experts, str):
-            return await fetch_lmdeploy_routes(self, routed_experts)
-        return np.asarray(routed_experts)
+    async def _decode_routed_experts(self, routed_experts: Any) -> np.ndarray | None:
+        from lmdeploy import resolve_routed_experts
+
+        return await resolve_routed_experts(routed_experts)
 
     def _transform_rollout_config_to_server_configs(self) -> Namespace:
         """Transform the RolloutConfig into a Namespace suitable for the

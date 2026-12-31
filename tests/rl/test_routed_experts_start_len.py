@@ -221,14 +221,28 @@ class TestIncrementalRoutedExperts:
             (release if resume else free).assert_called_once_with([worker._decode_routed_experts.return_value])
 
     @pytest.mark.parametrize("rows", [1, 2, 3])
-    def test_first_abort_validates_before_put(self, rows):
+    def test_first_abort_validates_before_put(self, rows: int) -> None:
+        # 首次中断只领取一次路由，行数与已生成 token 匹配后才能交给训练。
         worker = _worker()
         del worker._decode_routed_experts
-        worker._lmdeploy_actor = MagicMock()
+        worker.config = SimpleNamespace(api_key="test", max_retry_per_sample=0)
+        worker.server_url = "http://test"
+        worker.endpoints = {"generate": "generate"}
+        worker.eos_token = []
         routes = np.zeros((rows, 2, 2), dtype=np.uint16)
-        worker._lmdeploy_actor.take_ref.remote = AsyncMock(return_value=(_ObjectRef(routes), rows))
-        with patch("ray.put", return_value=object()) as put:
-            result = asyncio.run(worker._safe_handle_response(_state(), _response(2, [42])))
+        resolve = AsyncMock(return_value=routes)
+
+        async def run() -> RolloutState:
+            transport = httpx.MockTransport(lambda request: _response(2, [42]))
+            async with httpx.AsyncClient(transport=transport) as worker.client:
+                return await worker.generate(_state())
+
+        with (
+            patch.dict("sys.modules", lmdeploy=SimpleNamespace(resolve_routed_experts=resolve)),
+            patch("ray.put", return_value=object()) as put,
+        ):
+            result = asyncio.run(run())
+        resolve.assert_awaited_once_with("store-key")
         if rows == 2:
             assert result.status == Status.ABORTED
             put.assert_called_once()
@@ -467,8 +481,11 @@ def test_routed_expert_row_count(tokens, expected):
     assert routed_expert_row_count(tokens) == expected
 
 
-@pytest.mark.parametrize("supported, capture", [(False, True), (False, False), (True, True)])
-def test_lmdeploy_capability_is_checked_before_worker_startup(supported, capture):
+@pytest.mark.parametrize(
+    "supported, resolver, capture",
+    [(False, False, True), (False, False, False), (True, False, True), (True, True, True)],
+)
+def test_lmdeploy_capability_is_checked_before_worker_startup(supported, resolver, capture):
     @dataclass
     class LegacyGenerationConfig:
         max_new_tokens: int = 32
@@ -488,10 +505,11 @@ def test_lmdeploy_capability_is_checked_before_worker_startup(supported, capture
     generation_type = OffsetGenerationConfig if supported else LegacyGenerationConfig
     with (
         patch("lmdeploy.GenerationConfig", generation_type),
+        patch("lmdeploy.resolve_routed_experts", AsyncMock() if resolver else None, create=True),
         patch.object(RolloutWorker, "__init__", parent_init),
         patch("xtuner.v1.rl.rollout.lmdeploy.AutoTokenizer.from_pretrained"),
     ):
-        if capture and not supported:
+        if capture and not (supported and resolver):
             with pytest.raises(ValueError, match="R3 collection requires LMDeploy"):
                 LMDeployWorker(config, 0, "127.0.0.1", 1, 1)
         else:
@@ -622,71 +640,3 @@ def test_native_generate_contains_route_failure_and_preserves_diagnostic():
         patch("xtuner.v1.rl.rollout.utils.free_object_refs"),
     ):
         asyncio.run(run())
-
-
-class TestLMDeploySharedStore:
-    """验证一次性领取和目录失效边界。"""
-
-    def test_legacy_store(self):
-        client = LMDeployWorker.__new__(LMDeployWorker)
-        routes = np.arange(8, dtype=np.uint16).reshape(2, 2, 2)
-        get = AsyncMock(return_value=routes.tolist())
-        client._lmdeploy_actor = SimpleNamespace(get=SimpleNamespace(remote=get))
-        actual = asyncio.run(client._decode_routed_experts("key"))
-        assert isinstance(actual, np.ndarray)
-        np.testing.assert_array_equal(actual, routes)
-        get.assert_awaited_once_with("key")
-
-    @pytest.mark.parametrize("rows", [0, 2, -1, 5])
-    def test_session_routes(self, rows):
-        # SessionServer 复用同一领取协议，仅返回有效行。
-        from xtuner.v1.rl.rollout.session_server import SessionServer
-
-        client = SessionServer.__new__(SessionServer)
-        routes = np.arange(16, dtype=np.uint16).reshape(4, 2, 2)
-        ref = _ObjectRef(routes)
-        claim = AsyncMock(return_value=(ref, rows))
-        client._lmdeploy_actor = SimpleNamespace(take_ref=SimpleNamespace(remote=claim))
-        if 0 <= rows <= len(routes):
-            np.testing.assert_array_equal(asyncio.run(client._decode_routed_experts("key")), routes[:rows])
-        else:
-            with patch("xtuner.v1.rl.rollout.utils.free_object_refs") as free:
-                with pytest.raises(ValueError, match="row count") as exc:
-                    asyncio.run(client._decode_routed_experts("key"))
-                free.assert_called_once_with([ref])
-            assert f"rows={rows}, available_rows={len(routes)}, routes_ref={ref!r}" in str(exc.value)
-        claim.assert_awaited_once_with("key")
-
-    @pytest.mark.parametrize("case", ["dead", "late", "owner", "missing"])
-    def test_failed_claim(self, case):
-        # 失败不重领，仅当前目录死亡才让下次请求重新查找。
-        import ray
-
-        client = LMDeployWorker.__new__(LMDeployWorker)
-        old, new = MagicMock(), MagicMock()
-        client._lmdeploy_actor = old
-
-        async def died():
-            raise ray.exceptions.ActorDiedError()
-
-        async def claim(key):
-            if case == "missing":
-                raise KeyError(key)
-            if case == "owner":
-                return died(), 1
-            if case == "late":
-                client._lmdeploy_actor = new
-            await died()
-
-        old.take_ref.remote = AsyncMock(side_effect=claim)
-        with patch.object(ray, "get_actor", return_value=new) as lookup:
-            with pytest.raises(KeyError if case == "missing" else ray.exceptions.ActorDiedError):
-                asyncio.run(client._decode_routed_experts("key"))
-            lookup.assert_not_called()
-            old.take_ref.remote.assert_awaited_once_with("key")
-            old.get.remote.assert_not_called()
-            new.take_ref.remote.assert_not_called()
-            target = old if case in ("missing", "owner") else new
-            target.take_ref.remote = AsyncMock(return_value=(_ObjectRef(np.array([42])), 1))
-            np.testing.assert_array_equal(asyncio.run(client._decode_routed_experts("next")), [42])
-            assert lookup.call_count == int(case == "dead")
