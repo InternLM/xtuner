@@ -47,10 +47,13 @@ class PassKEstimator(AdvantageEstimator):
         binary_val = np.where(val > 0, 1.0, 0.0)
         c = int(np.sum(binary_val))
 
-        if n < self.k:
-            rho = c / max(n, 1)
-        else:
-            rho = 1.0 - self._comb(n - c, self.k) / max(self._comb(n, self.k), 1e-10)
+        if c == 0:
+            # No completion is correct: there is no pass@k signal in this group.
+            return torch.zeros_like(rewards)
+
+        # A group smaller than k has no pass@k signal either; fall back to pass@1.
+        k = self.k if n >= self.k else 1
+        rho = 1.0 - self._comb(n - c, k) / max(self._comb(n, k), 1e-10)
 
         sigma = np.sqrt(rho * (1 - rho)) + self.eps
 
@@ -58,7 +61,7 @@ class PassKEstimator(AdvantageEstimator):
         new_reward[binary_val > 0] = (1 - rho) / sigma
 
         if c > 0 and n > 1:
-            cond_prob = self._comb(n - c - 1, self.k - 1) / max(self._comb(n - 1, self.k - 1), 1e-10)
+            cond_prob = self._comb(n - c - 1, k - 1) / max(self._comb(n - 1, k - 1), 1e-10)
             new_reward[binary_val == 0] = (1 - rho - cond_prob) / sigma
         else:
             new_reward[binary_val == 0] = -1.0 / sigma
