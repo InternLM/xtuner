@@ -46,7 +46,7 @@ if _HAS_TRITON:
         H: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        t = tl.program_id(0)
+        t = tl.program_id(0).to(tl.int64)
         db = tl.program_id(1)
         doff = db * BLOCK_D + tl.arange(0, BLOCK_D)
         dm = doff < D
@@ -76,7 +76,7 @@ if _HAS_TRITON:
         BLOCK_D: tl.constexpr,
     ):
         # D-parallel grads: grad_x and grad_residual (reduce over h_out).
-        t = tl.program_id(0)
+        t = tl.program_id(0).to(tl.int64)
         db = tl.program_id(1)
         doff = db * BLOCK_D + tl.arange(0, BLOCK_D)
         dm = doff < D
@@ -109,7 +109,7 @@ if _HAS_TRITON:
         # D-reduction grads: grad_post and grad_comb (reduce over the hidden axis).
         # One program per token loops over D in BLOCK_D chunks, accumulating the
         # [H] and [H, H] grads in registers.
-        t = tl.program_id(0)
+        t = tl.program_id(0).to(tl.int64)
         hidx = tl.arange(0, H)
         gpost = tl.zeros([H], dtype=tl.float32)
         gcomb = tl.zeros([H, H], dtype=tl.float32)  # [h_in, h_out]
