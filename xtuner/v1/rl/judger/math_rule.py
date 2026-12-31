@@ -228,8 +228,17 @@ def judge_integer(response: str, ground_truth: str) -> JudgeResult:
     return JudgeResult(got == gold, STATUS_OK, raw)
 
 
+# Exponents with more digits than this are refused before evaluation: ``Fraction("1e9999999999")`` and
+# ``simplify(9**9**9**9)`` build the whole number and do not come back in any useful time.
+_MAX_EXPONENT_DIGITS = 4
+_MAX_EXPONENT = 10**_MAX_EXPONENT_DIGITS
+_HUGE_EXPONENT_RE = re.compile(rf"e[+-]?0*[1-9]\d{{{_MAX_EXPONENT_DIGITS},}}", re.IGNORECASE)
+
+
 def _to_fraction(text: str) -> Fraction | None:
     norm = _normalize_number_text(text)
+    if _HUGE_EXPONENT_RE.search(norm):
+        return None
     try:
         return Fraction(norm)
     except (ValueError, ZeroDivisionError):
@@ -248,12 +257,17 @@ def _to_fraction(text: str) -> Fraction | None:
 
 def _sympy_equal(left: str, right: str) -> bool | None:
     try:
-        from sympy import simplify
+        from sympy import Pow, postorder_traversal, simplify
         from sympy.parsing.latex import parse_latex
     except ImportError:
         return None
     try:
-        diff = simplify(parse_latex(left) - parse_latex(right))
+        left_expr, right_expr = parse_latex(left), parse_latex(right)
+        for expr in (left_expr, right_expr):
+            for node in postorder_traversal(expr):
+                if isinstance(node, Pow) and node.exp.is_number and abs(node.exp.evalf()) > _MAX_EXPONENT:
+                    return None
+        diff = simplify(left_expr - right_expr)
         return bool(diff == 0)
     except Exception:
         return None
