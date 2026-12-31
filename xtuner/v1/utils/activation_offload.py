@@ -58,7 +58,7 @@ class GetCnt:
         start = tensor_idx * prefetch_block_tensor_nums // block_tensor_nums
         end = (tensor_idx + 1) * prefetch_block_tensor_nums // block_tensor_nums
         prefetch_idxs = list(range(start, end))
-        return [f"{block_idx - 1}_{prefetch_idx}" for prefetch_idx in prefetch_idxs]
+        return [f"{prefetch_block_idx}_{prefetch_idx}" for prefetch_idx in prefetch_idxs]
 
 
 class SwapTensor:
@@ -79,6 +79,7 @@ class SwapTensor:
         self.key = key
 
         self.h2d_event = torch.cuda.Event()
+        self.d2h_event: torch.cuda.Event | None = None
 
     # device to host
     def launch_d2h(self, stream):
@@ -94,6 +95,8 @@ class SwapTensor:
                     self.tensor_cpu.copy_(self.tensor, non_blocking=True)
                 else:
                     self.tensor_cpu.storage().copy_(self.tensor.storage(), non_blocking=True)
+                self.d2h_event = torch.cuda.Event()
+                self.d2h_event.record()
                 self.stat = "host"
 
     # synchronize d2h and resize 0
@@ -113,6 +116,9 @@ class SwapTensor:
             working_stream.wait_event(self.h2d_event)
             # working_stream.wait_stream(h2d_stream)
             return
+        if self.d2h_event is not None:
+            # 末块等未走 wait_d2h_finished 的张量须先等本张量 D2H 完成，再在 working_stream 发起 H2D
+            working_stream.wait_event(self.d2h_event)
         if flag:
             self.tensor.storage().resize_(self.storage_size)
         with torch.no_grad():
@@ -269,13 +275,32 @@ class OffloadManager(metaclass=SingletonMeta):
             if key.startswith(profile_key):
                 self.items[key].act.wait_d2h_finished(d2h_stream, True)
 
-    def del_may_npu_tensor(self, profile_keys, h2d_stream):
-        may_npu_tensor_keys = list(self.may_npu_tensors.keys())
-        for key in may_npu_tensor_keys:
-            if key.startswith(profile_keys):
-                with torch.cuda.stream(h2d_stream):
-                    h2d_stream.wait_event(self.may_npu_tensors[key].act.h2d_event)
-                    del self.may_npu_tensors[key]
+    def release(self, swap_tensor: SwapTensor, group: str) -> None:
+        """Release manager-side references once a saved tensor has been
+        unpacked.
+
+        Args:
+            swap_tensor (SwapTensor): The unpacked swap tensor to detach from runtime tracking.
+            group (str): Offload group name (e.g. ``"text"`` or ``"vision"``).
+        """
+        key = f"{group}_{swap_tensor.key}"
+        item = self.items.get(key)
+        if item is not None and item.act is swap_tensor:
+            item.ref_cnt -= 1
+            if item.ref_cnt <= 0:
+                self.items.pop(key, None)
+
+        may_item = self.may_npu_tensors.get(key)
+        if may_item is not None and may_item.act is swap_tensor:
+            self.may_npu_tensors.pop(key, None)
+
+        # 同组所有已 pack 的张量均解包后重置计数，避免单块多 micro-batch 场景 key 递增；
+        # 若存在未被 backward 解包的 saved tensor，则由 step 末 clear_step() 兜底复位。
+        prefix = f"{group}_"
+        if not any(k.startswith(prefix) for k in self.items) and not any(
+            k.startswith(prefix) for k in self.may_npu_tensors
+        ):
+            self.getcnt.pop(group, None)
 
     def get(self, key):
         self.assert_exist(key)
@@ -413,7 +438,6 @@ class async_save_on_cpu(saved_tensors_hooks):
 
             block_idx, tensor_idx = swap_tensor.key.split("_")
 
-            OffloadManager().del_may_npu_tensor(f"{group}_{int(block_idx) + 1}_", h2d_stream)
             swap_tensor.launch_h2d(h2d_stream, True, working_stream)
             # if block_idx in ["0", "2", "3"]:
             # if block_idx in ["0"]:
@@ -421,6 +445,9 @@ class async_save_on_cpu(saved_tensors_hooks):
 
             if prefetch and block_idx != 0:
                 OffloadManager().prefetch_get(int(block_idx), int(tensor_idx), h2d_stream, d2h_stream, group=group)
+
+            # 已完成 H2D 的顺序保证与引用交接，释放 manager 侧引用，避免首尾块跨 micro-batch 滞留
+            OffloadManager().release(swap_tensor, group=group)
 
             # if block_idx in ["0"] and tensor_idx == "1":
             #     swap_tensor.load()
