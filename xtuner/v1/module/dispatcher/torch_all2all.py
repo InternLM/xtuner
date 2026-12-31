@@ -6,13 +6,12 @@ from torch.autograd.function import Function
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from typing_extensions import override
 
-from xtuner.v1.ops import permute, unpermute
+from xtuner.v1.ops import MoEPermuteOp
+from xtuner.v1.ops.base import MoEPermuteBackendName
 from xtuner.v1.ops.comm.all_to_all import all_to_all_single_autograd
-from xtuner.v1.ops.moe.cuda.permute_unpermute import (
-    cuda_token_permute_torch,
+from xtuner.v1.ops.moe.protocol import (
     permuted_rows_of,
     routing_weights_by_row,
-    token_unpermute_sum_fp32,
 )
 from xtuner.v1.utils import copy_method_signature, get_device, get_logger
 
@@ -27,10 +26,6 @@ from .base import (
     PreDispatchResult,
 )
 from .expert_tp import ExpertTP
-
-
-if get_device() == "npu":
-    from torch_npu.contrib import transfer_to_npu  # noqa
 
 
 DEVICE = get_device()
@@ -103,7 +98,13 @@ def _dispatch(
 ) -> tuple[torch.Tensor, torch.Tensor, list[int], list[int]]:
     ep_size = process_group.size()
     num_experts_per_rank = n_routed_experts // ep_size
-    tokens_per_expert = torch.histc(topk_ids, bins=n_routed_experts, min=0, max=n_routed_experts)
+    # CPU torch.histc 不支持 int64；转 float 计数后转回原 dtype，保持 all_to_all 计数张量 dtype 不变
+    tokens_per_expert = torch.histc(
+        topk_ids.float() if topk_ids.device.type == "cpu" else topk_ids,
+        bins=n_routed_experts,
+        min=0,
+        max=n_routed_experts,
+    ).to(topk_ids.dtype)
     # self._comm_stream.wait_event(event)
     tokens_per_expert_group = tokens_per_expert.new_empty(tokens_per_expert.shape[0])
     dist.all_to_all_single(
@@ -327,6 +328,8 @@ class TorchAll2AllDispatcher(
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
         router_weight_in_activation: bool = False,
+        moe_permute_backend: MoEPermuteBackendName | MoEPermuteOp = "auto",
+        device: str | torch.device | None = None,
     ):
         super().__init__(
             n_routed_experts=n_routed_experts,
@@ -334,6 +337,8 @@ class TorchAll2AllDispatcher(
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
             router_weight_in_activation=router_weight_in_activation,
+            moe_permute_backend=moe_permute_backend,
+            device=device,
         )
         if router_weight_in_activation and tp_group is not None and tp_group.size() > 1:
             raise NotImplementedError(
@@ -344,20 +349,30 @@ class TorchAll2AllDispatcher(
             "If you are training a MoE model, it means that `expert parallel` is not enabled in the config."
         )
         self._experts_per_rank = self._n_routed_experts // self._process_group.size()
-        # Repeat the experts indicex for all to all dispatch
+        # Repeat the expert indices for all-to-all dispatch on the requested device (no forced CUDA allocation on CPU/meta).
+        init_device = torch.device(device) if device is not None else torch.device("cpu")
+        if init_device.type == "meta":
+            init_device = torch.device("cpu")
         self._expert_ids_per_ep_rank = torch.tensor(
             [i % self._experts_per_rank for i in range(self._n_routed_experts)],
             dtype=torch.int32,
-            device="cuda",
+            device=init_device,
         )
-        if TorchAll2AllDispatcher._comm_stream is None:
-            TorchAll2AllDispatcher._comm_stream = cast(torch.cuda.Stream, torch.cuda.Stream(device=DEVICE))
         self._expert_tp = ExpertTP(tp_group) if tp_group is not None and tp_group.size() > 1 else None
-        if self._expert_tp is not None and TorchAll2AllDispatcher._tp_row_count_stream is None:
-            TorchAll2AllDispatcher._tp_row_count_stream = torch.cuda.Stream(device=DEVICE)
-        self._tp_row_count_stream = TorchAll2AllDispatcher._tp_row_count_stream
-        # if training_dtype == "fp8":
-        #     raise NotImplementedError
+
+    def _get_comm_stream(self, device: torch.device | str | None = None) -> torch.cuda.Stream:
+        if TorchAll2AllDispatcher._comm_stream is None:
+            stream_device = device if device is not None else DEVICE
+            TorchAll2AllDispatcher._comm_stream = cast(torch.cuda.Stream, torch.cuda.Stream(device=stream_device))
+        return TorchAll2AllDispatcher._comm_stream
+
+    def _get_tp_row_count_stream(self, device: torch.device | str | None = None) -> torch.cuda.Stream:
+        if TorchAll2AllDispatcher._tp_row_count_stream is None:
+            stream_device = device if device is not None else DEVICE
+            TorchAll2AllDispatcher._tp_row_count_stream = cast(
+                torch.cuda.Stream, torch.cuda.Stream(device=stream_device)
+            )
+        return TorchAll2AllDispatcher._tp_row_count_stream
 
     @override
     def dispatch_preprocess(
@@ -370,12 +385,18 @@ class TorchAll2AllDispatcher(
     ) -> TorchAll2AllPreDispatchResult:
         if self._router_weight_in_activation and async_op:
             raise NotImplementedError("router_weight_in_activation is not implemented with async_op")
-        if self.sum_in_expert_order and self._router_weight_in_activation and hidden_states.requires_grad:
-            permuted_hidden_states, row_ids_map = cuda_token_permute_torch(
-                hidden_states, topk_ids.to(torch.int32), expert_ordered_backward=True
-            )
-        else:
-            permuted_hidden_states, row_ids_map = permute(hidden_states, topk_ids.to(torch.int32))
+        row_ids_map: torch.Tensor | None
+        permute_op = self._active_permute_op(hidden_states)
+        torch_permuted = self._use_expert_order() and self._router_weight_in_activation and hidden_states.requires_grad
+        permuted_ids = topk_ids.to(torch.int32)
+        permuted_hidden_states, _, row_ids_map = permute_op.permute(
+            hidden_states,
+            permuted_ids,
+            num_out_tokens=permuted_ids.numel(),
+            num_negative_one_in_indices=0,
+            expert_ordered_backward=torch_permuted,
+        )
+        assert row_ids_map is not None
 
         if async_op:
             forward_finished_event = cast(torch.cuda.Event, torch.cuda.Event())
@@ -400,7 +421,7 @@ class TorchAll2AllDispatcher(
             router_weights, row_of_slot = routing_weights_by_row(topk_ids, topk_weights)
         return TorchAll2AllPreDispatchResult(
             hidden_states=permuted_hidden_states,
-            row_id_map=row_ids_map,
+            row_id_map=cast(torch.Tensor, row_ids_map),
             topk_ids=topk_ids,
             router_weights=router_weights,
             row_of_slot=row_of_slot,
@@ -459,6 +480,7 @@ class TorchAll2AllDispatcher(
             assert backward_finished_event is not None, "Please use `async_op=True` for dispatch_preprocess!"
             assert forward_previous_event is not None, "Please use `async_op=True` for dispatch_preprocess!"
 
+            comm_stream = self._get_comm_stream(pre_dispatched["hidden_states"].device)
             hidden_states, tokens_per_expert_group, input_splits, output_splits = _async_dispatch(
                 pre_dispatched["hidden_states"],
                 pre_dispatched["topk_ids"],
@@ -467,18 +489,17 @@ class TorchAll2AllDispatcher(
                 forward_finished_event,
                 backward_previous_event,
                 backward_finished_event,
-                self._comm_stream,
+                comm_stream,
                 self._process_group,
             )
             tp_rank_row_counts = [hidden_states.shape[0]]
             if self._expert_tp is not None:
-                comm_stream = cast(torch.cuda.Stream, self._comm_stream)
-                assert self._tp_row_count_stream is not None
+                tp_row_count_stream = self._get_tp_row_count_stream(hidden_states.device)
                 # 中文注释：只同步 TP 变长 tp_rank_row_counts；
                 # hidden/counts TP 通信继续排在 dispatcher comm stream。
                 tp_rank_row_counts = self._expert_tp.gather_tp_rank_row_counts(
                     hidden_states,
-                    stream=self._tp_row_count_stream,
+                    stream=tp_row_count_stream,
                 )
                 tp_hidden_finished_event = cast(torch.cuda.Event, torch.cuda.Event())
                 tp_counts_finished_event = cast(torch.cuda.Event, torch.cuda.Event())
@@ -529,6 +550,8 @@ class TorchAll2AllDispatcher(
             self.wait_comm_stream(dispatched["forward_finished_event"])
 
         tokens_per_expert_group = dispatched["tokens_per_expert_group"]
+        if self._expert_ids_per_ep_rank.device != tokens_per_expert_group.device:
+            self._expert_ids_per_ep_rank = self._expert_ids_per_ep_rank.to(tokens_per_expert_group.device)
         token_counts = tokens_per_expert_group.ravel().to(torch.long)
         if self._expert_tp is not None:
             local_expert_ids = self._expert_ids_per_ep_rank.repeat(self._expert_tp.size)
@@ -546,10 +569,15 @@ class TorchAll2AllDispatcher(
         )
 
         # The dispatch result is already permuted, so we can return it directly.
-        global_input_tokens, row_ids_map = permute(
+        permute_op = self._active_permute_op(dispatched["hidden_states"])
+        local_expert_indices = global_input_tokens_local_experts_indices.to(torch.int32)
+        global_input_tokens, _, row_ids_map = permute_op.permute(
             dispatched["hidden_states"],
-            global_input_tokens_local_experts_indices.to(torch.int32),
+            local_expert_indices,
+            num_out_tokens=local_expert_indices.numel(),
+            num_negative_one_in_indices=0,
         )
+        assert row_ids_map is not None
 
         if async_op:
             assert dispatched["backward_previous_event"] is not None, "Please use `async_op=True` for dispatch!"
@@ -573,7 +601,7 @@ class TorchAll2AllDispatcher(
                 ]
             return TorchAll2AllPostDispatchResult(
                 hidden_states=global_input_tokens,
-                row_ids_map=row_ids_map,
+                row_ids_map=cast(torch.Tensor, row_ids_map),
                 tokens_per_expert=tokens_per_expert,
                 permuted_weights=permuted_weights,
             )
@@ -589,9 +617,12 @@ class TorchAll2AllDispatcher(
         async_op: bool = False,
         decoding: bool = False,
     ) -> TorchAll2AllPreCombineResult:
-        hidden_states = unpermute(
+        permute_op = self._active_permute_op(hidden_states)
+        hidden_states = permute_op.unpermute(
             hidden_states,
             post_dispatched["row_ids_map"],
+            num_tokens=hidden_states.shape[0],
+            topk=1,
         )
 
         if async_op:
@@ -654,6 +685,7 @@ class TorchAll2AllDispatcher(
             assert forward_previous_event is not None, "Please use `async_op=True` for combine_preprocess!"
             assert backward_finished_event is not None, "Please use `async_op=True` for combine_preprocess!"
 
+            comm_stream = self._get_comm_stream(pre_combined["hidden_states"].device)
             hidden_states_for_combine = pre_combined["hidden_states"]
             if self._expert_tp is not None:
                 tp_forward_finished_event = cast(torch.cuda.Event, torch.cuda.Event())
@@ -667,7 +699,7 @@ class TorchAll2AllDispatcher(
                     forward_finished_event=tp_forward_finished_event,
                     backward_previous_event=tp_backward_previous_event,
                     backward_finished_event=backward_finished_event,
-                    comm_stream=cast(torch.cuda.Stream, self._comm_stream),
+                    comm_stream=comm_stream,
                 )
                 forward_previous_event = tp_forward_finished_event
                 backward_finished_event = tp_backward_previous_event
@@ -680,7 +712,7 @@ class TorchAll2AllDispatcher(
                 forward_finished_event,
                 backward_previous_event,
                 backward_finished_event,
-                self._comm_stream,
+                comm_stream,
                 self._process_group,
             )
 
@@ -733,19 +765,22 @@ class TorchAll2AllDispatcher(
         dispatched: TorchAll2AllDispatchResult,
         combined: TorchAll2AllCombineResult,
     ) -> torch.Tensor:
+        permute_op = self._active_permute_op(combined["hidden_states"])
         if self._router_weight_in_activation:
             # 路由权重已在专家激活内乘入，这里仅将每个 token 的各专家输出按 FP32 求和一次。
-            row_of_slot = pre_dispatched["row_of_slot"]
-            assert row_of_slot is not None
-            return token_unpermute_sum_fp32(
+            return permute_op.unpermute(
                 combined["hidden_states"],
-                row_of_slot,
-                dispatched["topk_weights"].shape[1],
-                expert_order=self.sum_in_expert_order,
+                pre_dispatched["row_id_map"],
+                num_tokens=dispatched["topk_weights"].shape[0],
+                topk=dispatched["topk_weights"].shape[1],
+                sum_fp32=True,
+                expert_order=self._use_expert_order(),
             )
-        return unpermute(
+        return permute_op.unpermute(
             combined["hidden_states"],
             pre_dispatched["row_id_map"],
+            num_tokens=dispatched["topk_weights"].shape[0],
+            topk=dispatched["topk_weights"].shape[1],
             probs=dispatched["topk_weights"],
         )
 

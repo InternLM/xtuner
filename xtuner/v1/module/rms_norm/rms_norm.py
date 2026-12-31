@@ -2,21 +2,73 @@
 from typing import Literal
 
 import torch
+from pydantic import BaseModel, ConfigDict
 from torch import nn
 from torch.distributed.tensor import DTensor
 
-from xtuner.v1.ops import rms_norm, zero_centered_rms_norm
+from xtuner.v1.ops import RMSNormBackendName, RMSNormOp, resolve_rms_norm_op, use_hf_oracle
+from xtuner.v1.ops.base import OpBackendConfig, resolve_backend_choice
+from xtuner.v1.ops.rms_norm import TorchRMSNormOp
+
+
+class RMSNormConfig(BaseModel):
+    """Declarative configuration of :class:`RMSNorm`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    hidden_size: int | None = None
+    eps: float = 1e-6
+    type: Literal["default", "zero_centered"] = "default"
+    op_backend: RMSNormBackendName = "auto"
+    cast_before_affine: bool = False
+
+    def build(
+        self,
+        *,
+        hidden_size: int | None = None,
+        op_cfg: OpBackendConfig | None = None,
+        device: str | torch.device | None = None,
+    ) -> "RMSNorm":
+        resolved_hidden_size = hidden_size if hidden_size is not None else self.hidden_size
+        if resolved_hidden_size is None:
+            raise ValueError("RMSNormConfig.build requires hidden_size")
+        resolved_backend: RMSNormBackendName = resolve_backend_choice(
+            op_cfg,
+            "rms_norm",
+            module_local_choice=self.op_backend,
+        )
+        return RMSNorm(
+            hidden_size=resolved_hidden_size,
+            eps=self.eps,
+            type=self.type,
+            op_backend=resolved_backend,
+            cast_before_affine=self.cast_before_affine,
+            device=device,
+        )
 
 
 class RMSNorm(nn.Module):
     weight: torch.Tensor
     zero_centered: bool
 
-    def __init__(self, hidden_size: int, eps: float = 1e-6, type: Literal["default", "zero_centered"] = "default"):
+    def __init__(
+        self,
+        hidden_size: int,
+        eps: float = 1e-6,
+        type: Literal["default", "zero_centered"] = "default",
+        op_backend: RMSNormBackendName | RMSNormOp = "auto",
+        cast_before_affine: bool = False,
+        *,
+        op_cfg: OpBackendConfig | None = None,
+        device: str | torch.device | None = None,
+    ):
         """RMSNorm is equivalent to T5LayerNorm."""
         super().__init__()
 
+        if type not in ("default", "zero_centered"):
+            raise ValueError(f"Unsupported RMSNorm type: {type}")
         self.zero_centered = type == "zero_centered"
+        self.cast_before_affine = cast_before_affine
         # Zero-centered RMSNorm (e.g. HF Qwen3NextRMSNorm) computes x * (1 + weight), so the
         # raw weight must start at 0 to make the effective scale start at 1.
         init_value = 0.0 if self.zero_centered else 1.0
@@ -24,12 +76,22 @@ class RMSNorm(nn.Module):
         self.variance_epsilon = eps
         self._type = type
 
-        if type == "default":
-            self.rms_norm_fn = rms_norm
-        elif type == "zero_centered":
-            self.rms_norm_fn = zero_centered_rms_norm
-        else:
-            raise ValueError(f"Unsupported RMSNorm type: {type}")
+        if cast_before_affine and self.zero_centered:
+            raise ValueError("cast_before_affine=True is incompatible with zero_centered RMSNorm")
+        resolved_backend: RMSNormBackendName | RMSNormOp = (
+            resolve_backend_choice(op_cfg, "rms_norm", module_local_choice=op_backend)
+            if isinstance(op_backend, str)
+            else op_backend
+        )
+        # 构造期始终解析生产融合算子（忽略瞬时 XTUNER_HF_IMPL）；HF oracle 另存为 _oracle_op。
+        self.rms_norm_op: RMSNormOp = resolve_rms_norm_op(
+            "zero_centered" if type == "zero_centered" else resolved_backend,
+            device=device,
+            respect_hf_oracle=False,
+        )
+        self._oracle_op: RMSNormOp = (
+            TorchRMSNormOp(cast_before_affine=True) if cast_before_affine else self.rms_norm_op.oracle_op()
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if isinstance(self.weight, DTensor):
@@ -37,14 +99,9 @@ class RMSNorm(nn.Module):
         else:
             weight = self.weight
 
-        # just for align
-        # input_dtype = hidden_states.dtype
-        # hidden_states = hidden_states.to(torch.float32)
-        # variance = hidden_states.pow(2).mean(-1, keepdim=True)
-        # hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        # return (weight * hidden_states).to(input_dtype)  # gpt_oss
-        # return weight * hidden_states.to(input_dtype)  # Llama
-        return self.rms_norm_fn(hidden_states, weight, epsilon=self.variance_epsilon)  # type: ignore[operator]
+        # 热路径仅保留 XTUNER_HF_IMPL 实时布尔分支；设备与依赖可用性在构造期一次锁死。
+        active_op: RMSNormOp = self._oracle_op if use_hf_oracle() else self.rms_norm_op
+        return active_op(hidden_states, weight, self.variance_epsilon)
 
     def init_weights(self):
         init_value = 0.0 if self.zero_centered else 1.0

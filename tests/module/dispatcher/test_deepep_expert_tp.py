@@ -94,9 +94,9 @@ class TestDeepEPExpertTPDispatcher(DeterministicDDPTestCase):
             async_op=False,
         )
 
-        expected_output = (
-            hidden_leaf.detach().float() * topk_weights_leaf.detach().sum(dim=1, keepdim=True)
-        ).to(result["hidden_states"].dtype)
+        expected_output = (hidden_leaf.detach().float() * topk_weights_leaf.detach().sum(dim=1, keepdim=True)).to(
+            result["hidden_states"].dtype
+        )
         torch.testing.assert_close(
             result["hidden_states"],
             expected_output,

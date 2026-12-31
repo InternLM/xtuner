@@ -84,33 +84,33 @@ def roll_packed_tensor(
     """
     assert shifts <= 0, "Only negative shift is supported"
 
-    # Normalize dim to a positive index
     dim = dim % tensor.dim()
+    total_len = tensor.size(dim)
+    if shifts == 0 or total_len == 0 or cu_seq_lens.numel() <= 1:
+        return tensor.clone()
 
-    rolled_tensor = tensor.clone()
+    device = tensor.device
+    cu = cu_seq_lens.to(device=device)
+    positions = torch.arange(total_len, device=device, dtype=torch.long)
+    ends = cu[1:]
+    starts = cu[:-1]
+    # right=True skips empty packs and assigns boundary positions to the next non-empty pack.
+    pack_idx = torch.searchsorted(ends, positions, right=True)
+    in_range = (positions >= cu[0]) & (pack_idx < ends.numel())
+    safe_pack_idx = pack_idx.clamp_max(ends.numel() - 1)
+    pack_ends = ends.index_select(0, safe_pack_idx)
+    pack_starts = starts.index_select(0, safe_pack_idx)
+    in_pack = in_range & (positions >= pack_starts) & (positions < pack_ends)
 
-    # Roll each packed sequence independently within its boundaries
-    for i in range(len(cu_seq_lens) - 1):
-        start_idx = cu_seq_lens[i].item()
-        end_idx = cu_seq_lens[i + 1].item()
+    source_positions = positions + (-shifts)
+    valid_shift = in_pack & (source_positions < pack_ends)
+    need_fill = in_pack & ~valid_shift
+    gather_idx = torch.where(valid_shift, source_positions, positions).clamp(0, total_len - 1)
 
-        # Extract sequence slice along the specified dimension
-        seq_slice = tensor.narrow(dim, start_idx, end_idx - start_idx)  # type: ignore[arg-type]
-        rolled_seq = torch.roll(seq_slice, shifts=shifts, dims=dim)
-
-        # Fill the last |shifts| positions along dim to avoid information
-        # leakage across sequences.  For shifts=-1 the last 1 position is
-        # filled; for shifts=-2 the last 2 positions are filled, etc.
-        seq_len = end_idx - start_idx
-        fill_len = min(-shifts, seq_len)
-        fill_start = seq_len - fill_len
-        fill_slice = rolled_seq.narrow(dim, fill_start, fill_len)  # type: ignore[arg-type]
-        fill_slice.fill_(fill_value)
-
-        # Write back to the rolled tensor
-        rolled_tensor.narrow(dim, start_idx, end_idx - start_idx).copy_(rolled_seq)  # type: ignore[arg-type]
-
-    return rolled_tensor
+    rolled = tensor.index_select(dim, gather_idx)
+    mask_shape = [1] * tensor.dim()
+    mask_shape[dim] = total_len
+    return rolled.masked_fill(need_fill.view(mask_shape), fill_value)
 
 
 def roll_sequence_context(
@@ -138,9 +138,6 @@ def roll_sequence_context(
         Original input_ids:  [1, 2, 3, 4, 5, 6]
         Rolled input_ids:    [2, 3, 0, 5, 6, 0]
     """
-    sp_mesh = seq_ctx.sequence_parallel_mesh
-    is_sp = sp_mesh is not None and sp_mesh.size() > 1
-
     overrides: dict = {}
 
     # 当 inputs_embeds 已存在时，MTP 的未来 token 输入直接取滚动后的 inputs_embeds（见 MTPBlock._embed_future），
@@ -150,11 +147,7 @@ def roll_sequence_context(
         if raw_input_ids is not None:
             rolled = roll_packed_tensor(tensor=raw_input_ids, cu_seq_lens=seq_ctx.cu_seq_lens_q, shifts=shifts, dim=-1)
             overrides["raw_input_ids"] = rolled
-            if is_sp:
-                s = seq_ctx._shard_start
-                overrides["input_ids"] = rolled[:, s : s + seq_ctx._shard_size]
-            else:
-                overrides["input_ids"] = rolled
+            overrides["input_ids"] = seq_ctx.slice_sp_tokens(rolled, seq_dim=1)
 
     raw_inputs_embeds = seq_ctx.raw_inputs_embeds
     if raw_inputs_embeds is not None:
@@ -162,10 +155,6 @@ def roll_sequence_context(
             tensor=raw_inputs_embeds, cu_seq_lens=seq_ctx.cu_seq_lens_q, shifts=shifts, dim=-2
         )
         overrides["raw_inputs_embeds"] = rolled_e
-        if is_sp:
-            s = seq_ctx._shard_start
-            overrides["inputs_embeds"] = rolled_e[:, s : s + seq_ctx._shard_size]
-        else:
-            overrides["inputs_embeds"] = rolled_e
+        overrides["inputs_embeds"] = seq_ctx.slice_sp_tokens(rolled_e, seq_dim=1)
 
     return seq_ctx.copy(**overrides)

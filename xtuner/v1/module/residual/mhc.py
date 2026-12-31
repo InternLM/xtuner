@@ -22,32 +22,60 @@ The HC machinery keeps ``hc_mult`` copies of the hidden state and replaces the p
 2. :func:`hc_post` re-expands the sub-block output into ``hc_mult`` streams using a learned
    doubly-stochastic combination of the original streams plus the sub-block output.
 
-Consumed by ``xtuner/v1/model/moe/glm53/decoder_layer.py``, which wraps its attention and
+Consumed by ``StandardDecoderLayer`` with ``HyperConnection``, which wraps its attention and
 FFN sub-blocks with this ``hc_pre`` / sub_block / ``hc_post`` pattern, and by the single-pass
 mHC connectors in ``residual_connector.py`` via :func:`sinkhorn_normalize` and :func:`hc_post`.
 """
 
-import os
+from typing import Literal
 
 import torch
-from pydantic import BaseModel, ConfigDict, Field
-from torch import Tensor
+from pydantic import ConfigDict, Field
+from torch import Tensor, nn
 
+from xtuner.v1.module.decoder_layer.contract import ResidualConfig
+from xtuner.v1.ops import hc_post as hc_post_ops
+from xtuner.v1.ops.base import MHCBackendName, OpBackendConfig, resolve_device_type, use_hf_oracle
 from xtuner.v1.ops.fp32_linear import fp32_linear
 from xtuner.v1.utils.compile import maybe_compile
 
 
-__all__ = ["MHCConfig", "sinkhorn_normalize", "hc_split_sinkhorn", "hc_pre", "hc_post"]
-
-# Opt-in switch for the DeepSeek TileKernels ``mhc`` backend (Hopper TileLang; see
-# https://github.com/deepseek-ai/TileKernels). Not yet ported to this branch -- porting the
-# 721-line xtuner/v1/ops/mhc.py blind, without hardware to validate it against, would trade
-# a known-correct eager/Triton path for an unverifiable one. Left as a documented gap (see
-# doc/progress.md F4) rather than silently wired to a nonexistent module.
-_USE_MHC_KERNELS = os.getenv("XTUNER_USE_MHC_KERNELS", "0") == "1"
+__all__ = ["MHCConfig", "resolve_mhc_backend", "sinkhorn_normalize", "hc_split_sinkhorn", "hc_pre", "hc_post"]
 
 
-class MHCConfig(BaseModel):
+def resolve_mhc_backend(
+    backend: MHCBackendName = "auto",
+    *,
+    device: str | torch.device | None = None,
+) -> Literal["torch", "triton_post"]:
+    """Resolve and statically validate the mHC ``hc_post`` backend at build time."""
+    dev = resolve_device_type(device)
+    if backend == "tile_kernels":
+        raise RuntimeError(
+            "mhc backend 'tile_kernels' (DeepSeek TileKernels mHC) is reserved for Stage 3 and is not "
+            "wired in Stage 2. Use 'auto', 'torch', or 'triton_post'."
+        )
+    if backend == "torch":
+        return "torch"
+    if backend == "triton_post":
+        if dev != "cuda" or not hc_post_ops.is_available():
+            raise RuntimeError(
+                f"mhc backend 'triton_post' requires CUDA and Triton (got device={dev!r}, "
+                f"triton_available={hc_post_ops.is_available()})."
+            )
+        if not torch.compiler.is_compiling():
+            hc_post_ops.resolve_hc_post_fused()
+        return "triton_post"
+    if backend == "auto":
+        if dev == "cuda" and hc_post_ops.is_available():
+            if not torch.compiler.is_compiling():
+                hc_post_ops.resolve_hc_post_fused()
+            return "triton_post"
+        return "torch"
+    raise ValueError(f"Unsupported mhc backend: {backend!r}")
+
+
+class MHCConfig(ResidualConfig):
     """Configuration for the mHC residual-mix pattern.
 
     Mirrors the three HC-related fields of the GLM-5.3-Flash config: ``hc_mult``,
@@ -66,7 +94,25 @@ class MHCConfig(BaseModel):
     hc_mult: int
     hc_eps: float = 1e-6
     hc_sinkhorn_iters: int = 20
+    norm_eps: float | None = None
     projection_block_size: int = Field(default=0, ge=0)
+
+    def build(
+        self,
+        hidden_size: int,
+        layer_idx: int = 0,
+        *,
+        op_cfg: OpBackendConfig | None = None,
+    ) -> nn.Module:
+        from .hyper_connection import HyperConnection
+
+        del layer_idx
+        return HyperConnection(
+            hidden_size,
+            mhc_cfg=self,
+            norm_eps=self.norm_eps if self.norm_eps is not None else 1e-6,
+            op_cfg=op_cfg,
+        )
 
 
 def sinkhorn_normalize(logits: Tensor, iters: int, eps: float) -> Tensor:
@@ -186,10 +232,10 @@ def hc_pre(
     """
     shape, dtype = x.size(), x.dtype
     x_flat = x.flatten(2)
-    # HF keeps both the unweighted norm and mixing projection in fp32. A BF16
-    # projection can round differently when SP changes the number of token rows,
-    # perturbing the residual streams before attention even runs.
-    flat_normed = torch.nn.functional.rms_norm(x_flat.float(), (x_flat.size(-1),), weight=None, eps=norm_eps)
+    # HF keeps both the unweighted norm and mixing projection in fp32. Match its exact
+    # rsqrt(mean(x^2)+eps) reduction order instead of the fused rms_norm kernel.
+    x_flat_f = x_flat.float()
+    flat_normed = x_flat_f * torch.rsqrt(x_flat_f.square().mean(-1, keepdim=True) + norm_eps)
     mixes = fp32_linear(flat_normed, hc_fn, block_size=projection_block_size)
 
     pre, post, comb = hc_split_sinkhorn(mixes, hc_scale, hc_base, hc_mult, iters, eps)
@@ -199,7 +245,14 @@ def hc_pre(
     return y.to(dtype), post, comb
 
 
-def hc_post(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
+def hc_post(
+    x: Tensor,
+    residual: Tensor,
+    post: Tensor,
+    comb: Tensor,
+    *,
+    backend: MHCBackendName = "auto",
+) -> Tensor:
     """Expand the single-stream block output back into ``hc_mult`` streams.
 
     ``out[..., h, d] = post[..., h] * x[..., d] + sum_{h'} comb[..., h', h] * residual[..., h', d]``,
@@ -212,8 +265,9 @@ def hc_post(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
     reduction runs over the *first* hc axis of ``comb``) is semantically required, not a
     perf rearrangement.
 
-    CUDA BF16 inputs use the fused kernel. Coefficients and intermediates stay
-    FP32 until the final output cast; the fallback uses the same precision policy.
+    CUDA BF16 inputs use the fused kernel unless ``backend='torch'``. Coefficients and
+    intermediates stay FP32 until the final output cast; the eager path uses the same
+    precision policy.
 
     Args:
         x (Tensor): Inner-block output, shape ``[B, S, hidden_size]``.
@@ -222,42 +276,37 @@ def hc_post(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
         post (Tensor): Post weights from :func:`hc_pre`, shape ``[B, S, hc_mult]``.
         comb (Tensor): Combination matrix from :func:`hc_pre`, shape
             ``[B, S, hc_mult, hc_mult]``.
+        backend (MHCBackendName): Resolved mHC backend (``"auto"``, ``"torch"``,
+            ``"triton_post"``, or Stage-3 placeholder ``"tile_kernels"``).
 
     Returns:
         Tensor: Updated HC-expanded streams, shape ``[B, S, hc_mult, hidden_size]``, cast
             back to ``residual.dtype``.
     """
-    if _USE_MHC_KERNELS:
-        raise NotImplementedError(
-            "XTUNER_USE_MHC_KERNELS=1 requests the DeepSeek TileKernels mhc backend, which "
-            "has not been ported to this branch yet (see doc/progress.md F4). Unset the env "
-            "var to use the default Triton-fused / eager hc_post."
+    if backend == "tile_kernels":
+        raise RuntimeError(
+            "mhc backend 'tile_kernels' (DeepSeek TileKernels mHC) is reserved for Stage 3 and is not "
+            "wired in Stage 2. Use 'auto', 'torch', or 'triton_post'."
         )
-    if residual.is_cuda and residual.dtype == torch.bfloat16 and _hc_post_fused_available():
-        from xtuner.v1.ops.hc_post import hc_post_fused
-
-        return hc_post_fused(x, residual, post, comb)
+    if use_hf_oracle():
+        # 对账模式：严格按流维广播在 FP32 内归约，避免 Triton 融合核或 cuBLAS matmul 的 1-ULP 差异
+        mixed = (comb.float().unsqueeze(-1) * residual.float().unsqueeze(-2)).sum(dim=-3)
+        return (post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + mixed).to(residual.dtype)
+    if backend == "torch":
+        return _hc_post_eager(x, residual, post, comb)
+    if (
+        residual.is_cuda
+        and residual.dtype == torch.bfloat16
+        and (backend == "triton_post" or hc_post_ops.is_available())
+    ):
+        return hc_post_ops.hc_post_fused(x, residual, post, comb)
     return _hc_post_eager(x, residual, post, comb)
-
-
-def _hc_post_fused_available() -> bool:
-    # Imported lazily so a Triton-less build (CPU-only unit tests) can still import this
-    # module; the fast path is simply never taken there.
-    try:
-        from xtuner.v1.ops.hc_post import is_available
-
-        return is_available()
-    except ImportError:
-        return False
 
 
 @maybe_compile
 def _hc_post_eager(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
-    """FP32-coefficient fallback with one final output cast.
-
-    The explicit stream loop avoids materializing an H-by-H-by-D intermediate.
-    """
-    out = post.float().unsqueeze(-1) * x.float().unsqueeze(-2)
-    for hi in range(residual.size(-2)):
-        out = out + comb[..., hi, :].float().unsqueeze(-1) * residual[..., hi, :].float().unsqueeze(-2)
+    """FP32-coefficient fallback with one final output cast (same matmul form as HF)."""
+    out = post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + torch.matmul(
+        comb.float().transpose(-1, -2), residual.float()
+    )
     return out.to(residual.dtype)

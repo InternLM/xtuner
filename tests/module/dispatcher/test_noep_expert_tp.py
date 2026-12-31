@@ -169,8 +169,8 @@ class TestNaiveExpertTPDispatcher(DeterministicDDPTestCase):
             topk_weights=topk_weights,
             async_op=True,
         )
-        _assert_cuda_event(pre_dispatched["forward_finished_event"])
-        _assert_cuda_event(pre_dispatched["backward_previous_event"])
+        _assert_cuda_event(pre_dispatched["forward_finished_event"])  # type: ignore[typeddict-item]
+        _assert_cuda_event(pre_dispatched["backward_previous_event"])  # type: ignore[typeddict-item]
 
         dispatched = dispatcher.dispatch(
             pre_dispatched=pre_dispatched,
@@ -178,9 +178,9 @@ class TestNaiveExpertTPDispatcher(DeterministicDDPTestCase):
             decoding=False,
             async_op=True,
         )
-        _assert_cuda_event(dispatched["forward_finished_event"])
-        _assert_cuda_event(dispatched["backward_previous_event"])
-        _assert_cuda_event(dispatched["topk_weights_backward_previous_event"])
+        _assert_cuda_event(dispatched["forward_finished_event"])  # type: ignore[typeddict-item]
+        _assert_cuda_event(dispatched["backward_previous_event"])  # type: ignore[typeddict-item]
+        _assert_cuda_event(dispatched["topk_weights_backward_previous_event"])  # type: ignore[typeddict-item]
 
         # 中文注释：这里不手动 wait dispatch event，由 dispatch_postprocess 自己建立等待边界。
         post_dispatched = dispatcher.dispatch_postprocess(
@@ -191,7 +191,7 @@ class TestNaiveExpertTPDispatcher(DeterministicDDPTestCase):
 
         total_rows = sum(tp_rank + 2 for tp_rank in range(world_size))
         assert dispatched["hidden_states"].shape == (total_rows, local_hidden.shape[1])
-        assert dispatched["topk_ids"].shape == (total_rows, local_topk_ids.shape[1])
+        assert dispatched["topk_ids"].shape == (total_rows, local_topk_ids.shape[1])  # type: ignore[typeddict-item]
         assert dispatched["topk_weights"].shape == (total_rows, local_topk_weights.shape[1])
         assert post_dispatched["hidden_states"].shape == (
             total_rows * local_topk_ids.shape[1],
@@ -206,8 +206,8 @@ class TestNaiveExpertTPDispatcher(DeterministicDDPTestCase):
             post_dispatched=post_dispatched,
             async_op=True,
         )
-        _assert_cuda_event(pre_combined["forward_finished_event"])
-        _assert_cuda_event(pre_combined["backward_previous_event"])
+        _assert_cuda_event(pre_combined["forward_finished_event"])  # type: ignore[typeddict-item]
+        _assert_cuda_event(pre_combined["backward_previous_event"])  # type: ignore[typeddict-item]
         assert pre_combined["hidden_states"].shape == (total_rows, local_hidden.shape[1])
 
         combined = dispatcher.combine(
@@ -218,8 +218,8 @@ class TestNaiveExpertTPDispatcher(DeterministicDDPTestCase):
             decoding=False,
             async_op=True,
         )
-        _assert_cuda_event(combined["forward_finished_event"])
-        _assert_cuda_event(combined["backward_previous_event"])
+        _assert_cuda_event(combined["forward_finished_event"])  # type: ignore[typeddict-item]
+        _assert_cuda_event(combined["backward_previous_event"])  # type: ignore[typeddict-item]
         assert combined["hidden_states"].shape == local_hidden.shape
 
         # 中文注释：这里同样不手动 wait combine event，由 combine_postprocess 返回本 rank source token slice。

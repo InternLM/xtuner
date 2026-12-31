@@ -5,19 +5,19 @@ TestMoEBlockSeams:
   - test_act_fn_custom_open_protocol: 开放 act_fn 自定义激活在门控与非门控块均生效
   - test_moe_block_default_state_dict_backward_compatible: 默认门控 MoEBlock 的 state_dict 键保持兼容
 TestMoEFFNSeams:
-  - test_pre_mlp_step_slots_and_fail_fast_misspelled_kwarg: PreMLPStep 为纯 __slots__ 非 dataclass 且拼错关键字当场 TypeError
+  - test_moe_input_namedtuple_and_supports_async_domino: MoEInput 为 NamedTuple 非 dataclass 且 MoEFFN.supports_async_domino 正确封装分发能力
   - test_layer_forward_output_and_dispatch_ticket_namedtuple_pytree: LayerForwardOutput 与 DispatchTicket 为 NamedTuple 原生 PyTree
   - test_moeffn_owns_expected_children_and_hf_state_keys: MoEFFN 拥有 gate/experts/shared_experts/dispatcher 且键含 mlp.
   - test_route_step_idx_selects_rollout_step: route 的 route_step_idx 覆盖默认 layer_idx 做路由回放且 seq_ctx=None 跳过回放
   - test_single_batch_combine_postprocess_before_shared_experts: 单批 forward 先完成 combine_postprocess 再执行 shared_experts 且输出梯度不变
   - test_single_batch_forward_hook_scope_excludes_self_attn: 单批标准 mlp forward 的 hook 作用域只包 MoEFFN 不卷入 self_attn
-  - test_prepare_single_input_and_shared_input_routing: prepare_single_input、shared_input、return_split 与 hidden_factor 守卫行为正确
-  - test_forward_domino_moe_layer_naive_fallback_and_async_fail_fast: 无 ETP Naive 走同步回退且不吞其他 dispatcher 的 async NotImplementedError
+  - test_shared_input_routing_and_hidden_factor: shared_input、return_split 与 hidden_factor 守卫行为正确
+  - test_base_moe_decoder_layer_domino_naive_fallback_and_async_fail_fast: BaseMoEDecoderLayer 对无 ETP Naive 走同步回退且不吞其他 dispatcher 的 async NotImplementedError
   - test_reuse_during_recompute_outside_fullgraph_with_ac_and_compile: reuse_during_recompute 在 AC 与 compile 边界外配合标准 mlp(normed, seq_ctx) 正常复用
   - test_combine_epilogue_zero_op_and_factor_scaling: _combine_epilogue 零分配直通/因子缩放正确且在单批、同步 Domino 与异步 Loop D 中于 shared_experts 后调用
   - test_moeffn_compile_targets_fullgraph_and_ep_etp_mark_dynamic: 实例级 fullgraph=True 编译前反向与重入 AC 对齐 eager 且不污染类方法，EP/ETP mark_dynamic 矩阵正确
 TestMoEFFNDominoDistributed:
-  - test_domino_shared_input_and_carry_pack: 2-GPU Domino 经 forward_domino_moe_layer 使用 shared_input 重叠并保持 state/router_results 对齐
+  - test_domino_shared_input_and_carry_pack: 2-GPU Domino 经 BaseMoEDecoderLayer 使用 shared_input 重叠并保持 state/router_results 对齐
 """
 
 import dataclasses
@@ -35,30 +35,23 @@ from torch.utils._pytree import tree_flatten
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.utils import apply_activation_checkpointing, reuse_during_recompute
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEBlock
-from xtuner.v1.module.decoder_layer.moe_ffn import (
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing, reuse_during_recompute
+from xtuner.v1.module.decoder_layer import (
+    BaseMoEDecoderLayer,
     DispatchTicket,
     LayerForwardOutput,
     MoEFFN,
     MoEFFNConfig,
-    PreMLPStep,
-    forward_domino_moe_layer,
+    MoEInput,
 )
+from xtuner.v1.module.decoder_layer.moe_components import MoEBlock
 from xtuner.v1.module.dispatcher.base import NaiveDispatcher
 from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouterConfig, RouterResults
-from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
+from xtuner.v1.ops.base import OpBackendConfig
 from xtuner.v1.utils.compile import is_compiled_function
 
 
-def _group_gemm_cpu(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
-    outs = []
-    offset = 0
-    for i, count in enumerate(split_sizes.to(torch.long).tolist()):
-        if count > 0:
-            outs.append(torch.nn.functional.linear(x[offset : offset + count], weight[i]))
-        offset += count
-    return torch.cat(outs, dim=0) if outs else x.new_empty((0, weight.shape[1]))
+_CPU_MOE_OP_CFG = OpBackendConfig(moe_permute="torch", group_gemm="torch")
 
 
 def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,13 +59,14 @@ def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
     orig_histc = torch.histc
 
     def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
-        if input.device.type == "cpu" and not input.is_floating_point():
-            return torch.bincount(input.reshape(-1).long(), minlength=bins).to(torch.float32)[:bins]
+        if input.device.type == "cpu":
+            # 路由 top-k 计数为整数 id；用静态 bins 形状的 scatter_add 保持 fullgraph 可追踪
+            idx = input.reshape(-1).long().clamp(0, bins - 1)
+            counts = torch.zeros(bins, dtype=torch.float32, device=input.device)
+            counts.scatter_add_(0, idx, torch.ones_like(idx, dtype=torch.float32))
+            return counts
         return orig_histc(input, bins=bins, min=min, max=max)
 
-    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.permute", cuda_token_permute_torch)
-    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.unpermute", cuda_token_unpermute_torch)
-    monkeypatch.setattr("xtuner.v1.module.grouped_linear.moe_group_linear.group_gemm", _group_gemm_cpu)
     monkeypatch.setattr(torch, "histc", _histc_cpu)
 
 
@@ -153,48 +147,54 @@ class TestMoEBlockSeams:
 class TestMoEFFNSeams:
     """MoEFFN 结构、线性 forward/pre_dispatch/forward_domino 与编译边界接缝测试。"""
 
-    def test_pre_mlp_step_slots_and_fail_fast_misspelled_kwarg(self):
-        # 验证 PreMLPStep 不是 dataclass、无 __dict__、__slots__ 字段精确，拼错关键字 route_kwargs 当场抛 TypeError
-        assert not dataclasses.is_dataclass(PreMLPStep)
-        assert set(PreMLPStep.__slots__) == {
-            "ffn_input",
-            "state",
-            "shared_input",
-            "route_step_idx",
-            "router_kwargs",
-        }
+    def test_moe_input_namedtuple_and_supports_async_domino(self):
+        # 验证 MoEInput 为 NamedTuple 非 dataclass、拼错关键字抛 TypeError，且 supports_async_domino 正确反映 dispatcher 异步能力
+        assert issubclass(MoEInput, tuple) and not dataclasses.is_dataclass(MoEInput)
+        assert MoEInput._fields == ("ffn_input", "shared_input", "route_step_idx", "router_kwargs")
         x = torch.randn(2, 4)
-        step = PreMLPStep(x, "carry0")
-        assert not hasattr(step, "__dict__")
-        assert step.ffn_input is x and step.state == "carry0"
-        assert step.shared_input is None and step.route_step_idx is None and step.router_kwargs == {}
-        flat, _ = tree_flatten(step)
-        assert flat == [step]
+        inp = MoEInput(x)
+        assert (
+            inp.ffn_input is x
+            and inp.shared_input is None
+            and inp.route_step_idx is None
+            and inp.router_kwargs is None
+        )
+        leaves, _ = tree_flatten(inp)
+        assert any(l is x for l in leaves)
 
         shared = torch.randn(2, 4)
-        step2 = PreMLPStep(x, "carry1", shared_input=shared, route_step_idx=3, router_kwargs={"flag": True})
-        assert step2.shared_input is shared and step2.route_step_idx == 3 and step2.router_kwargs == {"flag": True}
+        inp2 = MoEInput(x, shared_input=shared, route_step_idx=3, router_kwargs={"flag": True})
+        assert inp2.shared_input is shared and inp2.route_step_idx == 3 and inp2.router_kwargs == {"flag": True}
 
         with pytest.raises(TypeError):
-            PreMLPStep(x, None, route_kwargs={})  # type: ignore[call-arg]
+            MoEInput(x, route_kwargs={})  # type: ignore[call-arg]
+
+        cfg = MoEFFNConfig(hidden_size=16, moe_intermediate_size=16, n_routed_experts=4, num_experts_per_tok=2)
+        m = MoEFFN(config=cfg, layer_idx=0)
+        assert m.supports_async_domino is False
+        m.dispatcher = object()
+        assert m.supports_async_domino is True
 
     def test_layer_forward_output_and_dispatch_ticket_namedtuple_pytree(self):
         # 验证 LayerForwardOutput 与 DispatchTicket 均为 NamedTuple（原生 PyTree 暴露张量叶子且非 dataclass）
         assert issubclass(LayerForwardOutput, tuple) and issubclass(DispatchTicket, tuple)
         assert not dataclasses.is_dataclass(LayerForwardOutput) and not dataclasses.is_dataclass(DispatchTicket)
+        assert LayerForwardOutput._fields == ("hidden_states", "router_results", "next_carry", "tap_feature")
         h = torch.randn(1, 4, 8)
         rr: RouterResults = {
             "logits": torch.randn(4, 4),
             "router_weights": torch.randn(4, 4),
             "topk_weights": torch.randn(4, 2),
             "topk_ids": torch.zeros(4, 2, dtype=torch.long),
-            "topkens_per_expert": torch.zeros(4, dtype=torch.long),
+            "tokens_per_expert": torch.zeros(4, dtype=torch.long),
         }
-        extra = torch.randn(1, 4, 8)
-        out = LayerForwardOutput(h, rr, extra)
-        assert LayerForwardOutput(h).router_results is None and LayerForwardOutput(h).layer_extra is None
+        carry = torch.randn(1, 4, 8)
+        tap = torch.randn(1, 4, 8)
+        out = LayerForwardOutput(h, rr, carry, tap)
+        bare = LayerForwardOutput(h)
+        assert bare.router_results is None and bare.next_carry is None and bare.tap_feature is None
         leaves, _ = tree_flatten(out)
-        assert any(l is h for l in leaves) and any(l is extra for l in leaves) and len(leaves) > 2
+        assert any(l is h for l in leaves) and any(l is carry for l in leaves) and any(l is tap for l in leaves)
 
         ticket = DispatchTicket(ffn_input=h, router_results=rr, pre_dispatched={"p": 1})
         assert ticket.shared_input is None
@@ -274,11 +274,11 @@ class TestMoEFFNSeams:
             n_shared_experts=1,
             with_shared_expert_gate=True,
         )
-        mlp = MoEFFN(config=cfg, layer_idx=0)
+        mlp = MoEFFN(config=cfg, layer_idx=0, op_cfg=_CPU_MOE_OP_CFG)
         for p in mlp.parameters():
             torch.nn.init.normal_(p, std=0.05)
 
-        mlp.dispatcher = _RecordingDispatcher(n_routed_experts=n_exp)
+        mlp.dispatcher = _RecordingDispatcher(n_routed_experts=n_exp, moe_permute_backend="torch")
         assert mlp.shared_experts is not None
 
         def _on_shared_pre(mod: nn.Module, args: tuple[Any, ...]) -> None:
@@ -385,7 +385,7 @@ class TestMoEFFNSeams:
                 super().__init__()
                 self.self_attn = nn.Linear(hidden, hidden, bias=False)
                 self.norm = nn.RMSNorm(hidden)
-                self.mlp = MoEFFN(config=cfg, layer_idx=0)
+                self.mlp = MoEFFN(config=cfg, layer_idx=0, op_cfg=_CPU_MOE_OP_CFG)
                 for p in self.parameters():
                     torch.nn.init.normal_(p, std=0.05)
 
@@ -408,19 +408,10 @@ class TestMoEFFNSeams:
         assert hook_order == ["attn_done", "mlp_start", "mlp_done"], hook_order
         assert layer.mlp.gate.weight.grad is not None
 
-    def test_prepare_single_input_and_shared_input_routing(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证 prepare_single_input 委派 prepare_layer_inputs，shared_input 分支路由、return_split 与 hidden_factor!=1 守卫正确
+    def test_shared_input_routing_and_hidden_factor(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证 shared_input 分支路由、return_split 与 hidden_factor!=1 守卫行为正确
         _apply_cpu_moe_shims(monkeypatch)
         hidden = 32
-
-        class _PrepareDispatcher(NaiveDispatcher):
-            def __init__(self) -> None:
-                super().__init__(n_routed_experts=4)
-                self.seen_inputs: list[list[torch.Tensor]] = []
-
-            def prepare_layer_inputs(self, xs: list[torch.Tensor]) -> tuple[list[torch.Tensor], list[Any]]:
-                self.seen_inputs.append(list(xs))
-                return [x * 2.0 for x in xs], [f"moon_state_{i}" for i in range(len(xs))]
 
         torch.manual_seed(11)
         m1 = MoEFFN(
@@ -433,6 +424,7 @@ class TestMoEFFNSeams:
                 hidden_factor=1.0,
             ),
             layer_idx=0,
+            op_cfg=_CPU_MOE_OP_CFG,
         )
         m2 = MoEFFN(
             config=MoEFFNConfig(
@@ -444,22 +436,16 @@ class TestMoEFFNSeams:
                 hidden_factor=2.5,
             ),
             layer_idx=0,
+            op_cfg=_CPU_MOE_OP_CFG,
         )
         for m in (m1, m2):
             for p in m.parameters():
                 torch.nn.init.normal_(p, std=0.05)
         m2.load_state_dict(m1.state_dict())
-        prep_d = _PrepareDispatcher()
-        m1.dispatcher = prep_d
-        m2.dispatcher = _PrepareDispatcher()
 
         x = torch.randn(1, 8, hidden)
         shared_in = x + 5.0
-        prepared, state = m1.prepare_single_input(x)
-        assert torch.equal(prepared, x * 2.0) and state == "moon_state_0"
-        assert len(prep_d.seen_inputs) == 1 and prep_d.seen_inputs[0][0] is x
-
-        ffn_in = torch.nn.functional.rms_norm(prepared, (hidden,))
+        ffn_in = torch.nn.functional.rms_norm(x, (hidden,))
         seq_ctx = SequenceContext.from_input_ids(
             (cast(torch.LongTensor, torch.ones(1, 8, dtype=torch.long)),), device="cpu"
         )
@@ -484,8 +470,8 @@ class TestMoEFFNSeams:
         out_hf2, _ = m2(ffn_in, None, shared_input=shared_in, return_split=False)
         assert torch.equal(out_hf2, (r_s + s_s) * 2.5)
 
-    def test_forward_domino_moe_layer_naive_fallback_and_async_fail_fast(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证无 ETP NaiveDispatcher 在 forward_domino_moe_layer 下走同步 mlp 回退，非 Naive dispatcher 的 async NotImplementedError 不被吞
+    def test_base_moe_decoder_layer_domino_naive_fallback_and_async_fail_fast(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证无 ETP NaiveDispatcher 在 BaseMoEDecoderLayer Domino 下走同步回退，非 Naive dispatcher 的 async NotImplementedError 不被吞
         _apply_cpu_moe_shims(monkeypatch)
         hidden = 32
         cfg = MoEFFNConfig(
@@ -496,11 +482,55 @@ class TestMoEFFNSeams:
             n_shared_experts=1,
         )
         torch.manual_seed(17)
-        m = MoEFFN(config=cfg, layer_idx=0)
+        m = MoEFFN(config=cfg, layer_idx=0, op_cfg=_CPU_MOE_OP_CFG)
         for p in m.parameters():
             torch.nn.init.normal_(p, std=0.05)
         assert isinstance(m.dispatcher, NaiveDispatcher) and m.dispatcher._expert_tp is None
+        assert m.supports_async_domino is False
 
+        class _SplitDominoLayer(BaseMoEDecoderLayer[Any, Any, str]):
+            _domino_return_split = True
+
+            def __init__(self, mlp: MoEFFN) -> None:
+                super().__init__()
+                self.mlp = mlp
+
+            def _before_mlp(
+                self,
+                hidden_states: torch.Tensor,
+                *,
+                seq_ctx: SequenceContext,
+                pos_emb: Any = None,
+                static_meta: Any = None,
+                carry: Any = None,
+            ) -> tuple[torch.Tensor | MoEInput, str, Any, torch.Tensor | None]:
+                assert pos_emb is None and carry == "ctx_tag"
+                in_ids = seq_ctx.input_ids
+                assert in_ids is not None
+                return (
+                    torch.nn.functional.rms_norm(hidden_states, (hidden,)),
+                    f"state-{in_ids[0, 0].item()}",
+                    None,
+                    None,
+                )
+
+            def _after_mlp(
+                self,
+                mlp_out: Any,
+                router_results: RouterResults | None,
+                mlp_state: str,
+                next_carry: Any,
+                tap_feature: torch.Tensor | None,
+            ) -> LayerForwardOutput:
+                routed, shared = mlp_out
+                return LayerForwardOutput(
+                    hidden_states=routed + (shared if shared is not None else 0.0),
+                    router_results=router_results,
+                    next_carry=mlp_state,
+                    tap_feature=tap_feature,
+                )
+
+        layer = _SplitDominoLayer(m)
         xs = [torch.randn(1, 6, hidden) for _ in range(2)]
         seq_ctxs = [
             SequenceContext.from_input_ids((cast(torch.LongTensor, torch.arange(6).view(1, 6) + i),), device="cpu")
@@ -508,34 +538,11 @@ class TestMoEFFNSeams:
         ]
         pos_list: list[Any] = [None, None]
 
-        def before_mlp(h: torch.Tensor, *, seq_ctx: SequenceContext, pos_emb: Any, layer_ctx: Any) -> PreMLPStep[str]:
-            assert pos_emb is None and layer_ctx == "ctx_tag"
-            in_ids = seq_ctx.input_ids
-            assert in_ids is not None
-            return PreMLPStep(torch.nn.functional.rms_norm(h, (hidden,)), f"state-{in_ids[0, 0].item()}")
-
-        def after_mlp(out: Any, rr: RouterResults, step: PreMLPStep[str]) -> LayerForwardOutput:
-            routed, shared = out
-            return LayerForwardOutput(
-                hidden_states=routed + (shared if shared is not None else 0.0),
-                router_results=rr,
-                layer_extra=step.state,
-            )
-
-        outs = forward_domino_moe_layer(
-            m,
-            xs,
-            seq_ctx_list=seq_ctxs,
-            position_embeddings_list=pos_list,
-            before_mlp=before_mlp,
-            after_mlp=after_mlp,
-            layer_ctx_list=["ctx_tag", "ctx_tag"],
-            return_split=True,
-        )
-        assert [o.layer_extra for o in outs] == ["state-0", "state-1"]
+        outs = layer(xs, seq_ctx=seq_ctxs, position_embeddings=pos_list, carry=["ctx_tag", "ctx_tag"])
+        assert [o.next_carry for o in outs] == ["state-0", "state-1"]
         for i, o in enumerate(outs):
             ffn_in = torch.nn.functional.rms_norm(xs[i], (hidden,))
-            (r_ref, s_ref), rr_ref = m(ffn_in, seq_ctxs[i], return_split=True)
+            (r_ref, s_ref), _ = m(ffn_in, seq_ctxs[i], return_split=True)
             assert s_ref is not None
             torch.testing.assert_close(o.hidden_states, r_ref + s_ref, atol=1e-5, rtol=1e-5)
 
@@ -547,23 +554,21 @@ class TestMoEFFNSeams:
                 raise NotImplementedError("router_weight_in_activation is not implemented with async_op")
 
         m.dispatcher = _AsyncFailFastDispatcher()
+        assert m.supports_async_domino is True
         with pytest.raises(NotImplementedError, match="async_op"):
-            forward_domino_moe_layer(
-                m,
-                xs,
-                seq_ctx_list=seq_ctxs,
-                position_embeddings_list=pos_list,
-                before_mlp=before_mlp,
-                after_mlp=after_mlp,
-                layer_ctx_list=["ctx_tag", "ctx_tag"],
-            )
+            layer(xs, seq_ctx=seq_ctxs, position_embeddings=pos_list, carry=["ctx_tag", "ctx_tag"])
 
     def test_reuse_during_recompute_outside_fullgraph_with_ac_and_compile(self, monkeypatch: pytest.MonkeyPatch):
         # 验证稳定 callable 的 reuse_during_recompute 放在标准 self.mlp(normed, seq_ctx) 外层，在重入 AC 与 fullgraph=False 编译下正常工作
         _apply_cpu_moe_shims(monkeypatch)
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        is_cuda = torch.cuda.is_available()
+        device = "cuda" if is_cuda else "cpu"
+        # CUDA TMA group_gemm (m_grouped_gemm/k_grouped_gemm) 仅支持 BF16/FP16；CPU eager 保持 FP32
+        dtype = torch.bfloat16 if is_cuda else torch.float32
         cfg = MoEFFNConfig(hidden_size=32, moe_intermediate_size=32, n_routed_experts=4, num_experts_per_tok=2)
-        mlp = MoEFFN(config=cfg, layer_idx=0).to(device=device, dtype=torch.float32)
+        mlp = MoEFFN(config=cfg, layer_idx=0, op_cfg=None if is_cuda else _CPU_MOE_OP_CFG).to(
+            device=device, dtype=dtype
+        )
         for p in mlp.parameters():
             torch.nn.init.normal_(p, std=0.05)
         seq_ctx = SequenceContext.from_input_ids(
@@ -591,7 +596,7 @@ class TestMoEFFNSeams:
 
         layer = _FrozenScaleLayer(mlp)
         ckpt_layer = apply_activation_checkpointing(layer, preserve_rng_state=True)
-        h = torch.randn(1, 8, 32, device=device, dtype=torch.float32, requires_grad=True)
+        h = torch.randn(1, 8, 32, device=device, dtype=dtype, requires_grad=True)
         out = ckpt_layer(h)
         out.float().square().mean().backward()
         assert layer.scale_calls == 1, f"expected frozen scale computed once and replayed, got {layer.scale_calls}"
@@ -615,7 +620,7 @@ class TestMoEFFNSeams:
         torch.testing.assert_close(out_compiled, out_eager)
 
     def test_combine_epilogue_zero_op_and_factor_scaling(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证 _combine_epilogue 零分配直通与因子缩放语义，且单批 mlp 与 forward_domino_moe_layer 均在 shared_experts 后调用它合并
+        # 验证 _combine_epilogue 零分配直通与因子缩放语义，且单批 mlp 与 BaseMoEDecoderLayer Domino 均在 shared_experts 后调用它合并
         _apply_cpu_moe_shims(monkeypatch)
         hidden = 32
         routed = torch.randn(2, 5, hidden)
@@ -639,12 +644,12 @@ class TestMoEFFNSeams:
             )
 
         # shared=None 且 factor==1.0 严格返回原张量对象；shared 非 None 且 factor==1.0 与 routed+shared 逐位一致
-        m_plain = MoEFFN(config=_cfg(0, 1.0), layer_idx=0).to("cpu")
+        m_plain = MoEFFN(config=_cfg(0, 1.0), layer_idx=0, op_cfg=_CPU_MOE_OP_CFG).to("cpu")
         assert m_plain._combine_epilogue(routed, None) is routed
         assert torch.equal(m_plain._combine_epilogue(routed, shared), routed + shared)
 
         # factor!=1.0 时有/无 shared 均正确缩放
-        m_scaled = MoEFFN(config=_cfg(1, 2.5), layer_idx=0).to("cpu")
+        m_scaled = MoEFFN(config=_cfg(1, 2.5), layer_idx=0, op_cfg=_CPU_MOE_OP_CFG).to("cpu")
         assert torch.equal(m_scaled._combine_epilogue(routed, None), routed * 2.5)
         assert torch.equal(m_scaled._combine_epilogue(routed, shared), (routed + shared) * 2.5)
 
@@ -665,12 +670,12 @@ class TestMoEFFNSeams:
                 return out
 
         # e_score_correction_bias 在 __init__ 中按 get_device() 分配且未初始化：先显式落到 CPU 并清零 buffer、初始化参数
-        m = _RecordingMoEFFN(config=_cfg(1, 1.0), layer_idx=0).to("cpu")
+        m = _RecordingMoEFFN(config=_cfg(1, 1.0), layer_idx=0, op_cfg=_CPU_MOE_OP_CFG).to("cpu")
         for b in m.buffers():
             b.zero_()
         for p in m.parameters():
             nn.init.normal_(p, std=0.05)
-        m.dispatcher = _RecordingDispatcher(n_routed_experts=4)
+        m.dispatcher = _RecordingDispatcher(n_routed_experts=4, moe_permute_backend="torch")
         assert m.shared_experts is not None
         m.shared_experts.register_forward_pre_hook(lambda mod, args: events.append("shared_experts_start"))
 
@@ -682,7 +687,7 @@ class TestMoEFFNSeams:
         assert events == ["combine_postprocess_done", "shared_experts_start", "epilogue"]
         assert len(epilogue_rets) == 1 and epilogue_rets[0] is out
 
-        # forward_domino_moe_layer(return_split=False)：每个微批同样经 _combine_epilogue 合并输出
+        # BaseMoEDecoderLayer Domino（同步回退）：每个微批同样经 _combine_epilogue 合并输出
         events.clear()
         epilogue_rets.clear()
         xs = [torch.randn(1, 6, hidden) for _ in range(2)]
@@ -691,22 +696,34 @@ class TestMoEFFNSeams:
             for _ in range(2)
         ]
 
-        def before_mlp(h: torch.Tensor, *, seq_ctx: SequenceContext, pos_emb: Any, layer_ctx: Any) -> PreMLPStep[None]:
-            return PreMLPStep(torch.nn.functional.rms_norm(h, (hidden,)), None)
+        class _PlainDominoLayer(BaseMoEDecoderLayer[Any, Any, None]):
+            def __init__(self, mlp: MoEFFN) -> None:
+                super().__init__()
+                self.mlp = mlp
 
-        def after_mlp(out: Any, rr: RouterResults, step: PreMLPStep[None]) -> LayerForwardOutput:
-            assert isinstance(out, torch.Tensor)
-            return LayerForwardOutput(hidden_states=out, router_results=rr)
+            def _before_mlp(
+                self,
+                hidden_states: torch.Tensor,
+                *,
+                seq_ctx: SequenceContext,
+                pos_emb: Any = None,
+                static_meta: Any = None,
+                carry: Any = None,
+            ) -> tuple[torch.Tensor | MoEInput, None, Any, torch.Tensor | None]:
+                return torch.nn.functional.rms_norm(hidden_states, (hidden,)), None, None, None
 
-        domino_outs = forward_domino_moe_layer(
-            m,
-            xs,
-            seq_ctx_list=seq_ctxs,
-            position_embeddings_list=[None, None],
-            before_mlp=before_mlp,
-            after_mlp=after_mlp,
-            return_split=False,
-        )
+            def _after_mlp(
+                self,
+                mlp_out: Any,
+                router_results: RouterResults | None,
+                mlp_state: None,
+                next_carry: Any,
+                tap_feature: torch.Tensor | None,
+            ) -> LayerForwardOutput:
+                assert isinstance(mlp_out, torch.Tensor)
+                return LayerForwardOutput(hidden_states=mlp_out, router_results=router_results)
+
+        domino_outs = _PlainDominoLayer(m)(xs, seq_ctx=seq_ctxs, position_embeddings=[None, None])
         assert events == ["combine_postprocess_done", "shared_experts_start", "epilogue"] * 2
         assert len(epilogue_rets) == 2
         for o, ret in zip(domino_outs, epilogue_rets, strict=True):
@@ -730,7 +747,7 @@ class TestMoEFFNSeams:
 
         events.clear()
         epilogue_rets.clear()
-        m.dispatcher = _CpuAsyncDispatcher(_RecordingDispatcher(n_routed_experts=4))
+        m.dispatcher = _CpuAsyncDispatcher(_RecordingDispatcher(n_routed_experts=4, moe_permute_backend="torch"))
         async_tickets = [
             m.pre_dispatch(torch.nn.functional.rms_norm(h, (hidden,)), s_ctx, async_op=True)
             for h, s_ctx in zip(xs, seq_ctxs, strict=True)
@@ -909,6 +926,7 @@ class TestMoEFFNSeams:
                     layer_idx=0,
                     ep_mesh=ep_mesh,
                     expert_tp_mesh=etp_mesh,
+                    op_cfg=_CPU_MOE_OP_CFG,
                 ).to("cpu", dtype=torch.float32)
                 for b in m.buffers():
                     b.zero_()
@@ -939,7 +957,7 @@ class TestMoEFFNDominoDistributed(DeterministicDDPTestCase):
         return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "2"))
 
     def test_domino_shared_input_and_carry_pack(self):
-        # 验证 Domino 经 forward_domino_moe_layer + PreMLPStep 在 Loop 3 使用 shared_input 重叠并将 router_results/state 交给 after_mlp
+        # 验证 Domino 经 BaseMoEDecoderLayer + MoEInput 在 Loop C 使用 shared_input 重叠并将 router_results/state 交给 _after_mlp
         pg = self.create_pg("cuda")
         rank = dist.get_rank()
         torch.cuda.set_device(rank % torch.cuda.device_count())
@@ -977,37 +995,49 @@ class TestMoEFFNDominoDistributed(DeterministicDDPTestCase):
         idx_of_ctx = {id(sc): i for i, sc in enumerate(seq_ctxs)}
         expected_ffn_inputs: list[torch.Tensor] = [torch.empty(0)] * 3
 
-        def before_mlp(
-            h: torch.Tensor, *, seq_ctx: SequenceContext, pos_emb: Any, layer_ctx: Any
-        ) -> PreMLPStep[torch.Tensor]:
-            i = idx_of_ctx[id(seq_ctx)]
-            normed = torch.nn.functional.rms_norm(h, (32,))
-            expected_ffn_inputs[i] = normed
-            # 微批 0/1 使用独立 shared_input，微批 2 设 None 验证回退 ffn_input
-            si = None if i == 2 else shareds[i]
-            return PreMLPStep(ffn_input=normed, state=carries[i], shared_input=si)
+        class _SharedInputDominoLayer(BaseMoEDecoderLayer[Any, Any, torch.Tensor]):
+            _domino_return_split = True
 
-        def after_mlp(out: Any, rr: RouterResults, step: PreMLPStep[torch.Tensor]) -> LayerForwardOutput:
-            routed, shared = out
-            return LayerForwardOutput(
-                hidden_states=routed + (shared if shared is not None else 0.0),
-                router_results=rr,
-                layer_extra=(step.state, routed, shared),
-            )
+            def __init__(self, mlp: MoEFFN) -> None:
+                super().__init__()
+                self.mlp = mlp
 
-        packed = forward_domino_moe_layer(
-            m,
-            xs,
-            seq_ctx_list=seq_ctxs,
-            position_embeddings_list=[None, None, None],
-            before_mlp=before_mlp,
-            after_mlp=after_mlp,
-            return_split=True,
-        )
+            def _before_mlp(
+                self,
+                hidden_states: torch.Tensor,
+                *,
+                seq_ctx: SequenceContext,
+                pos_emb: Any = None,
+                static_meta: Any = None,
+                carry: Any = None,
+            ) -> tuple[torch.Tensor | MoEInput, torch.Tensor, Any, torch.Tensor | None]:
+                i = idx_of_ctx[id(seq_ctx)]
+                normed = torch.nn.functional.rms_norm(hidden_states, (32,))
+                expected_ffn_inputs[i] = normed
+                # 微批 0/1 使用独立 shared_input，微批 2 设 None 验证回退 ffn_input
+                si = None if i == 2 else shareds[i]
+                return MoEInput(ffn_input=normed, shared_input=si), carries[i], None, None
+
+            def _after_mlp(
+                self,
+                mlp_out: Any,
+                router_results: RouterResults | None,
+                mlp_state: torch.Tensor,
+                next_carry: Any,
+                tap_feature: torch.Tensor | None,
+            ) -> LayerForwardOutput:
+                routed, shared = mlp_out
+                return LayerForwardOutput(
+                    hidden_states=routed + (shared if shared is not None else 0.0),
+                    router_results=router_results,
+                    next_carry=(mlp_state, routed, shared),
+                )
+
+        packed = _SharedInputDominoLayer(m)(xs, seq_ctx=seq_ctxs, position_embeddings=[None, None, None])
         assert len(packed) == 3
         for i, out in enumerate(packed):
             assert out.router_results is not None
-            packed_carry, packed_routed, packed_shared = out.layer_extra
+            packed_carry, packed_routed, packed_shared = out.next_carry
             assert packed_carry is carries[i]
             assert packed_shared is not None and isinstance(packed_routed, torch.Tensor)
             exp_shared = m.shared_experts_forward(shareds[i] if i < 2 else expected_ffn_inputs[i])

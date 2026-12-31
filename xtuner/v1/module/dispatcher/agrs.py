@@ -11,8 +11,8 @@ from torch.distributed._functional_collectives import (
 )
 from typing_extensions import override
 
-from xtuner.v1.ops import permute, unpermute
-from xtuner.v1.ops.moe.cuda.permute_unpermute import token_unpermute_sum_fp32_from_map
+from xtuner.v1.ops import MoEPermuteOp
+from xtuner.v1.ops.base import MoEPermuteBackendName
 from xtuner.v1.utils import copy_method_signature, get_device, get_logger
 
 from . import XTUNER_DISPATCHER_DEBUG
@@ -24,7 +24,6 @@ from .base import (
     PostDispatchResult,
     PreCombineResult,
     PreDispatchResult,
-    _permute_topk_weights,
 )
 
 
@@ -91,8 +90,7 @@ def get_backward_hook(backward_finished_event: torch.cuda.Event, name: str | Non
 
 
 class _WeightsAllToAll(Function):
-    """Differentiable equal-split ``all_to_all_single`` for 1D ``topk_weights``
-    payloads."""
+    """Differentiable equal-split ``all_to_all_single`` for 1D ``topk_weights`` payloads."""
 
     @staticmethod
     def forward(ctx: Any, weights: torch.Tensor, process_group: dist.ProcessGroup) -> torch.Tensor:
@@ -178,9 +176,9 @@ class _AsyncDispatch(Function):
             return grad_hidden_states, None, grad_w, None, None, None, None, None, None
 
         # 反向与正向同样走 comm_stream，反向 all_to_all_single 把 expert 侧 topk_weights 梯度送回源 rank
+        compute_stream = torch.cuda.current_stream()
         grad_ready_event = torch.cuda.Event()
-        grad_ready_event.record()
-        backward_comm_done = torch.cuda.Event()
+        grad_ready_event.record(compute_stream)
         combined_grad_output = None
         grad_topk_out = None
         with torch.cuda.stream(ctx.comm_stream):
@@ -201,6 +199,7 @@ class _AsyncDispatch(Function):
                 )
                 grad_h_send.record_stream(ctx.comm_stream)
                 combined_grad_output.record_stream(ctx.comm_stream)
+                combined_grad_output.record_stream(compute_stream)
             if grad_topk_weights is not None:
                 grad_topk_weights.record_stream(ctx.comm_stream)
                 grad_w_send = grad_topk_weights.reshape(-1).contiguous()
@@ -208,12 +207,10 @@ class _AsyncDispatch(Function):
                 dist.all_to_all_single(grad_w_recv, grad_w_send, group=ctx.process_group)
                 grad_w_send.record_stream(ctx.comm_stream)
                 grad_w_recv.record_stream(ctx.comm_stream)
+                grad_w_recv.record_stream(compute_stream)
                 grad_topk_out = grad_w_recv.view(topk, seq_len).t()
-            backward_comm_done.record(ctx.comm_stream)
             if ctx.backward_finished_event is not None:
                 ctx.backward_finished_event.record(ctx.comm_stream)
-        # 关键同步：autograd 后续 AccumulateGrad 在 compute stream 读取返回梯度前必须等 comm_stream 通信写完
-        torch.cuda.current_stream().wait_event(backward_comm_done)
         return combined_grad_output, None, grad_topk_out, None, None, None, None, None, None
 
 
@@ -294,6 +291,8 @@ class MoEAGRSDispatcher(
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
         router_weight_in_activation: bool = False,
+        moe_permute_backend: MoEPermuteBackendName | MoEPermuteOp = "auto",
+        device: str | torch.device | None = None,
     ):
         super().__init__(
             n_routed_experts=n_routed_experts,
@@ -301,6 +300,8 @@ class MoEAGRSDispatcher(
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
             router_weight_in_activation=router_weight_in_activation,
+            moe_permute_backend=moe_permute_backend,
+            device=device,
         )
         assert self._process_group is not None, (
             "Process group must be provided for `DeepEPDispatcher`. "
@@ -316,7 +317,7 @@ class MoEAGRSDispatcher(
         *,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
-        topk_weights: torch.Tensor,  # noqa: ARG002 — kept for interface compatibility; not used here
+        topk_weights: torch.Tensor,
         async_op: bool = False,
     ) -> MoEAGRSPreDispatchResult:
         if async_op:
@@ -328,7 +329,16 @@ class MoEAGRSDispatcher(
                 hidden_states.grad_fn.register_prehook(
                     get_backward_pre_hook(
                         backward_previous_event=backward_previous_event,
-                        name="AGRSDispatcher.dispatch_preprocess",
+                        name="AGRSDispatcher.dispatch_preprocess.hidden_states",
+                        debug=XTUNER_DISPATCHER_DEBUG,
+                    )
+                )
+            if topk_weights.grad_fn is not None:
+                # 同步等待仅挂在消费方 prehook 上（覆盖 hidden_states 与 topk_weights 两条反向入口），保持 Domino 重叠
+                topk_weights.grad_fn.register_prehook(
+                    get_backward_pre_hook(
+                        backward_previous_event=backward_previous_event,
+                        name="AGRSDispatcher.dispatch_preprocess.topk_weights",
                         debug=XTUNER_DISPATCHER_DEBUG,
                     )
                 )
@@ -419,19 +429,26 @@ class MoEAGRSDispatcher(
             assert dispatched["forward_finished_event"] is not None, "Please use `async_op=True` for dispatch!"
             self.wait_comm_stream(dispatched["forward_finished_event"])
 
-        permuted_hidden_states, row_ids_map = permute(
+        permute_op = self._active_permute_op(dispatched["hidden_states"])
+        permuted_ids = dispatched["topk_ids"].to(torch.int32)
+        permuted_hidden_states, permuted_weights, row_ids_map = permute_op.permute(
             dispatched["hidden_states"],
-            dispatched["topk_ids"].to(torch.int32),
+            permuted_ids,
+            topk_weights=dispatched["topk_weights"] if self._router_weight_in_activation else None,
+            num_out_tokens=permuted_ids.numel(),
+            num_negative_one_in_indices=0,
         )
+        assert row_ids_map is not None
 
         topk_ids = dispatched["topk_ids"]
         rank = dist.get_rank(group=self._process_group)
+        # CPU torch.histc 不支持 int64；转 float 计数后转回原 dtype，与 CUDA 区间边界语义一致
         tokens_per_expert = torch.histc(
-            topk_ids,
+            topk_ids.float() if topk_ids.device.type == "cpu" else topk_ids,
             bins=self._experts_per_rank,
             min=rank * self._experts_per_rank,
             max=(rank + 1) * self._experts_per_rank,
-        )
+        ).to(topk_ids.dtype)
 
         if async_op:
             assert dispatched["backward_previous_event"] is not None, "Please use `async_op=True` for dispatch!"
@@ -444,14 +461,9 @@ class MoEAGRSDispatcher(
                     )
                 )
 
-        permuted_weights = (
-            _permute_topk_weights(dispatched["topk_weights"], row_ids_map, permuted_hidden_states.shape[0])
-            if self._router_weight_in_activation
-            else None
-        )
         return MoEAGRSPostDispatchResult(
             hidden_states=permuted_hidden_states,
-            row_ids_map=row_ids_map,
+            row_ids_map=cast(torch.Tensor, row_ids_map),
             tokens_per_expert=tokens_per_expert,
             permuted_weights=permuted_weights,
         )
@@ -467,19 +479,23 @@ class MoEAGRSDispatcher(
         async_op: bool = False,
         decoding: bool = False,
     ) -> MoEAGRSPreCombineResult:
+        permute_op = self._active_permute_op(hidden_states)
         if self._router_weight_in_activation:
             # 权重已在激活内乘入，在 FP32 中求和；AGRS 此处 row_ids_map 对应 [num_recv, 1] 单列索引
-            hidden_states = token_unpermute_sum_fp32_from_map(
+            hidden_states = permute_op.unpermute(
                 hidden_states,
                 post_dispatched["row_ids_map"],
                 num_tokens=dispatched["topk_weights"].shape[0],
                 topk=dispatched["topk_weights"].shape[1],
-                is_cuda_permute=(getattr(permute, "__name__", "") == "cuda_token_permute"),
+                sum_fp32=True,
+                expert_order=self._use_expert_order(),
             )
         else:
-            hidden_states = unpermute(
+            hidden_states = permute_op.unpermute(
                 hidden_states,
                 post_dispatched["row_ids_map"],
+                num_tokens=dispatched["topk_weights"].shape[0],
+                topk=dispatched["topk_weights"].shape[1],
                 probs=dispatched["topk_weights"],
             )
 
