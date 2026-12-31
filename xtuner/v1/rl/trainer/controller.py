@@ -24,6 +24,7 @@ from .pack import (
     TreePackSample,
     fold_route_block_hashes_into_match_ids,
 )
+from .role_worker import resolve_dynamic_tree_pad_align
 from .worker import (
     TrainBatchAttr,
     TrainingWorker,
@@ -516,6 +517,9 @@ class TrainingController:
                         has_r3_digest=has_r3_digest,
                     )
                 )
+        tree_pad_align = (
+            resolve_dynamic_tree_pad_align(worker_cfg, pack_max_length=pack_max_length) if strategy == "tree" else None
+        )
         data_packer = RLDataPacker(
             pack_max_length=pack_max_length,
             world_size=len(self.workers),
@@ -524,6 +528,7 @@ class TrainingController:
             pack_strategy=cast(Literal["legacy", "greedy", "balance", "native", "lpt", "tree"], strategy),
             pack_seed=worker_cfg.pack_seed,
             pack_extra_buffer_size=worker_cfg.pack_extra_buffer_size,
+            tree_pad_align=tree_pad_align,
         )
         if strategy == "tree":
             return data_packer.plan(lengths, tree_samples=tree_samples)

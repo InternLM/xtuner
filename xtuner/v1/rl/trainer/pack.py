@@ -7,7 +7,7 @@ import random
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Literal, NamedTuple, TypeAlias, cast
+from typing import Final, Literal, NamedTuple, TypeAlias, cast
 
 import numpy as np
 import torch
@@ -24,6 +24,75 @@ DPRankPackIndices: TypeAlias = list[OptimizerStepPackIndices]
 PackedDataIndices: TypeAlias = list[DPRankPackIndices]
 
 _BALANCE_DEFAULT_SEED = 42
+_TREE_PACK_LENGTH_LADDER: Final = (
+    2048,
+    3072,
+    4096,
+    6144,
+    8192,
+    12288,
+    16384,
+    24576,
+    32768,
+    49152,
+    65536,
+    98304,
+    131072,
+)
+
+
+def default_tree_pad_align(pack_max_length: int, sp_size: int) -> int | None:
+    """Return the coarse-bucket alignment multiple matching
+    ``RoleWorker._dynamic_tree_pad_align``, or ``None`` if no alignment divides
+    ``pack_max_length``."""
+    if type(pack_max_length) is not int or pack_max_length <= 0:
+        return None
+    sp = max(sp_size, 1)
+    sp_base = sp * 128
+    for align in (max(sp_base, 512), sp_base, sp):
+        if pack_max_length >= align and pack_max_length % align == 0 and align % sp == 0:
+            return align
+    return None
+
+
+def select_tree_pack_length(num_real_tokens: int, *, pack_max_length: int, align: int) -> int:
+    """Pick the coarse padded length bucket for one prefix-tree pack.
+
+    Args:
+        num_real_tokens (int): Unique real trie nodes of the pack.
+        pack_max_length (int): Maximum pack capacity.
+        align (int): Alignment multiple for the selected bucket.
+
+    Returns:
+        int: Coarse bucket length in ``[num_real_tokens, pack_max_length]`` aligned to ``align``
+        when possible.
+    """
+    if type(num_real_tokens) is not int or num_real_tokens < 0:
+        raise ValueError(f"num_real_tokens must be a non-negative int, got {num_real_tokens!r}")
+    if type(pack_max_length) is not int or pack_max_length <= 0:
+        raise ValueError(f"pack_max_length must be a positive int, got {pack_max_length!r}")
+    if type(align) is not int or align <= 0:
+        raise ValueError(f"align must be a positive int, got {align!r}")
+    if num_real_tokens > pack_max_length:
+        raise ValueError(f"num_real_tokens ({num_real_tokens}) exceeds pack_max_length ({pack_max_length})")
+    target: int | None = None
+    for bucket in _TREE_PACK_LENGTH_LADDER:
+        if bucket >= num_real_tokens:
+            target = bucket
+            break
+    if target is None:
+        target = _TREE_PACK_LENGTH_LADDER[-1]
+        use_half = True
+        while target < num_real_tokens:
+            target = target * 3 // 2 if use_half else target * 2
+            use_half = not use_half
+    rounded = ((target + align - 1) // align) * align
+    if rounded <= pack_max_length:
+        return rounded
+    floor_aligned = (pack_max_length // align) * align
+    if floor_aligned >= num_real_tokens:
+        return floor_aligned
+    return pack_max_length
 
 
 @dataclass(frozen=True)
@@ -502,6 +571,115 @@ def _lcp_len(left: np.ndarray, right: np.ndarray) -> int:
     return int(np.argmax(diff))
 
 
+def _merge_tree_unit(
+    candidate: _TreeUnit,
+    unit: _TreeUnit,
+    tree_samples: Sequence[TreePackSample],
+    pack_max_length: int,
+) -> bool:
+    """Try merging ``unit`` into ``candidate`` in place, updating node and
+    linear counts."""
+    candidate_state = _ensure_unit_state(candidate, tree_samples, pack_max_length)
+    if not candidate_state.try_add_unit(unit.indices, tree_samples, pack_max_length):
+        return False
+    candidate.indices.extend(unit.indices)
+    candidate.tree_tokens = candidate_state.next_node_id
+    candidate.linear_tokens += unit.linear_tokens
+    candidate.has_unchecked_routed_experts = (
+        candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts
+    )
+    unit.state = None
+    return True
+
+
+def _effective_tree_pack_tokens(pack: _TreeUnit, pack_max_length: int) -> tuple[int, bool]:
+    """Return ``(effective_tokens, falls_back_to_linear)`` matching
+    TrainBatch._materialize_tree_pack."""
+    lin = pack.linear_tokens
+    tree = pack.tree_tokens
+    falls_back = len(pack.indices) < 2 or (
+        lin <= pack_max_length and (tree == lin or lin / tree < DEFAULT_FALLBACK_COMPRESSION_RATIO)
+    )
+    return (lin if falls_back else tree, falls_back)
+
+
+def _tree_pack_schedule_loads(
+    effective_tokens: Sequence[int],
+    falls_back: Sequence[bool],
+    pack_max_length: int,
+    pad_align: int | None,
+) -> tuple[list[int], list[int]]:
+    """Return ``(bucket_loads, raw_loads)`` per pack matching dynamic tree
+    padding and full-length linear fallback."""
+    bucket_loads = (
+        [pack_max_length] * len(effective_tokens)
+        if pad_align is None
+        else [
+            pack_max_length if fb else select_tree_pack_length(tok, pack_max_length=pack_max_length, align=pad_align)
+            for tok, fb in zip(effective_tokens, falls_back)
+        ]
+    )
+    raw_loads = [pack_max_length if fb else tok for tok, fb in zip(effective_tokens, falls_back)]
+    return bucket_loads, raw_loads
+
+
+def _scheduled_wave_critical_load(rank_units: Sequence[Sequence[int]], pack_loads: Sequence[int]) -> int:
+    """Exact sum of per-wave max loads for a Stage-3 DP schedule."""
+    max_waves = max((len(rank) for rank in rank_units), default=0)
+    return sum(
+        max((pack_loads[rank[wave]] if wave < len(rank) else 0) for rank in rank_units) for wave in range(max_waves)
+    )
+
+
+def _try_balance_tree_units(
+    stage1_units: Sequence[_TreeUnit],
+    tree_samples: Sequence[TreePackSample],
+    target_bins: int,
+    pack_max_length: int,
+) -> list[_TreeUnit] | None:
+    """Spread Stage-1 tree units evenly across ``target_bins`` DP wave slots
+    via LPT."""
+    bins: list[_TreeUnit] = []
+    for unit in stage1_units:
+        if len(bins) < target_bins:
+            bins.append(unit)
+            continue
+        placed = False
+        ordered_bins = sorted(bins, key=lambda b: (b.tree_tokens, b.linear_tokens))
+        for candidate in ordered_bins:
+            if (candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts) and (
+                candidate.linear_tokens + unit.linear_tokens > pack_max_length
+            ):
+                continue
+            if candidate.tree_tokens + unit.tree_tokens > pack_max_length:
+                continue
+            if _merge_tree_unit(candidate, unit, tree_samples, pack_max_length):
+                placed = True
+                break
+        if placed:
+            continue
+        trials: list[tuple[int, int, _TreeUnit]] = []
+        for candidate in ordered_bins:
+            if (candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts) and (
+                candidate.linear_tokens + unit.linear_tokens > pack_max_length
+            ):
+                continue
+            shared = min(
+                _lcp_len(candidate.prefix_tokens, unit.prefix_tokens),
+                candidate.tree_tokens,
+                unit.tree_tokens,
+            )
+            if candidate.tree_tokens + unit.tree_tokens - shared <= pack_max_length:
+                trials.append((candidate.tree_tokens, candidate.linear_tokens, candidate))
+        for _, _, candidate in trials[:8]:
+            if _merge_tree_unit(candidate, unit, tree_samples, pack_max_length):
+                placed = True
+                break
+        if not placed:
+            return None
+    return bins
+
+
 def _assign_tree_units_2d_lpt(
     tree_tokens: Sequence[int],
     linear_tokens: Sequence[int],
@@ -565,6 +743,7 @@ class RLDataPacker:
         pack_strategy: Literal["legacy", "greedy", "balance", "native", "lpt", "tree"] = "legacy",
         pack_seed: int | None = None,
         pack_extra_buffer_size: int = 1000,
+        tree_pad_align: int | None = None,
     ):
         self.pack_max_length = pack_max_length
         self.world_size = world_size
@@ -573,8 +752,11 @@ class RLDataPacker:
         self.dp_size = self.world_size // self.data_replicate_size
         if pack_extra_buffer_size < 0:
             raise ValueError("pack_extra_buffer_size must be non-negative")
+        if tree_pad_align is not None and (type(tree_pad_align) is not int or tree_pad_align <= 0):
+            raise ValueError(f"tree_pad_align must be a positive int or None, got {tree_pad_align!r}")
         self.pack_extra_buffer_size = pack_extra_buffer_size
         self.pack_seed = pack_seed
+        self.tree_pad_align = tree_pad_align
         self.split_size = 1024
         strategy_map: dict[str, Callable[[list[int], Sequence[int]], PackedDataIndices]] = {
             "legacy": self._legacy_pack,
@@ -754,6 +936,7 @@ class RLDataPacker:
         unit_cap = max(1, self.pack_max_length // 3)
         units: list[_TreeUnit] = []
         group_units: dict[int, list[_TreeUnit]] = {}
+        state: _TreePackState | None = None
         for index in ordered:
             sample = tree_samples[index]
             length = data_lengths[index]
@@ -800,9 +983,37 @@ class RLDataPacker:
             units.append(unit)
             candidates.append(unit)
 
-        # Stage 2: LPT forest bin packing across units (best-fit fast path + prefix trial).
+        # Stage 2: LPT forest bin packing across units (best-fit fast path + prefix trial),
+        # followed by DP wave balancing across the already-committed DP pack slots so
+        # multi-DP runs never leave idle ranks waiting on a single overloaded pack.
         final_packs: list[_TreeUnit] = []
         ordered_units = sorted(units, key=lambda unit: (-unit.tree_tokens, -unit.linear_tokens))
+        routed_flags = {tree_samples[index].has_routed_experts for index in data_indices}
+        # Keep multi-step schedules (optimizer_steps > 1) on best-fit so we never split
+        # multi-segment trials across optimizer steps under sample-level reduction; skip
+        # batches with unchecked routed experts (runtime divergence/fallback is unknown)
+        # or mixed routed/unrouted samples (TrainBatch forbids mixing them in one pack).
+        stage1_units = (
+            [
+                _TreeUnit(
+                    indices=list(unit.indices),
+                    tree_tokens=unit.tree_tokens,
+                    linear_tokens=unit.linear_tokens,
+                    has_unchecked_routed_experts=unit.has_unchecked_routed_experts,
+                    prefix_tokens=unit.prefix_tokens,
+                    state=None,
+                )
+                for unit in ordered_units
+            ]
+            if (
+                self.dp_size > 1
+                and self.optimizer_steps == 1
+                and len(ordered_units) >= 2
+                and len(routed_flags) <= 1
+                and not any(unit.has_unchecked_routed_experts for unit in ordered_units)
+            )
+            else []
+        )
         for unit in ordered_units:
             target: _TreeUnit | None = None
             best_fit_load = -1
@@ -816,17 +1027,8 @@ class RLDataPacker:
                 if candidate.tree_tokens > best_fit_load:
                     best_fit_load = candidate.tree_tokens
                     target = candidate
-            if target is not None:
-                target_state = _ensure_unit_state(target, tree_samples, self.pack_max_length)
-                if target_state.try_add_unit(unit.indices, tree_samples, self.pack_max_length):
-                    target.indices.extend(unit.indices)
-                    target.tree_tokens = target_state.next_node_id
-                    target.linear_tokens += unit.linear_tokens
-                    target.has_unchecked_routed_experts = (
-                        target.has_unchecked_routed_experts or unit.has_unchecked_routed_experts
-                    )
-                    unit.state = None
-                    continue
+            if target is not None and _merge_tree_unit(target, unit, tree_samples, self.pack_max_length):
+                continue
             target = None
             # Slow path: try prefix-sharing packs whose shared prefix can bring the
             # merged trie back under capacity, best-fit order, bounded trials.
@@ -846,40 +1048,65 @@ class RLDataPacker:
                     trials.append((predicted, candidate.tree_tokens, candidate))
             trials.sort(key=lambda item: (-item[0], -item[1]))
             for _, _, candidate in trials[:8]:
-                candidate_state = _ensure_unit_state(candidate, tree_samples, self.pack_max_length)
-                if candidate_state.try_add_unit(unit.indices, tree_samples, self.pack_max_length):
-                    candidate.indices.extend(unit.indices)
-                    candidate.tree_tokens = candidate_state.next_node_id
-                    candidate.linear_tokens += unit.linear_tokens
-                    candidate.has_unchecked_routed_experts = (
-                        candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts
-                    )
+                if _merge_tree_unit(candidate, unit, tree_samples, self.pack_max_length):
                     target = candidate
                     break
             if target is not None:
-                unit.state = None
                 continue
             final_packs.append(unit)
 
         if not final_packs:
             raise RuntimeError("Tree packing produced no packs for non-empty input")
-        packs = [pack.indices for pack in final_packs]
-        pack_tree_tokens = [pack.tree_tokens for pack in final_packs]
-        pack_linear_tokens = [pack.linear_tokens for pack in final_packs]
-        # Match TrainBatch._materialize_tree_pack fallback so DP balancing and reported
-        # padding/compression reflect packs that materialize linearly (singletons or
-        # low-compression packs that fit linearly within pack_max_length).
-        effective_pack_tokens = [
-            lin
-            if (
-                len(pack) < 2
-                or (lin <= self.pack_max_length and (tree == lin or lin / tree < DEFAULT_FALLBACK_COMPRESSION_RATIO))
-            )
-            else tree
-            for pack, tree, lin in zip(packs, pack_tree_tokens, pack_linear_tokens)
-        ]
 
+        # Release Stage-1 / best-fit trie states before building any DP-balanced candidate so
+        # planning never holds two full trie forests in memory simultaneously.
+        state = None
+        for pack in final_packs:
+            pack.state = None
+
+        bf_info = [_effective_tree_pack_tokens(pack, self.pack_max_length) for pack in final_packs]
+        effective_pack_tokens = [tok for tok, _ in bf_info]
+        bf_falls_back = [fb for _, fb in bf_info]
+        pack_linear_tokens = [pack.linear_tokens for pack in final_packs]
         rank_units = _assign_tree_units_2d_lpt(effective_pack_tokens, pack_linear_tokens, self.dp_size)
+        bf_max_packs = max(len(rank) for rank in rank_units)
+        if stage1_units:
+            target_bins = min(len(stage1_units), bf_max_packs * self.dp_size)
+            if target_bins > 1:
+                balanced = _try_balance_tree_units(stage1_units, tree_samples, target_bins, self.pack_max_length)
+                if balanced is not None:
+                    for pack in balanced:
+                        pack.state = None
+                    bal_info = [_effective_tree_pack_tokens(pack, self.pack_max_length) for pack in balanced]
+                    bal_eff = [tok for tok, _ in bal_info]
+                    bal_falls_back = [fb for _, fb in bal_info]
+                    bal_lin = [pack.linear_tokens for pack in balanced]
+                    bal_rank_units = _assign_tree_units_2d_lpt(bal_eff, bal_lin, self.dp_size)
+                    bal_max_packs = max(len(rank) for rank in bal_rank_units)
+                    bf_bucket, bf_raw = _tree_pack_schedule_loads(
+                        effective_pack_tokens, bf_falls_back, self.pack_max_length, self.tree_pad_align
+                    )
+                    bal_bucket, bal_raw = _tree_pack_schedule_loads(
+                        bal_eff, bal_falls_back, self.pack_max_length, self.tree_pad_align
+                    )
+                    bf_bucket_load = _scheduled_wave_critical_load(rank_units, bf_bucket)
+                    bal_bucket_load = _scheduled_wave_critical_load(bal_rank_units, bal_bucket)
+                    bf_raw_load = _scheduled_wave_critical_load(rank_units, bf_raw)
+                    bal_raw_load = _scheduled_wave_critical_load(bal_rank_units, bal_raw)
+                    if bal_max_packs <= bf_max_packs and (
+                        bal_bucket_load < bf_bucket_load
+                        or (
+                            bal_bucket_load == bf_bucket_load
+                            and sum(bal_eff) <= sum(effective_pack_tokens)
+                            and bal_raw_load < bf_raw_load
+                        )
+                    ):
+                        final_packs = balanced
+                        effective_pack_tokens = bal_eff
+                        pack_linear_tokens = bal_lin
+                        rank_units = bal_rank_units
+
+        packs = [pack.indices for pack in final_packs]
         rank_packs = [[packs[unit] for unit in units] for units in rank_units]
         max_packs = max(len(rank) for rank in rank_packs)
         for rank in rank_packs:

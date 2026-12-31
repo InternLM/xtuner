@@ -16,6 +16,7 @@ from xtuner.v1.rl.loss import BaseRLLossConfig
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_device_module
 
+from .pack import default_tree_pad_align
 from .train_batch import PackSpec
 
 
@@ -90,6 +91,37 @@ class RoleContext:
     seed: int
     logger: Logger
     log_dir: Path | None
+
+
+def resolve_dynamic_tree_pad_align(
+    config: Any,
+    *,
+    pack_max_length: int | None = None,
+    sp_size: int | None = None,
+) -> int | None:
+    """Return the coarse-bucket alignment for tree packs when dynamic padding
+    is safe."""
+    if config is None or getattr(config, "pack_strategy", "legacy") != "tree":
+        return None
+    model_cfg = getattr(config, "model_cfg", None)
+    if model_cfg is None:
+        return None
+    text_cfg = model_cfg.text_config if hasattr(model_cfg, "text_config") else model_cfg
+    fsdp_cfg = getattr(config, "fsdp_cfg", None)
+    compile_enabled = (
+        False
+        if fsdp_cfg is not None and not getattr(fsdp_cfg, "torch_compile", True)
+        else _has_torch_compile_enabled(model_cfg)
+    )
+    if compile_enabled or _has_float8_enabled(model_cfg) or getattr(text_cfg, "dispatcher", None) == "agrs":
+        return None
+    max_len = pack_max_length if pack_max_length is not None else getattr(config, "pack_max_length", None)
+    if type(max_len) is not int or max_len <= 0:
+        return None
+    if sp_size is None:
+        cfg_sp = getattr(config, "sp_size", 1)
+        sp_size = cfg_sp if type(cfg_sp) is int and cfg_sp > 0 else 1
+    return default_tree_pad_align(max_len, sp_size)
 
 
 class RoleWorker(ABC):
@@ -312,33 +344,12 @@ class RoleWorker(ABC):
     def _dynamic_tree_pad_align(self) -> int | None:
         """Return the coarse-bucket alignment for tree packs when dynamic
         padding is safe."""
-        config = getattr(self, "config", None)
-        if config is None or getattr(config, "pack_strategy", "legacy") != "tree":
-            return None
-        model_cfg = getattr(config, "model_cfg", None)
-        if model_cfg is None:
-            return None
-        text_cfg = model_cfg.text_config if hasattr(model_cfg, "text_config") else model_cfg
-        if (
-            _has_torch_compile_enabled(model_cfg)
-            or _has_float8_enabled(model_cfg)
-            or getattr(text_cfg, "dispatcher", None) == "agrs"
-        ):
-            return None
-        pack_max_length = getattr(config, "pack_max_length", None)
-        if type(pack_max_length) is not int or pack_max_length <= 0:
-            return None
         sp_mesh = getattr(self, "sp_mesh", None)
         try:
             sp_size = int(sp_mesh.size()) if sp_mesh is not None else 1
         except AttributeError:
             sp_size = 1
-        sp_size = max(sp_size, 1)
-        sp_base = sp_size * 128
-        for align in (max(sp_base, 512), sp_base, sp_size):
-            if pack_max_length >= align and pack_max_length % align == 0 and align % sp_size == 0:
-                return align
-        return None
+        return resolve_dynamic_tree_pad_align(getattr(self, "config", None), sp_size=sp_size)
 
     def _pack_spec(
         self,

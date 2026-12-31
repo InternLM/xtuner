@@ -21,7 +21,17 @@ from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 from .compact_teacher_targets import CompactTeacherTargets
-from .pack import RankPlan, TokenBatchProto, fold_route_block_hashes_into_match_ids
+from .pack import (
+    _TREE_PACK_LENGTH_LADDER as _TREE_PACK_LENGTH_LADDER,
+)
+from .pack import (
+    RankPlan,
+    TokenBatchProto,
+    fold_route_block_hashes_into_match_ids,
+)
+from .pack import (
+    select_tree_pack_length as select_tree_pack_length,
+)
 from .routed_experts import (
     _build_routed_experts_shard,
     _language_cfg,
@@ -59,61 +69,6 @@ _BATCH_GATED_LOSS_KEYS: Final = frozenset(
 # Critic target rows exist only when the batch collects them or a consumer asks for them.
 _CRITIC_TARGET_LOSS_KEYS: Final = frozenset({"returns", "old_values"})
 _VALID_LOSS_KEYS: Final = frozenset((*_ALWAYS_PRESENT_LOSS_KEYS, *_BATCH_GATED_LOSS_KEYS, "trial_grad_tokens"))
-_TREE_PACK_LENGTH_LADDER: Final = (
-    2048,
-    3072,
-    4096,
-    6144,
-    8192,
-    12288,
-    16384,
-    24576,
-    32768,
-    49152,
-    65536,
-    98304,
-    131072,
-)
-
-
-def select_tree_pack_length(num_real_tokens: int, *, pack_max_length: int, align: int) -> int:
-    """Pick the coarse padded length bucket for one prefix-tree pack.
-
-    Args:
-        num_real_tokens (int): Unique real trie nodes of the pack.
-        pack_max_length (int): Maximum pack capacity.
-        align (int): Alignment multiple for the selected bucket.
-
-    Returns:
-        int: Coarse bucket length in ``[num_real_tokens, pack_max_length]`` aligned to ``align``
-        when possible.
-    """
-    if type(num_real_tokens) is not int or num_real_tokens < 0:
-        raise ValueError(f"num_real_tokens must be a non-negative int, got {num_real_tokens!r}")
-    if type(pack_max_length) is not int or pack_max_length <= 0:
-        raise ValueError(f"pack_max_length must be a positive int, got {pack_max_length!r}")
-    if type(align) is not int or align <= 0:
-        raise ValueError(f"align must be a positive int, got {align!r}")
-    if num_real_tokens > pack_max_length:
-        raise ValueError(f"num_real_tokens ({num_real_tokens}) exceeds pack_max_length ({pack_max_length})")
-    target: int | None = None
-    for bucket in _TREE_PACK_LENGTH_LADDER:
-        if bucket >= num_real_tokens:
-            target = bucket
-            break
-    if target is None:
-        target = _TREE_PACK_LENGTH_LADDER[-1]
-        use_half = True
-        while target < num_real_tokens:
-            target = target * 3 // 2 if use_half else target * 2
-            use_half = not use_half
-    rounded = ((target + align - 1) // align) * align
-    if rounded <= pack_max_length:
-        return rounded
-    floor_aligned = (pack_max_length // align) * align
-    if floor_aligned >= num_real_tokens:
-        return floor_aligned
-    return pack_max_length
 
 
 @dataclass(frozen=True)

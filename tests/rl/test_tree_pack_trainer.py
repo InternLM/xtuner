@@ -548,6 +548,333 @@ class TestTreePackerPlan:
             rank_loads.append(load)
         assert rank_loads == [18, 18]
 
+    def test_tree_packer_balances_underfilled_single_wave_across_dp_ranks(self):
+        # Four distinct groups (2 rollouts each, shared 20-token prompt + 8-token tail -> 35 tree edges/group,
+        # total 140 <= pack_max_length=256). With dp_size=2, Stage 2 must spread them across both DP ranks
+        # (70 + 70) instead of overloading DP0 with 140 and leaving DP1 on an empty dummy pack.
+        samples = []
+        lengths = []
+        for gid in range(4):
+            prompt = [1000 * (gid + 1) + i for i in range(20)]
+            for leaf in range(2):
+                tail = [50000 + gid * 100 + leaf * 20 + i for i in range(8)]
+                tokens = tuple(prompt + tail)
+                labels = tuple([IGNORE_IDX] * len(prompt) + tail)
+                samples.append(TreePackSample(input_ids=tokens, labels=labels, group_id=gid))
+                lengths.append(len(tokens) - 1)
+        packer_dp2 = RLDataPacker(256, 2, 1, 1, pack_strategy="tree")
+        plan_dp2 = packer_dp2.plan(lengths, tree_samples=samples)
+        assert plan_dp2.metrics["tree_pack_count"] == 2.0
+        assert plan_dp2.metrics["packing/num_packs"] == 2.0
+        assert plan_dp2.metrics["tree_packed_tokens"] == 140.0
+        # Zero empty dummy packs; both DP ranks get 2 groups (4 samples) with equal 70-token load.
+        assert all(pack for rank in plan_dp2.ranks for step in rank.steps for pack in step)
+        rank_tree_loads = [
+            sum(
+                packer_dp2._last_tree_tokens[tuple(rank.global_indices[i] for i in pack)]
+                for step in rank.steps
+                for pack in step
+            )
+            for rank in plan_dp2.ranks
+        ]
+        assert rank_tree_loads == [70, 70]
+
+        # Single-DP rank keeps packing all 4 groups into 1 pack.
+        packer_dp1 = RLDataPacker(256, 1, 1, 1, pack_strategy="tree")
+        plan_dp1 = packer_dp1.plan(lengths, tree_samples=samples)
+        assert plan_dp1.metrics["tree_pack_count"] == 1.0
+        assert plan_dp1.metrics["tree_packed_tokens"] == 140.0
+
+    def test_tree_packer_balances_skewed_two_pack_wave_across_dp_ranks(self):
+        # Six distinct groups of 35 tree edges each (total 210, cap 150). Best-fit packs 140 + 70
+        # (critical path 140); DP wave balancing spreads them evenly to 105 + 105 with the same 1 wave.
+        samples = []
+        lengths = []
+        for gid in range(6):
+            prompt = [2000 * (gid + 1) + i for i in range(20)]
+            for leaf in range(2):
+                tail = [60000 + gid * 100 + leaf * 20 + i for i in range(8)]
+                tokens = tuple(prompt + tail)
+                labels = tuple([IGNORE_IDX] * len(prompt) + tail)
+                samples.append(TreePackSample(input_ids=tokens, labels=labels, group_id=gid))
+                lengths.append(len(tokens) - 1)
+        packer = RLDataPacker(150, 2, 1, 1, pack_strategy="tree")
+        plan = packer.plan(lengths, tree_samples=samples)
+        assert plan.metrics["tree_pack_count"] == 2.0
+        assert plan.metrics["packing/num_packs"] == 2.0
+        rank_tree_loads = [
+            sum(
+                packer._last_tree_tokens[tuple(rank.global_indices[i] for i in pack)]
+                for step in rank.steps
+                for pack in step
+            )
+            for rank in plan.ranks
+        ]
+        assert rank_tree_loads == [105, 105]
+
+    def test_tree_packer_does_not_split_tree_pack_into_full_length_singleton_fallbacks(self):
+        # Codex P1 regression: two same-group rollouts exceeding unit_cap=pack_max_length//3
+        # form two singleton Stage-1 units (each 3007 tokens, capacity 8192). Splitting them
+        # across DP=2 would turn one compact tree pack (3015 -> dynamic pad 3072 + 512 dummy)
+        # into two full-length linear-fallback packs (8192 + 8192).
+        prompt = [10 + (i % 500) for i in range(3000)]
+        resp_a = [6000 + i for i in range(8)]
+        resp_b = [7000 + i for i in range(8)]
+        states = [
+            _make_state(0, prompt_ids=prompt, response_ids=resp_a, labels=[IGNORE_IDX] * 3000 + resp_a, logprobs=None),
+            _make_state(1, prompt_ids=prompt, response_ids=resp_b, labels=[IGNORE_IDX] * 3000 + resp_b, logprobs=None),
+        ]
+        plan, _, _ = _make_tree_batch(states, pack_max_length=8192, dp_size=2)
+        assert plan.metrics["tree_pack_count"] == 1.0
+        assert plan.metrics["tree_packed_tokens"] == 3015.0
+        # Verify materialized lengths under dynamic_tree_pad_align=512 stay 3072 + 512 (not 8192 + 8192).
+        mat_lens = []
+        for rank_idx in range(2):
+            batch, rank_plan, _ = _local_batch(states, plan, pack_max_length=8192, rank=rank_idx)
+            spec = PackSpec(need_visual=False, need_routed_experts=False, device="cpu", dynamic_tree_pad_align=512)
+            for pack_indices in rank_plan.steps[0]:
+                full_pack = batch.pack(tuple(pack_indices), spec)
+                mat_lens.append(int(full_pack.loss_fields["shifted_labels"].shape[1]))
+        assert sorted(mat_lens) == [512, 3072]
+
+    def test_tree_packer_respects_coarse_bucket_wave_cost_and_multistep_sample_trials(self):
+        # Codex P0/P1 regressions:
+        # 1) Multi-wave coarse-bucket cost: 7 pairs (3 of len 2501, 4 of len 2201, each pair with
+        #    100-token distinct tails) on DP=2, cap=8192. Best-fit bucket sum is 8192 + 3072 = 11264,
+        #    while naive raw-token balancing yields 6144 + 6144 = 12288; packer must keep 11264.
+        # 2) Multi-step sample reduction (optimizer_steps=2): two segments sharing session_id
+        #    must not regress into splitting across steps.
+        states = []
+        uid = 0
+        for pair_idx in range(1, 8):
+            prompt_len = 2401 if pair_idx <= 3 else 2101
+            prompt = [pair_idx] * prompt_len
+            for tail_tok in (100, 101):
+                resp = [tail_tok] * 100
+                st = _make_state(
+                    uid,
+                    prompt_ids=prompt,
+                    response_ids=resp,
+                    labels=[IGNORE_IDX] * prompt_len + resp,
+                    logprobs=None,
+                    group_id=0,
+                )
+                st.session_id = "shared_sess" if uid in (0, 4) else f"sess_{uid}"
+                states.append(st)
+                uid += 1
+
+        # Case 1: optimizer_steps=1 — bucket-aware wave cost keeps 8192 + 3072 = 11264 (not 12288).
+        plan_s1, _, _ = _make_tree_batch(states, pack_max_length=8192, dp_size=2, optimizer_steps=1)
+        spec = PackSpec(need_visual=False, need_routed_experts=False, device="cpu", dynamic_tree_pad_align=512)
+        wave_lens = []
+        for rank_idx in range(2):
+            batch, rank_plan, _ = _local_batch(states, plan_s1, pack_max_length=8192, rank=rank_idx)
+            wave_lens.append(
+                [int(batch.pack(tuple(p), spec).loss_fields["shifted_labels"].shape[1]) for p in rank_plan.steps[0]]
+            )
+        assert sum(max(wave_lens[0][w], wave_lens[1][w]) for w in range(len(wave_lens[0]))) == 8192 + 3072
+
+        # Case 2: optimizer_steps=2 — shared-session segments stay in the same optimizer step.
+        plan_s2, controller_s2, _ = _make_tree_batch(states, pack_max_length=8192, dp_size=2, optimizer_steps=2)
+        totals = controller_s2._trial_supervised_tokens([states], plan_s2)
+        assert totals[0] == totals[4] == 200
+
+    def test_tree_packer_keeps_best_fit_for_unchecked_routed_experts(self):
+        # Codex P1 regression: without route digests (has_unchecked_routed_experts=True),
+        # four independent groups sharing a 1500-token prefix with routes (A, A, B, B) pack
+        # into one 3400-node tree pack (bucket 4096) under best-fit; splitting by token count
+        # alone mixes (A, B) in both packs and forces both to fall back to full 8192 linear.
+        shared_prefix = [10 + (i % 400) for i in range(1500)]
+        route_a = np.zeros((1600, NUM_LAYERS, TOPK), dtype=np.uint16)
+        route_b = np.ones((1600, NUM_LAYERS, TOPK), dtype=np.uint16)
+        states = []
+        for gid, routes in enumerate((route_a, route_a, route_b, route_b)):
+            prompt = shared_prefix + [2000 + gid]
+            resp = [3000 + gid * 100 + i for i in range(100)]
+            st = _make_state(
+                gid,
+                prompt_ids=prompt,
+                response_ids=resp,
+                labels=[IGNORE_IDX] * len(prompt) + resp,
+                logprobs=None,
+                routed_experts=_ROUTE_STORE.put(routes),
+                group_id=gid,
+            )
+            assert st.route_block_hashes is None
+            states.append(st)
+
+        plan, _, _ = _make_tree_batch(states, pack_max_length=8192, dp_size=2, optimizer_steps=1)
+        assert plan.metrics["tree_pack_count"] == 1.0
+        spec = PackSpec(need_visual=False, need_routed_experts=True, device="cpu", dynamic_tree_pad_align=512)
+        mat_lens = []
+        tree_metas = []
+        for rank_idx in range(2):
+            batch, rank_plan, _ = _local_batch(states, plan, pack_max_length=8192, rank=rank_idx)
+            for pack_indices in rank_plan.steps[0]:
+                full_pack = batch.pack(tuple(pack_indices), spec)
+                mat_lens.append(int(full_pack.loss_fields["shifted_labels"].shape[1]))
+                tree_metas.append(full_pack.seq_ctx.tree_meta is not None)
+        assert sorted(mat_lens) == [512, 4096]
+        assert sum(tree_metas) == 1
+
+    def test_tree_packer_keeps_best_fit_for_mixed_routed_and_unrouted_batch(self):
+        # Codex P0 regression: 6 groups (2 rollouts each, 1701 shared prompt + 100 tail -> 1900
+        # tree edges/group, distinct first tokens) where groups 0..3 have R3 routed experts +
+        # digests and groups 4..5 are unrouted. Best-fit keeps pure packs (7600 routed + 3800
+        # unrouted), whereas LPT balancing would mix routed and unrouted in both ranks and raise
+        # ValueError in TrainBatch._materialize_tree_pack.
+        routes = np.zeros((1800, NUM_LAYERS, TOPK), dtype=np.uint16)
+        states = []
+        uid = 0
+        for gid in range(6):
+            prompt = [100 + gid] + [500 + (i % 300) for i in range(1700)]
+            for leaf in range(2):
+                resp = [4000 + gid * 200 + leaf * 100 + i for i in range(100)]
+                tokens = prompt + resp
+                labels = [IGNORE_IDX] * len(prompt) + resp
+                states.append(
+                    _make_r3_digest_state(
+                        uid,
+                        tokens,
+                        labels,
+                        routes if gid < 4 else None,
+                        group_id=gid,
+                        prompt_len=len(prompt),
+                    )
+                )
+                uid += 1
+
+        plan, _, _ = _make_tree_batch(states, pack_max_length=8192, dp_size=2, optimizer_steps=1)
+        spec = PackSpec(need_visual=False, need_routed_experts=True, device="cpu", dynamic_tree_pad_align=512)
+        routed_pack_counts = []
+        for rank_idx in range(2):
+            batch, rank_plan, _ = _local_batch(states, plan, pack_max_length=8192, rank=rank_idx)
+            for pack_indices in rank_plan.steps[0]:
+                full_pack = batch.pack(tuple(pack_indices), spec)
+                assert full_pack.seq_ctx.tree_meta is not None
+                routed_pack_counts.append(full_pack.seq_ctx.rollout_routed_experts is not None)
+        assert sorted(routed_pack_counts) == [False, True]
+
+    def test_tree_packer_uses_real_sp_align_not_tp_times_sp_and_releases_tries(self, monkeypatch):
+        # Codex P1 regressions:
+        # 1) With TP=2, SP=8, DP=2 (world_size=32, data_replicate_size=16, sp_size=8), dynamic
+        #    tree padding aligns to 1024 (from SP=8), NOT 2048 (from TP*SP=16). Using real
+        #    align=1024 keeps the per-wave max bucket sum at 11264 instead of regressing to 12288.
+        # 2) Best-fit trie states are cleared before _try_balance_tree_units runs so two full
+        #    trie forests never coexist in memory.
+        import gc
+
+        from xtuner.v1.rl.trainer import pack as pack_mod
+
+        specs = [(3300, 1), (2700, 8), (2700, 8), (2500, 8), (2200, 2), (1500, 4), (1500, 2), (1000, 8)]
+        states = []
+        uid = 0
+        for gid, (tree_tokens, count) in enumerate(specs):
+            prefix_len = tree_tokens - 199
+            tail_len = 200 // count
+            prompt = [100 + gid] + [1000 + gid * 5000 + i for i in range(prefix_len - 1)]
+            for leaf in range(count):
+                resp = [100000 + gid * 1000 + leaf * 100 + i for i in range(tail_len)]
+                states.append(
+                    _make_state(
+                        uid,
+                        prompt_ids=prompt,
+                        response_ids=resp,
+                        labels=[IGNORE_IDX] * len(prompt) + resp,
+                        logprobs=None,
+                        group_id=gid,
+                    )
+                )
+                uid += 1
+
+        observed_live_tries: list[int] = []
+        orig_try_balance = pack_mod._try_balance_tree_units
+
+        def _spy_try_balance(*args, **kwargs):
+            gc.collect()
+            observed_live_tries.append(sum(1 for obj in gc.get_objects() if isinstance(obj, pack_mod._TreePackState)))
+            return orig_try_balance(*args, **kwargs)
+
+        monkeypatch.setattr(pack_mod, "_try_balance_tree_units", _spy_try_balance)
+
+        controller = TrainingController(workers=[object()] * 32, has_critic=False)
+        cfg = _worker_snapshot(strategy="tree", pack_max_length=8192, optimizer_steps=1, sp_size=8)
+        with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
+            plan = controller._build_pack_plan(states, 8192, cfg, data_replicate_size=16)
+
+        assert observed_live_tries == [0]
+        spec = PackSpec(need_visual=False, need_routed_experts=False, device="cpu", dynamic_tree_pad_align=1024)
+        wave_lens = []
+        for rank_idx in range(2):
+            batch, rank_plan, _ = _local_batch(states, plan, pack_max_length=8192, rank=rank_idx)
+            wave_lens.append(
+                [int(batch.pack(tuple(p), spec).loss_fields["shifted_labels"].shape[1]) for p in rank_plan.steps[0]]
+            )
+        assert sum(max(wave_lens[0][w], wave_lens[1][w]) for w in range(len(wave_lens[0]))) == 11264
+
+    def test_tree_packer_rejects_fewer_waves_when_fallback_bucket_cost_worsens(self):
+        # Codex P1 regression: DP=8, cap=11776, align=512 with (7x1, 5x2, 7x16) groups.
+        # Balanced packing shrinks 4 waves to 3 by creating 17 linear-fallback singletons,
+        # worsening per-wave max bucket cost from 30208 to 35328; packer must keep 30208.
+        from xtuner.v1.rl.trainer.pack import select_tree_pack_length
+
+        group_specs = [(7, 1, 8401, 100), (5, 2, 5901, 100), (7, 16, 3117, 10)]
+        samples = []
+        lengths = []
+        gid = 0
+        for num_groups, count, prompt_len, resp_len in group_specs:
+            for _ in range(num_groups):
+                prompt = [100 + gid] + [1000 + gid * 10000 + i for i in range(prompt_len - 1)]
+                for leaf in range(count):
+                    resp = [500000 + gid * 1000 + leaf * 100 + i for i in range(resp_len)]
+                    tokens = tuple(prompt + resp)
+                    labels = tuple([IGNORE_IDX] * prompt_len + resp)
+                    samples.append(TreePackSample(input_ids=tokens, labels=labels, group_id=gid))
+                    lengths.append(len(tokens) - 1)
+                gid += 1
+
+        packer = RLDataPacker(11776, 8, 1, 1, pack_strategy="tree", tree_pad_align=512)
+        plan = packer.plan(lengths, tree_samples=samples)
+        num_waves = len(plan.ranks[0].steps[0])
+        assert num_waves == 4
+        bucket_sum = 0
+        for wave in range(num_waves):
+            wave_max = 0
+            for rank in plan.ranks:
+                pack = rank.steps[0][wave]
+                if not pack:
+                    continue
+                key = tuple(rank.global_indices[i] for i in pack)
+                eff = packer._last_tree_tokens[key]
+                lin = sum(lengths[idx] for idx in key)
+                falls_back = len(key) < 2 or (lin <= 11776 and (eff == lin or lin / eff < 1.15))
+                bucket = 11776 if falls_back else select_tree_pack_length(eff, pack_max_length=11776, align=512)
+                wave_max = max(wave_max, bucket)
+            bucket_sum += wave_max
+        assert bucket_sum == 30208
+
+    def test_tree_packer_does_not_duplicate_shared_prefix_on_equal_bucket_tie(self):
+        # Codex P1 regression: DP=8, cap=8192, align=512 with 8 groups (2 rollouts each)
+        # sharing a 2400-token prefix + group marker + 1 supervised tail token. Best-fit
+        # keeps one 2416-node tree (bucket 3072 + 7x512 dummy); splitting into eight 2402-node
+        # trees ties on max bucket 3072 while inflating total tree nodes 8x (2416 -> 19216).
+        samples = []
+        lengths = []
+        shared = [10] * 2400
+        for gid in range(8):
+            prompt = shared + [20 + gid]
+            for leaf in range(2):
+                tail = [500 + gid * 10 + leaf]
+                tokens = tuple(prompt + tail)
+                labels = tuple([IGNORE_IDX] * len(prompt) + tail)
+                samples.append(TreePackSample(input_ids=tokens, labels=labels, group_id=gid))
+                lengths.append(len(tokens) - 1)
+
+        packer = RLDataPacker(8192, 8, 1, 1, pack_strategy="tree", tree_pad_align=512)
+        plan = packer.plan(lengths, tree_samples=samples)
+        assert plan.metrics["tree_pack_count"] == 1.0
+        assert plan.metrics["tree_packed_tokens"] == 2416.0
+
     def test_r3_planner_uses_linear_capacity_bound(self):
         prompt = [3, 4, 5, 6, 7, 8]
         resp_a = [20, 21, 22]
