@@ -6,7 +6,8 @@ switch between fast / fused paths and HF-exact paths. Under `XTUNER_HF_IMPL=true
 
 * `chunk_gated_delta_rule` is the canonical `fla.ops.gated_delta_rule.chunk_gated_delta_rule`
   (same callable HF's `Qwen3_5GatedDeltaNet` uses), bypassing XTuner's
-  `torch.library.custom_op` wrap.
+  `torch.library.custom_op` wrap. The value-first state-layout flag that XTuner's kernel path
+  takes is dropped, so the call stays HF's key-first one.
 * `causal_conv1d_fn` is the high-level `causal_conv1d.causal_conv1d_fn` adapted to XTuner's
   channel-last call site: the adapter transposes to channel-first, calls the package wrapper
   with ``seq_idx=None`` (HF's non-packed convention), and transposes back. XTuner's own wrap
@@ -40,11 +41,18 @@ def _hf_causal_conv1d_adapter(x, weight, bias, activation, seq_idx):
     return out.transpose(1, 2)
 
 
+def _hf_chunk_gated_delta_rule_adapter(*args, **kwargs):
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _hf_chunk_gated_delta_rule
+
+    # HF's reference call keeps the key-first state layout; `XTUNER_HF_IMPL` reproduces HF, so the
+    # value-first flag `GatedDeltaNet` passes for XTuner's kernel is dropped here.
+    kwargs.pop("transpose_state_layout", None)
+    return _hf_chunk_gated_delta_rule(*args, **kwargs)
+
+
 def get_chunk_gated_delta_rule_fn():
     if _hf_impl_enabled():
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _hf_chunk_gated_delta_rule
-
-        return _hf_chunk_gated_delta_rule
+        return _hf_chunk_gated_delta_rule_adapter
     from .chunk_gated_delta_rule import chunk_gated_delta_rule as _xtuner_chunk_gated_delta_rule
 
     return _xtuner_chunk_gated_delta_rule
