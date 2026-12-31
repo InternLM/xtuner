@@ -5,7 +5,7 @@ import torch
 from torch import nn
 from torch.autograd.graph import saved_tensors_hooks
 
-from xtuner.v1.model.utils import apply_activation_checkpointing, reuse_during_recompute
+from xtuner.v1.model.core.runtime_compile import apply_activation_checkpointing, reuse_during_recompute
 from xtuner.v1.utils import clean_param_name
 
 
@@ -219,7 +219,7 @@ class TestCheckpointWrapper:
             # 按 data_ptr 认张量，不按 shape：区域的输出很容易和输入同形，
             # 按 shape 断言会把输出当成输入，测试变成恒绿。
             def __init__(self) -> None:
-                super().__init__(lambda t: (packed.append(t.data_ptr()), t)[1], lambda t: t)
+                super().__init__(lambda t: (packed.append(t.data_ptr()), t)[1], lambda t: t)  # type: ignore[func-returns-value]
 
         wrapped = apply_activation_checkpointing(_FlexibleBlock())
         x = torch.randn(2, 4, requires_grad=True)

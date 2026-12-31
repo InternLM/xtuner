@@ -1,15 +1,16 @@
-import torch
-from xtuner.v1.model.moe.moe import MoEConfig, MoE, SequenceContext
-from xtuner.v1.module.router import NoAuxRouterConfig
-from xtuner.v1.module.attention import MHAConfig
-from torch.distributed.device_mesh import init_device_mesh
 import os
 from copy import deepcopy
-from xtuner.v1.loss.ce_loss import CELossContext, CELossConfig
+
+import parametrize
+import torch
+from torch.distributed.device_mesh import init_device_mesh
 
 from xtuner._testing import DeterministicDDPTestCase
+from xtuner.v1.loss.ce_loss import CELossConfig, CELossContext
+from xtuner.v1.model.core.backbone import MoE, MoEConfig, SequenceContext
+from xtuner.v1.module.attention import MHAConfig
+from xtuner.v1.module.router import NoAuxRouterConfig
 from xtuner.v1.utils.compile import maybe_compile
-import parametrize
 
 
 class TestMoE:
@@ -53,12 +54,10 @@ class TestMoE:
         model.cuda()
         loss_cfg = CELossConfig()
 
-        input_ids = torch.randint(
-            0, config.vocab_size, (1, 128), dtype=torch.int64, device="cuda"
-        )
+        input_ids = torch.randint(0, config.vocab_size, (1, 128), dtype=torch.int64, device="cuda")
         shift_input_ids = input_ids[:, :-1]
         shifted_labels = input_ids[:, 1:]
-        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
 
         seq_ctx_list = [seq_ctx]
         LossContext = loss_cfg.loss_ctx_cls
@@ -120,20 +119,15 @@ class TestDistributedMoE(DeterministicDDPTestCase):
         model.init_weights()
         parallel_config = deepcopy(config)
         parallel_config.dispatcher = dispatcher
-        ep_mesh = init_device_mesh(
-            device_type="cuda",
-            mesh_shape=(8,)
-        )
+        ep_mesh = init_device_mesh(device_type="cuda", mesh_shape=(8,))
 
         parallel_model = MoE(config=parallel_config).to(dtype).to(device)
         parallel_model.load_state_dict(model.state_dict())
 
-        input_ids = torch.randint(
-            0, config.vocab_size, (1, 128), dtype=torch.int64, device="cuda"
-        )
+        input_ids = torch.randint(0, config.vocab_size, (1, 128), dtype=torch.int64, device="cuda")
         shift_input_ids = input_ids[:, :-1]
         shifted_labels = input_ids[:, 1:]
-        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to('cuda'),))
+        seq_ctx = SequenceContext.from_input_ids(input_ids=(shift_input_ids.to("cuda"),))
 
         seq_ctx_list = [seq_ctx]
         LossContext = loss_cfg.loss_ctx_cls

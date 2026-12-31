@@ -9,7 +9,7 @@ import torch
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model.dense.qwen3_5_text import Qwen3_5_VLTextDenseConfig
+from xtuner.v1.model.qwen3_5 import Qwen3_5_VLTextDenseConfig
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig
 from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.module.rope import RopeParametersConfig
@@ -47,7 +47,7 @@ def tiny_config(*, loss_type="ce"):
         ),
         rope_parameters_cfg=RopeParametersConfig(
             rope_theta=10000000.0,
-            rope_type="qwen3_vl",
+            rope_type="mrope_interleaved",
             mrope_section=[1, 1, 0],
             partial_rotary_factor=0.25,
         ),
@@ -71,7 +71,7 @@ def test_dense_mtp_keeps_checkpoint_parameters_out_of_training(share_weights):
     trainable = {name for name, _ in model.trainable_parameters()}
     assert not (trainable & mtp.keys())
     assert set(mtp) <= model.state_dict().keys()
-    assert {key for name in mtp for key in model.to_hf_key_list(name)} == {
+    assert {key for name in mtp for key in model.checkpoint_io.to_hf_key_list(name)} == {
         "mtp.pre_fc_norm_embedding.weight",
         "mtp.pre_fc_norm_hidden.weight",
         "mtp.fc.weight",
@@ -135,7 +135,9 @@ def tiny_checkpoint(tmp_path):
         blueprint = cfg.build()
     generator = torch.Generator().manual_seed(42)
     origin = {
-        blueprint.to_hf_key_list(name)[0]: torch.randn(parameter.shape, generator=generator).mul_(0.02).bfloat16()
+        blueprint.checkpoint_io.to_hf_key_list(name)[0]: torch.randn(parameter.shape, generator=generator)
+        .mul_(0.02)
+        .bfloat16()
         for name, parameter in blueprint.named_parameters()
     }
     source = tmp_path / "source"
@@ -179,7 +181,7 @@ def test_frozen_mtp_survives_fsdp_optimizer_and_weight_publication(tmp_path, tin
 
     from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
     from xtuner.v1.engine.train_engine import TrainEngine
-    from xtuner.v1.model.base import ModelItem
+    from xtuner.v1.model.core import ModelItem
     from xtuner.v1.rl.loss import GRPOLossConfig
     from xtuner.v1.rl.rollout.worker import RolloutConfig
     from xtuner.v1.rl.trainer import WorkerConfig
@@ -298,7 +300,7 @@ def test_actual_9b_mtp_checkpoint_shapes_match_the_dense_config():
     mapped = {}
     for name, parameter in model.named_parameters():
         if name.startswith("mtp_block."):
-            (key,) = model.to_hf_key_list(name)
+            (key,) = model.checkpoint_io.to_hf_key_list(name)
             with safe_open(str(path / index[key]), framework="pt", device="cpu") as source:
                 assert tuple(source.get_slice(key).get_shape()) == tuple(parameter.shape)
             mapped[key] = name

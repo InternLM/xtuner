@@ -1,26 +1,27 @@
-"""Stage 1（1A SequenceContext/extras + 1B StackHooks/MoEFFN + 1C Compose/WeightIterator）端到端集成测试。
+"""Compose 小模型 ``SyntheticModelConformanceSuite`` 端到端门禁、跨流接缝与 harness 加固测试。
 
-TestStage1ComposeConformance
-    test_hf_save_load_byte_equal_roundtrip  ModelConformanceSuite 继承：三塔 HF save/load/save 字节级 round-trip
-    test_rl_weight_iterator_hf_parity  ModelConformanceSuite 继承：WeightIterator HF-bucket 多塔导出与 save_hf 完全一致
-    test_decoder_layer_fwd_bwd_bitwise_parity_with_hf  ModelConformanceSuite 继承：未配置 HF 单层 oracle 时按契约跳过
-    test_domino_micro_batch_loss_and_grad_parity  ModelConformanceSuite 继承：Domino 微批与单批拼接 loss/参数梯度一致
-    test_activation_checkpointing_preserves_cross_layer_carry_grads  ModelConformanceSuite 继承：真实层栈重入 AC 前后 loss/梯度一致
-    test_fsdp2_non_dataclass_hygiene  ModelConformanceSuite 继承：SequenceContext 与 extra 负载非 dataclass 且不被 FSDP2 replace
-    test_sequence_parallel_matches_single_rank  ModelConformanceSuite 继承：2 卡 SP 前向 logits 与聚合参数梯度一致
-    test_moe_ep_parity  ModelConformanceSuite 继承：supports_ep=False 时按契约跳过
-    test_dp2ep_parity  ModelConformanceSuite 继承：supports_dp2ep=False 时按契约跳过
-    test_torch_compile_matches_eager  ModelConformanceSuite 继承：supports_compile=False 时按契约跳过
-TestStage1CrossStreamSeams
-    test_sp_broadcast_extras_matches_single_rank_forward  2 卡 NCCL broadcast_batch 把 extras 广播到从 rank 后 SP 切分前向与单卡一致
-    test_inputs_embeds_priority_keeps_input_ids  compose 前向优先消费 inputs_embeds 且不改写 input_ids，extras 与激活内路由权重均生效
+- TestComposeMoEConformance 继承 SyntheticModelConformanceSuite 门禁在合成小模型上端到端验证（M1/M2/M3/I2/I4/I5/I6）
+- TestCrossStreamSeams
+  - test_sp_broadcast_extras_matches_single_rank_forward follower 原本为 None 时经 NCCL broadcast_batch 拿到完整 extras，SP 切分后聚合 logits 与单卡参考一致
+  - test_inputs_embeds_priority_keeps_input_ids 同时给 input_ids 与 inputs_embeds 时 compose 主干用 inputs_embeds 且不改写 input_ids，并验证 extras/router 梯度
+- TestConformanceHarnessHardening
+  - test_module_import_does_not_mutate_cuda_stream_or_histc 子进程无卡导入模块后 torch.cuda.Stream 与 torch.histc 身份不变
+  - test_m1_exempt_key_enforces_finite_and_close_values M1 豁免键对 NaN 与大偏差报错、对接近有限值通过
+  - test_tier2_distributed_worker_requires_cuda_without_gloo_fallback 无 CUDA 时 Tier-2 分布式门禁与 worker 立即 RuntimeError，绝不 spawn/退回 Gloo
 """
 
 from __future__ import annotations
 
+import contextlib
+import os
 import socket
+import subprocess
+import sys
 from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -29,24 +30,29 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
-from xtuner._testing.model_conformance import ModelConformanceSpec, ModelConformanceSuite
+from xtuner._testing.model_conformance import (
+    _assert_m1_source_parity,
+    _dist_worker_entry,
+    _run_distributed_gate,
+)
+from xtuner._testing.synthetic_conformance import SyntheticModelConformanceSpec, SyntheticModelConformanceSuite
 from xtuner.v1.data_proto import DeepStackExtra, SequenceContext
-from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
-from xtuner.v1.model.compose.base import BaseComposeConfig, BaseComposeModel
-from xtuner.v1.model.moe.moe import MoEConfig
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE, Qwen3MoEConfig
-from xtuner.v1.model.moe.stack_hooks import StackHooks
+from xtuner.v1.model.core.backbone import MoEConfig
+from xtuner.v1.model.core.base import BaseModel, XTunerBaseModelConfig
+from xtuner.v1.model.core.compose import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model.core.stack_hooks import StackHooks
+from xtuner.v1.model.hf import StandardHFWeightAdapter, bind_hf_checkpoint_io
+from xtuner.v1.model.qwen3 import Qwen3MoE, Qwen3MoEConfig
 from xtuner.v1.module import RMSNorm
 from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.decoder_layer.moe_ffn import (
+from xtuner.v1.module.decoder_layer import (
+    BaseMoEDecoderLayer,
     LayerForwardOutput,
     MoEFFN,
     MoEFFNConfig,
-    PreMLPStep,
-    forward_domino_moe_layer,
+    MoEInput,
 )
 from xtuner.v1.module.router import GreedyRouterConfig, RouterResults
-from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 
@@ -57,42 +63,37 @@ _VIS_POSITIONS = (2, 5, 10, 13)
 
 
 class _DummyStream:
-    """CPU 无卡环境下替代 torch.cuda.Stream 的外部 CUDA 运行时边界桩（mp.spawn 子进程导入模块时同样生效）。"""
+    """CPU 无卡环境下替代 torch.cuda.Stream 的外部 CUDA 运行时边界桩。"""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        pass
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
 
-def _ensure_cpu_moe_runtime() -> None:
+_ORIG_HISTC = torch.histc
+
+
+def _cpu_safe_histc(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
+    if input.device.type == "cpu" and not input.is_floating_point():
+        return torch.bincount(input.reshape(-1).long(), minlength=bins).to(torch.float32)[:bins]
+    return _ORIG_HISTC(input, bins=bins, min=min, max=max)
+
+
+@pytest.fixture
+def cpu_moe_runtime_patch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scoped CPU-only MoE runtime shims (never mutate torch at module import time)."""
     if torch.cuda.is_available():
         return
-    orig_histc = torch.histc
-
-    def _group_gemm_torch(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
-        outs = []
-        offset = 0
-        for i, count in enumerate(split_sizes.to(torch.long).tolist()):
-            if count > 0:
-                outs.append(torch.nn.functional.linear(x[offset : offset + count], weight[i]))
-            offset += count
-        return torch.cat(outs, dim=0) if outs else x.new_empty((0, weight.shape[1]))
-
-    def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
-        if input.device.type == "cpu" and not input.is_floating_point():
-            return torch.bincount(input.reshape(-1).long(), minlength=bins).to(torch.float32)[:bins]
-        return orig_histc(input, bins=bins, min=min, max=min)
-
-    import xtuner.v1.module.dispatcher.base as _disp_base
-    import xtuner.v1.module.grouped_linear.moe_group_linear as _mgl
-
-    setattr(torch.cuda, "Stream", _DummyStream)
-    setattr(_disp_base, "permute", cuda_token_permute_torch)
-    setattr(_disp_base, "unpermute", cuda_token_unpermute_torch)
-    setattr(_mgl, "group_gemm", _group_gemm_torch)
-    setattr(torch, "histc", _histc_cpu)
+    monkeypatch.setattr(torch.cuda, "Stream", _DummyStream)
+    monkeypatch.setattr(torch, "histc", _cpu_safe_histc)
 
 
-_ensure_cpu_moe_runtime()
+@contextlib.contextmanager
+def _cpu_forward_compat() -> Any:
+    # mp.spawn 子进程会重新导入模块但不执行 pytest fixture：仅在无卡前向作用域内补齐 histc(int64) 语义。
+    if torch.cuda.is_available():
+        yield
+        return
+    with patch("torch.histc", _cpu_safe_histc):
+        yield
 
 
 class _DeepStackSPExtra(DeepStackExtra):
@@ -115,7 +116,7 @@ class _DeepStackSPExtra(DeepStackExtra):
         )
 
 
-class _Stage1MoEFFNLayer(nn.Module):
+class _ComposeMoEMoEFFNLayer(BaseMoEDecoderLayer[Any, Any, torch.Tensor]):
     """Minimal attention + layer.mlp=MoEFFN(router_weight_in_activation=True) decoder layer."""
 
     def __init__(self, config: MoEConfig, layer_idx: int) -> None:
@@ -137,67 +138,59 @@ class _Stage1MoEFFNLayer(nn.Module):
             n_routed_experts=config.n_routed_experts,
             num_experts_per_tok=config.num_experts_per_tok,
             n_shared_experts=0,
-            router_config=config.router,
+            router_config=cast(Any, config.router),
             router_weight_in_activation=True,
         ).build(layer_idx=layer_idx)
 
     def _before_mlp(
-        self, h: torch.Tensor, *, seq_ctx: SequenceContext, pos_emb: Any, layer_ctx: Any = None
-    ) -> PreMLPStep[torch.Tensor]:
-        attn_out = self.self_attn(self.input_layernorm(h), position_embeddings=pos_emb, seq_ctx=seq_ctx)[
-            "projected_output"
-        ]
-        h_post = h + attn_out
-        ffn_in = self.post_attention_layernorm(h_post)
-        return PreMLPStep(ffn_input=ffn_in, state=h_post)
-
-    def _after_mlp(self, out: Any, rr: RouterResults, step: PreMLPStep[torch.Tensor]) -> LayerForwardOutput:
-        return LayerForwardOutput(hidden_states=step.state + out, router_results=rr)
-
-    def forward(
         self,
-        hidden_states: torch.Tensor | list[torch.Tensor],
+        hidden_states: torch.Tensor,
         *,
-        seq_ctx: SequenceContext | list[SequenceContext],
-        position_embeddings: Any,
-        layer_ctx: Any = None,
-    ) -> Any:
-        if isinstance(hidden_states, list):
-            assert isinstance(seq_ctx, list)
-            pos_list = (
-                position_embeddings
-                if isinstance(position_embeddings, list)
-                else [position_embeddings] * len(hidden_states)
-            )
-            return forward_domino_moe_layer(
-                self.mlp,
-                hidden_states,
-                seq_ctx_list=seq_ctx,
-                position_embeddings_list=pos_list,
-                before_mlp=self._before_mlp,
-                after_mlp=self._after_mlp,
-                layer_ctx_list=layer_ctx,
-            )
-        assert isinstance(seq_ctx, SequenceContext)
-        step = self._before_mlp(hidden_states, seq_ctx=seq_ctx, pos_emb=position_embeddings)
-        out, rr = self.mlp(step.ffn_input, seq_ctx)
-        return self._after_mlp(out, rr, step)
+        seq_ctx: SequenceContext,
+        pos_emb: Any = None,
+        static_meta: Any = None,
+        carry: Any = None,
+    ) -> tuple[torch.Tensor | MoEInput, torch.Tensor, Any, torch.Tensor | None]:
+        del static_meta, carry
+        attn_out = self.self_attn(
+            self.input_layernorm(hidden_states), position_embeddings=pos_emb, seq_ctx=seq_ctx
+        ).projected_output
+        h_post = hidden_states + attn_out
+        ffn_in = self.post_attention_layernorm(h_post)
+        return ffn_in, h_post, None, None
+
+    def _after_mlp(
+        self,
+        mlp_out: Any,
+        router_results: RouterResults | None,
+        mlp_state: torch.Tensor,
+        next_carry: Any,
+        tap_feature: torch.Tensor | None,
+    ) -> LayerForwardOutput:
+        return LayerForwardOutput(
+            hidden_states=mlp_state + mlp_out,
+            router_results=router_results,
+            next_carry=next_carry,
+            tap_feature=tap_feature,
+        )
 
 
-class _TestDeepStackHooks(StackHooks[DeepStackExtra, None]):
+class _TestDeepStackHooks(StackHooks[DeepStackExtra, None, None]):
     """测试局部 DeepStack 钩子：从 extras["deepstack"] 读取视觉嵌入并按层注入 hidden_states。"""
 
     def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext):
-        return hidden_states, seq_ctx.get_extra("deepstack", DeepStackExtra), None
+        return hidden_states, seq_ctx.get_extra("deepstack", DeepStackExtra), None, None
 
-    def after_layer(
+    def on_layer_end(
         self,
         layer_idx: int,
         hidden_states: torch.Tensor,
         layer_out: LayerForwardOutput,
-        static_meta: DeepStackExtra | None,
-        carry: None,
+        static_meta: Any,
+        carry: Any,
+        stack_acc: Any = None,
     ) -> tuple[torch.Tensor, None]:
+        del layer_out, stack_acc
         if static_meta is not None and layer_idx < len(static_meta.visual_embeds):
             mask = static_meta.visual_pos_masks.to(device=hidden_states.device)
             emb = static_meta.visual_embeds[layer_idx].to(device=hidden_states.device, dtype=hidden_states.dtype)
@@ -205,75 +198,69 @@ class _TestDeepStackHooks(StackHooks[DeepStackExtra, None]):
         return hidden_states, carry
 
 
-class _Stage1TextConfig(Qwen3MoEConfig):
-    def build(self) -> _Stage1TextMoE:
-        return _Stage1TextMoE(self)
+class _ComposeMoETextConfig(Qwen3MoEConfig):
+    def build(self) -> _ComposeMoETextMoE:
+        return _ComposeMoETextMoE(self)
 
 
-class _Stage1TextMoE(Qwen3MoE):
+class _ComposeMoETextMoE(Qwen3MoE):
     """Qwen3MoE with MoEFFN layers and local _TestDeepStackHooks reading extras["deepstack"]."""
 
-    def build_layers(self, config: MoEConfig) -> nn.ModuleDict:
-        return nn.ModuleDict({str(i): _Stage1MoEFFNLayer(config, i) for i in range(config.num_hidden_layers)})
+    def build_layers(self, config: MoEConfig) -> nn.ModuleDict:  # type: ignore[override]
+        return nn.ModuleDict({str(i): _ComposeMoEMoEFFNLayer(config, i) for i in range(config.num_hidden_layers)})
 
-    def _build_stack_hooks(self) -> StackHooks[Any, Any]:
+    def _build_stack_hooks(self) -> StackHooks[Any, Any, Any]:
         return _TestDeepStackHooks()
 
 
-class _Stage1VisionConfig(XTunerBaseModelConfig):
+class _ComposeMoETowerConfig(XTunerBaseModelConfig):
     hidden_size: int = _HIDDEN
+    hf_prefix: str = "model."
+    nested_tanh: bool = False
 
-    def build(self) -> _Stage1VisionTower:
-        return _Stage1VisionTower(self)
+    def build(self) -> _ComposeMoETower:
+        return _ComposeMoETower(self)
 
 
-class _Stage1VisionTower(BaseModel):
-    def __init__(self, config: _Stage1VisionConfig) -> None:
+class _ComposeMoEVisionConfig(_ComposeMoETowerConfig):
+    hf_prefix: str = "model.visual."
+    nested_tanh: bool = True
+
+
+class _ComposeMoEProjectorConfig(_ComposeMoETowerConfig):
+    hf_prefix: str = "model.multi_modal_projector."
+
+
+class _ComposeMoETower(BaseModel):
+    """vision/projector 塔复用两层线性前向，并由配置声明各自 HF 键前缀与 tanh 嵌套层数。"""
+
+    config: _ComposeMoETowerConfig
+
+    def __init__(self, config: _ComposeMoETowerConfig) -> None:
         super().__init__(config)
-        self.config: _Stage1VisionConfig = config
+        bind_hf_checkpoint_io(
+            self,
+            adapter=StandardHFWeightAdapter(prefix=config.hf_prefix, unprefixed_roots=()),
+        )
         self.fc1 = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
         self.fc2 = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return ["model.visual." + key]
+        self._notify_weights_rematerialized()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(self.fc2(torch.tanh(self.fc1(x))))
+        inner = torch.tanh(self.fc1(x))
+        return torch.tanh(self.fc2(inner)) if self.config.nested_tanh else self.fc2(inner)
 
 
-class _Stage1ProjectorConfig(XTunerBaseModelConfig):
-    hidden_size: int = _HIDDEN
+class _ComposeMoEComposeConfig(BaseComposeConfig):
+    vision_config: _ComposeMoEVisionConfig
+    projector_config: _ComposeMoEProjectorConfig
+    text_config: _ComposeMoETextConfig
 
-    def build(self) -> _Stage1ProjectorTower:
-        return _Stage1ProjectorTower(self)
-
-
-class _Stage1ProjectorTower(BaseModel):
-    def __init__(self, config: _Stage1ProjectorConfig) -> None:
-        super().__init__(config)
-        self.config: _Stage1ProjectorConfig = config
-        self.fc1 = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self.fc2 = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self._init_load_spec()
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        return ["model.multi_modal_projector." + key]
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(torch.tanh(self.fc1(x)))
+    def build(self) -> _ComposeMoEComposeModel:
+        return _ComposeMoEComposeModel(self)
 
 
-class _Stage1ComposeConfig(BaseComposeConfig):
-    vision_config: _Stage1VisionConfig
-    projector_config: _Stage1ProjectorConfig
-    text_config: _Stage1TextConfig
-
-    def build(self) -> _Stage1ComposeModel:
-        return _Stage1ComposeModel(self)
-
-
-class _Stage1ComposeModel(BaseComposeModel):
+class _ComposeMoEComposeModel(BaseComposeModel):
     """Compose VLM wiring vision/projector into inputs_embeds and DeepStack extras into language_model."""
 
     def _merge_inputs_embeds(self, seq_ctx: SequenceContext) -> torch.Tensor:
@@ -303,14 +290,12 @@ class _Stage1ComposeModel(BaseComposeModel):
         else:
             merged = self._merge_inputs_embeds(seq_ctx)
             out = self.language_model(seq_ctx.copy(inputs_embeds=merged), loss_ctx)
-        res: dict[str, Any] = {"logits": out.logits}
-        if out.loss is not None:
-            res["loss"] = out.loss
-        return res
+        logits = out.logits
+        return {"logits": logits} if out.loss is None else {"logits": logits, "loss": out.loss}
 
 
-def _make_compose_config() -> _Stage1ComposeConfig:
-    text_cfg = _Stage1TextConfig(
+def _make_compose_config() -> _ComposeMoEComposeConfig:
+    text_cfg = _ComposeMoETextConfig(  # type: ignore[call-arg]
         vocab_size=_VOCAB,
         max_position_embeddings=64,
         pad_token_id=0,
@@ -333,16 +318,15 @@ def _make_compose_config() -> _Stage1ComposeConfig:
         compile_cfg=False,
         mtp_config=None,
     )
-    return _Stage1ComposeConfig(
-        vision_config=_Stage1VisionConfig(compile_cfg=False),
-        projector_config=_Stage1ProjectorConfig(compile_cfg=False),
+    return _ComposeMoEComposeConfig(
+        vision_config=_ComposeMoEVisionConfig(compile_cfg=False),
+        projector_config=_ComposeMoEProjectorConfig(compile_cfg=False),
         text_config=text_cfg,
         compile_cfg=False,
     )
 
 
-def _build_tiny_compose() -> _Stage1ComposeModel:
-    _ensure_cpu_moe_runtime()
+def _build_tiny_compose() -> _ComposeMoEComposeModel:
     model = _make_compose_config().build()
     model.to(dtype=torch.bfloat16)
     model.init_weights()
@@ -391,28 +375,25 @@ def _sample_inputs(model: Any) -> tuple[SequenceContext, Any]:
 
 
 def _run_forward(model: Any, seq_ctx: Any, loss_ctx: Any) -> Any:
-    return model(seq_ctx, loss_ctx)
+    with _cpu_forward_compat():
+        return model(seq_ctx, loss_ctx)
 
 
 def _run_domino(model: Any, seqs: list[Any], loss_ctxs: list[Any]) -> Any:
-    return model(seqs, loss_ctxs)
+    with _cpu_forward_compat():
+        return model(seqs, loss_ctxs)
 
 
-_STAGE1_SPEC = ModelConformanceSpec(
-    name="Stage1ComposeMoE",
+_COMPOSE_MOE_SPEC = SyntheticModelConformanceSpec(
+    name="ComposeMoE",
     build_tiny_config=_build_tiny_compose,
     build_sample_inputs=_sample_inputs,
     forward_fn=_run_forward,
     domino_forward_fn=_run_domino,
     device="cuda" if torch.cuda.is_available() else "cpu",
-    supports_hf_roundtrip=True,
     supports_rl_weight_sync=torch.cuda.is_available(),
     supports_domino=True,
-    supports_sp=True,
-    supports_ep=False,
-    supports_dp2ep=False,
     supports_compile=False,
-    supports_ac_carry=True,
     rtol=5e-2,
     atol=2e-2,
     ac_rtol=1e-3,
@@ -423,10 +404,15 @@ _STAGE1_SPEC = ModelConformanceSpec(
 )
 
 
-class TestStage1ComposeConformance(ModelConformanceSuite):
-    """ModelConformanceSuite 直接继承门禁在 1A+1B+1C 合成小模型上的端到端验证（仅声明 SPEC）。"""
+class TestComposeMoEConformance(SyntheticModelConformanceSuite):
+    """SyntheticModelConformanceSuite 直接继承门禁在 1A+1B+1C 合成小模型上的端到端验证（仅声明 SPEC）。"""
 
-    SPEC = _STAGE1_SPEC
+    SPEC = _COMPOSE_MOE_SPEC
+
+    @pytest.fixture(autouse=True)
+    def _scoped_cpu_moe_runtime(self, cpu_moe_runtime_patch: None) -> None:
+        # 仅该套件在无卡 CPU 运行时临时启用 MoE 算子边界桩；模块导入期与其它测试完全不受影响。
+        return None
 
 
 def _free_port() -> int:
@@ -479,23 +465,17 @@ def _broadcast_sp_worker(rank: int, world_size: int, port: int) -> None:
         dist.destroy_process_group()
 
 
-class TestStage1CrossStreamSeams:
+class TestCrossStreamSeams:
     """验证跨 1A/1B/1C 的广播+SP、inputs_embeds 优先级与激活内路由权重梯度链路。"""
 
     @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 CUDA devices")
     def test_sp_broadcast_extras_matches_single_rank_forward(self) -> None:
         # 验证 follower 原本为 None 时经 NCCL broadcast_batch 拿到完整 extras，SP 切分后聚合 logits 与单卡参考一致
-        # 示例:
-        #   rank 0: batch={"seq_ctx": 带 DeepStackExtra 的 16-token ctx}；rank 1: batch=None
-        #   broadcast_batch 后两 rank 各自 split(sp_mesh) 前向，all_gather 拼接 == rank 0 整段前向 logits
         mp.spawn(_broadcast_sp_worker, args=(2, _free_port()), nprocs=2, join=True)
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_inputs_embeds_priority_keeps_input_ids(self) -> None:
         # 验证同时给 input_ids 与 inputs_embeds 时 compose 主干用 inputs_embeds 且不改写 input_ids，并验证 extras/router 梯度
-        # 示例:
-        #   ctx_a(input_ids=A, inputs_embeds=E) vs ctx_b(input_ids=B, inputs_embeds=E) -> logits 逐位相等
-        #   ctx_c(input_ids=A, inputs_embeds=E2) -> logits 改变；去掉 extras["deepstack"] -> logits 也改变
         torch.manual_seed(123)
         device = torch.device("cuda", torch.cuda.current_device())
         model = _build_tiny_compose().to(device)
@@ -548,3 +528,72 @@ class TestStage1CrossStreamSeams:
         expert_grad = dict(model.language_model.named_parameters())["layers.0.mlp.experts.fused_w2.weight"].grad
         assert gate_grad is not None and gate_grad.abs().sum() > 0
         assert expert_grad is not None and expert_grad.abs().sum() > 0
+
+
+class TestConformanceHarnessHardening:
+    """Core Verification #3（RED -> GREEN）：种子区分、导入零副作用、M1 豁免数值与 Tier-2 无 CUDA 即时报错。"""
+
+    def test_module_import_does_not_mutate_cuda_stream_or_histc(self) -> None:
+        # 子进程模拟无卡环境导入模块后，torch.cuda.Stream 与 torch.histc 保持原始对象（零导入期全局篡改）
+        repo_root = Path(__file__).resolve().parents[3]
+        test_file = Path(__file__).resolve()
+        script = (
+            "import importlib.util, pathlib, torch\n"
+            "stream, histc = torch.cuda.Stream, torch.histc\n"
+            f"path = pathlib.Path({str(test_file)!r})\n"
+            "spec = importlib.util.spec_from_file_location('_import_probe_conformance', path)\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "assert spec.loader is not None\n"
+            "spec.loader.exec_module(module)\n"
+            "assert torch.cuda.Stream is stream, 'import mutated torch.cuda.Stream'\n"
+            "assert torch.histc is histc, 'import mutated torch.histc'\n"
+        )
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        pythonpath = f"{repo_root}{os.pathsep}{repo_root / 'tests'}"
+        if env.get("PYTHONPATH"):
+            pythonpath = f"{pythonpath}{os.pathsep}{env['PYTHONPATH']}"
+        env["PYTHONPATH"] = pythonpath
+        proc = subprocess.run([sys.executable, "-c", script], cwd=repo_root, env=env, capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+    def test_m1_exempt_key_enforces_finite_and_close_values(self) -> None:
+        # M1 豁免键必须通过 isfinite + allclose(1e-2)：接近有限值通过，NaN 与大偏差均 AssertionError
+        spec = SimpleNamespace(name="M1ExemptBounds", m1_source_conversion_exempt_keys=frozenset({"conv.weight"}))
+        source = {
+            "model.weight": torch.ones(4, 4, dtype=torch.float32),
+            "conv.weight": torch.ones(2, 3, dtype=torch.bfloat16),
+        }
+        close = {
+            "model.weight": torch.ones(4, 4, dtype=torch.float32),
+            "conv.weight": (torch.ones(2, 3, dtype=torch.float32) * 1.005).contiguous(),
+        }
+        _assert_m1_source_parity(spec, source, close)
+
+        nan_saved = {**close, "conv.weight": torch.full((2, 3), float("nan"), dtype=torch.float32)}
+        with pytest.raises(AssertionError, match="non-finite"):
+            _assert_m1_source_parity(spec, source, nan_saved)
+
+        drifted = {**close, "conv.weight": torch.full((2, 3), 1.5, dtype=torch.float32)}
+        with pytest.raises(AssertionError, match="value drift"):
+            _assert_m1_source_parity(spec, source, drifted)
+
+    def test_tier2_distributed_worker_requires_cuda_without_gloo_fallback(self, monkeypatch) -> None:
+        # 无 CUDA 时 Tier-2 分布式门禁与 worker 立即 RuntimeError，不 spawn 也不退回 CPU Gloo
+        import xtuner._testing.model_conformance as conformance_mod
+
+        def _fail_spawn(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Tier-2 distributed gate must not spawn without CUDA")
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(conformance_mod.mp, "spawn", _fail_spawn)
+        spec = SimpleNamespace(name="NoCudaTier2", world_size=2)
+        with pytest.raises(RuntimeError, match="CUDA"):
+            _run_distributed_gate(spec, "sp")
+        with pytest.raises(RuntimeError, match="CUDA"):
+            _dist_worker_entry(0, b"", "sp", 2, 0)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+        with pytest.raises(RuntimeError, match="requires 2 CUDA devices"):
+            _run_distributed_gate(spec, "sp")

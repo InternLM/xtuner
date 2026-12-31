@@ -1,33 +1,30 @@
 """StackHooks 主干集成、Stage 1 过渡适配、checkpoint 助手与存量模型零改动兼容测试索引。
 
 TestStackHooksContract:
-  - test_default_stack_hooks_are_passthrough: 默认 StackHooks 全部钩子保持恒等直通且 build_layer_ctx 为 None
+  - test_default_stack_hooks_are_passthrough: 默认 StackHooks 全部钩子保持恒等直通、before_layer 透传 carry、on_layer_end 交接 next_carry
   - test_layer_schedule_identity_and_chinese_docstring: layer_schedule 默认恒等返回注册顺序
-  - test_layer_ctx_kwarg_passed_only_when_non_none_single: 单批仅当 build_layer_ctx 非 None 时才传 layer_ctx 关键字
-  - test_micro_batch_build_layer_ctx_partial_and_all_none: 微批 build_layer_ctx 部分非 None 传列表、全 None 省略关键字
-TestStage1TransitionAndCheckpointHelpers:
-  - test_normalize_stage1_layer_output_maps_router_weights_and_extra: 单批字典适配读取 [N,E] router_weights 并保留额外键到 layer_extra
-  - test_normalize_stage1_micro_batch_outputs_columnar_and_list: 微批列式字典与 list[LayerForwardOutput] 适配保留全专家 router_weights
-  - test_decoder_stack_keep_router_records_full_expert_router_weights: 主干 keep_router 记录的 router_weights 形状为全专家 [N,E] 而非 topk
+  - test_carry_kwarg_passed_only_when_non_none_single: 单批仅当 before_layer 返回非 None 时才传 carry 关键字
+  - test_micro_batch_before_layer_partial_and_all_none: 微批 before_layer 部分非 None 传列表、全 None 省略关键字
+TestCheckpointHelpersAndRouterRecording:
+  - test_decoder_stack_keep_router_records_full_expert_router_weights: 主干 keep_router 记录的 router_weights 为全专家 [N,E]
   - test_unwrap_checkpoint_and_clean_checkpoint_fqn: unwrap_checkpoint 解包单层/嵌套 CheckpointWrapper 且 clean_checkpoint_fqn 清除所有层包装段
 TestStackHooksACAndCarry:
-  - test_reentrant_ac_namedtuple_carry_grad_and_static_meta_no_replace: 重入 AC 下 NamedTuple Carry 经 layer_ctx/layer_extra 梯度不断裂且 StaticMeta 不触发 dataclasses.replace
+  - test_reentrant_ac_namedtuple_carry_grad_and_static_meta_no_replace: 重入 AC 下 NamedTuple Carry 经 carry/next_carry 梯度不断裂且 StaticMeta 不触发 dataclasses.replace
   - test_after_stack_runs_before_norm_and_mtp: after_stack 在最终 norm 与 MTPBlock 之前执行
 TestStackHooksOffload:
   - test_monotonic_zero_based_offload_block_idx_and_last_consumer_offload: offload_block_idx 稠密 0-based 单调且末消费者 offload 后数值/梯度与无 offload 一致
 TestMoEBackboneInputsEmbedsAndDiscovery:
   - test_inputs_embeds_priority_single_and_microbatch_keeps_input_ids: 单批与微批优先消费 inputs_embeds 且保留 input_ids 不被改写
   - test_moe_discovery_bias_recv_hook_freeze_and_grad_scale: 新旧层混合下 iter_moe_blocks/ffns、update_bias、recv hook、freeze 与专家梯度缩放均生效
-TestLegacyModelsUntouchedCompatibility:
-  - test_glm52_6arg_override_single_and_microbatch_preserve_dsa_and_backward: 未改动 Glm52MoE 6 参覆写在单批/微批下正确传递原始 DSA 字典并前反向绿灯
-  - test_glm53_mhc_untouched_single_and_microbatch_forward_backward: 未改动 Glm53TextMoE mHC 展开/折叠覆写在单批/微批下前反向绿灯
-  - test_qwen3vl_untouched_deepstack_and_microbatch_forward_backward: 未改动 Qwen3VLTextMoE 原生 _forward DeepStack 与微批路径前反向绿灯
+TestMigratedModelsStackHooks:
+  - test_glm52_stack_hooks_dsa_carry_single_and_microbatch: 已迁移 Glm52MoE 经 StandardDecoderLayer + Glm52StackHooks 传递 DSA topk 并前反向绿灯
+  - test_glm53_stack_hooks_mhc_expand_collapse_and_backward: 已迁移 Glm53TextMoE 经 Glm53StackHooks 展开/折叠 mHC 流并前反向绿灯
+  - test_qwen3vl_stack_hooks_deepstack_extra_and_backward: 已迁移 Qwen3VLTextMoE 经 Qwen3VLDeepStackHooks 消费 DeepStackExtra 并前反向绿灯
 TestMoEFullyShardWithMoEFFN:
   - test_fully_shard_and_backward_with_moeffn_layer: 含 MoEFFN 层的 MoE 模型 fully_shard 分片、前反向与 scale_and_reduce_grad 正常
 """
 
 import dataclasses
-import inspect
 import unittest
 from typing import Any, NamedTuple, cast
 
@@ -41,43 +38,39 @@ from torch.utils._pytree import tree_flatten
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model.moe.glm52.dsa_mla import DSAMLAConfig
-from xtuner.v1.model.moe.glm52.dsa_topk_sharing import dsa_topk_source_layer
-from xtuner.v1.model.moe.glm52.glm52 import Glm52MoE, Glm52MoEConfig
-from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoE, Glm53TextMoEConfig
-from xtuner.v1.model.moe.glm53.nope_dsa_mla import NoPEDSAMLAConfig
-from xtuner.v1.model.moe.moe import (
-    MoE,
-    MoEConfig,
-    normalize_stage1_layer_output,
-    normalize_stage1_micro_batch_outputs,
-)
-from xtuner.v1.model.moe.moe import iter_moe_blocks as module_iter_moe_blocks
-from xtuner.v1.model.moe.moe import iter_moe_ffns as module_iter_moe_ffns
-from xtuner.v1.model.moe.qwen3 import Qwen3MoEConfig
-from xtuner.v1.model.moe.qwen3vl_text import Qwen3VLTextMoE
-from xtuner.v1.model.moe.stack_hooks import StackHooks
-from xtuner.v1.model.utils import (
+from xtuner.v1.data_proto import DeepStackExtra, SequenceContext
+from xtuner.v1.model.core import runtime_compile as checkpointing_mod
+from xtuner.v1.model.core.backbone import MoE, MoEConfig
+from xtuner.v1.model.core.backbone import iter_moe_blocks as module_iter_moe_blocks
+from xtuner.v1.model.core.backbone import iter_moe_ffns as module_iter_moe_ffns
+from xtuner.v1.model.core.runtime_compile import (
     apply_activation_checkpointing,
     clean_checkpoint_fqn,
     unwrap_checkpoint,
 )
-from xtuner.v1.model.utils import checkpointing as checkpointing_mod
+from xtuner.v1.model.core.stack_hooks import StackHooks
+from xtuner.v1.model.glm52.dsa_mla import DSAMLAConfig
+from xtuner.v1.model.glm52.glm52 import Glm52DSACarry, Glm52MoE, Glm52MoEConfig, Glm52StackHooks
+from xtuner.v1.model.glm53.nope_dsa_mla import NoPEDSAMLAConfig
+from xtuner.v1.model.glm53.text import Glm53StackHooks, Glm53TextMoE, Glm53TextMoEConfig
+from xtuner.v1.model.qwen3 import Qwen3MoEConfig
+from xtuner.v1.model.qwen3_vl.text_dense import Qwen3VLDeepStackHooks
+from xtuner.v1.model.qwen3_vl.text_moe import Qwen3VLTextMoE
 from xtuner.v1.module import RMSNorm
 from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.decoder_layer.mhc import MHCConfig
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig, MoEBlock
-from xtuner.v1.module.decoder_layer.moe_ffn import (
+from xtuner.v1.module.decoder_layer import (
+    BaseMoEDecoderLayer,
     LayerForwardOutput,
+    MoEActFnConfig,
+    MoEBlock,
     MoEFFN,
     MoEFFNConfig,
-    PreMLPStep,
-    forward_domino_moe_layer,
+    MoEInput,
+    StandardDecoderLayer,
 )
 from xtuner.v1.module.dispatcher.base import NaiveDispatcher
+from xtuner.v1.module.residual.mhc import MHCConfig
 from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouter, NoAuxRouterConfig, RouterResults
-from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
 from xtuner.v1.utils.activation_offload import OffloadManager
 
 
@@ -124,19 +117,10 @@ def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("xtuner.v1.loss.ce_loss.DEVICE", "cpu")
     monkeypatch.setattr("xtuner.v1.loss.moe_loss.DEVICE", "cpu")
     monkeypatch.setattr("xtuner.v1.loss.mtp_loss.DEVICE", "cpu")
-    monkeypatch.setattr("xtuner.v1.model.base.DEVICE", "cpu")
-    monkeypatch.setattr("xtuner.v1.model.moe.moe.DEVICE", "cpu")
+    monkeypatch.setattr("xtuner.v1.model.hf.checkpoint_io.DEVICE", "cpu")
+    monkeypatch.setattr("xtuner.v1.model.core.backbone.DEVICE", "cpu")
     monkeypatch.setattr("xtuner.v1.module.rope.rope.DEVICE", "cpu")
     orig_histc = torch.histc
-
-    def _group_gemm_torch(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
-        outs = []
-        offset = 0
-        for i, count in enumerate(split_sizes.to(torch.long).tolist()):
-            if count > 0:
-                outs.append(torch.nn.functional.linear(x[offset : offset + count], weight[i]))
-            offset += count
-        return torch.cat(outs, dim=0) if outs else x.new_empty((0, weight.shape[1]))
 
     def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
         if input.device.type == "cpu" and not input.is_floating_point():
@@ -144,16 +128,15 @@ def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
         return orig_histc(input, bins=bins, min=min, max=max)
 
     monkeypatch.setattr("torch.cuda.Stream", _DummyStream)
-    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.permute", cuda_token_permute_torch)
-    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.unpermute", cuda_token_unpermute_torch)
-    monkeypatch.setattr("xtuner.v1.module.grouped_linear.moe_group_linear.group_gemm", _group_gemm_torch)
     monkeypatch.setattr(torch, "histc", _histc_cpu)
 
 
 def _use_sync_naive_dispatchers(model: MoE) -> None:
     for layer in model.layers.values():
-        if isinstance(getattr(layer, "dispatcher", None), NaiveDispatcher):
-            setattr(layer, "dispatcher", _SyncNaiveDispatcher(n_routed_experts=model.config.n_routed_experts))
+        mlp = getattr(layer, "mlp", layer)
+        disp = getattr(mlp, "dispatcher", None)
+        if isinstance(disp, NaiveDispatcher):
+            disp.__class__ = _SyncNaiveDispatcher
 
 
 def _cpu_seq_ctx(ids: torch.Tensor) -> SequenceContext:
@@ -314,7 +297,7 @@ def _tiny_glm53_cfg() -> Glm53TextMoEConfig:
 
 
 def _stack_kwargs(model: MoE, seq_ctx: SequenceContext, hidden: torch.Tensor) -> dict[str, Any]:
-    pos = model.rotary_emb(hidden, seq_ctx.position_ids)
+    pos = model.rotary_emb(hidden, seq_ctx.position_ids) if model.rotary_emb is not None else None
     return {
         "position_embeddings": pos,
         "seq_ctx": seq_ctx,
@@ -330,39 +313,43 @@ def _stack_kwargs(model: MoE, seq_ctx: SequenceContext, hidden: torch.Tensor) ->
 
 
 class TestStackHooksContract:
-    """StackHooks 默认行为与 build_layer_ctx 单入参契约。"""
+    """StackHooks 默认行为与 before_layer/on_layer_end 四元组契约。"""
 
     def test_default_stack_hooks_are_passthrough(self):
-        # 验证默认 StackHooks 各钩子返回恒等直通值、build_layer_ctx 为 None、after_layer 接受 LayerForwardOutput
-        hooks: StackHooks[Any, Any] = StackHooks()
+        # 验证默认 StackHooks 各钩子返回恒等直通值、before_layer 透传 carry、on_layer_end 交接 next_carry
+        hooks: StackHooks[Any, Any, Any] = StackHooks()
         h = torch.randn(2, 3, 4)
         seq_ctx = _cpu_seq_ctx(torch.ones(1, 3, dtype=torch.long))
-        h_out, meta, carry = hooks.before_stack(h, seq_ctx)
-        assert h_out is h and meta is None and carry is None
-        assert hooks.build_layer_ctx(0, meta, carry) is None
+        h_out, meta, carry, acc = hooks.before_stack(h, seq_ctx)
+        assert h_out is h and meta is None and carry is None and acc is None
+        assert hooks.before_layer(0, meta, carry, acc) is None
         assert hooks.offload_tensors_for_layer(0, h, carry) == []
-        out2, c2 = hooks.after_layer(0, h, LayerForwardOutput(h), meta, carry)
-        assert out2 is h and c2 is carry
-        assert hooks.after_stack(h, meta, c2) is h
+        sentinel = object()
+        out2, c2 = hooks.on_layer_end(0, h, LayerForwardOutput(h, next_carry=sentinel), meta, carry, acc)
+        assert out2 is h and c2 is sentinel
+        assert hooks.after_stack(h, meta, c2, acc) is h
+        assert hooks.extract_draft_context(h, meta, c2, acc) is None
 
     def test_layer_schedule_identity_and_chinese_docstring(self):
         # 验证 layer_schedule 默认返回同一 Sequence 对象（零开销恒等）且说明预留用途
-        hooks: StackHooks[Any, Any] = StackHooks()
+        hooks: StackHooks[Any, Any, Any] = StackHooks()
         keys = ["0", "1", "2"]
         assert hooks.layer_schedule(keys) is keys
         assert StackHooks.layer_schedule.__doc__
 
-    def test_layer_ctx_kwarg_passed_only_when_non_none_single(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证单批 build_layer_ctx 返回非 None 时传 layer_ctx=，返回 None 时层完全收不到 layer_ctx 关键字
+    def test_carry_kwarg_passed_only_when_non_none_single(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证单批 before_layer 返回非 None 时传 carry=，返回 None 时层完全收不到 carry 关键字
         _apply_cpu_moe_shims(monkeypatch)
         model = _build_tiny_moe(num_hidden_layers=2, first_k_dense_replace=2)
         token = torch.randn(1, 4, 32)
 
-        class _ToggleHooks(StackHooks[None, None]):
+        class _ToggleHooks(StackHooks[None, torch.Tensor, None]):
             def __init__(self, enabled: bool) -> None:
                 self.enabled = enabled
 
-            def build_layer_ctx(self, layer_idx: int, static_meta: None, carry: None) -> Any:
+            def before_layer(
+                self, layer_idx: int, static_meta: None, carry: torch.Tensor | None, stack_acc: None
+            ) -> torch.Tensor | None:
                 return token if self.enabled else None
 
         class _CaptureLayer(nn.Module):
@@ -376,9 +363,9 @@ class TestStackHooksContract:
                 *,
                 seq_ctx: Any,
                 position_embeddings: Any,
-                layer_ctx: Any = "MISSING",
+                carry: Any = "MISSING",
             ) -> LayerForwardOutput:
-                self.received = layer_ctx
+                self.received = carry
                 return LayerForwardOutput(hidden_states=hidden_states * 1.0)
 
         l0, l1 = _CaptureLayer(), _CaptureLayer()
@@ -395,13 +382,13 @@ class TestStackHooksContract:
         model._decoder_stack(hidden_states=h, **_stack_kwargs(model, sctx, h))
         assert l0.received == "MISSING" and l1.received == "MISSING"
 
-    def test_micro_batch_build_layer_ctx_partial_and_all_none(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证微批 build_layer_ctx 部分微批非 None 时层收到 [None, value] 列表，全 None 时不传 layer_ctx 关键字
+    def test_micro_batch_before_layer_partial_and_all_none(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证微批 before_layer 部分微批非 None 时层收到 [None, value] 列表，全 None 时不传 carry 关键字
         _apply_cpu_moe_shims(monkeypatch)
         model = _build_tiny_moe(num_hidden_layers=2, first_k_dense_replace=2)
         value = torch.randn(2)
 
-        class _AsymCtxHooks(StackHooks[str, None]):
+        class _AsymCtxHooks(StackHooks[str, torch.Tensor, None]):
             def __init__(self, value: torch.Tensor, partial: bool) -> None:
                 self.value = value
                 self.partial = partial
@@ -410,9 +397,11 @@ class TestStackHooksContract:
             def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext):
                 tag = f"mb{self.calls}"
                 self.calls += 1
-                return hidden_states, tag, None
+                return hidden_states, tag, None, None
 
-            def build_layer_ctx(self, layer_idx: int, static_meta: str | None, carry: None) -> Any:
+            def before_layer(
+                self, layer_idx: int, static_meta: str | None, carry: torch.Tensor | None, stack_acc: None
+            ) -> torch.Tensor | None:
                 if not self.partial or static_meta == "mb0":
                     return None
                 return self.value
@@ -421,6 +410,7 @@ class TestStackHooksContract:
             def __init__(self) -> None:
                 super().__init__()
                 self.received: Any = "MISSING"
+                self.received_meta: Any = "MISSING"
 
             def forward(
                 self,
@@ -428,9 +418,11 @@ class TestStackHooksContract:
                 *,
                 seq_ctx: Any,
                 position_embeddings: Any,
-                layer_ctx: Any = "MISSING",
+                static_meta: Any = "MISSING",
+                carry: Any = "MISSING",
             ) -> list[LayerForwardOutput]:
-                self.received = layer_ctx
+                self.received_meta = static_meta
+                self.received = carry
                 return [LayerForwardOutput(hidden_states=h * 1.0) for h in hidden_states]
 
         l0, l1 = _CtxCaptureLayer(), _CtxCaptureLayer()
@@ -458,6 +450,7 @@ class TestStackHooksContract:
         model.stack_hooks = _AsymCtxHooks(value, partial=True)
         run_mb()
         for layer in (l0, l1):
+            assert layer.received_meta == ["mb0", "mb1"]
             assert isinstance(layer.received, list) and len(layer.received) == 2
             assert layer.received[0] is None and torch.equal(layer.received[1], value)
 
@@ -467,69 +460,11 @@ class TestStackHooksContract:
         assert l0.received == "MISSING" and l1.received == "MISSING"
 
 
-class TestStage1TransitionAndCheckpointHelpers:
-    """Stage 1 字典/LayerForwardOutput 过渡适配与公开 checkpoint 解包助手行为测试。"""
-
-    def test_normalize_stage1_layer_output_maps_router_weights_and_extra(self):
-        # 验证单批字典适配读取全专家 router_weights（非 topk 权重）并收拢非保留键到 layer_extra，LayerForwardOutput 原样直通
-        h = torch.randn(1, 3, 8)
-        logits = torch.randn(3, 6)
-        full_w = torch.softmax(logits, dim=-1)
-        topk_ids = torch.zeros(3, 2, dtype=torch.long)
-        extra_ids = torch.ones(3, 2, dtype=torch.long)
-        raw = {
-            "hidden_states": h,
-            "router_logits": logits,
-            "router_weights": full_w,
-            "router_topk_ids": topk_ids,
-            "dsa_topk_ids": extra_ids,
-        }
-        out = normalize_stage1_layer_output(raw)
-        assert isinstance(out, LayerForwardOutput) and out.hidden_states is h
-        assert out.router_results is not None
-        assert out.router_results["router_weights"] is full_w and out.router_results["router_weights"].shape == (3, 6)
-        assert out.router_results["logits"] is logits and out.router_results["topk_ids"] is topk_ids
-        assert isinstance(out.layer_extra, dict) and set(out.layer_extra) == {"dsa_topk_ids"}
-        assert out.layer_extra["dsa_topk_ids"] is extra_ids
-
-        assert normalize_stage1_layer_output(out) is out
-        dense_out = normalize_stage1_layer_output({"hidden_states": h})
-        assert dense_out.hidden_states is h and dense_out.router_results is None and dense_out.layer_extra is None
-
-    def test_normalize_stage1_micro_batch_outputs_columnar_and_list(self):
-        # 验证微批列式字典与 list[LayerForwardOutput] 适配均保留全专家 [N,E] router_weights、topk_ids 与逐微批 extra
-        hs = [torch.randn(1, 4, 8), torch.randn(1, 4, 8)]
-        logits = [torch.randn(4, 5), torch.randn(4, 5)]
-        ws = [torch.softmax(logits[0], dim=-1), torch.softmax(logits[1], dim=-1)]
-        ids = [torch.zeros(4, 2, dtype=torch.long), torch.ones(4, 2, dtype=torch.long)]
-        extras = [torch.randn(2, 2), torch.randn(2, 2)]
-        raw = {
-            "hidden_states": hs,
-            "router_logits": logits,
-            "router_weights": ws,
-            "router_topk_ids": ids,
-            "attn_extra": extras,
-            "shared_flag": 7,
-        }
-        outs = normalize_stage1_micro_batch_outputs(raw)
-        assert len(outs) == 2
-        for i, o in enumerate(outs):
-            assert o.hidden_states is hs[i] and o.router_results is not None
-            assert o.router_results["router_weights"] is ws[i]
-            assert o.router_results["logits"] is logits[i] and o.router_results["topk_ids"] is ids[i]
-            assert isinstance(o.layer_extra, dict) and o.layer_extra["attn_extra"] is extras[i]
-            assert o.layer_extra["shared_flag"] == 7
-
-        dense_mb = normalize_stage1_micro_batch_outputs({"hidden_states": hs})
-        assert len(dense_mb) == 2 and all(o.router_results is None and o.layer_extra is None for o in dense_mb)
-        assert dense_mb[0].hidden_states is hs[0] and dense_mb[1].hidden_states is hs[1]
-
-        list_in = [LayerForwardOutput(hs[0]), LayerForwardOutput(hs[1])]
-        list_out = normalize_stage1_micro_batch_outputs(list_in)
-        assert list_out is not list_in and all(a is b for a, b in zip(list_out, list_in, strict=True))
+class TestCheckpointHelpersAndRouterRecording:
+    """公开 checkpoint 解包助手与主干全专家路由权重记录行为测试。"""
 
     def test_decoder_stack_keep_router_records_full_expert_router_weights(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证主干 keep_router=True 时 output["router_weights"] 记录全专家 [N,E] 概率而非 [N,K] topk 权重，且 aux_loss 正常消费
+        # 验证主干 keep_router=True 记录 detached 全专家 router_logits（D2 不暴露跨层 router_weights），同时层内 aux_loss 正常消费 router_weights
         _apply_cpu_moe_shims(monkeypatch)
         n_exp, topk = 8, 2
         model = _build_tiny_moe(n_routed_experts=n_exp, num_experts_per_tok=topk, return_router_results=True)
@@ -537,8 +472,8 @@ class TestStage1TransitionAndCheckpointHelpers:
         sctx = _cpu_seq_ctx(ids)
         h = model.embed_tokens(ids)
         pos = model.rotary_emb(h, sctx.position_ids)
-        out: dict[str, Any] = {"router_logits": {}, "router_weights": {}}
-        h_out = model._decoder_stack(
+        out: dict[str, Any] = {"router_logits": {}}
+        h_out, _, _, _ = model._decoder_stack(
             hidden_states=h,
             position_embeddings=pos,
             seq_ctx=sctx,
@@ -552,11 +487,10 @@ class TestStage1TransitionAndCheckpointHelpers:
             z_world_size=1,
         )
         assert torch.isfinite(h_out.float()).all()
-        assert set(out["router_weights"].keys()) == {"layer1", "layer2"}
-        for w in out["router_weights"].values():
-            assert w.shape[-1] == n_exp and w.numel() == 16 * n_exp
+        assert "router_weights" not in out
+        assert set(out["router_logits"].keys()) == {"layer1", "layer2"}
         for lg in out["router_logits"].values():
-            assert lg.shape[-1] == n_exp
+            assert lg.shape[-1] == n_exp and not lg.requires_grad
 
     def test_unwrap_checkpoint_and_clean_checkpoint_fqn(self):
         # 验证 unwrap_checkpoint 解包单层与多层嵌套 CheckpointWrapper、未包装原样返回，clean_checkpoint_fqn 清除所有位置的包装段（含相邻双段）
@@ -623,37 +557,22 @@ class _CarryTestLayer(nn.Module):
         *,
         seq_ctx: SequenceContext,
         position_embeddings: Any,
-        layer_ctx: torch.Tensor | None = None,
+        static_meta: _StaticMetaOnly | None = None,
+        carry: _DynamicCarry | None = None,
     ) -> LayerForwardOutput:
+        assert static_meta is not None and static_meta.tag == "meta"
         base = self.lin(hidden_states)
-        out = base + (layer_ctx * 0.5 if layer_ctx is not None else 0.0)
-        return LayerForwardOutput(hidden_states=out, router_results=None, layer_extra=out * 1.2)
+        out = base + (carry.t * 0.5 if carry is not None else 0.0)
+        return LayerForwardOutput(hidden_states=out, router_results=None, next_carry=_DynamicCarry(out * 1.2))
 
 
-class _CarryHooks(StackHooks[_StaticMetaOnly, _DynamicCarry]):
+class _CarryHooks(StackHooks[_StaticMetaOnly, _DynamicCarry, None]):
     def __init__(self, init_carry: torch.Tensor, meta_tensor: torch.Tensor) -> None:
         self.init_carry = init_carry
         self.meta_tensor = meta_tensor
 
     def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext):
-        return hidden_states, _StaticMetaOnly("meta", self.meta_tensor), _DynamicCarry(self.init_carry)
-
-    def build_layer_ctx(
-        self, layer_idx: int, static_meta: _StaticMetaOnly | None, carry: _DynamicCarry | None
-    ) -> torch.Tensor | None:
-        assert static_meta is not None and static_meta.tag == "meta"
-        return carry.t if carry is not None else None
-
-    def after_layer(
-        self,
-        layer_idx: int,
-        hidden_states: torch.Tensor,
-        layer_out: LayerForwardOutput,
-        static_meta: _StaticMetaOnly | None,
-        carry: _DynamicCarry | None,
-    ) -> tuple[torch.Tensor, _DynamicCarry]:
-        assert isinstance(layer_out.layer_extra, torch.Tensor)
-        return hidden_states, _DynamicCarry(layer_out.layer_extra)
+        return hidden_states, _StaticMetaOnly("meta", self.meta_tensor), _DynamicCarry(self.init_carry), None
 
 
 class TestStackHooksACAndCarry:
@@ -695,7 +614,7 @@ class TestStackHooksACAndCarry:
                 non_pad_token=8,
                 num_tokens_global=None,
                 z_world_size=1,
-            )
+            )[0]
 
         # 1) 重入 AC 路径
         ac_layers = []
@@ -755,8 +674,10 @@ class TestStackHooksACAndCarry:
         model.init_weights()
         events: list[str] = []
 
-        class _RecordHooks(StackHooks[None, None]):
-            def after_stack(self, hidden_states: torch.Tensor, static_meta: None, carry: None) -> torch.Tensor:
+        class _RecordHooks(StackHooks[None, None, None]):
+            def after_stack(
+                self, hidden_states: torch.Tensor, static_meta: None, carry: None, stack_acc: None = None
+            ) -> torch.Tensor:
                 events.append("after_stack")
                 return hidden_states * 3.0
 
@@ -806,16 +727,16 @@ class _DenseCarryLayer(nn.Module):
         *,
         seq_ctx: SequenceContext,
         position_embeddings: Any,
-        layer_ctx: _DenseLayerCtx | None = None,
+        carry: _DenseLayerCtx | None = None,
     ) -> LayerForwardOutput:
-        carry_in = layer_ctx.carry_in if layer_ctx is not None else None
-        extra_token = layer_ctx.extra_token if layer_ctx is not None else None
+        carry_in = carry.carry_in if carry is not None else None
+        extra_token = carry.extra_token if carry is not None else None
         x = hidden_states * (carry_in if carry_in is not None else 1.0)
         out = self.lin(x)
-        return LayerForwardOutput(hidden_states=out, layer_extra=extra_token)
+        return LayerForwardOutput(hidden_states=out, next_carry=extra_token)
 
 
-class _LastConsumerOffloadHooks(StackHooks[None, torch.Tensor]):
+class _LastConsumerOffloadHooks(StackHooks[None, Any, None]):
     """Carry is consumed by layers 0..2 (last consumer = 2); extra buffer offloaded at layer 3 creates a following window."""
 
     def __init__(self, carry: torch.Tensor, extra3: torch.Tensor, enabled: bool = True) -> None:
@@ -824,31 +745,32 @@ class _LastConsumerOffloadHooks(StackHooks[None, torch.Tensor]):
         self.enabled = enabled
 
     def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext):
-        return hidden_states, None, self.carry
+        return hidden_states, None, self.carry, None
 
-    def build_layer_ctx(self, layer_idx: int, static_meta: None, carry: torch.Tensor | None) -> _DenseLayerCtx:
+    def before_layer(self, layer_idx: int, static_meta: None, carry: Any, stack_acc: None) -> _DenseLayerCtx:
         return _DenseLayerCtx(
             carry_in=carry if layer_idx < 3 else None,
             extra_token=self.extra3 if layer_idx == 3 else None,
         )
 
-    def offload_tensors_for_layer(self, layer_idx: int, hidden_states: torch.Tensor, carry: torch.Tensor | None):
+    def offload_tensors_for_layer(self, layer_idx: int, hidden_states: torch.Tensor, carry: Any):
         # 末消费者（layer 2）才返回跨层 carry；layer 3 返回一个当前层内的额外张量形成下一 offload 窗口
         if not self.enabled:
             return []
-        if layer_idx == 2 and carry is not None:
-            return [carry]
+        if layer_idx == 2 and isinstance(carry, _DenseLayerCtx) and carry.carry_in is not None:
+            return [carry.carry_in]
         if layer_idx == 3:
             return [self.extra3]
         return []
 
-    def after_layer(
+    def on_layer_end(
         self,
         layer_idx: int,
         hidden_states: torch.Tensor,
         layer_out: LayerForwardOutput,
         static_meta: None,
-        carry: torch.Tensor | None,
+        carry: Any,
+        stack_acc: None = None,
     ):
         return hidden_states, carry
 
@@ -878,7 +800,7 @@ class TestStackHooksOffload:
                 m.setenv("XTUNER_ACTIVATION_OFFLOAD", "1" if offload else "0")
                 OffloadManager().clear(clear_pin_memory_cache=True)
                 try:
-                    h = model._decoder_stack(
+                    h, _, _, _ = model._decoder_stack(
                         hidden_states=torch.ones(1, 8, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True),
                         position_embeddings=pos,
                         seq_ctx=seq_ctx,
@@ -917,7 +839,7 @@ class TestStackHooksOffload:
         torch.testing.assert_close(g_off, g_no, atol=2e-3, rtol=2e-3)
 
 
-class _MoEFFNWrapperLayer(nn.Module):
+class _MoEFFNWrapperLayer(BaseMoEDecoderLayer[Any, Any, torch.Tensor]):
     """Minimal custom frontier-style layer hosting ``self.mlp = MoEFFN(...)``."""
 
     def __init__(self, mlp: MoEFFN, hidden_size: int) -> None:
@@ -925,40 +847,27 @@ class _MoEFFNWrapperLayer(nn.Module):
         self.mlp = mlp
         self.norm = RMSNorm(hidden_size)
 
-    def _before_mlp(self, h: torch.Tensor, *, seq_ctx: SequenceContext, **_kwargs: Any) -> PreMLPStep[torch.Tensor]:
-        return PreMLPStep(self.norm(h), h)
-
-    def _after_mlp(self, out: torch.Tensor, rr: RouterResults, step: PreMLPStep[torch.Tensor]) -> LayerForwardOutput:
-        return LayerForwardOutput(hidden_states=step.state + out, router_results=rr)
-
-    def forward(
+    def _before_mlp(
         self,
-        hidden_states: torch.Tensor | list[torch.Tensor],
+        hidden_states: torch.Tensor,
         *,
-        seq_ctx: SequenceContext | list[SequenceContext],
-        position_embeddings: Any,
-        layer_ctx: Any = None,
-    ) -> Any:
-        if isinstance(hidden_states, list):
-            assert isinstance(seq_ctx, list)
-            pos_list = (
-                position_embeddings
-                if isinstance(position_embeddings, list)
-                else [position_embeddings] * len(hidden_states)
-            )
-            return forward_domino_moe_layer(
-                self.mlp,
-                hidden_states,
-                seq_ctx_list=seq_ctx,
-                position_embeddings_list=pos_list,
-                before_mlp=self._before_mlp,
-                after_mlp=self._after_mlp,
-                layer_ctx_list=layer_ctx,
-            )
-        assert isinstance(seq_ctx, SequenceContext)
-        step = self._before_mlp(hidden_states, seq_ctx=seq_ctx)
-        out, rr = self.mlp(step.ffn_input, seq_ctx)
-        return self._after_mlp(out, rr, step)
+        seq_ctx: SequenceContext,
+        pos_emb: Any = None,
+        static_meta: Any = None,
+        carry: Any = None,
+    ) -> tuple[torch.Tensor | MoEInput, torch.Tensor, Any, torch.Tensor | None]:
+        del seq_ctx, pos_emb, static_meta, carry
+        return self.norm(hidden_states), hidden_states, None, None
+
+    def _after_mlp(
+        self,
+        mlp_out: Any,
+        router_results: RouterResults | None,
+        mlp_state: torch.Tensor,
+        next_carry: Any,
+        tap_feature: torch.Tensor | None,
+    ) -> LayerForwardOutput:
+        return LayerForwardOutput(hidden_states=mlp_state + mlp_out, router_results=router_results)
 
 
 class TestMoEBackboneInputsEmbedsAndDiscovery:
@@ -995,19 +904,25 @@ class TestMoEBackboneInputsEmbedsAndDiscovery:
                 super().__init__()
                 self.scale = nn.Parameter(torch.tensor(1.5, dtype=torch.bfloat16))
 
-            def forward(self, hidden_states: Any, *, seq_ctx: Any, position_embeddings: Any) -> dict[str, Any]:
+            def forward(
+                self, hidden_states: Any, *, seq_ctx: Any, position_embeddings: Any
+            ) -> list[LayerForwardOutput]:
                 assert isinstance(hidden_states, list)
                 outs = [h * self.scale for h in hidden_states]
                 bsz, slen = outs[0].shape[:2]
                 n = bsz * slen
                 e = 4
-                # 列式字典返回以同时覆盖 legacy columnar dict 适配路径
-                return {
-                    "hidden_states": outs,
-                    "router_logits": [torch.ones(n, e, dtype=torch.float32) for _ in outs],
-                    "router_weights": [torch.full((n, e), 0.25, dtype=torch.float32) for _ in outs],
-                    "router_topk_ids": [torch.zeros(n, 2, dtype=torch.long) for _ in outs],
-                }
+                return [
+                    LayerForwardOutput(
+                        hidden_states=h,
+                        router_results={  # type: ignore[arg-type]
+                            "logits": torch.ones(n, e, dtype=torch.float32),
+                            "router_weights": torch.full((n, e), 0.25, dtype=torch.float32),
+                            "topk_ids": torch.zeros(n, 2, dtype=torch.long),
+                        },
+                    )
+                    for h in outs
+                ]
 
         model.layers = nn.ModuleDict(
             {
@@ -1032,7 +947,7 @@ class TestMoEBackboneInputsEmbedsAndDiscovery:
             assert torch.equal(s.input_ids, ids)
 
     def test_moe_discovery_bias_recv_hook_freeze_and_grad_scale(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证同一 MoE 模型内混合 MoEDecoderLayer 与 MoEFFN(layer.mlp) 时各类组件发现与更新接口全部生效
+        # 验证 StandardDecoderLayer(mlp=MoEFFN) 与自定义 MoEFFN 层混合时各类组件发现与更新接口全部生效
         _apply_cpu_moe_shims(monkeypatch)
         cfg = _tiny_moe_config(
             num_hidden_layers=3,
@@ -1070,41 +985,41 @@ class TestMoEBackboneInputsEmbedsAndDiscovery:
         model.layers["2"] = mlp_layer
 
         blocks = dict(model.iter_moe_blocks())
-        assert "layers.0.experts" in blocks and "layers.2.mlp.experts" in blocks
+        assert "layers.0.mlp.experts" in blocks and "layers.2.mlp.experts" in blocks
         assert all(isinstance(b, MoEBlock) for b in blocks.values())
         assert set(dict(module_iter_moe_blocks(model)).keys()) == set(blocks.keys())
         ffns = dict(model.iter_moe_ffns())
         assert set(dict(module_iter_moe_ffns(model)).keys()) == set(ffns.keys())
-        assert list(ffns.keys()) == ["layers.2.mlp"]
+        assert "layers.0.mlp" in ffns and "layers.2.mlp" in ffns
 
         hook = lambda n: None  # noqa: E731
-        l0_any: Any = model.layers["0"]
+        l0_any: Any = model.layers["0"].mlp
         l2_mlp_any: Any = model.layers["2"].mlp
-        model._set_recv_tokens_hook(hook)
+        model.moe_runtime.set_recv_tokens_hook(hook, model)
         assert l0_any.recv_tokens_hook is hook
         assert l2_mlp_any.recv_tokens_hook is hook
-        model._set_recv_tokens_hook(None)
+        model.moe_runtime.set_recv_tokens_hook(None, model)
         assert l0_any.recv_tokens_hook is None and l2_mlp_any.recv_tokens_hook is None
 
         model.freeze_routers(True)
-        assert not model.layers["0"].gate.weight.requires_grad
+        assert not model.layers["0"].mlp.gate.weight.requires_grad
         assert not model.layers["2"].mlp.gate.weight.requires_grad
         model.freeze_routers(False)
-        assert model.layers["0"].gate.weight.requires_grad
+        assert model.layers["0"].mlp.gate.weight.requires_grad
         assert model.layers["2"].mlp.gate.weight.requires_grad
         model.config.freeze_routers = False
 
-        # update_bias 同时更新 legacy layer.gate 和 MoEFFN mlp.gate 的 e_score_correction_bias
+        # update_bias 同时更新两层 MoEFFN mlp.gate 的 e_score_correction_bias
         with torch.no_grad():
-            model.layers["0"].gate.router.e_score_correction_bias.zero_()
+            model.layers["0"].mlp.gate.router.e_score_correction_bias.zero_()
             model.layers["2"].mlp.gate.router.e_score_correction_bias.zero_()
-        legacy_bias_before = model.layers["0"].gate.router.e_score_correction_bias.detach().clone()
+        legacy_bias_before = model.layers["0"].mlp.gate.router.e_score_correction_bias.detach().clone()
         ffn_bias_before = model.layers["2"].mlp.gate.router.e_score_correction_bias.detach().clone()
         counts = torch.zeros((3, 4), dtype=torch.float32)
         expected = torch.full((3, 4), 1.0, dtype=torch.float32)
         counts[:, 0] = 10.0  # expert 0 overloaded everywhere -> bias decreases
         model.update_bias(counts, expected)
-        legacy_bias_after = model.layers["0"].gate.router.e_score_correction_bias.detach()
+        legacy_bias_after = model.layers["0"].mlp.gate.router.e_score_correction_bias.detach()
         ffn_bias_after = model.layers["2"].mlp.gate.router.e_score_correction_bias.detach()
         assert float(legacy_bias_after[0] - legacy_bias_before[0]) < 0
         assert float(ffn_bias_after[0] - ffn_bias_before[0]) < 0
@@ -1118,8 +1033,8 @@ class TestMoEBackboneInputsEmbedsAndDiscovery:
             p.grad = torch.ones_like(p) if p.is_floating_point() else None
         model.scale_and_reduce_grad()
         assert torch.allclose(
-            model.layers["0"].experts.fused_w2.weight.grad,
-            torch.full_like(model.layers["0"].experts.fused_w2.weight, 0.5),
+            model.layers["0"].mlp.experts.fused_w2.weight.grad,
+            torch.full_like(model.layers["0"].mlp.experts.fused_w2.weight, 0.5),
         )
         assert torch.allclose(
             model.layers["2"].mlp.experts.fused_w2.weight.grad,
@@ -1140,8 +1055,8 @@ class TestMoEBackboneInputsEmbedsAndDiscovery:
         assert torch.isfinite(out.loss)
 
 
-class TestLegacyModelsUntouchedCompatibility:
-    """未迁移到 StackHooks 的存量模型（Glm52MoE / Glm53TextMoE / Qwen3VLTextMoE）在新 MoE 主干上的零改动兼容。"""
+class TestMigratedModelsStackHooks:
+    """已迁移模型（Glm52MoE / Glm53TextMoE / Qwen3VLTextMoE）经 StandardDecoderLayer + StackHooks 的行为测试。"""
 
     def _run_single_and_micro_backward(self, model: MoE, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         s0 = _cpu_seq_ctx(ids)
@@ -1168,104 +1083,93 @@ class TestLegacyModelsUntouchedCompatibility:
         assert grads_m and any(g.abs().sum() > 0 for g in grads_m)
         return out_s.loss.detach(), out_m.loss.detach()
 
-    def test_glm52_6arg_override_single_and_microbatch_preserve_dsa_and_backward(
-        self, monkeypatch: pytest.MonkeyPatch
-    ):
-        # 验证未改动的 Glm52MoE._call_decoder_layer 原 6 参覆写拿到原始 previous_layer_results 字典（含 dsa_topk_ids），单批/微批前反向绿灯
+    def test_glm52_stack_hooks_dsa_carry_single_and_microbatch(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证已迁移 Glm52MoE 的 StandardDecoderLayer + Glm52StackHooks 跨层传递 DSA topk_ids 且单批/微批前反向正确
         _apply_cpu_moe_shims(monkeypatch)
-        assert "_call_decoder_layer" in Glm52MoE.__dict__
+        assert "_call_decoder_layer" not in Glm52MoE.__dict__
         torch.manual_seed(31)
         cfg = _tiny_glm52_cfg()
         model = Glm52MoE(cfg).to(device="cpu", dtype=torch.bfloat16)
         model.init_weights()
         model.to(device="cpu", dtype=torch.bfloat16)
         _use_sync_naive_dispatchers(model)
-        assert type(model)._call_decoder_layer is not MoE._call_decoder_layer
-        assert set(inspect.signature(model._call_decoder_layer).parameters) == {
-            "decoder_layer",
-            "layer_idx",
-            "hidden_states",
-            "position_embeddings",
-            "seq_ctx",
-            "previous_layer_results",
-        }
+        assert isinstance(model.stack_hooks, Glm52StackHooks)
+        assert all(isinstance(layer, StandardDecoderLayer) for layer in model.layers.values())
 
         ids = torch.randint(0, 64, (1, 16))
         sctx = _cpu_seq_ctx(ids)
         self._run_single_and_micro_backward(model, ids)
 
-        # 手动显式传递 dsa_topk_ids 逐层参考：若主干未透传原始字典 previous_layer_results 则 DSA 跨层索引必不一致
         def manual_single(h: torch.Tensor, s: SequenceContext) -> torch.Tensor:
-            pos = model.rotary_emb(h, s.position_ids)
-            dsa_ids = None
+            pos = model.rotary_emb(h, s.position_ids) if model.rotary_emb is not None else None
+            carry: Any = Glm52DSACarry()
+            hooks = model.stack_hooks
             for idx_str, layer in model.layers.items():
                 lidx = int(idx_str)
-                src = dsa_topk_source_layer(
-                    layer_idx=lidx,
-                    indexer_types=cfg.attention.indexer_types,
-                    index_skip_topk_offset=cfg.attention.index_skip_topk_offset,
-                    index_topk_freq=cfg.attention.index_topk_freq,
-                )
-                feed_ids = None if src == lidx else dsa_ids
-                res = layer(h, position_embeddings=pos, seq_ctx=s, dsa_topk_ids=feed_ids)
-                h = res["hidden_states"]
-                dsa_ids = res["dsa_topk_ids"]
+                layer_carry = hooks.before_layer(lidx, None, carry, None)
+                out = layer(h, position_embeddings=pos, seq_ctx=s, carry=layer_carry)
+                h = out.hidden_states
+                h, carry = hooks.on_layer_end(lidx, h, out, None, carry, None)
             return h
 
         emb = model.embed_tokens(ids).detach()
-        h_stack = model._decoder_stack(hidden_states=emb, **_stack_kwargs(model, sctx, emb))
+        h_stack, _, _, _ = model._decoder_stack(hidden_states=emb, **_stack_kwargs(model, sctx, emb))
         h_manual = manual_single(emb.clone(), sctx)
         torch.testing.assert_close(h_stack.float(), h_manual.float(), atol=1e-4, rtol=1e-4)
 
-        # 主干 output["router_weights"] 必须记录 [N, E=8] 全专家权重而非 [N, K=2] topk 权重
-        router_out: dict[str, Any] = {"router_logits": {}, "router_weights": {}}
+        router_out: dict[str, Any] = {"router_logits": {}}
         kw = _stack_kwargs(model, sctx, emb)
         kw["output"] = router_out
         kw["keep_router"] = True
         model._decoder_stack(hidden_states=emb, **kw)
-        assert router_out["router_weights"]["layer1"].shape[-1] == cfg.n_routed_experts
-        assert router_out["router_weights"]["layer1"].numel() == 16 * cfg.n_routed_experts
+        assert router_out["router_logits"]["layer1"].shape[-1] == cfg.n_routed_experts
+        assert router_out["router_logits"]["layer1"].numel() == 16 * cfg.n_routed_experts
+        assert not router_out["router_logits"]["layer1"].requires_grad
 
-    def test_glm53_mhc_untouched_single_and_microbatch_forward_backward(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证未改动的 Glm53TextMoE._decoder_stack / _micro_batch_decoder_stack mHC 覆写在新主干上正常展开折叠且前反向绿灯
+    def test_glm53_stack_hooks_mhc_expand_collapse_and_backward(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证已迁移 Glm53TextMoE 经 Glm53StackHooks 在主干栈首尾展开/折叠 mHC 残差流且单批/微批前反向绿灯
         _apply_cpu_moe_shims(monkeypatch)
-        assert "_decoder_stack" in Glm53TextMoE.__dict__
-        assert "_micro_batch_decoder_stack" in Glm53TextMoE.__dict__
+        assert "_decoder_stack" not in Glm53TextMoE.__dict__
         torch.manual_seed(55)
         cfg = _tiny_glm53_cfg()
         model = Glm53TextMoE(cfg).to(device="cpu", dtype=torch.bfloat16)
         model.init_weights()
         model.to(device="cpu", dtype=torch.bfloat16)
         _use_sync_naive_dispatchers(model)
+        assert isinstance(model.stack_hooks, Glm53StackHooks)
+        assert model.rotary_emb is None
+        assert all(isinstance(layer, StandardDecoderLayer) for layer in model.layers.values())
 
         ids = torch.randint(0, 64, (1, 16))
         sctx = _cpu_seq_ctx(ids)
         emb = model.embed_tokens(ids)
-        streams = model._expand_hc(emb)
-        assert streams.shape == (1, 16, cfg.mhc.hc_mult, cfg.hidden_size)
-        assert torch.equal(model._collapse_hc(streams), streams.mean(dim=-2))
+        streams, _, _, _ = model.stack_hooks.before_stack(emb, sctx)
+        assert streams.shape == (1, 16, cfg.mhc.hc_mult, cfg.hidden_size)  # type: ignore[union-attr]
+        collapsed = model.stack_hooks.after_stack(streams, None, None, None)
+        torch.testing.assert_close(collapsed, streams.mean(dim=-2))
 
         self._run_single_and_micro_backward(model, ids)
-        h_stack = model._decoder_stack(hidden_states=emb, **_stack_kwargs(model, sctx, emb))
+        h_stack, _, _, _ = model._decoder_stack(hidden_states=emb, **_stack_kwargs(model, sctx, emb))
         assert h_stack.shape == (1, 16, cfg.hidden_size) and torch.isfinite(h_stack.float()).all()
 
-    def test_qwen3vl_untouched_deepstack_and_microbatch_forward_backward(self, monkeypatch: pytest.MonkeyPatch):
-        # 验证未改动的 Qwen3VLTextMoE 原生 _forward DeepStack 注入与无 DeepStack 回退、微批默认路径前反向均绿灯
+    def test_qwen3vl_stack_hooks_deepstack_extra_and_backward(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证已迁移 Qwen3VLTextMoE 经 Qwen3VLDeepStackHooks 消费 extras["deepstack"] 并与手动逐层注入参考一致
         _apply_cpu_moe_shims(monkeypatch)
-        assert "_forward" in Qwen3VLTextMoE.__dict__
+        assert "_forward" not in Qwen3VLTextMoE.__dict__
         torch.manual_seed(7)
         cfg = _tiny_qwen3vl_cfg()
         model = Qwen3VLTextMoE(cfg).to(device="cpu", dtype=torch.bfloat16)
         model.init_weights()
         model.to(device="cpu", dtype=torch.bfloat16)
         _use_sync_naive_dispatchers(model)
+        assert isinstance(model.stack_hooks, Qwen3VLDeepStackHooks)
 
         ids = torch.randint(0, 64, (1, 12))
         s0 = _cpu_seq_ctx(ids)
         mask = torch.zeros(1, 12, dtype=torch.bool)
         mask[0, [2, 5, 7]] = True
         visual_embeds = [torch.randn(3, 32, dtype=torch.bfloat16) * 0.5 for _ in range(2)]
-        seq_ds = s0.copy(deepstack_visual_embeds=visual_embeds, visual_pos_masks=mask)
+        seq_ds = s0.with_extra("deepstack", DeepStackExtra(visual_embeds, mask))
         lc_ds = model.build_loss_ctx_batch([{"seq_ctx": seq_ds, "shifted_labels": ids.clone()}], sp_mesh=None)[0]
 
         model.zero_grad(set_to_none=True)
@@ -1274,12 +1178,11 @@ class TestLegacyModelsUntouchedCompatibility:
         out_ds.loss.backward()
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
 
-        # 手动逐层参考验证旧顶层 deepstack_visual_embeds 仍按原生 _forward 语义注入
         h = model.embed_tokens(ids)
-        pos = model.rotary_emb(h, seq_ds.position_ids)
+        pos = model.rotary_emb(h, seq_ds.position_ids) if model.rotary_emb is not None else None
         for idx_str, layer in model.layers.items():
             lidx = int(idx_str)
-            h = layer(h, position_embeddings=pos, seq_ctx=seq_ds)["hidden_states"]
+            h = layer(h, position_embeddings=pos, seq_ctx=seq_ds).hidden_states
             if lidx < len(visual_embeds):
                 local = h[mask, :].clone() + visual_embeds[lidx].to(h.dtype)
                 h[mask, :] = local
@@ -1289,8 +1192,8 @@ class TestLegacyModelsUntouchedCompatibility:
         assert ds_logits is not None
         torch.testing.assert_close(ds_logits.float(), lm_logits.reshape(ds_logits.shape).float(), atol=0, rtol=0)
 
-        # 无 DeepStack 回退基类 _forward 与微批默认栈循环均正常前反向
-        s_plain0 = s0.copy(deepstack_visual_embeds=None, visual_pos_masks=None)
+        s_plain0 = s0.copy()
+        assert "deepstack" not in s_plain0.extras
         out_plain = model(seq_ctx=s_plain0, loss_ctx=lc_ds)
         assert out_plain.loss is not None and torch.isfinite(out_plain.loss)
         self._run_single_and_micro_backward(model, ids)
@@ -1336,7 +1239,7 @@ class TestMoEFullyShardWithMoEFFN(DeterministicDDPTestCase):
 
         blocks = dict(model.iter_moe_blocks())
         assert "layers.2.mlp.experts" in blocks
-        assert "layers.1.experts" in blocks
+        assert "layers.1.mlp.experts" in blocks
         # 专家参数已被 FSDP 分片为 DTensor（MoEBlock 内的参数被 FSDP 单元识别分片，非裸 Parameter）
         assert any(isinstance(p, DTensor) for p in blocks["layers.2.mlp.experts"].parameters())
 

@@ -11,7 +11,8 @@ from pathlib import Path
 
 import torch
 
-from xtuner.v1.model import Qwen3VLDense2BConfig
+from xtuner.v1.model.qwen3_vl import Qwen3VLDense2BConfig
+
 
 QWEN3_VL_2B_PATH = os.environ.get("QWEN3_VL_2B_PATH")
 

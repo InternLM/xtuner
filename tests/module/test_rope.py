@@ -1,14 +1,15 @@
 import os
+
 import torch
 import torch.distributed as dist
 from torch import nn
 
-from transformers import AutoModelForCausalLM, AutoConfig
-
+from transformers import AutoConfig, AutoModelForCausalLM
 from xtuner._testing import DeterministicDDPTestCase
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE30BA3Config
+from xtuner.v1.model.qwen3 import Qwen3MoE30BA3Config
 from xtuner.v1.module.rope.rope import FourierEmbedding, RopeParametersConfig
 from xtuner.v1.utils.device import get_device
+
 
 DEVICE = get_device()
 

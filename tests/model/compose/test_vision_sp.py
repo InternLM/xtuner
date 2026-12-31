@@ -33,11 +33,7 @@ import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 
-from xtuner.v1.model.compose import (
-    ImageFrameSharder,
-    PatchSequenceSharder,
-    splice_visual_features,
-)
+from xtuner.v1.model.core.compose import ImageFrameSharder, PatchSequenceSharder, splice_visual_features
 
 
 def _free_port() -> int:
