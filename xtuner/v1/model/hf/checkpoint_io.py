@@ -41,6 +41,7 @@ from xtuner.v1.utils import profile_time_and_memory
 from xtuner.v1.utils.interleaved_shard import HasLogicalRows
 from xtuner.v1.utils.load_spec import HFLoadPlan, LoadSpec
 from xtuner.v1.utils.loader import HFCheckpointLoader
+from xtuner.v1.utils.process import hf_load_cpu_threads
 
 from .adapter import (
     AsyncHFResources,
@@ -234,7 +235,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
     def _materialize_and_sync(self, device: torch.device) -> Iterator[None]:
         materialize_meta_preserving_ties(self.model, device)
         ctx = nullcontext() if device.type == "cpu" else profile_time_and_memory("[HF loading cost]")
-        with torch.no_grad(), ctx:
+        with torch.no_grad(), ctx, hf_load_cpu_threads():
             yield
             if hasattr(self.model, "on_weights_materialized"):
                 self.model.on_weights_materialized()
@@ -697,7 +698,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, HFWeightStreamService):
         checkpoint_loader, head_load, expected_keys = self._begin_hf_load(hf_path, strict=strict)
         missing_keys, loaded_keys, deferred_custom_keys = set[str](), set[str](), set[str]()
         load_plans: dict[str, tuple[HFLoadPlan, list[torch.Tensor]]] = {}
-        with torch.no_grad():
+        with torch.no_grad(), hf_load_cpu_threads():
             for name, param in self._iter_model_entries():
                 if name not in expected_keys:
                     continue

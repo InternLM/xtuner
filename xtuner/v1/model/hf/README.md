@@ -7,8 +7,9 @@ DAG：`ops(1–2) < module(3–4) < model/core(5) < model/hf(6) < model(7)`，�
 ## 1. `CheckpointIO` 拆分与绑定（D1）
 
 - `CheckpointIO`（`checkpoint_io.py`，同步 I/O + F1）实现 `CheckpointService`，拆出 `async_save.py`（异步快照/锁/Gloo）、`compose_io.py`（`ComposeCheckpointIO`）、`save_buckets.py`（桶流式写出 + F2 清理）；独占 `hf_weight_adapter`/`hf_key_mapping`/`head_policy`/`raw_hf_config`/`weight_dequantizer`/`_hf_path`/`load_spec_mapping`，`BaseModel` 仅薄委托 `self._checkpoint_io`。
-- 绑定入口（`__init__.py` 静态导出、零 `__getattr__`，`R12`）：`bind_hf_checkpoint_io(model, *, adapter=None, dequantizer=None, raw_hf_config=None, hf_key_mapping=None)` 与 `bind_compose_checkpoint_io(model, ...)`；绑定后调用 `_notify_weights_rematerialized()` 刷新 `load_spec`。
-- `HFWeightStreamService`（`stream_service.py`，D1）扩展 `CheckpointService` 窄端口，提供 `iter_hf_buckets`/`iter_layer_hf_batches` 与 HF config/key 导出接口，供 RL `WeightIterator` 流式同步权重（Rank 5 端口不持有这些方法）。
+- 绑定入口（`__init__.py` 静态导出、零 `__getattr__`，`R12`）：`bind_hf_checkpoint_io` 与 `bind_compose_checkpoint_io`；绑定后调 `_notify_weights_rematerialized()` 刷新 `load_spec`。
+- `HFWeightStreamService`（`stream_service.py`，D1）扩展 `CheckpointService`，提供 `iter_hf_buckets`/`iter_layer_hf_batches` 与 HF 导出接口供 RL `WeightIterator` 使用（Rank 5 不持有）。
+- 加载线程解耦：`from_hf`/`prepare_hf`/`materialize_prepared_hf` 用 `hf_load_cpu_threads()`（`XTUNER_HF_LOAD_THREADS`，默认 `min(16, affinity, host//LOCAL_WORLD_SIZE)`，`'0'`/`'off'` 禁用）临时提升 PyTorch CPU 线程并在 `finally` 恢复，避免 `OMP=16` 留驻训练步争用 CPU。
 
 ## 2. F1 逐切片双射与 checkpoint 索引核对
 
