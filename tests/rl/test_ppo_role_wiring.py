@@ -1001,17 +1001,27 @@ class TestRoleCheckpoint(unittest.TestCase):
     """Role checkpoint owns the global step, scheduler definition and per-rank RNG."""
 
     @staticmethod
-    def _role(*, scheduler_steps: int = 10, initial_lr: float = 1e-3) -> _DummyRole:
+    def _role(
+        *,
+        scheduler_steps: int = 10,
+        initial_lr: float | list[float] = 1e-3,
+        warmup_ratio: float = 0,
+        lr_type: str = "constant",
+    ) -> _DummyRole:
         role = _DummyRole.__new__(_DummyRole)
         role.config = SimpleNamespace(
-            lr_cfg=LRConfig(lr_type="constant", warmup_ratio=0, lr_min=1e-6),
+            lr_cfg=LRConfig(lr_type=lr_type, warmup_ratio=warmup_ratio, lr_min=1e-6),
             scheduler_steps=scheduler_steps,
         )
         role.rank = 0
         role.seed = 0
         role.logger = MagicMock()
         role._global_train_step = 0
-        optimizer = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))], lr=initial_lr)
+        lrs = [initial_lr] if isinstance(initial_lr, float) else initial_lr
+        optimizer = torch.optim.AdamW(
+            [{"params": [torch.nn.Parameter(torch.zeros(1))], "lr": lr} for lr in lrs],
+            lr=lrs[0],
+        )
         role.engine = SimpleNamespace(
             optimizer=optimizer,
             save_dcp=MagicMock(),
@@ -1057,14 +1067,108 @@ class TestRoleCheckpoint(unittest.TestCase):
 
             self.assertEqual(resumed.engine.optimizer.param_groups[0]["lr"], 5e-4)
 
-    def test_resume_rejects_changed_scheduler_config(self):
+    def test_resume_without_scheduler_ignores_changed_scheduler_definition(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "actor"
-            role = self._role(scheduler_steps=10)
+            role = self._role(scheduler_steps=300)
+            role._global_train_step = 7
+            for _ in range(50):
+                role.lr_scheduler.step()
             role.save(path)
             (path / ".metadata").touch()
 
-            resumed = self._role(scheduler_steps=20)
+            resumed = self._role(scheduler_steps=200, initial_lr=5e-4)
+            resumed.resume(path, LoadCheckpointConfig(load_scheduler=False))
+
+            self.assertEqual(resumed._global_train_step, 7)
+            self.assertEqual(resumed.engine.optimizer.param_groups[0]["lr"], 5e-4)
+
+    def test_resume_continues_constant_rate_under_a_longer_horizon(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "actor"
+            role = self._role(scheduler_steps=300, warmup_ratio=0.05)
+            for _ in range(227):
+                role.lr_scheduler.step()
+            role.save(path)
+            (path / ".metadata").touch()
+
+            resumed = self._role(scheduler_steps=2000, warmup_ratio=0.05)
+            resumed.resume(path, LoadCheckpointConfig())
+
+            self.assertEqual(resumed.lr_scheduler.last_epoch, 227)
+            self.assertEqual(resumed.engine.optimizer.param_groups[0]["lr"], 1e-3)
+            resumed.lr_scheduler.step()
+            self.assertEqual(resumed.engine.optimizer.param_groups[0]["lr"], 1e-3)
+
+    def test_resume_requires_compatible_rate_in_every_parameter_group(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "actor"
+            role = self._role(scheduler_steps=300, initial_lr=[1e-3, 2e-3])
+            for _ in range(50):
+                role.lr_scheduler.step()
+            role.save(path)
+            (path / ".metadata").touch()
+
+            resumed = self._role(scheduler_steps=900, initial_lr=[1e-3, 2e-3])
+            resumed.resume(path, LoadCheckpointConfig())
+            self.assertEqual([group["lr"] for group in resumed.engine.optimizer.param_groups], [1e-3, 2e-3])
+
+            changed_group = self._role(scheduler_steps=900, initial_lr=[1e-3, 3e-3])
+            with self.assertRaisesRegex(ValueError, "Scheduler configuration changed"):
+                changed_group.resume(path, LoadCheckpointConfig())
+
+    def test_resume_rejects_horizon_extension_during_warmup(self):
+        # The first case leaves the saved warmup behind, the second one does not.
+        cases = [(100, 6, 0.05, 200), (100, 1, 0.5, 200)]
+        for saved_steps, step, warmup_ratio, resumed_steps in cases:
+            with self.subTest(saved_steps=saved_steps, step=step, warmup_ratio=warmup_ratio):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    path = Path(tmpdir) / "actor"
+                    role = self._role(scheduler_steps=saved_steps, warmup_ratio=warmup_ratio)
+                    for _ in range(step):
+                        role.lr_scheduler.step()
+                    role.save(path)
+                    (path / ".metadata").touch()
+
+                    resumed = self._role(scheduler_steps=resumed_steps, warmup_ratio=warmup_ratio)
+                    with self.assertRaisesRegex(ValueError, "Scheduler configuration changed"):
+                        resumed.resume(path, LoadCheckpointConfig())
+
+    def test_resume_rejects_shorter_horizon(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "actor"
+            role = self._role(scheduler_steps=300)
+            for _ in range(50):
+                role.lr_scheduler.step()
+            role.save(path)
+            (path / ".metadata").touch()
+
+            resumed = self._role(scheduler_steps=200)
+            with self.assertRaisesRegex(ValueError, "Scheduler configuration changed"):
+                resumed.resume(path, LoadCheckpointConfig())
+
+    def test_resume_rejects_decay_schedule_even_when_rate_matches(self):
+        # At step 0 both cosine horizons prescribe the initial rate, but future rates differ.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "actor"
+            role = self._role(scheduler_steps=100, lr_type="cosine")
+            role.save(path)
+            (path / ".metadata").touch()
+
+            resumed = self._role(scheduler_steps=200, lr_type="cosine")
+            with self.assertRaisesRegex(ValueError, "Scheduler configuration changed"):
+                resumed.resume(path, LoadCheckpointConfig())
+
+    def test_resume_rejects_changed_scheduler_config(self):
+        # The saved step lies inside the longer warmup, where the new schedule runs at another rate.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "actor"
+            role = self._role(scheduler_steps=10, warmup_ratio=0.5)
+            role.lr_scheduler.step()
+            role.save(path)
+            (path / ".metadata").touch()
+
+            resumed = self._role(scheduler_steps=20, warmup_ratio=0.5)
             with self.assertRaisesRegex(ValueError, "Scheduler configuration changed"):
                 resumed.resume(path, LoadCheckpointConfig())
 

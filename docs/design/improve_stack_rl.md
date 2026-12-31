@@ -271,7 +271,7 @@ flowchart TD
 
 **Solution C：续训。** RoleWorker.save/resume 包含 engine weights/optimizer、scheduler、全局训练步号及恢复所需 RNG；ActorWorker 另保存 SFT dataloader 状态。host 只管统一的 `actor/critic` 目录；RLTrainer 继续管理 rollout/replay/训练步与完成标记。只在批次完成的既有保存点发布 checkpoint，不把 mid-batch snapshot 放入续训协议。
 
-resume 在新构造的 role 上执行：`load_scheduler=False` 使用新配置的初始调度，`True` 恢复成功 update 进度，并校验当前调度配置与保存的 `lr_cfg/scheduler_steps` 一致。LambdaLR state_dict 不保存 lambda 闭包，不能只恢复 step 就声称未来 LR 一致。最终 optimizer LR 必须与所选 scheduler 一致，不受 optimizer args 加载开关意外覆盖。新格式要求 role_state 完整，不增加缺失文件或计数的回退，也不能拿 rollout step 推断 optimizer step。RNG 若由现有 engine/trainer 保存，保留唯一 owner，由 host 协调，不重复保存后互相覆盖。HF 导出是模型产物，继续与完整续训分离；更新上层产物发现路径。
+resume 在新构造的 role 上执行：`load_scheduler=False` 使用新配置的初始调度，`True` 恢复成功 update 进度，并要求当前调度配置与保存的 `lr_cfg/scheduler_steps` 一致；唯一例外是常数 LR 只延长 `scheduler_steps`、保存步已过两侧 warmup 且每个参数组在保存步的 LR 与保存值一致，此时恢复保存的 step，其余变化仍须显式 `load_scheduler=False`。LambdaLR state_dict 不保存 lambda 闭包，不能只恢复 step 就声称未来 LR 一致。最终 optimizer LR 必须与所选 scheduler 一致，不受 optimizer args 加载开关意外覆盖。新格式要求 role_state 完整，不增加缺失文件或计数的回退，也不能拿 rollout step 推断 optimizer step。RNG 若由现有 engine/trainer 保存，保留唯一 owner，由 host 协调，不重复保存后互相覆盖。HF 导出是模型产物，继续与完整续训分离；更新上层产物发现路径。
 
 **Depth / Tests。** 不新增 manager，深化已拥有状态的 Module。真实 save→重建→resume 比较后续 LR、参数和 SFT 游标；角色测试检查公开操作后的实际 placement，覆盖 teacher 阶段后 actor 正常恢复、critic 保持卸载，以及失败退出；critic 测试检查实际更新数与参数，不断言“配置类里不存在某字段”。
 

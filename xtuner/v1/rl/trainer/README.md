@@ -57,6 +57,10 @@ Rollout Teacher 与 Train Teacher 都写入 `TrainSample.teacher_targets: Compac
 - **Loss 构建**：loss 字段先 CPU SP 切分再上设备；外部 `BaseLossConfig.build()` 必须接受 `like=None` 或 `**kwargs`。
 - **采样与工具字段**：`trial_grad_tokens` 在真实与空 pack 上对称生成；`tool_protocol` padding 为 `(1, L, 2)`、`int32`、`-1`。
 
+## 角色续训
+
+`load_scheduler=True` 恢复调度器进度，默认要求配置一致。仅当 `lr_cfg` 相同、策略为 `constant`、`scheduler_steps` 增大、保存步已结束新旧两套预热且所有参数组在该步的学习率分别与保存值一致时，才允许延长训练。`load_scheduler=False` 保留新调度器的初始学习率，不续接原调度进度。
+
 ## 验证入口
 
 ```bash
