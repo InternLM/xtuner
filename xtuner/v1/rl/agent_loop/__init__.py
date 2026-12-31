@@ -11,12 +11,23 @@ from .agent_loop import (
     get_agent_loop_rollout_ctl,
     maybe_filter_invalid_sample,
 )
+from .multi_turn_tool_agent_loop import (
+    AsyncToolExecutor,
+    MultiTurnToolAgentLoop,
+    MultiTurnToolAgentLoopConfig,
+    ToolExecutor,
+    ToolResult,
+)
 from .single_turn_agent_loop import SingleTurnAgentLoop, SingleTurnAgentLoopConfig
 
 
 __all__ = [
     "AgentLoopConfig",
     "SingleTurnAgentLoopConfig",
+    "MultiTurnToolAgentLoopConfig",
+    "ToolExecutor",
+    "AsyncToolExecutor",
+    "ToolResult",
     "AgentLoop",
     "BaseAgentLoop",
     "AgentLoopSpec",
@@ -27,6 +38,7 @@ __all__ = [
     "RayAgentLoopProxy",
     "maybe_filter_invalid_sample",
     "SingleTurnAgentLoop",
+    "MultiTurnToolAgentLoop",
     "get_agent_loop_rollout_ctl",
 ]
 
