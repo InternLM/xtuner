@@ -395,7 +395,10 @@ export DCP_LONG_KV=1
 - `DCP_DETERMINISTIC_SINK` requests the native deterministic cuDNN backward
   for `flash_mla_cudnn` with an attention sink. Use a cuDNN frontend whose
   backward wrapper supports `deterministic`. Leave the separate global
-  `XTUNER_DETERMINISTIC` flag unset for this backend.
+  `XTUNER_DETERMINISTIC` flag unset for this backend. Each query must select
+  distinct valid KV indices. The opt-in path checks this before dispatch
+  because repeated keys can stall the SM90 relay. Repeated padding slots
+  and sharing a key across queries are valid.
 - `DCP_DETERMINISTIC_ROWS` groups repeated Engram row IDs on each owner
   with dense embedding backward. It applies to one-hop and two-hop sharded
   lookups and preserves the configured FP32 accumulation and world-size scaling.

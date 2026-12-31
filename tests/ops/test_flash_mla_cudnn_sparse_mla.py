@@ -9,6 +9,7 @@ TestFlashMlaCudnnSparseMLASink
     test_forward_and_backward_with_a_sink_match_torch_reference   带 sink 的前反向与 torch 参考一致（含空行）
     test_a_sink_of_minus_inf_is_the_path_without_a_sink            sink 为 -inf 时与不带 sink 的路径逐位相同
     test_rows_without_a_valid_slot_get_zero_gradients               全部为空行时梯度为零且不卡死
+    test_replay_rejects_repeated_keys                         同一查询的重复有效索引在反向内核启动前报错
     test_replay_sink_gradients_repeat                            重复反向的 dQ、dKV 和 dSink 逐位相同
     test_deterministic_mode_rejects_a_sink                          确定性模式下的反向不支持 sink，明确报错
     test_rejects_a_sink_of_the_wrong_shape                          sink 的形状或类型不对时报错
@@ -189,6 +190,19 @@ class TestFlashMlaCudnnSparseMLASink:
         monkeypatch.setattr(cudnn_dsa, "XTUNER_DETERMINISTIC", False)
         monkeypatch.delenv("DCP_DETERMINISTIC_SINK", raising=False)
         monkeypatch.delenv("DCP_LONG_KV", raising=False)
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not _flash_mla_cudnn_available(), reason="requires FlashMLA + cuDNN DSA runtimes")
+    def test_replay_rejects_repeated_keys(self, monkeypatch):
+        # 一个查询内重复的有效 KV 与跨查询共享 KV、重复的 -1 填充含义不同。
+        monkeypatch.setenv("DCP_DETERMINISTIC_SINK", "1")
+        q, kv, indices, sink = _window_inputs()
+        indices[-1, 0, 129] = indices[-1, 0, 0]
+        out = flash_mla_cudnn_sparse_mla(
+            q.requires_grad_(), kv, indices, scaling=512**-0.5, value_dim=512, attn_sink=sink
+        )
+        with pytest.raises(ValueError, match="distinct valid KV indices"):
+            out.raw_output.backward(torch.randn_like(out.raw_output))
 
     @pytest.mark.gpu
     @pytest.mark.skipif(not _flash_mla_cudnn_available(), reason="requires FlashMLA + cuDNN DSA runtimes")

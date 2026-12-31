@@ -199,6 +199,15 @@ def _cudnn_dsa_sparse_mla_backward_with_sink_op(
     if kv.shape[1] != 1 or indices.shape[1] != 1:
         raise RuntimeError("cuDNN DSA SparseMLA backward currently supports kv_group=1 only.")
 
+    options = _sink_backward_options(kv.shape[0])
+    if options:
+        # The SM90 deterministic relay can stall when a query selects a row more than once.
+        # Check a sorted copy only. Dropping duplicates would change the forward softmax.
+        ordered = indices[:, 0, :].sort(dim=-1).values
+        if ((ordered[:, 1:] >= 0) & (ordered[:, 1:] == ordered[:, :-1])).any():
+            raise ValueError("Deterministic sink backward requires distinct valid KV indices within each query.")
+        del ordered
+
     topk_idxs, topk_length = _compact_cudnn_topk_indices(indices[:, 0, :])
     # The kernel does not return on a query row without a single valid slot, which is what the padding
     # of a packed row produces. Run it on the rows that have one, and leave the others a zero gradient.
@@ -224,7 +233,7 @@ def _cudnn_dsa_sparse_mla_backward_with_sink_op(
         topk_idxs,
         softmax_scale=scaling,
         topk_length=topk_length,
-        **_sink_backward_options(kv.shape[0]),
+        **options,
     )
     dq.index_copy_(0, rows, outputs["dq"])
     return dq, outputs["dkv"].unsqueeze(1), outputs["d_sink"]
