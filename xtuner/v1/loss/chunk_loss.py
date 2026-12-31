@@ -21,16 +21,25 @@ class ChunkLoss(torch.autograd.Function):
         device = hidden_states.device
         # A CPU scalar copied to CUDA would synchronize the host before the chunk loop.
         accumulated_loss = torch.zeros((), device=device)
-        grad_inputs = torch.empty_like(hidden_states)
-        weight_requires_grad = head_weight.requires_grad
-        grad_weight = torch.zeros_like(head_weight) if weight_requires_grad else None
-
-        grad_inputs_chunks = torch.split(grad_inputs, chunk_size, dim=1)
         hidden_states_chunks = torch.split(hidden_states, chunk_size, dim=1)
 
         from xtuner.v1.model.utils import ModelForwardExtraLogInfo
 
         chunked_extra_info = ModelForwardExtraLogInfo()
+        # A frozen backbone can still report LM loss while a separate drafter trains.
+        # Keep the same chunks and reduction order without building a graph for each chunk.
+        if not hidden_states.requires_grad and not head_weight.requires_grad:
+            for i, states in enumerate(hidden_states_chunks):
+                chunk_loss, output = loss_forward(states, head_weight, None, loss_kwargs_chunks[i])
+                accumulated_loss.add_(chunk_loss)
+                chunked_extra_info.append(output[1])
+                del output  # Release vocabulary logits before computing the next chunk.
+            return accumulated_loss, chunked_extra_info
+
+        grad_inputs = torch.empty_like(hidden_states)
+        weight_requires_grad = head_weight.requires_grad
+        grad_weight = torch.zeros_like(head_weight) if weight_requires_grad else None
+        grad_inputs_chunks = torch.split(grad_inputs, chunk_size, dim=1)
         for i in range(len(hidden_states_chunks)):
             hidden_states_chunk = hidden_states_chunks[i]
             grad_inputs_chunk = grad_inputs_chunks[i]
