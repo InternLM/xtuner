@@ -380,6 +380,36 @@ tables export through streaming row writes (§3.11). The
 release does not fit one node; the configuration was exercised on a crop of
 its first four layers, `ci/config/deepseek_v41_flash_4layers.py` below.
 
+For a reproducibility check, set the same environment on every rank before
+launching both the uninterrupted run and the restart. All three switches
+default to off. They control backward reductions during training and leave
+the checkpoint format and loading policy unchanged.
+
+```bash
+export DCP_DETERMINISTIC_SINK=1
+export DCP_DETERMINISTIC_ROWS=1
+export DCP_LONG_KV=1
+```
+
+- `DCP_DETERMINISTIC_SINK` requests the native deterministic cuDNN backward
+  for `flash_mla_cudnn` with an attention sink. Use a cuDNN frontend whose
+  backward wrapper supports `deterministic`. Leave the separate global
+  `XTUNER_DETERMINISTIC` flag unset for this backend. Each query must select
+  distinct valid KV indices. The opt-in path checks this before dispatch
+  because repeated keys can stall the SM90 relay. Repeated padding slots
+  and sharing a key across queries are valid.
+- `DCP_DETERMINISTIC_ROWS` uses dense embedding backward to sum gradients
+  for repeated row IDs on the owner and wherever requests are coalesced.
+  This includes the proxy in two-hop lookup. The configured accumulation
+  dtype and world-size scaling are preserved.
+- `DCP_LONG_KV` requires `DCP_DETERMINISTIC_SINK=1` and frontend support for
+  `deterministic_relay_cluster_size`. At 524,288 or more KV rows, including
+  compressed keys, it sets the relay width to 64 to reduce SM90 workspace.
+  Shorter inputs use the frontend default.
+
+These settings can increase step time. Check the restored state, packed
+inputs and subsequent updates when comparing runs across machines.
+
 `ci/config/deepseek_v41_flash.py` is a smoke test for one node. The released
 model does not fit one, so it keeps the shapes that drive the kernels and the
 memory of a layer (64 heads of width 512, the compression schedule, the frozen

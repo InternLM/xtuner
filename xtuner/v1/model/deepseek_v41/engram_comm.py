@@ -12,6 +12,7 @@ Implements three communication topologies with a single D2H sync per hop:
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -37,6 +38,11 @@ def _exchange_splits(send_counts: torch.Tensor, group: dist.ProcessGroup) -> tup
     return [int(x) for x in stacked[0]], [int(x) for x in stacked[1]]
 
 
+def _sum_row_grads(values: torch.Tensor, ids: torch.Tensor, num_rows: int) -> torch.Tensor:
+    """Group repeated row IDs on the proxy or owner before summing."""
+    return torch.ops.aten.embedding_dense_backward.default(values, ids, num_rows, -1, False)
+
+
 def _accumulate_local_rows_grad(
     local_ids: torch.Tensor,
     row_grads: torch.Tensor,
@@ -56,6 +62,19 @@ def _accumulate_local_rows_grad(
     weight_grad = out if out is not None else torch.zeros(weight_shape, dtype=weight_dtype, device=row_grads.device)
     if local_ids.numel() == 0:
         return weight_grad
+    if os.getenv("DCP_DETERMINISTIC_ROWS") == "1":
+        # Work on the touched rows so an existing gradient never needs a second full shard.
+        rows, inverse = torch.unique(local_ids, return_inverse=True)
+        values = row_grads.float() if grad_accum_dtype == "fp32" else row_grads.to(weight_dtype)
+        if out is not None:
+            values = (row_grads.float() / divisor).to(values.dtype)
+        sums = _sum_row_grads(values, inverse, rows.numel())
+        if out is None:
+            sums.div_(divisor)
+        update = sums.to(weight_dtype)
+        if out is not None:
+            update = weight_grad.index_select(0, rows) + update
+        return weight_grad.index_copy_(0, rows, update)
     if grad_accum_dtype == "fp32":
         if weight_dtype == torch.float32:
             if out is not None:
@@ -88,6 +107,8 @@ def _coalesce_row_grads_fp32(
     ``wire_dtype``."""
     if unique_count == 0:
         return row_grads.new_empty((0, row_grads.shape[1]), dtype=wire_dtype)
+    if os.getenv("DCP_DETERMINISTIC_ROWS") == "1":
+        return _sum_row_grads(row_grads.float(), inverse, unique_count).to(wire_dtype)
     acc = torch.zeros((unique_count, row_grads.shape[1]), dtype=torch.float32, device=row_grads.device)
     acc.index_add_(0, inverse, row_grads.float())
     return acc.to(wire_dtype)

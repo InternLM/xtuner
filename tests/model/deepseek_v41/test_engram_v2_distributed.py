@@ -1012,6 +1012,11 @@ def _worker_microbatch_cache(rank: int, world_size: int, store: Path) -> None:
 class TestEngramV2RoutingParity:
     """Engram v2 四种路由策略数值对齐、跨机跳前去重降流与 BF16 高频重复行 FP32 累加精度测试。"""
 
+    @pytest.fixture(autouse=True, params=["0", "1"], ids=["default", "deterministic_rows"])
+    def _row_reduction(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 子进程继承开关，两条路径都要对齐整表梯度，并覆盖中转卡去重与空桶。
+        monkeypatch.setenv("DCP_DETERMINISTIC_ROWS", request.param)
+
     def test_four_policies_parity_coalescing_and_fp32_duplicate_witness(self, tmp_path: Path) -> None:
         # CPU+Gloo 4 卡对比 replicated/direct_all2all/hierarchical_all2all/intra_group_fsdp 前反向一致性与去重/FP32 精度。
         # 示例:

@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+import os
+
 import torch
 from torch import Tensor
 
@@ -160,6 +162,21 @@ def _(
     return torch.empty_like(q), torch.empty_like(kv)
 
 
+def _sink_backward_options(kv_rows: int | None = None) -> dict[str, bool | int]:
+    """Return the cuDNN sink options for this KV length, or all required
+    keywords at setup."""
+    long_kv = os.getenv("DCP_LONG_KV") == "1"
+    if os.getenv("DCP_DETERMINISTIC_SINK") != "1":
+        if long_kv:
+            raise ValueError("DCP_LONG_KV=1 requires DCP_DETERMINISTIC_SINK=1")
+        # Older cuDNN frontends do not accept the deterministic keywords.
+        return {}
+    # Count the window and compressed keys together. Relay 64 uses two FP32 planes on SM90.
+    if long_kv and (kv_rows is None or kv_rows >= 512 * 1024):
+        return {"deterministic": True, "deterministic_relay_cluster_size": 64}
+    return {"deterministic": True}
+
+
 @torch.library.custom_op("sparse_mla::cudnn_dsa_sparse_mla_backward_with_sink", mutates_args=(), device_types="cuda")
 def _cudnn_dsa_sparse_mla_backward_with_sink_op(
     q: Tensor,
@@ -181,6 +198,15 @@ def _cudnn_dsa_sparse_mla_backward_with_sink_op(
         raise RuntimeError("The deterministic cuDNN sparse attention backward does not support an attention sink.")
     if kv.shape[1] != 1 or indices.shape[1] != 1:
         raise RuntimeError("cuDNN DSA SparseMLA backward currently supports kv_group=1 only.")
+
+    options = _sink_backward_options(kv.shape[0])
+    if options:
+        # The SM90 deterministic relay can stall when a query selects a row more than once.
+        # Check a sorted copy only. Dropping duplicates would change the forward softmax.
+        ordered = indices[:, 0, :].sort(dim=-1).values
+        if ((ordered[:, 1:] >= 0) & (ordered[:, 1:] == ordered[:, :-1])).any():
+            raise ValueError("Deterministic sink backward requires distinct valid KV indices within each query.")
+        del ordered
 
     topk_idxs, topk_length = _compact_cudnn_topk_indices(indices[:, 0, :])
     # The kernel does not return on a query row without a single valid slot, which is what the padding
@@ -207,6 +233,7 @@ def _cudnn_dsa_sparse_mla_backward_with_sink_op(
         topk_idxs,
         softmax_scale=scaling,
         topk_length=topk_length,
+        **options,
     )
     dq.index_copy_(0, rows, outputs["dq"])
     return dq, outputs["dkv"].unsqueeze(1), outputs["d_sink"]
