@@ -777,15 +777,30 @@ def _merge_tree_unit(
     return True
 
 
-def _effective_tree_pack_tokens(pack: _TreeUnit, pack_max_length: int) -> tuple[int, bool]:
-    """Return ``(effective_tokens, falls_back_to_linear)`` matching
-    TrainBatch._materialize_tree_pack."""
+def _effective_tree_pack_cost(
+    pack: _TreeUnit,
+    tree_samples: Sequence[TreePackSample],
+    pack_max_length: int,
+) -> tuple[int, int, int, bool]:
+    """Effective ``(tokens, tree_patches, vit_patches, falls_back_to_linear)``
+    matching TrainBatch._materialize_tree_pack fallback."""
     lin = pack.linear_tokens
     tree = pack.tree_tokens
+    t_patches = pack.tree_patches
+    l_patches = pack.linear_patches
+    unique_patches = _unique_image_patches(pack.indices, tree_samples) if l_patches > 0 else 0
+    has_img_dedup = t_patches < l_patches or unique_patches < l_patches
     falls_back = len(pack.indices) < 2 or (
-        lin <= pack_max_length and (tree == lin or lin / tree < DEFAULT_FALLBACK_COMPRESSION_RATIO)
+        not has_img_dedup
+        and lin <= pack_max_length
+        and (tree == lin or lin / tree < DEFAULT_FALLBACK_COMPRESSION_RATIO)
     )
-    return (lin if falls_back else tree, falls_back)
+    return (
+        lin if falls_back else tree,
+        l_patches if falls_back else t_patches,
+        l_patches if falls_back else unique_patches,
+        falls_back,
+    )
 
 
 def _tree_pack_schedule_loads(
@@ -816,6 +831,53 @@ def _scheduled_wave_critical_load(rank_units: Sequence[Sequence[int]], pack_load
     )
 
 
+def _unit_image_keys(unit: _TreeUnit, tree_samples: Sequence[TreePackSample]) -> set[Hashable]:
+    keys: set[Hashable] = set()
+    for index in unit.indices:
+        keys.update(tree_samples[index].image_keys)
+    return keys
+
+
+def _merge_shared_image_units(
+    units: Sequence[_TreeUnit],
+    tree_samples: Sequence[TreePackSample],
+    pack_max_length: int,
+) -> list[_TreeUnit]:
+    """Pre-merge Stage-1 units that share an image key before DP wave
+    spreading."""
+    merged: list[_TreeUnit] = []
+    merged_keys: list[set[Hashable]] = []
+    for unit in units:
+        u_keys = _unit_image_keys(unit, tree_samples) if unit.linear_patches > 0 else set()
+        placed = False
+        if u_keys:
+            trials: list[tuple[int, int, _TreeUnit, set[Hashable]]] = []
+            for candidate, c_keys in zip(merged, merged_keys):
+                if not (u_keys & c_keys):
+                    continue
+                if (candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts) and (
+                    candidate.linear_tokens + unit.linear_tokens > pack_max_length
+                ):
+                    continue
+                shared = min(
+                    _lcp_len(candidate.prefix_tokens, unit.prefix_tokens),
+                    candidate.tree_tokens,
+                    unit.tree_tokens,
+                )
+                if candidate.tree_tokens + unit.tree_tokens - shared <= pack_max_length:
+                    trials.append((shared, candidate.tree_tokens, candidate, c_keys))
+            trials.sort(key=lambda item: (-item[0], -item[1]))
+            for _, _, candidate, c_keys in trials[:8]:
+                if _merge_tree_unit(candidate, unit, tree_samples, pack_max_length):
+                    c_keys.update(u_keys)
+                    placed = True
+                    break
+        if not placed:
+            merged.append(unit)
+            merged_keys.append(u_keys)
+    return merged
+
+
 def _try_balance_tree_units(
     stage1_units: Sequence[_TreeUnit],
     tree_samples: Sequence[TreePackSample],
@@ -824,13 +886,22 @@ def _try_balance_tree_units(
 ) -> list[_TreeUnit] | None:
     """Spread Stage-1 tree units evenly across ``target_bins`` DP wave slots
     via LPT."""
+    work_units = (
+        _merge_shared_image_units(stage1_units, tree_samples, pack_max_length)
+        if any(unit.linear_patches > 0 for unit in stage1_units)
+        else list(stage1_units)
+    )
+    eff_target_bins = min(len(work_units), target_bins)
+    if eff_target_bins <= 1:
+        return None
+    work_units.sort(key=lambda unit: (-unit.tree_tokens, -unit.tree_patches, -unit.linear_tokens))
     bins: list[_TreeUnit] = []
-    for unit in stage1_units:
-        if len(bins) < target_bins:
+    for unit in work_units:
+        if len(bins) < eff_target_bins:
             bins.append(unit)
             continue
         placed = False
-        ordered_bins = sorted(bins, key=lambda b: (b.tree_tokens, b.linear_tokens))
+        ordered_bins = sorted(bins, key=lambda b: (b.tree_tokens, b.tree_patches, b.linear_tokens))
         for candidate in ordered_bins:
             if (candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts) and (
                 candidate.linear_tokens + unit.linear_tokens > pack_max_length
@@ -855,7 +926,7 @@ def _try_balance_tree_units(
                 unit.tree_tokens,
             )
             if candidate.tree_tokens + unit.tree_tokens - shared <= pack_max_length:
-                trials.append((candidate.tree_tokens, candidate.linear_tokens, candidate))
+                trials.append((candidate.tree_tokens, candidate.tree_patches, candidate))
         for _, _, candidate in trials[:8]:
             if _merge_tree_unit(candidate, unit, tree_samples, pack_max_length):
                 placed = True
@@ -1343,20 +1414,10 @@ class RLDataPacker:
                         mm_trials.append((shared, candidate.tree_tokens, candidate))
                 mm_trials.sort(key=lambda item: (-item[0], -item[1]))
                 for _, _, candidate in mm_trials[:8]:
-                    candidate_state = _ensure_unit_state(candidate, tree_samples, self.pack_max_length)
-                    if candidate_state.try_add_unit(unit.indices, tree_samples, self.pack_max_length):
-                        candidate.indices.extend(unit.indices)
-                        candidate.tree_tokens = candidate_state.next_node_id
-                        candidate.linear_tokens += unit.linear_tokens
-                        candidate.tree_patches = candidate_state.tree_patches
-                        candidate.linear_patches += unit.linear_patches
-                        candidate.has_unchecked_routed_experts = (
-                            candidate.has_unchecked_routed_experts or unit.has_unchecked_routed_experts
-                        )
+                    if _merge_tree_unit(candidate, unit, tree_samples, self.pack_max_length):
                         target = candidate
                         break
                 if target is not None:
-                    unit.state = None
                     continue
 
             best_fit_load = -1
@@ -1429,64 +1490,92 @@ class RLDataPacker:
         for pack in final_packs:
             pack.state = None
 
-        if final_packs and stage1_units and not any(unit.linear_patches > 0 for unit in final_packs):
-            bf_info = [_effective_tree_pack_tokens(pack, self.pack_max_length) for pack in final_packs]
-            bf_eff = [tok for tok, _ in bf_info]
-            bf_falls_back = [fb for _, fb in bf_info]
+        if final_packs and stage1_units:
+            bf_costs = [_effective_tree_pack_cost(pack, tree_samples, self.pack_max_length) for pack in final_packs]
+            bf_eff = [tokens for tokens, _, _, _ in bf_costs]
+            bf_patches = [patches for _, patches, _, _ in bf_costs]
+            bf_vit_patches = [vit_patches for _, _, vit_patches, _ in bf_costs]
+            bf_falls_back = [fb for _, _, _, fb in bf_costs]
             bf_lin = [pack.linear_tokens for pack in final_packs]
             bf_bucket, bf_raw = _tree_pack_schedule_loads(
                 bf_eff, bf_falls_back, self.pack_max_length, self.tree_pad_align
             )
             mm_sched = [self.pack_max_length] * len(mm_packs)
-            if active_mm_patches is not None:
+            use_hybrid = has_mm_patches and (
+                active_mm_patches is not None or any(bf_patches) or any(mm_linear_patches)
+            )
+            if use_hybrid:
                 bf_total_waves = math.ceil((len(final_packs) + len(mm_packs)) / self.dp_size)
+                bf_unique = sum(bf_vit_patches)
                 target_bins = min(len(stage1_units), bf_total_waves * self.dp_size - len(mm_packs))
                 if target_bins > 1:
                     balanced = _try_balance_tree_units(stage1_units, tree_samples, target_bins, self.pack_max_length)
                     if balanced is not None:
                         for pack in balanced:
                             pack.state = None
-                        bal_info = [_effective_tree_pack_tokens(pack, self.pack_max_length) for pack in balanced]
-                        bal_eff = [tok for tok, _ in bal_info]
-                        bal_falls_back = [fb for _, fb in bal_info]
+                        bal_costs = [
+                            _effective_tree_pack_cost(pack, tree_samples, self.pack_max_length) for pack in balanced
+                        ]
+                        bal_eff = [tokens for tokens, _, _, _ in bal_costs]
+                        bal_patches = [patches for _, patches, _, _ in bal_costs]
+                        bal_vit_patches = [vit_patches for _, _, vit_patches, _ in bal_costs]
+                        bal_falls_back = [fb for _, _, _, fb in bal_costs]
                         bal_lin = [pack.linear_tokens for pack in balanced]
                         bal_bucket, bal_raw = _tree_pack_schedule_loads(
                             bal_eff, bal_falls_back, self.pack_max_length, self.tree_pad_align
                         )
+                        bal_unique = sum(bal_vit_patches)
 
-                        def _serp_cost(t_packs, t_eff, t_lin, t_bucket, t_raw):
+                        def _hybrid_wave_cost(
+                            t_patches: Sequence[int],
+                            t_vit_patches: Sequence[int],
+                            t_eff: Sequence[int],
+                            t_lin: Sequence[int],
+                            t_bucket: Sequence[int],
+                            t_raw: Sequence[int],
+                        ) -> tuple[int, int, int]:
                             items = [
-                                (
-                                    (sum(active_mm_patches[i] for i in p.indices), eff, lin),
-                                    b_load,
-                                    r_load,
+                                ((pat, eff, lin), b_load, v_load, r_load)
+                                for pat, v_load, eff, lin, b_load, r_load in zip(
+                                    list(t_patches) + mm_linear_patches,
+                                    list(t_vit_patches) + mm_linear_patches,
+                                    list(t_eff) + mm_linear_tokens,
+                                    list(t_lin) + mm_linear_tokens,
+                                    list(t_bucket) + mm_sched,
+                                    list(t_raw) + mm_sched,
                                 )
-                                for p, eff, lin, b_load, r_load in zip(t_packs, t_eff, t_lin, t_bucket, t_raw)
-                            ] + [
-                                (
-                                    (sum(active_mm_patches[i] for i in mp), mlin, mlin),
-                                    self.pack_max_length,
-                                    self.pack_max_length,
-                                )
-                                for mp, mlin in zip(mm_packs, mm_linear_tokens)
                             ]
                             items.sort(key=lambda item: item[0], reverse=True)
-                            b_loads = [b_load for _, b_load, _ in items]
-                            r_loads = [r_load for _, _, r_load in items]
+                            b_loads = [b_load for _, b_load, _, _ in items]
+                            v_loads = [v_load for _, _, v_load, _ in items]
+                            r_loads = [r_load for _, _, _, r_load in items]
                             return (
                                 sum(max(b_loads[i : i + self.dp_size]) for i in range(0, len(b_loads), self.dp_size)),
+                                sum(max(v_loads[i : i + self.dp_size]) for i in range(0, len(v_loads), self.dp_size)),
                                 sum(max(r_loads[i : i + self.dp_size]) for i in range(0, len(r_loads), self.dp_size)),
                             )
 
                         bal_total_waves = math.ceil((len(balanced) + len(mm_packs)) / self.dp_size)
-                        bf_bucket_load, bf_raw_load = _serp_cost(final_packs, bf_eff, bf_lin, bf_bucket, bf_raw)
-                        bal_bucket_load, bal_raw_load = _serp_cost(balanced, bal_eff, bal_lin, bal_bucket, bal_raw)
-                        if bal_total_waves <= bf_total_waves and (
-                            bal_bucket_load < bf_bucket_load
-                            or (
-                                bal_bucket_load == bf_bucket_load
-                                and sum(bal_eff) <= sum(bf_eff)
-                                and bal_raw_load < bf_raw_load
+                        bf_bucket_load, bf_vit_load, bf_raw_load = _hybrid_wave_cost(
+                            bf_patches, bf_vit_patches, bf_eff, bf_lin, bf_bucket, bf_raw
+                        )
+                        bal_bucket_load, bal_vit_load, bal_raw_load = _hybrid_wave_cost(
+                            bal_patches, bal_vit_patches, bal_eff, bal_lin, bal_bucket, bal_raw
+                        )
+                        if (
+                            sum(bal_patches) <= sum(bf_patches)
+                            and bal_unique <= bf_unique
+                            and bal_total_waves <= bf_total_waves
+                            and bal_vit_load <= bf_vit_load
+                            and max(bal_vit_patches + mm_linear_patches, default=0)
+                            <= max(bf_vit_patches + mm_linear_patches, default=0)
+                            and (
+                                bal_bucket_load < bf_bucket_load
+                                or (
+                                    bal_bucket_load == bf_bucket_load
+                                    and sum(bal_eff) <= sum(bf_eff)
+                                    and bal_raw_load < bf_raw_load
+                                )
                             )
                         ):
                             final_packs = balanced
@@ -1501,9 +1590,11 @@ class RLDataPacker:
                     if balanced is not None:
                         for pack in balanced:
                             pack.state = None
-                        bal_info = [_effective_tree_pack_tokens(pack, self.pack_max_length) for pack in balanced]
-                        bal_eff = [tok for tok, _ in bal_info]
-                        bal_falls_back = [fb for _, fb in bal_info]
+                        bal_costs = [
+                            _effective_tree_pack_cost(pack, tree_samples, self.pack_max_length) for pack in balanced
+                        ]
+                        bal_eff = [tokens for tokens, _, _, _ in bal_costs]
+                        bal_falls_back = [fb for _, _, _, fb in bal_costs]
                         bal_lin = [pack.linear_tokens for pack in balanced]
                         bal_rank_units = _assign_tree_units_2d_lpt(
                             bal_eff + mm_linear_tokens, bal_lin + mm_linear_tokens, self.dp_size
@@ -1527,26 +1618,11 @@ class RLDataPacker:
                             final_packs = balanced
 
         text_packs = [pack.indices for pack in final_packs]
-        text_tree_tokens = [pack.tree_tokens for pack in final_packs]
         text_linear_tokens = [pack.linear_tokens for pack in final_packs]
-        text_tree_patches = [pack.tree_patches for pack in final_packs]
         text_linear_patches = [pack.linear_patches for pack in final_packs]
-        # Match TrainBatch._materialize_tree_pack fallback: packs that deduplicate images
-        # keep tree packing even below the token-only compression ratio threshold.
-        text_effective_tokens: list[int] = []
-        text_effective_patches: list[int] = []
-        for pack, tree, lin, t_patches, l_patches in zip(
-            text_packs, text_tree_tokens, text_linear_tokens, text_tree_patches, text_linear_patches
-        ):
-            unique_patches = _unique_image_patches(pack, tree_samples)
-            has_img_dedup = t_patches < l_patches or unique_patches < l_patches
-            falls_back = len(pack) < 2 or (
-                not has_img_dedup
-                and lin <= self.pack_max_length
-                and (tree == lin or lin / tree < DEFAULT_FALLBACK_COMPRESSION_RATIO)
-            )
-            text_effective_tokens.append(lin if falls_back else tree)
-            text_effective_patches.append(l_patches if falls_back else t_patches)
+        text_costs = [_effective_tree_pack_cost(pack, tree_samples, self.pack_max_length) for pack in final_packs]
+        text_effective_tokens = [tokens for tokens, _, _, _ in text_costs]
+        text_effective_patches = [patches for _, patches, _, _ in text_costs]
 
         packs = text_packs + mm_packs
         if not packs:

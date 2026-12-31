@@ -1234,10 +1234,7 @@ class BaseRLTrainer:
         assert self._debug_rollout_dir is not None
         self._debug_rollout_dir.mkdir(parents=True, exist_ok=True)
         save_path = self._debug_rollout_dir / f"debug_rollout_{train_step}.pt"
-        serializable_batch = [
-            [cast(RolloutState, _snapshot_nested_objectrefs(rollout_state)) for rollout_state in group]
-            for group in train_batch
-        ]
+        serializable_batch = _snapshot_nested_objectrefs(train_batch)
         torch.save(serializable_batch, save_path)
         self.logger.info(f"Debug rollout batch for step {train_step} saved to {save_path}")
 
@@ -1282,10 +1279,7 @@ class BaseRLTrainer:
         if debug_file is None:
             raise FileNotFoundError(f"No debug rollout file found for train step {train_step}")
         train_batch = torch.load(debug_file, map_location="cpu", weights_only=False)
-        train_batch = [
-            [cast(RolloutState, _restore_nested_objectrefs(rollout_state)) for rollout_state in group]
-            for group in train_batch
-        ]
+        train_batch = _restore_nested_objectrefs(train_batch)
         self.logger.info(f"Loaded debug rollout batch for step {train_step} from {debug_file}")
         return cast(list[list[RolloutState]], train_batch)
 

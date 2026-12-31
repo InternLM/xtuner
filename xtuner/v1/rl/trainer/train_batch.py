@@ -99,9 +99,20 @@ def _contiguous_mask_spans(mask: np.ndarray) -> list[tuple[int, int]]:
 
 
 def _hash_pixel_slice(pixels: torch.Tensor | np.ndarray, start: int, end: int) -> bytes:
-    arr = pixels.detach().cpu().numpy() if isinstance(pixels, torch.Tensor) else np.asarray(pixels)
-    part = np.ascontiguousarray(arr[start:end])
-    return hashlib.blake2b(part.view(np.uint8).tobytes(), digest_size=16).digest()
+    if isinstance(pixels, torch.Tensor):
+        sliced = pixels[start:end].detach().cpu().contiguous()
+        dtype_tag = str(sliced.dtype)
+        shape_tag = tuple(sliced.shape)
+        raw = sliced.reshape(-1).view(torch.uint8).numpy().tobytes()
+    else:
+        sliced = np.ascontiguousarray(np.asarray(pixels)[start:end])
+        dtype_tag = f"torch.{sliced.dtype.name}"
+        shape_tag = tuple(sliced.shape)
+        raw = sliced.view(np.uint8).tobytes()
+    hasher = hashlib.blake2b(digest_size=16)
+    hasher.update(f"{dtype_tag}:{shape_tag}:".encode())
+    hasher.update(raw)
+    return hasher.digest()
 
 
 def extract_image_spans_and_keys(

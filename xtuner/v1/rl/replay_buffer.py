@@ -54,51 +54,73 @@ class SerializedRayObjectRef:
     value: Any
 
 
-def _snapshot_nested_objectrefs(obj: Any) -> Any:
+def _snapshot_nested_objectrefs(
+    obj: Any,
+    _memo: dict[Any, SerializedRayObjectRef] | None = None,
+) -> Any:
+    if _memo is None:
+        _memo = {}
     if isinstance(obj, ray.ObjectRef):
-        return SerializedRayObjectRef(_snapshot_nested_objectrefs(ray.get(obj)))
+        ref_key: Any = obj.hex() if hasattr(obj, "hex") else id(obj)
+        cached = _memo.get(ref_key)
+        if cached is not None:
+            return cached
+        snapshot_ref = SerializedRayObjectRef(_snapshot_nested_objectrefs(ray.get(obj), _memo))
+        _memo[ref_key] = snapshot_ref
+        return snapshot_ref
     if isinstance(obj, BaseModel):
         snapshot = obj.model_copy(deep=False)
         for field_name in type(obj).model_fields:
-            setattr(snapshot, field_name, _snapshot_nested_objectrefs(getattr(obj, field_name)))
+            setattr(snapshot, field_name, _snapshot_nested_objectrefs(getattr(obj, field_name), _memo))
         return snapshot
     if is_dataclass(obj) and not isinstance(obj, type):
         return replace(
             obj,
-            **{field.name: _snapshot_nested_objectrefs(getattr(obj, field.name)) for field in fields(obj)},
+            **{field.name: _snapshot_nested_objectrefs(getattr(obj, field.name), _memo) for field in fields(obj)},
         )
     if isinstance(obj, list):
-        return [_snapshot_nested_objectrefs(value) for value in obj]
+        return [_snapshot_nested_objectrefs(value, _memo) for value in obj]
     if isinstance(obj, tuple):
-        return tuple(_snapshot_nested_objectrefs(value) for value in obj)
+        return tuple(_snapshot_nested_objectrefs(value, _memo) for value in obj)
     if isinstance(obj, set):
-        return {_snapshot_nested_objectrefs(value) for value in obj}
+        return {_snapshot_nested_objectrefs(value, _memo) for value in obj}
     if isinstance(obj, dict):
-        return {key: _snapshot_nested_objectrefs(value) for key, value in obj.items()}
+        return {key: _snapshot_nested_objectrefs(value, _memo) for key, value in obj.items()}
     return obj
 
 
-def _restore_nested_objectrefs(obj: Any) -> Any:
+def _restore_nested_objectrefs(
+    obj: Any,
+    _memo: dict[int, ray.ObjectRef] | None = None,
+) -> Any:
+    if _memo is None:
+        _memo = {}
     if isinstance(obj, SerializedRayObjectRef):
-        return ray.put(_restore_nested_objectrefs(obj.value))
+        obj_id = id(obj)
+        cached = _memo.get(obj_id)
+        if cached is not None:
+            return cached
+        ref = ray.put(_restore_nested_objectrefs(obj.value, _memo))
+        _memo[obj_id] = ref
+        return ref
     if isinstance(obj, BaseModel):
         restored = obj.model_copy(deep=False)
         for field_name in type(obj).model_fields:
-            setattr(restored, field_name, _restore_nested_objectrefs(getattr(obj, field_name)))
+            setattr(restored, field_name, _restore_nested_objectrefs(getattr(obj, field_name), _memo))
         return restored
     if is_dataclass(obj) and not isinstance(obj, type):
         return replace(
             obj,
-            **{field.name: _restore_nested_objectrefs(getattr(obj, field.name)) for field in fields(obj)},
+            **{field.name: _restore_nested_objectrefs(getattr(obj, field.name), _memo) for field in fields(obj)},
         )
     if isinstance(obj, list):
-        return [_restore_nested_objectrefs(value) for value in obj]
+        return [_restore_nested_objectrefs(value, _memo) for value in obj]
     if isinstance(obj, tuple):
-        return tuple(_restore_nested_objectrefs(value) for value in obj)
+        return tuple(_restore_nested_objectrefs(value, _memo) for value in obj)
     if isinstance(obj, set):
-        return {_restore_nested_objectrefs(value) for value in obj}
+        return {_restore_nested_objectrefs(value, _memo) for value in obj}
     if isinstance(obj, dict):
-        return {key: _restore_nested_objectrefs(value) for key, value in obj.items()}
+        return {key: _restore_nested_objectrefs(value, _memo) for key, value in obj.items()}
     return obj
 
 
@@ -236,13 +258,13 @@ class NaiveStorage(StorageBackend):
         max_uid = max(self._items, default=0)
         max_timestamp_id = max((item.timestamp_id for item in self._items.values()), default=0)
         return {
-            "items": [_snapshot_nested_objectrefs(item) for item in self._items.values()],
+            "items": _snapshot_nested_objectrefs(list(self._items.values())),
             "next_uid": max_uid + 1,
             "next_timestamp_id": max_timestamp_id + 1,
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        items: list[StorageItem] = [_restore_nested_objectrefs(item) for item in state["items"]]
+        items: list[StorageItem] = _restore_nested_objectrefs(state["items"])
         self._items = {item.uid: item for item in items}
         self._uid_gen = count(state["next_uid"])
         self._timestamp_id_gen = count(state["next_timestamp_id"])
@@ -378,7 +400,8 @@ class PandasStorage(StorageBackend):
         max_timestamp_id = int(self._df["timestamp_id"].max()) if not self._df.empty else 0
         df = self._df.copy(deep=True)
         if not df.empty:
-            df["item"] = df["item"].map(_snapshot_nested_objectrefs)
+            snapshot_memo: dict[Any, SerializedRayObjectRef] = {}
+            df["item"] = df["item"].map(lambda value: _snapshot_nested_objectrefs(value, snapshot_memo))
         return {
             "df": df,
             "next_uid": max_uid + 1,
@@ -388,7 +411,8 @@ class PandasStorage(StorageBackend):
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self._df = state["df"].copy(deep=True)
         if not self._df.empty:
-            self._df["item"] = self._df["item"].map(_restore_nested_objectrefs)
+            restore_memo: dict[int, ray.ObjectRef] = {}
+            self._df["item"] = self._df["item"].map(lambda value: _restore_nested_objectrefs(value, restore_memo))
         self._buffer = []
         self._uid_gen = count(state["next_uid"])
         self._timestamp_id_gen = count(state["next_timestamp_id"])
