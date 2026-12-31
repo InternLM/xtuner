@@ -206,6 +206,7 @@ class TrainBatchAttr(TypedDict):
 
 class WorkerTrainLogItem(TypedDict, total=False):
     step_consumed_tokens: int
+    step_consumed_img_tokens: float
     efficient_attn_ratio: float
     grad_norm: float
     mtp_grad_parameter_coverage: float
@@ -214,6 +215,7 @@ class WorkerTrainLogItem(TypedDict, total=False):
     cuda_used: float
     cuda_free: float
     cuda_total: float
+    npu_used: float
 
 
 class WorkerLogItem(TypedDict):

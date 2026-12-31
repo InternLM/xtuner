@@ -18,6 +18,10 @@ TestLogMemoryEvent
     test_missing_and_non_memory_keys_are_skipped
     test_logs_without_periodic_switch
     test_unreadable_status_is_silent
+TestSampleMemoryScalars
+    test_reads_driver_rss_hwm_and_cgroup_bytes
+    test_falls_back_to_host_node_meminfo_when_cgroup_missing
+    test_unreadable_sources_return_empty_dict
 """
 
 import json
@@ -337,3 +341,45 @@ class TestLogMemoryEvent:
         monkeypatch.setattr(memory_watch, "_read_status", raise_os_error)
 
         log_memory_event("driver", "train_step=1")
+
+
+class TestSampleMemoryScalars:
+    """轻量级进程与 cgroup/host 内存标量提取。"""
+
+    @pytest.mark.parametrize("version", [1, 2])
+    def test_reads_driver_rss_hwm_and_cgroup_bytes(self, tmp_path, version):
+        # cgroup v1/v2 下应同时提取进程 VmRSS/VmHWM 与容器当前内存并换算为 GiB。
+        proc_self, cgroup_root, node_root, _, _ = _prepare_synthetic_sources(tmp_path, version)
+        scalars = memory_watch.sample_memory_scalars(
+            proc_self=proc_self,
+            cgroup_root=cgroup_root,
+            node_root=node_root,
+        )
+        assert scalars["memory/driver_rss_gb"] == pytest.approx(12 * 1024 / 1024**3)
+        assert scalars["memory/driver_hwm_gb"] == pytest.approx(20 * 1024 / 1024**3)
+        assert scalars["memory/cgroup_used_gb"] == pytest.approx(4096 / 1024**3)
+
+    def test_falls_back_to_host_node_meminfo_when_cgroup_missing(self, tmp_path):
+        # cgroup 不可用时应回退到宿主机 NUMA 节点 MemTotal-MemFree 计算已用内存。
+        proc_self = tmp_path / "proc/self"
+        node_root = tmp_path / "node"
+        _write(proc_self / "status", "VmRSS:\t1048576 kB\n")
+        _write(proc_self / "cgroup", "0::/missing\n")
+        _write(node_root / "node0/meminfo", "Node 0 MemTotal: 2097152 kB\nNode 0 MemFree: 524288 kB\n")
+
+        scalars = memory_watch.sample_memory_scalars(
+            proc_self=proc_self,
+            cgroup_root=tmp_path / "cgroup",
+            node_root=node_root,
+        )
+        assert scalars["memory/driver_rss_gb"] == pytest.approx(1.0)
+        assert scalars["memory/cgroup_used_gb"] == pytest.approx(1.5)
+
+    def test_unreadable_sources_return_empty_dict(self, tmp_path):
+        # procfs/sysfs 均不可读时应静默返回空字典，不得抛异常打断训练。
+        scalars = memory_watch.sample_memory_scalars(
+            proc_self=tmp_path / "no_proc",
+            cgroup_root=tmp_path / "no_cgroup",
+            node_root=tmp_path / "no_node",
+        )
+        assert scalars == {}

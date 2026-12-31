@@ -183,6 +183,7 @@ def _step_errors(base_vals: list[float], cur_vals: list[float], method: str) -> 
 
     - ``absolute`` / ``relative``: drift vs baseline
     - ``slowdown``: only penalize regressions (``max(0, cur - base)``); faster is OK
+    - ``degradation``: relative throughput drop (``max(0, (base - cur) / abs(base))``); faster is OK
     - ``value``: current metric itself (baseline ignored); used for bounds like
       ``mismatch_k3_kl < 0.001`` on every step
     """
@@ -195,6 +196,11 @@ def _step_errors(base_vals: list[float], cur_vals: list[float], method: str) -> 
             errors.append(abs(cur_val - base_val))
         elif method == "slowdown":
             errors.append(max(0.0, cur_val - base_val))
+        elif method == "degradation":
+            if abs(base_val) < 1e-10:
+                errors.append(0.0)
+            else:
+                errors.append(max(0.0, (base_val - cur_val) / abs(base_val)))
         elif method == "relative":
             if abs(base_val) < 1e-10:
                 errors.append(float("inf") if abs(cur_val) > 1e-10 else 0.0)
@@ -244,6 +250,31 @@ def _percentile_error_passes(
         raise ValueError(f"Unknown operator: {operator}")
     detail = f"p{percentile}={agg_error:.6f} (max={max(errors):.6f})"
     return passed, agg_error, detail
+
+
+def _check_rl_memory_gradient(
+    metric: str,
+    base_vals: list[float],
+    cur_vals: list[float],
+    *,
+    method: str,
+    threshold: float,
+) -> str | None:
+    """Check ``memory/*`` RL metrics for extra upward drift beyond baseline."""
+    rel_errors = _step_errors(base_vals, cur_vals, "relative")
+    max_rel_drift = max(rel_errors) if rel_errors else 0.0
+    rel_threshold = threshold if method == "relative" else 0.15
+    if not _should_run_memory_gradient_check(
+        base_vals,
+        cur_vals,
+        drift_threshold=rel_threshold,
+        max_rel_drift=max_rel_drift,
+    ):
+        return None
+    has_gradient, gradient_info = detect_memory_upward_gradient(cur_vals)
+    if has_gradient:
+        return f"{metric} shows sustained upward gradient in current run, {gradient_info}"
+    return None
 
 
 def _format_rl_metric_failure(
@@ -428,9 +459,7 @@ def check_result(case_name, base_path, cur_path, check_metric, phase=None):
         if metric in SFT_FINITE_LOSS_METRICS:
             bad_idx = _find_nonfinite(cur_metrics[metric])
             if bad_idx is not None:
-                fail_metric[metric] = (
-                    f"{metric} is non-finite at step {bad_idx}: {cur_metrics[metric][bad_idx]!r}"
-                )
+                fail_metric[metric] = f"{metric} is non-finite at step {bad_idx}: {cur_metrics[metric][bad_idx]!r}"
                 continue
             bad_idx = _find_nonfinite(base_metrics[metric])
             if bad_idx is not None:
@@ -639,7 +668,18 @@ def check_rl_result(case_name, base_path, cur_path, assert_info, phase=None):
                     threshold=threshold,
                     detail=detail,
                 )
-            else:
+            elif metric.startswith("memory/") and config.get("check_gradient", True):
+                grad_err = _check_rl_memory_gradient(
+                    metric,
+                    base_vals,
+                    cur_vals,
+                    method=method,
+                    threshold=threshold,
+                )
+                if grad_err is not None:
+                    fail_metric[metric] = grad_err
+                    check_flag = False
+            if check_flag:
                 logger.info(
                     f"✓ {metric} check passed ({detail}, method: {method}, operator: {operator}, "
                     f"threshold: {threshold})"
@@ -665,8 +705,7 @@ def check_rl_result(case_name, base_path, cur_path, assert_info, phase=None):
             if not passed:
                 if method == "value":
                     fail_metric[metric] = (
-                        f"{metric} value {cur_val:.6f} does not satisfy {operator} {threshold} "
-                        f"at step {report_idx}"
+                        f"{metric} value {cur_val:.6f} does not satisfy {operator} {threshold} at step {report_idx}"
                     )
                 else:
                     fail_metric[metric] = (
@@ -676,6 +715,18 @@ def check_rl_result(case_name, base_path, cur_path, assert_info, phase=None):
                     )
                 check_flag = False
                 break
+
+        if check_flag and metric.startswith("memory/") and config.get("check_gradient", True):
+            grad_err = _check_rl_memory_gradient(
+                metric,
+                base_vals,
+                cur_vals,
+                method=method,
+                threshold=threshold,
+            )
+            if grad_err is not None:
+                fail_metric[metric] = grad_err
+                check_flag = False
 
         if check_flag:
             if method == "value":

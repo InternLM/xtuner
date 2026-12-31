@@ -528,6 +528,79 @@ def log_memory_event(tag: str, marker: str) -> None:
     get_logger().info(" ".join(parts))
 
 
+def _read_cgroup_current_bytes(
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    membership: Path = Path("/proc/self/cgroup"),
+) -> int | None:
+    cgroup = _cgroup_dir(cgroup_root, membership)
+    if cgroup is None:
+        return None
+    for name in ("memory.current", "memory.usage_in_bytes"):
+        path = cgroup / name
+        if path.exists():
+            raw = path.read_text().strip()
+            if raw.isdigit():
+                return int(raw)
+    return None
+
+
+def _read_host_used_bytes(node_root: Path = Path("/sys/devices/system/node")) -> int | None:
+    nodes = _read_node_meminfo(node_root)
+    if not nodes:
+        return None
+    total_used = 0
+    found = False
+    for values in nodes.values():
+        if "MemUsed" in values:
+            total_used += values["MemUsed"]
+            found = True
+        elif "MemTotal" in values and "MemFree" in values:
+            total_used += max(0, values["MemTotal"] - values["MemFree"])
+            found = True
+    return total_used if found else None
+
+
+def sample_memory_scalars(
+    *,
+    proc_self: Path = Path("/proc/self"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    node_root: Path = Path("/sys/devices/system/node"),
+) -> dict[str, float]:
+    """Return lightweight process and cgroup/host memory scalars in GiB.
+
+    Emits ``memory/driver_rss_gb`` (``VmRSS``), ``memory/driver_hwm_gb``
+    (``VmHWM``), and ``memory/cgroup_used_gb`` (container cgroup current memory
+    usage, falling back to host ``MemUsed`` when cgroup usage is unavailable).
+    Unreadable procfs/sysfs entries are silently omitted.
+    """
+    scalars: dict[str, float] = {}
+    try:
+        status = _read_status(proc_self / "status")
+        rss = status.get("VmRSS")
+        hwm = status.get("VmHWM")
+        if isinstance(rss, int):
+            scalars["memory/driver_rss_gb"] = rss / _GIB
+        if isinstance(hwm, int):
+            scalars["memory/driver_hwm_gb"] = hwm / _GIB
+    except (OSError, ValueError):
+        pass
+
+    used_bytes: int | None = None
+    try:
+        used_bytes = _read_cgroup_current_bytes(cgroup_root=cgroup_root, membership=proc_self / "cgroup")
+    except (OSError, ValueError):
+        used_bytes = None
+    if used_bytes is None:
+        try:
+            used_bytes = _read_host_used_bytes(node_root=node_root)
+        except (OSError, ValueError):
+            used_bytes = None
+    if used_bytes is not None:
+        scalars["memory/cgroup_used_gb"] = used_bytes / _GIB
+    return scalars
+
+
 @contextlib.contextmanager
 def monitor_rank_memory(work_dir: Path | str | None) -> Iterator[None]:
     """Monitor rank memory during training when enabled through the

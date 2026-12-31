@@ -1062,6 +1062,120 @@ case:
                        aggregate: 80
             timeout: 7200
 
+    qwen3-5-rl-vl-lmdeploy-ppo-colocate:
+        -
+            type: rl
+            parameters:
+                config: autotest/config/rl_ppo_qwen35_35b_a3b_vl_colocate.py
+                infer_backend: lmdeploy
+                output_path: /mnt/shared-storage-user/llmrazor-share/qa-llm-cicd/test_output
+            resource:
+                memory_per_task: 1200
+                envs:
+                    - MODEL_PATH=/mnt/shared-storage-user/llmrazor-share/model/Qwen3.5-35B-A3B
+                    - DATA_PATH=/mnt/shared-storage-user/llmrazor-share/data/rl_vl_science_zerobench/train_meta.json
+                    - EVAL_DATA_PATH=/mnt/shared-storage-user/llmrazor-share/data/rl_vl_science_zerobench/eval_meta.json
+                    - TRAINKIT_SRC=/mnt/shared-storage-user/llmrazor-share/data/rl_vl_science_zerobench/code-snapshot-v7/trainkit/src
+                    - XTUNER_USE_LMDEPLOY=1
+                    - XTUNER_USE_FA3=0
+                    - XTUNER_DETERMINISTIC=true
+                    - LMDEPLOY_FP32_MAMBA_SSM_DTYPE=1
+            assert_info:
+                base_metric: qwen3-5-rl-vl-lmdeploy-ppo-colocate/tracker.jsonl
+                check_metrics:
+                    -
+                       metric: eval/accuracy
+                       threshold: 0.05
+                       method: absolute
+                       operator: <
+                    -
+                       metric: eval/science_vl/acc
+                       threshold: 0.06
+                       method: absolute
+                       operator: <
+                    -
+                       metric: eval/zerobench/acc
+                       threshold: 0.06
+                       method: absolute
+                       operator: <
+                    -
+                       metric: response/rewards/mean
+                       threshold: 0.15
+                       method: absolute
+                       operator: <
+                    -
+                       metric: response/raw_rewards/mean
+                       threshold: 0.15
+                       method: absolute
+                       operator: <
+                    -
+                       metric: response/response_len/mean
+                       threshold: 0.25
+                       method: relative
+                       operator: <
+                    -
+                       metric: response/consumed_img_tokens
+                       threshold: 0.25
+                       method: relative
+                       operator: <
+                       aggregate: 80
+                    -
+                       metric: mismatch/mismatch_k3_kl
+                       threshold: 0.001
+                       method: value
+                       operator: <
+                    -
+                       metric: response/critic/value_loss
+                       threshold: 0.06
+                       method: absolute
+                       operator: <
+                       aggregate: 80
+                    -
+                       metric: memory/max_gpu_allocated_gb
+                       threshold: 0.15
+                       method: relative
+                       operator: <
+                    -
+                       metric: memory/max_gpu_used_gb
+                       threshold: 0.15
+                       method: relative
+                       operator: <
+                    -
+                       metric: memory/cgroup_used_gb
+                       threshold: 1050.0
+                       method: value
+                       operator: <
+                    -
+                       metric: memory/driver_rss_gb
+                       threshold: 80.0
+                       method: value
+                       operator: <
+                    -
+                       metric: throughput/e2e_effective_tgs
+                       threshold: 0.25
+                       method: degradation
+                       operator: <
+                       aggregate: 80
+                    -
+                       metric: throughput/rollout_tgs
+                       threshold: 0.25
+                       method: degradation
+                       operator: <
+                       aggregate: 80
+                    -
+                       metric: throughput/training_tgs
+                       threshold: 0.25
+                       method: degradation
+                       operator: <
+                       aggregate: 80
+                    -
+                       metric: time/step
+                       threshold: 0.3
+                       method: relative
+                       operator: <
+                       aggregate: 80
+            timeout: 10800
+
     glm5-2-rl-lmdeploy-fp8-mtp4-resume:
         -
             type: rl
