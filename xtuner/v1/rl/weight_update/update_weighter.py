@@ -75,6 +75,13 @@ class WeightUpdater:
         assert self.weight_iterator is not None, "Weight iterator is not initialized."
         self._transport.update(self.weight_iterator, **kwargs)
 
+    def get_committed_weight_version(self) -> str | None:
+        """Return the last fully completed coordinated refresh version."""
+        adapter = getattr(self._transport, "_adapter", None)
+        getter = getattr(adapter, "get_committed_weight_version", None)
+        version = getter() if getter is not None else None
+        return version if isinstance(version, str) else None
+
     def has_registered_weight_checkpoint(self) -> bool:
         transport = self._transport
         if transport is None:
