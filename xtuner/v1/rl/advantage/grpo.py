@@ -23,6 +23,8 @@ class GRPOEstimator(AdvantageEstimator):
         self.normalize_by_std = normalize_by_std
 
     def compute(self, rewards: torch.Tensor, group: list[Any]) -> torch.Tensor:
+        if rewards.numel() <= 1:
+            return torch.zeros_like(rewards)
         centered = rewards - rewards.mean()
         if self.normalize_by_std:
             return centered / (rewards.std() + self.eps)
@@ -53,6 +55,8 @@ class DrGRPOEstimator(AdvantageEstimator):
         self.eps = eps
 
     def compute(self, rewards: torch.Tensor, group: list[Any]) -> torch.Tensor:
+        if rewards.numel() <= 1:
+            return torch.zeros_like(rewards)
         mean = rewards.mean()
         std = rewards.std() + self.eps
         z = (rewards - mean) / std
