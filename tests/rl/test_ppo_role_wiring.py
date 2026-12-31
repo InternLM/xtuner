@@ -8,7 +8,7 @@
 - TestGAEAdvantageEstimation —— GAE 优势/回报与 session 目标语义
 - TestTrainingSchedule —— pass 顺序、update 切分与 warmup 计数
 - TestResidencyAndGuards —— set_residency 跨角色搬运与 role placement 守卫
-- TestCriticConstruction —— critic 复用宿主 FSDP/SP 拓扑并 strict 加载
+- TestCriticConstruction —— critic 复用宿主 FSDP/SP 拓扑并绑定指标归约配置
 - TestRoleCheckpoint —— role checkpoint 的步号/scheduler/RNG 契约
 - TestCriticSegmentTargets —— TrainBatch 上的 segment targets 写入与统计
 - TestControllerPPOGuards —— token estimator / critic 构造期配对校验
@@ -526,7 +526,8 @@ class TestResidencyAndGuards(unittest.TestCase):
 class TestCriticConstruction(unittest.TestCase):
     """critic 构造复用宿主拓扑，不再持有 host。"""
 
-    def test_critic_uses_host_fsdp_and_strict_load(self):
+    def test_critic_uses_host_fsdp_and_configured_loss(self) -> None:
+        # 复用宿主拓扑，并由配置的 CriticLossConfig 归约训练指标。
         self.assertNotIn("fsdp_cfg", CriticWorkerConfig.model_fields)
         self.assertNotIn("sp_size", CriticWorkerConfig.model_fields)
 
@@ -554,9 +555,10 @@ class TestCriticConstruction(unittest.TestCase):
             worker = CriticWorker(critic_cfg, ctx, fsdp_cfg)
 
         self.assertFalse(hasattr(worker, "host"))
+        self.assertIs(worker.loss_cfg, critic_cfg.loss_cfg)
         self.assertIs(train_engine.call_args.kwargs["fsdp_cfg"], fsdp_cfg)
         self.assertIs(build_scheduler.call_args.args[0], train_engine.return_value.optimizer)
-        train_engine.return_value.from_hf.assert_called_once_with("/tmp/critic", strict=True)
+        train_engine.return_value.from_hf.assert_called_once_with("/tmp/critic")
 
 
 class _CustomTokenEstimator(TokenAdvantageEstimator):
@@ -728,7 +730,7 @@ class TestSessionGAEDispatch(unittest.TestCase):
         controller.advantage_estimator = (
             estimator
             if estimator is not None
-            else GAEEstimator(reward_scope="session", normalize_actor_advantage=False)
+            else GAEEstimator(reward_scope="session", gae_gamma=1.0, gae_lambda=1.0, normalize_actor_advantage=True)
         )
         controller.logger = MagicMock()
         return controller
@@ -747,8 +749,10 @@ class TestSessionGAEDispatch(unittest.TestCase):
             patch("xtuner.v1.rl.trainer.controller.ray.get", side_effect=lambda value, timeout=None: value),
             patch("xtuner.v1.rl.trainer.controller.ray.put", side_effect=lambda value: value),
         ):
-            stats = controller._prepare_ppo_targets({"rollout_items": rollout_items}, plan, data_replicate_size, {})
-        return stats, workers
+            stats, value_stats = controller._prepare_ppo_targets(
+                {"rollout_items": rollout_items}, plan, data_replicate_size, {}
+            )
+        return stats, value_stats, workers
 
     def test_session_gae_scatters_values_by_pack_plan(self):
         rollout_items = [
@@ -783,7 +787,11 @@ class TestSessionGAEDispatch(unittest.TestCase):
             decoy,
         ]
 
-        stats, workers = self._run(rollout_items, pack_plan, value_batches)
+        stats, value_stats, workers = self._run(rollout_items, pack_plan, value_batches)
+        self.assertAlmostEqual(value_stats["critic/value_mean"], 0.45, places=6)
+        self.assertAlmostEqual(value_stats["critic/return_mean"], 0.0, places=6)
+        # Raw returns [1,1,0,.5,.5,-1,-1,-1], not normalized actor advantages.
+        self.assertAlmostEqual(value_stats["critic/return_std"], (5.5 / 8) ** 0.5, places=6)
 
         expected_advantages, expected_returns = session_token_targets(
             self._controller().advantage_estimator,
@@ -856,7 +864,9 @@ class TestSessionGAEDispatch(unittest.TestCase):
             TokenBatchProto.concat([torch.tensor(dense_values[0])]),
         ]
 
-        stats, workers = self._run(rollout_items, pack_plan, value_batches, data_replicate_size=1, estimator=estimator)
+        stats, _, workers = self._run(
+            rollout_items, pack_plan, value_batches, data_replicate_size=1, estimator=estimator
+        )
 
         # 独立解析解：session 7 (V=[0.2, 0.6], R=1) -> A=[0.52, 0.40], G=[0.56, 1.00];
         # session 8 (V=[0.4], R=-1) -> A=[-1.40], G=[-1.00]。缩放后 [0.80, -0.70, 1.04] 按 batch 归一化。
@@ -871,6 +881,26 @@ class TestSessionGAEDispatch(unittest.TestCase):
             for local_index, global_index in enumerate(rank.global_indices):
                 torch.testing.assert_close(adv_proto.chunk()[local_index], expected_advantages[global_index])
                 torch.testing.assert_close(ret_proto.chunk()[local_index], expected_returns[global_index])
+
+    def test_segment_targets_have_no_session_value_metrics(self) -> None:
+        # segment 模式只汇总代表 rank 的优势统计，不取回全局 value 行。
+        controller = self._controller(GAEEstimator(reward_scope="segment"))
+        controller.workers = [
+            SimpleNamespace(
+                critic_collect_values=SimpleNamespace(remote=MagicMock(return_value=None)),
+                critic_compute_segment_targets=SimpleNamespace(remote=MagicMock(return_value=stats)),
+            )
+            for stats in (TokenStats(2.0, 2, 0.5, 1.5), TokenStats.empty())
+        ]
+        with patch("xtuner.v1.rl.trainer.controller.ray.get", side_effect=lambda value, timeout=None: value):
+            stats, value_stats = controller._prepare_ppo_targets({}, PackPlan((), {}), 2, {})
+        self.assertEqual(stats, TokenStats(2.0, 2, 0.5, 1.5))
+        self.assertEqual(value_stats, {})
+        for index, worker in enumerate(controller.workers):
+            worker.critic_collect_values.remote.assert_called_once_with(return_values=False)
+            worker.critic_compute_segment_targets.remote.assert_called_once_with(
+                controller.advantage_estimator, contribute=index == 0
+            )
 
     def test_session_gae_rejects_value_count_mismatch(self):
         rollout_items = [_state(uid=0, rollout_id=10, labels=[-100, 5, 6], reward={"score": 1.0})]
@@ -895,7 +925,19 @@ class TestSessionGAEDispatch(unittest.TestCase):
 class TestGAEFitSkipsGroupAdvantages(unittest.TestCase):
     """回归：GAE 模式下 fit 不能对 token estimator 调用 group advantage compute。"""
 
-    def test_segment_gae_fit_does_not_call_group_estimator(self):
+    def test_segment_gae_fit_does_not_call_group_estimator(self) -> None:
+        # segment GAE 保留 critic 更新统计，不产生 session 统计。
+        data_info = self._fit(GAEEstimator(reward_scope="segment"))
+        self.assertEqual(data_info["critic/value_clip_frac"], 0.5)
+        self.assertNotIn("critic/value_mean", data_info)
+
+    def test_session_gae_fit_includes_value_metrics(self) -> None:
+        # session GAE 同时保留冻结价值和训练更新统计。
+        data_info = self._fit(GAEEstimator(reward_scope="session"))
+        self.assertEqual(data_info["critic/value_clip_frac"], 0.5)
+        self.assertEqual(data_info["critic/value_mean"], 0.25)
+
+    def _fit(self, estimator: GAEEstimator) -> dict[str, float]:
         def _rpc(returns=None):
             return SimpleNamespace(remote=MagicMock(return_value=returns))
 
@@ -913,9 +955,12 @@ class TestGAEFitSkipsGroupAdvantages(unittest.TestCase):
             load_train_batch=_rpc(None),
             release_train_batch=_rpc(None),
             set_residency=_rpc(None),
-            critic_collect_values=_rpc(None),
+            critic_collect_values=_rpc(TokenBatchProto.concat([torch.tensor([0.0, 0.5])])),
             critic_compute_segment_targets=_rpc(TokenStats.empty()),
-            critic_fit=_rpc([]),
+            set_ppo_targets=_rpc(None),
+            critic_fit=_rpc(
+                {"train_metrics": [{"reduced_critic_value_clip_count": 1, "reduced_critic_value_valid_count": 2}]}
+            ),
             actor_fit=_rpc({}),
         )
         state = _state()
@@ -928,7 +973,7 @@ class TestGAEFitSkipsGroupAdvantages(unittest.TestCase):
         }
         controller = TrainingController.__new__(TrainingController)
         controller.workers = [worker]
-        controller.advantage_estimator = GAEEstimator(reward_scope="segment")
+        controller.advantage_estimator = estimator
         controller.distillation = SimpleNamespace(task_adv_weight=1.0)
         controller.logger = MagicMock()
         controller._has_critic = True
@@ -941,15 +986,14 @@ class TestGAEFitSkipsGroupAdvantages(unittest.TestCase):
                 "_build_pack_plan",
                 return_value=PackPlan((RankPlan((0,), (((0,),),)),), {}),
             ),
-            patch.object(controller, "_prepare_ppo_targets", return_value=TokenStats.empty()),
             patch.object(controller, "_build_trainer_log_info", return_value={}),
-            patch.object(controller, "_critic_log_scalars", return_value={}),
             patch("xtuner.v1.rl.trainer.controller.ray.put", side_effect=lambda value: value),
             patch("xtuner.v1.rl.trainer.controller.ray.get", side_effect=lambda value, timeout=None: value),
         ):
-            controller.fit([[state]], pack_max_length=16, rollout_idx=1)
+            _, data_info = controller.fit([[state]], pack_max_length=16, rollout_idx=1)
 
         controller._prepare_group_targets.assert_not_called()
+        return data_info
 
 
 class _DummyRole(RoleWorker):
@@ -1088,12 +1132,14 @@ class TestEmptySchedulePackTargets(unittest.TestCase):
         critic.engine = MagicMock()
         critic.engine.train_step.return_value = {
             "logs_info": {},
-            "extra_info": SimpleNamespace(get=lambda: {}),
+            "extra_info": SimpleNamespace(
+                get=lambda: {"reduced_critic_value_clip_count": 1.0, "reduced_critic_value_valid_count": 2.0}
+            ),
         }
         critic.engine.clip_grad_norm.return_value = torch.tensor(1.0)
         critic.engine.step_optimizer.return_value = False
         critic.lr_scheduler = None
-        critic.loss_cfg = None
+        critic.loss_cfg = critic.config.loss_cfg
         critic.logger = MagicMock()
         critic._global_train_step = 0
         critic._profile_step = set()
@@ -1142,6 +1188,7 @@ class TestEmptySchedulePackTargets(unittest.TestCase):
             log_item = critic.fit(batch)
 
         self.assertEqual(len(log_item["train_metrics"]), 1)
+        self.assertEqual(log_item["train_metrics"][0]["reduced_critic_value_clip_frac"], 0.5)
         critic.engine.train_step.assert_called_once()
 
 
@@ -1322,5 +1369,24 @@ class TestCriticSPAndSessionTargets(DistributedTestBase):
                 for local_index, row in batch.unpack_rows(full_pack, full_pack.loss_fields[field]):
                     global_index = rank_plan.global_indices[local_index]
                     torch.testing.assert_close(row.flatten(), expected_rows[global_index])
+
+            # 空 DP 和全 padding 的 SP 分片也必须上报零计数并参与全局归约。
+            spec = critic._pack_spec(batch, loss_keys=("returns", "old_values"))
+            (pack,) = batch.iter_packs(rank_plan.steps[0], spec)
+            loss_cfg = CriticLossConfig()
+            ctx = loss_cfg.build(pack.loss_fields, like=pack.seq_ctx)
+            assert ctx is not None
+            loss_cfg.loss_ctx_cls.build_batches([ctx])
+            old = critic.forward_only(pack.seq_ctx)
+            hidden = (old + torch.where(old < 20, 0.5, 0.0)).requires_grad_()
+            loss, (_, extra) = ctx.forward(hidden, torch.ones(1, 1))
+            loss.backward()
+            self.assertTrue(torch.isfinite(hidden.grad).all())
+            if rank in (1, 4, 5):
+                self.assertEqual(extra["reduced_critic_value_valid_count"].item(), 0.0)
+            metrics = loss_cfg.finalize_metrics({key: value.item() for key, value in extra.items()}, "cpu")
+            self.assertEqual(metrics["reduced_critic_value_clip_count"], 2.0)
+            self.assertEqual(metrics["reduced_critic_value_valid_count"], 6.0)
+            self.assertAlmostEqual(metrics["reduced_critic_value_clip_frac"], 1.0 / 3.0)
         finally:
             dist.destroy_process_group()
