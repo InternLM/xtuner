@@ -10,6 +10,7 @@
   - test_same_full_text_independent_writes_return_200_siblings
   - test_wall_clock_rollback_keeps_logical_seq_order
   - test_late_r3_after_discard_dropped_bounded_tombstones
+  - test_late_commit_after_discard_returns_200_with_trace_committed_false
   - test_max_nodes_per_session_rejects_fourth_turn
   - test_unleased_nonempty_and_empty_replies_persist_tools_and_finish_reason
   - test_export_session_rejects_unleased_nodes_from_cross_weight_export
@@ -27,6 +28,8 @@
   - test_j15_anthropic_multimodal_400_rejection_does_not_poison_gate
   - test_j15_openai_multimodal_400_rejection_settles_gate
   - test_j15_non_multimodal_and_unknown_400_remain_fail_closed
+  - test_glm_malformed_non_dict_messages_returns_400_without_forwarding
+  - test_multimodal_incremental_r3_rejects_unrouted_parent_prefix
 """
 
 from __future__ import annotations
@@ -41,7 +44,8 @@ from pathlib import Path
 import pytest
 from mini_agent import Failure
 
-from xtuner.v1.rl.rollout.request_gate import ModelSettlementError
+from xtuner.v1.rl.rollout.protocol_adapter import FMT_OPENAI
+from xtuner.v1.rl.rollout.request_gate import ModelSettlementError, RequestLease
 from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
 
 from .harness import (
@@ -146,7 +150,7 @@ def _assert_no_committed_trace(env, session_id: str) -> None:
     assert getattr(exported, "code", None) == "TRACE_INCOMPLETE", exported
 
 
-def _model_request_data(obs_dir: Path, session_id: str) -> dict:
+def _model_request_events(obs_dir: Path, session_id: str) -> list[dict]:
     files = sorted(obs_dir.glob("events.*.jsonl"))
     assert files, f"expected observation journals under {obs_dir}"
     matches: list[dict] = []
@@ -157,6 +161,11 @@ def _model_request_data(obs_dir: Path, session_id: str) -> dict:
             record = json.loads(line)
             if record.get("event") == "model_request" and record.get("session_id") == session_id:
                 matches.append(record.get("data") or {})
+    return matches
+
+
+def _model_request_data(obs_dir: Path, session_id: str) -> dict:
+    matches = _model_request_events(obs_dir, session_id)
     assert len(matches) == 1, matches
     return matches[0]
 
@@ -406,6 +415,48 @@ class TestSessionForestLifecycleHTTP:
             reborn = env.export_session("s1", [body_new["id"]])
             assert len(reborn) == 1 and reborn[0]["response_ids"] == [25]
             assert env.ray.free_calls == []
+
+    @_async_test
+    async def test_late_commit_after_discard_returns_200_with_trace_committed_false(self, tmp_path):
+        # D1-A：在途请求期间会话被 discard 后迟到 commit_turn 静默返回 None，客户端仍收 HTTP 200，
+        # 但观测事件 model_request 中 trace_committed 精确记为 False（正常首轮为 True）。
+        # 示例:
+        #   turn 1 正常落盘 -> http_status=200, trace_committed=True
+        #   turn 2 在途期间 discard -> http_status=200, backend_ended=True, trace_committed=False (改前误报 True)
+        obs_dir = tmp_path / "obs"
+        async with create_env(
+            tmp_path,
+            tokenizer_style="glm",
+            leased=True,
+            observation_dir=str(obs_dir),
+            run_id="d1a-late-commit",
+        ) as env:
+            env.backend.enqueue(FakeBackend.openai_reply("a1", output_ids=A1, logprobs=[-0.1, -0.2]))
+            st1, body1, _ = await env.chat("s-late", [_user("u1")])
+            assert st1 == 200, body1
+
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def delayed_reply(_request):
+                started.set()
+                await release.wait()
+                return FakeBackend.openai_reply("a2", output_ids=A2, logprobs=[-0.1, -0.2])
+
+            env.backend.enqueue(delayed_reply)
+            late_task = asyncio.create_task(env.chat("s-late", [_user("u1"), _assistant("a1"), _user("u2")]))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert env.release_sessions(["s-late"], discard=True) == ["s-late"]
+            release.set()
+
+            st2, body2, _ = await asyncio.wait_for(late_task, timeout=5)
+            assert st2 == 200, body2
+            events = _model_request_events(obs_dir, "s-late")
+            assert len(events) == 2, events
+            assert events[0]["http_status"] == 200 and events[0]["trace_committed"] is True
+            assert events[1]["http_status"] == 200
+            assert events[1]["backend_ended"] is True
+            assert events[1]["trace_committed"] is False
 
     @_async_test
     async def test_max_nodes_per_session_rejects_fourth_turn(self, tmp_path):
@@ -963,3 +1014,118 @@ class TestProtocolAndMultimodalRejectionHTTP:
                 with pytest.raises(RuntimeError, match="MODEL_UNSETTLED") as exc_info:
                     await env.server.request_gate.finish_agent_session("s1", 2.0)
                 assert not isinstance(exc_info.value, ModelSettlementError), (name, exc_info.value)
+
+    @_async_test
+    async def test_glm_malformed_non_dict_messages_returns_400_without_forwarding(self, tmp_path):
+        # F2：GLM 重排模板收到非 dict 元素、非 list、None 或缺失 messages 时均返 HTTP 400 且后端 0 请求，不退化 500。
+        # 示例:
+        #   messages=["not-a-dict"] / "not-a-list" / None -> HTTP 400 (invalid_request_error), backend 0 请求
+        #   缺 messages 键                                -> HTTP 400, backend 0 请求
+        async with create_env(tmp_path, tokenizer_style="glm", leased=True) as env:
+            for sid, payload in (
+                ("s-elem", {"session_id": "s-elem", "messages": ["not-a-dict"]}),
+                ("s-str", {"session_id": "s-str", "messages": "not-a-list"}),
+                ("s-none", {"session_id": "s-none", "messages": None}),
+            ):
+                status, body, _ = await env.post("/v1/chat/completions", payload)
+                assert status == 400, (sid, body)
+                assert body.get("type") == "invalid_request_error", (sid, body)
+
+            status_missing, body_missing, _ = await env.post("/v1/chat/completions", {"session_id": "s-missing"})
+            assert status_missing == 400, body_missing
+            assert env.backend.requests == []
+            assert env.server.request_gate.snapshot()["failures"] == {}
+
+            # 校验异常请求未毒化门控，后续正常请求仍 200 落盘。
+            env.backend.enqueue(FakeBackend.openai_reply("healthy", output_ids=A1, logprobs=[-0.1, -0.2]))
+            st_ok, body_ok, _ = await env.chat("s-ok", [_user("hi")])
+            assert st_ok == 200, body_ok
+            assert len(env.export_session("s-ok", [body_ok["id"]])) == 1
+
+    @_async_test
+    async def test_multimodal_incremental_r3_rejects_unrouted_parent_prefix(self, tmp_path):
+        # F3：多模态续轮命中 prefix_routed=False 的父前缀却携带增量 routed_experts_start_len > 0 时拒绝写入且零脏节点。
+        # 示例:
+        #   Turn 1 无 R3 落盘 (prefix_len=5, prefix_routed=False)
+        #   Turn 2 命中该父节点并传入 routed_experts_start_len=4 -> 抛 ValueError(prefix_routed=False) 且不落盘
+        async with create_env(
+            tmp_path,
+            tokenizer_style="glm",
+            leased=True,
+            enable_return_routed_experts=False,
+            supports_routed_experts_start_len=True,
+            multimodal_trace_image_token_id=IMG,
+        ) as env:
+            red = make_png_data_uri("red")
+            turn1_prompt = [10, IMG, 11]
+            env.backend.enqueue(
+                FakeBackend.openai_reply(
+                    "a1",
+                    output_ids=A1,
+                    logprobs=[-0.1, -0.2],
+                    prompt_token_ids=turn1_prompt,
+                )
+            )
+            first_messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "what"},
+                        {"type": "image_url", "image_url": {"url": red}},
+                    ],
+                }
+            ]
+            st1, b1, _ = await env.chat("s-mm-unrouted", first_messages)
+            assert st1 == 200, b1
+            r1 = b1["id"]
+
+            second_messages = [*first_messages, _assistant("a1"), _user("more")]
+            req2 = {"session_id": "s-mm-unrouted", "messages": second_messages}
+            state: dict = {}
+            worker_req2 = await env.server.on_request(req2, FMT_OPENAI, request_state=state)
+            prepared = state["prepared"]
+            assert prepared.parent_seq == 0
+            assert prepared.prefix_routed is False
+            assert "routed_experts_start_len" not in worker_req2
+
+            expected_start = len(turn1_prompt) + len(A1) - 1
+            turn2_prompt = [*turn1_prompt, *A1, 12, 13]
+            resp2 = FakeBackend.openai_reply(
+                "a2",
+                output_ids=A2,
+                logprobs=[-0.1, -0.2],
+                prompt_token_ids=turn2_prompt,
+            )
+            with pytest.raises(
+                ValueError,
+                match=r"Incremental R3 requires an unchanged, complete multimodal trace prefix.*prefix_routed=False",
+            ):
+                await env.server.on_response(
+                    resp2,
+                    FMT_OPENAI,
+                    req2,
+                    routed_experts_start_len=expected_start,
+                    lease=RequestLease("r2-bad", "s-mm-unrouted", 1, 0),
+                    is_multimodal=True,
+                    prepared=prepared,
+                )
+
+            # 拒写后零脏节点落盘：仅保留 Turn 1。
+            assert env.export_partial_training_trace("s-mm-unrouted")["response_ids"] == A1
+            traces = env.export_session("s-mm-unrouted", [r1])
+            assert len(traces) == 1 and traces[0]["request_ids"] == [r1]
+            missing = env.export_session("s-mm-unrouted", [r1, "r2-bad"])
+            assert isinstance(missing, Failure) and missing.code == "TRACE_INCOMPLETE"
+
+            # 对照组：routed_experts_start_len=0 时正常续写并挂载到同一父节点。
+            await env.server.on_response(
+                resp2,
+                FMT_OPENAI,
+                req2,
+                routed_experts_start_len=0,
+                lease=RequestLease("r2-ok", "s-mm-unrouted", 1, 0),
+                is_multimodal=True,
+                prepared=prepared,
+            )
+            merged = env.export_session("s-mm-unrouted", [r1, "r2-ok"])
+            assert len(merged) == 1 and merged[0]["request_ids"] == [r1, "r2-ok"]

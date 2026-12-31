@@ -282,7 +282,7 @@ def extract_output_logprobs(output_token_logprobs: Any, output_token_ids: list[i
     return tuple(logprobs)
 
 
-def _filter_anthropic_user_tools(tools) -> list | None:
+def filter_anthropic_user_tools(tools) -> list | None:
     """丢弃无 ``input_schema`` 的 Anthropic 服务端内置工具（worker 也无法路由）。"""
     if tools is None:
         return None
@@ -295,7 +295,7 @@ def _filter_anthropic_user_tools(tools) -> list | None:
     return kept
 
 
-def _maybe_json_loads(value: Any) -> Any:
+def maybe_json_loads(value: Any) -> Any:
     """解析 JSON 字符串；失败时保留原始值。"""
     if not isinstance(value, str):
         return value
@@ -315,7 +315,7 @@ def _normalize_tool_call_arguments(messages) -> None:
                 continue
             function = tool_call.get("function")
             if isinstance(function, dict) and "arguments" in function:
-                function["arguments"] = _maybe_json_loads(function["arguments"])
+                function["arguments"] = maybe_json_loads(function["arguments"])
 
 
 def anthropic_request_to_openai(
@@ -326,7 +326,7 @@ def anthropic_request_to_openai(
 
     payload = dict(req_body)
     if "tools" in payload:
-        filtered = _filter_anthropic_user_tools(payload["tools"])
+        filtered = filter_anthropic_user_tools(payload["tools"])
         if filtered:
             payload["tools"] = filtered
         else:
@@ -370,12 +370,15 @@ def anthropic_single_assistant_to_openai(worker_resp: dict[str, Any]) -> dict[st
             if not tool_id or not name:
                 raise ValueError(f"tool_use block missing id/name: {block}")
             raw_input = block.get("input")
-            if isinstance(raw_input, str):
-                # 流式截断的 tool_use input 保留原始字符串，供 harness transcript 严格匹配。
-                arguments: Any = raw_input
+            if raw_input is None:
+                arguments: Any = {}
+            elif isinstance(raw_input, str):
+                # 流式截断或原始字符串保持原样，供 harness transcript 严格匹配（不做二次 json.loads）。
+                arguments = raw_input
             else:
                 try:
-                    arguments = json.dumps(raw_input or {})
+                    # 单次完成 JSON 合法性校验与解耦深拷贝，保留 [] / 0 / False 等合法空/零/假值。
+                    arguments = json.loads(json.dumps(raw_input))
                 except (TypeError, ValueError) as exc:
                     raise ValueError(f"Invalid tool_use input: {exc}") from exc
             tool_calls.append(
@@ -391,7 +394,6 @@ def anthropic_single_assistant_to_openai(worker_resp: dict[str, Any]) -> dict[st
         message["reasoning_content"] = "".join(reasoning_parts)
     if tool_calls:
         message["tool_calls"] = tool_calls
-        _normalize_tool_call_arguments([message])
     if content_parts:
         if len(content_parts) == 1 and content_parts[0]["type"] == "text":
             message["content"] = content_parts[0]["text"]
@@ -409,7 +411,6 @@ def build_worker_request(
     enable_return_routed_experts: bool = False,
     supports_routed_experts_start_len: bool = False,
     routed_experts_prefix_len: int = 0,
-    force_non_stream: bool = False,
     **extra: Any,
 ) -> dict:
     """构造 trace 路径的 worker 请求：剥离客户端字段并注入 raw input_ids 与增量 R3 偏移。"""
@@ -421,8 +422,6 @@ def build_worker_request(
         "include_stop_str_in_output": True,
         **extra,
     }
-    if force_non_stream:
-        worker_req["stream"] = False
     if supports_routed_experts_start_len and enable_return_routed_experts and routed_experts_prefix_len > 0:
         # Full responses are shifted by one dummy row below; start at prefix_len - 1.
         start_len = max(routed_experts_prefix_len - 1, 0)
@@ -755,8 +754,17 @@ def extract_assistant_turn(
     require_complete_finish: bool = True,
 ) -> AssistantTurnArtifact:
     """提取本轮 assistant 消息与采样字段；Anthropic 仅转换单条消息，fail-closed 校验终态与 logprob。"""
+    # 终态校验前置，确保缺失 message 的非完整响应（如 finish_reason="error"）稳定暴露终态异常。
+    finish = extract_turn_finish_reason(worker_resp, fmt)
+    if require_complete_finish and finish is None:
+        raw_reason: Any = (
+            worker_resp.get("stop_reason")
+            if fmt == FMT_ANTHROPIC
+            else [c.get("finish_reason") if isinstance(c, dict) else None for c in (worker_resp.get("choices") or [])]
+        )
+        raise RuntimeError(f"Backend returned an unsuccessful generation terminal: {raw_reason}")
+
     if fmt == FMT_ANTHROPIC:
-        raw_reason: Any = worker_resp.get("stop_reason")
         assistant_msg = anthropic_single_assistant_to_openai(worker_resp)
         output_ids = worker_resp.get("output_ids")
         raw_lps = worker_resp.get("output_token_logprobs")
@@ -766,7 +774,6 @@ def extract_assistant_turn(
         if not choices:
             raise RuntimeError("Backend OpenAI response has no choices")
         choice = choices[0] if isinstance(choices[0], dict) else {}
-        raw_reason = [c.get("finish_reason") if isinstance(c, dict) else None for c in choices]
         message = choice.get("message")
         if not isinstance(message, dict):
             raise RuntimeError("Backend OpenAI response choice has no message")
@@ -775,9 +782,6 @@ def extract_assistant_turn(
         raw_lps = choice.get("output_token_logprobs")
         raw_routes = choice.get("routed_experts")
 
-    finish = extract_turn_finish_reason(worker_resp, fmt)
-    if require_complete_finish and finish is None:
-        raise RuntimeError(f"Backend returned an unsuccessful generation terminal: {raw_reason}")
     if not isinstance(output_ids, list):
         raise RuntimeError("SessionServer response has no output_ids")
     output_logprobs = extract_output_logprobs(raw_lps, output_ids)
@@ -791,3 +795,47 @@ def extract_assistant_turn(
         tool_call_count=len(assistant_msg.get("tool_calls") or ()),
         raw_routed_experts=raw_routes,
     )
+
+
+def sanitize_malformed_response(worker_resp: dict[str, Any], *, fmt: str) -> dict[str, Any]:
+    """按协议剥离畸形工具调用并改写终态为 stop/end_turn，同时保持 HTTP 200 可结算响应。"""
+    if fmt == FMT_ANTHROPIC:
+        content = worker_resp.get("content")
+        blocks = [
+            dict(block)
+            for block in (content if isinstance(content, list) else ())
+            if isinstance(block, dict)
+            and block.get("type") != "tool_use"
+            and not (block.get("type") == "text" and not str(block.get("text") or "").strip())
+        ]
+        if not any(block.get("type") == "text" for block in blocks):
+            blocks.append({"type": "text", "text": "[PROTOCOL_VIOLATION]"})
+        worker_resp["content"] = blocks
+        worker_resp["stop_reason"] = "end_turn"
+        return worker_resp
+
+    choices = worker_resp.get("choices")
+    if isinstance(choices, list):
+        sanitized_choices: list[Any] = []
+        for choice in choices:
+            if not isinstance(choice, dict):
+                sanitized_choices.append(choice)
+                continue
+            new_choice = dict(choice)
+            message = new_choice.get("message")
+            if isinstance(message, dict):
+                # 复制 message 避免原地修改影响本地进程内已提交的 TurnNode.delta_messages。
+                new_message = {k: v for k, v in message.items() if k not in ("tool_calls", "function_call")}
+                content = new_message.get("content")
+                is_blank = (
+                    content is None
+                    or (isinstance(content, str) and not content.strip())
+                    or (isinstance(content, list) and not content)
+                )
+                if is_blank:
+                    new_message["content"] = "[PROTOCOL_VIOLATION]"
+                new_choice["message"] = new_message
+            new_choice["finish_reason"] = "stop"
+            sanitized_choices.append(new_choice)
+        worker_resp["choices"] = sanitized_choices
+    return worker_resp

@@ -13,6 +13,7 @@
 - TestAnthropicSingleAssistantAndRequests —— Anthropic 单消息转换、请求归一化与请求构造：
   - test_anthropic_single_assistant_matches_request_history_conversion
   - test_anthropic_single_assistant_preserves_truncated_tool_arguments_as_raw_str
+  - test_anthropic_single_assistant_preserves_falsy_tool_inputs
   - test_anthropic_single_assistant_empty_response_fallback
   - test_extract_assistant_turn_anthropic_uses_single_conversion_and_strip_fn
   - test_anthropic_request_to_openai_filters_builtin_tools_and_render_options
@@ -21,6 +22,8 @@
 - TestDataCleanerAndStreamParsing —— 响应清洗器与 SSE 流重建：
   - test_build_data_cleaner_strips_stop_words_and_respects_trailing_tool_use
   - test_parse_stream_response_reconstructs_openai_and_anthropic
+- TestSanitizeMalformedResponse —— 畸形工具调用响应剥离（Anthropic 空白块剥离与 OpenAI 对齐）：
+  - test_sanitize_malformed_response_strips_blank_anthropic_text_and_preserves_valid_blocks
 """
 
 import json
@@ -46,6 +49,7 @@ from xtuner.v1.rl.rollout.protocol_adapter import (
     is_lmdeploy_pre_generation_rejection,
     parse_stream_response,
     resolve_render_options,
+    sanitize_malformed_response,
 )
 
 
@@ -78,6 +82,13 @@ class TestFinishReasonAndLogprobs:
         }
         with pytest.raises(RuntimeError, match="unsuccessful generation terminal"):
             extract_assistant_turn(worker_resp, fmt=FMT_ANTHROPIC, require_complete_finish=True)
+        # 缺失 message 的 finish_reason="error" 响应必须优先暴露终态异常而非缺 message 异常。
+        with pytest.raises(RuntimeError, match=r"unsuccessful generation terminal: \['error'\]"):
+            extract_assistant_turn(
+                {"choices": [{"finish_reason": "error"}]},
+                fmt=FMT_OPENAI,
+                require_complete_finish=True,
+            )
 
     def test_unleased_unknown_finish_reason_allows_none(self):
         """无租约 require_complete_finish=False 允许未知终态并返回 finish_reason=None。"""
@@ -325,6 +336,34 @@ class TestAnthropicSingleAssistantAndRequests:
             ],
         }
 
+    def test_anthropic_single_assistant_preserves_falsy_tool_inputs(self):
+        # tool_use 的合法 falsy 参数（[]/0/False）原样保留且与入参解耦，None 回退 {}，不可序列化值抛 ValueError
+        # 示例:
+        #   input=[] / 0 / False -> arguments=[] / 0 / False (改前被 raw_input or {} 吞成 {})
+        #   input=None           -> arguments={}
+        raw_list: list[int] = []
+        message = anthropic_single_assistant_to_openai(
+            {
+                "content": [
+                    {"type": "tool_use", "id": "c_list", "name": "t", "input": raw_list},
+                    {"type": "tool_use", "id": "c_zero", "name": "t", "input": 0},
+                    {"type": "tool_use", "id": "c_false", "name": "t", "input": False},
+                    {"type": "tool_use", "id": "c_none", "name": "t", "input": None},
+                ]
+            }
+        )
+        args_by_id = {tc["id"]: tc["function"]["arguments"] for tc in message["tool_calls"]}
+        assert args_by_id["c_list"] == []
+        assert args_by_id["c_zero"] == 0 and type(args_by_id["c_zero"]) is int
+        assert args_by_id["c_false"] is False
+        assert args_by_id["c_none"] == {}
+        raw_list.append(1)
+        assert args_by_id["c_list"] == []
+        with pytest.raises(ValueError, match="Invalid tool_use input"):
+            anthropic_single_assistant_to_openai(
+                {"content": [{"type": "tool_use", "id": "c_bad", "name": "t", "input": object()}]}
+            )
+
     def test_anthropic_single_assistant_empty_response_fallback(self):
         """Anthropic 响应没有任何有效块时回退为 content 为空字符串的 assistant 消息。"""
         assert anthropic_single_assistant_to_openai({"content": []}) == {"role": "assistant", "content": ""}
@@ -411,7 +450,7 @@ class TestAnthropicSingleAssistantAndRequests:
             resolve_render_options({"chat_template_kwargs": []}, FMT_OPENAI)
 
     def test_build_worker_request_strips_internal_fields_and_preserves_tools(self):
-        """Worker 请求剥离 system/output_config/内部字段并保留 tools，支持非流式与 R3 偏移。"""
+        """Worker 请求剥离 system/output_config/内部字段并保留 tools，支持 R3 偏移与 extra 覆写。"""
         tools = [{"name": "calc", "description": "calculator", "input_schema": {"type": "object"}}]
         body = {
             "session_id": "s1",
@@ -436,12 +475,11 @@ class TestAnthropicSingleAssistantAndRequests:
             fmt=FMT_ANTHROPIC,
             input_ids=[1, 2, 3],
             messages=[],
-            force_non_stream=True,
             routed_experts_start_len=2,
         )
         assert worker_req["input_ids"] == [1, 2, 3]
         assert worker_req["messages"] == []
-        assert worker_req["stream"] is False
+        assert worker_req["stream"] is True
         assert worker_req["return_token_ids"] is True
         assert worker_req["return_logprob"] is True
         assert worker_req["include_stop_str_in_output"] is True
@@ -461,16 +499,16 @@ class TestAnthropicSingleAssistantAndRequests:
         ):
             assert key not in worker_req
 
-        streaming_req = build_worker_request(
+        non_stream_req = build_worker_request(
             body,
             fmt=FMT_ANTHROPIC,
             input_ids=[4],
             messages=[],
-            force_non_stream=False,
+            stream=False,
         )
-        assert streaming_req["stream"] is True
-        assert "routed_experts_start_len" not in streaming_req
-        assert streaming_req["tools"] == tools
+        assert non_stream_req["stream"] is False
+        assert "routed_experts_start_len" not in non_stream_req
+        assert non_stream_req["tools"] == tools
         multimodal_req = build_worker_request(
             body,
             fmt=FMT_ANTHROPIC,
@@ -713,3 +751,72 @@ class TestDataCleanerAndStreamParsing:
                 b'data: {"type": "error", "error": {"message": "boom"}}\n\n',
                 FMT_ANTHROPIC,
             )
+
+
+class TestSanitizeMalformedResponse:
+    """畸形工具调用非流式响应剥离的公开行为测试。"""
+
+    def test_sanitize_malformed_response_strips_blank_anthropic_text_and_preserves_valid_blocks(self):
+        # Anthropic 剥离 tool_use 与纯空白 text 块后自动补齐 [PROTOCOL_VIOLATION]，浅拷贝保留 thinking 与非空 text
+        # 示例:
+        #   [{"type": "thinking", ...}, {"type": "text", "text": "\n  "}, {"type": "tool_use", ...}]
+        #   改前: 残留空白 text 块且漏补 [PROTOCOL_VIOLATION]
+        #   改后: 保留 thinking + 补 {"type": "text", "text": "[PROTOCOL_VIOLATION]"}, stop_reason="end_turn"
+        thinking_block = {"type": "thinking", "thinking": "plan"}
+        blank_payload = {
+            "stop_reason": "tool_use",
+            "content": [
+                thinking_block,
+                {"type": "text", "text": "\n  "},
+                {"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"command": "ls"}},
+            ],
+        }
+        sanitized = sanitize_malformed_response(blank_payload, fmt=FMT_ANTHROPIC)
+        assert sanitized["stop_reason"] == "end_turn"
+        assert sanitized["content"] == [
+            {"type": "thinking", "thinking": "plan"},
+            {"type": "text", "text": "[PROTOCOL_VIOLATION]"},
+        ]
+        # 浅拷贝保护：改写返回块不污染原 thinking 字典。
+        sanitized["content"][0]["thinking"] = "mutated"
+        assert thinking_block["thinking"] == "plan"
+
+        # 含非空 text 块时仅移除 tool_use 与纯空白 text，不覆盖/追加占位文本。
+        non_empty_text_block = {"type": "text", "text": "valid explanation"}
+        with_text_payload = {
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "thinking", "thinking": "reason"},
+                {"type": "text", "text": "   "},
+                non_empty_text_block,
+                {"type": "tool_use", "id": "toolu_2", "name": "bash", "input": {}},
+            ],
+        }
+        kept = sanitize_malformed_response(with_text_payload, fmt=FMT_ANTHROPIC)
+        assert kept["stop_reason"] == "end_turn"
+        assert kept["content"] == [
+            {"type": "thinking", "thinking": "reason"},
+            {"type": "text", "text": "valid explanation"},
+        ]
+        kept["content"][1]["text"] = "changed"
+        assert non_empty_text_block["text"] == "valid explanation"
+
+        # OpenAI 空/纯空白 content 同步注入 [PROTOCOL_VIOLATION] 并剥离 tool_calls / function_call。
+        openai_payload = {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "  \n",
+                        "tool_calls": [{"id": "c1"}],
+                        "function_call": {"name": "bash"},
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        }
+        sanitized_oai = sanitize_malformed_response(openai_payload, fmt=FMT_OPENAI)
+        msg = sanitized_oai["choices"][0]["message"]
+        assert "tool_calls" not in msg and "function_call" not in msg
+        assert msg["content"] == "[PROTOCOL_VIOLATION]"
+        assert sanitized_oai["choices"][0]["finish_reason"] == "stop"

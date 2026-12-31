@@ -40,7 +40,6 @@ import copy
 import json
 import threading
 import time
-from collections import OrderedDict
 
 import pytest
 from jinja2 import TemplateError
@@ -620,7 +619,6 @@ class TestSharedStopTextAndDelta:
                 )
                 == "<|im_end|>"
             )
-        assert len(codec._shared_stop_probe_cache) == 256
         assert tokenizer.template_calls == 256
 
         # 命中 k=0 刷新为最新使用（不触发模板渲染），随后插入 k=256 应淘汰最旧的 k=1 而非 k=0。
@@ -642,7 +640,6 @@ class TestSharedStopTextAndDelta:
             output_ids=[100, im_end],
             finish_reason="stop",
         )
-        assert len(codec._shared_stop_probe_cache) == 256
         assert tokenizer.template_calls == 257
 
         assert (
@@ -669,24 +666,24 @@ class TestSharedStopTextAndDelta:
         assert tokenizer.template_calls == 257
 
     def test_shared_stop_probe_cache_concurrent_readers_writer_no_key_error(self, monkeypatch):
-        # 行为：reader 线程并发 cached_shared_stop_text（get 后跨线程让出 GIL）与 writer 线程
-        # compute_shared_stop_text 跨上限高频淘汰并发执行时，零 KeyError 且缓存长度恒不超上限。
+        # 行为：多线程并发调用公开接口 cached_shared_stop_text（读）与 compute_shared_stop_text（写+高频淘汰）
+        # 时零异常、返回值合法，且压测结束后通过公开接口仍能观测到有界 LRU 语义。
+        # 示例:
+        #   max_size=4, 1 个 writer 写入 k=0..199 + 4 个 reader 并发读取 k=0..15
+        #   期望: 零异常，返回仅为 "<|im_end|>" 或 None，结束后 k=196..199 缓存命中、k=0 返回 None
         max_size = 4
+        total_writes = 200
         monkeypatch.setattr(turn_codec_module, "_MAX_STOP_PROBE_CACHE", max_size)
 
-        class _YieldingOrderedDict(OrderedDict):
-            def get(self, key, default=None):
-                value = super().get(key, default)
-                if value is not None:
-                    # 仅注入调度让出窗口，不替换任何项目逻辑；有锁实现下 writer 会被互斥锁挡住无法插入淘汰。
-                    time.sleep(0.0005)
-                return value
+        def yielding_render(messages, tools, add_generation_prompt, template_args):
+            time.sleep(0)
+            return "rendered_without_stop"
 
-        tokenizer = _FakeTokenizer()
+        tokenizer = _FakeTokenizer(render_fn=yielding_render)
         codec = TurnCodec(tokenizer, stop_words=STOP_WORDS)
-        codec._shared_stop_probe_cache = _YieldingOrderedDict()
         im_end = tokenizer._tokens["<|im_end|>"]
-        messages = [{"role": "user", "content": "u"}, {"role": "assistant", "content": "ok"}]
+        assistant_msg = {"role": "assistant", "content": "ok"}
+        messages = [{"role": "user", "content": "u"}, assistant_msg]
 
         for k in range(max_size):
             assert (
@@ -707,29 +704,31 @@ class TestSharedStopTextAndDelta:
             barrier.wait(timeout=10)
             try:
                 for step in range(400):
-                    codec.cached_shared_stop_text(
-                        assistant_msg={"role": "assistant", "content": "ok"},
+                    val = codec.cached_shared_stop_text(
+                        assistant_msg=assistant_msg,
                         tools=None,
-                        template_args={"k": step % 8},
+                        template_args={"k": step % 16},
                         output_ids=[100, im_end],
                         finish_reason="stop",
                     )
+                    if val not in ("<|im_end|>", None):
+                        errors.append(("reader", "AssertionError", f"unexpected value: {val!r}"))
             except Exception as exc:
                 errors.append(("reader", type(exc).__name__, str(exc)))
 
         def writer() -> None:
             barrier.wait(timeout=10)
             try:
-                for k in range(600):
-                    codec.compute_shared_stop_text(
+                for k in range(total_writes):
+                    val = codec.compute_shared_stop_text(
                         messages=messages,
                         tools=None,
                         template_args={"k": k},
                         output_ids=[100, im_end],
                         finish_reason="stop",
                     )
-                    # 单 writer 每次写接口返回后锁已释放且无其他写者，缓存长度必须已收敛到上限内。
-                    assert len(codec._shared_stop_probe_cache) <= max_size
+                    if val != "<|im_end|>":
+                        errors.append(("writer", "AssertionError", f"unexpected value: {val!r}"))
             except Exception as exc:
                 errors.append(("writer", type(exc).__name__, str(exc)))
 
@@ -741,7 +740,30 @@ class TestSharedStopTextAndDelta:
 
         assert not any(t.is_alive() for t in threads), "并发压测线程超时未结束"
         assert errors == [], f"并发读写 LRU 缓存出现错误: {errors}"
-        assert len(codec._shared_stop_probe_cache) <= max_size
+
+        calls_before_check = tokenizer.template_calls
+        for recent_k in range(total_writes - max_size, total_writes):
+            assert (
+                codec.cached_shared_stop_text(
+                    assistant_msg=assistant_msg,
+                    tools=None,
+                    template_args={"k": recent_k},
+                    output_ids=[100, im_end],
+                    finish_reason="stop",
+                )
+                == "<|im_end|>"
+            )
+        assert (
+            codec.cached_shared_stop_text(
+                assistant_msg=assistant_msg,
+                tools=None,
+                template_args={"k": 0},
+                output_ids=[100, im_end],
+                finish_reason="stop",
+            )
+            is None
+        )
+        assert tokenizer.template_calls == calls_before_check
 
     def test_cached_shared_stop_text_fast_path_matches_compute(self):
         # 行为：无尾随特殊 token 同步返回 "" 且不渲染模板；缓存命中时与 compute_shared_stop_text 结果一致且不渲染；
@@ -847,24 +869,19 @@ class TestSharedStopTextAndDelta:
         parent_messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
         delta_messages = [{"role": "user", "content": "next"}]
 
-        encoded, delta_text = codec.encode_delta_with_text(
+        token_ids, delta_text = codec.encode_delta_with_text(
             parent_messages=parent_messages,
             parent_finish_reason="stop",
             parent_shared_stop_text="<|user|>",
             delta_messages=delta_messages,
             tools=None,
             template_args={},
-            new_media_keys=("k1",),
-            new_media_data=("d1",),
         )
 
         assert delta_text == "next\n<|assistant|>"
-        assert tokenizer.decode(encoded.token_ids) == "next\n<|assistant|>"
-        assert encoded.messages == tuple(delta_messages)
-        assert encoded.media_keys == ("k1",)
-        assert encoded.media_data == ("d1",)
+        assert tokenizer.decode(token_ids) == "next\n<|assistant|>"
 
-        no_stop, no_stop_text = codec.encode_delta_with_text(
+        no_stop_ids, no_stop_text = codec.encode_delta_with_text(
             parent_messages=parent_messages,
             parent_finish_reason="stop",
             parent_shared_stop_text="",
@@ -873,7 +890,7 @@ class TestSharedStopTextAndDelta:
             template_args={},
         )
         assert no_stop_text == "\n<|user|>next\n<|assistant|>"
-        assert tokenizer.decode(no_stop.token_ids) == "\n<|user|>next\n<|assistant|>"
+        assert tokenizer.decode(no_stop_ids) == "\n<|user|>next\n<|assistant|>"
 
     @pytest.mark.parametrize("finish_reason", ["length", None])
     def test_encode_delta_with_text_keeps_truncated_prefix_for_length_and_none(self, finish_reason):
@@ -883,7 +900,7 @@ class TestSharedStopTextAndDelta:
         parent_messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
         delta_messages = [{"role": "user", "content": "next"}]
 
-        encoded, _ = codec.encode_delta_with_text(
+        token_ids, _ = codec.encode_delta_with_text(
             parent_messages=parent_messages,
             parent_finish_reason=finish_reason,
             parent_shared_stop_text="<|user|>",
@@ -892,8 +909,8 @@ class TestSharedStopTextAndDelta:
             template_args={},
         )
 
-        assert tokenizer.decode(encoded.token_ids) == "\n<|user|>next\n<|assistant|>"
-        assert tokenizer._tokens["<|user|>"] in encoded.token_ids
+        assert tokenizer.decode(token_ids) == "\n<|user|>next\n<|assistant|>"
+        assert tokenizer._tokens["<|user|>"] in token_ids
 
     def test_encode_full_renders_canonicalized_prompt_without_special_tokens(self):
         # 行为：encode_full 先规范化消息副本再渲染编码，不追加特殊 token 且不改写入参。
@@ -919,12 +936,10 @@ class TestSharedStopTextAndDelta:
             },
         ]
 
-        encoded = codec.encode_full(
+        token_ids = codec.encode_full(
             messages=messages,
             tools=[{"name": "Bash"}],
             template_args={"enable_thinking": False},
-            media_keys=("k1",),
-            media_data=("d1",),
         )
 
         assert seen["messages"][0]["content"] == ""
@@ -933,11 +948,8 @@ class TestSharedStopTextAndDelta:
         assert seen["tools"] == [{"name": "Bash"}]
         assert seen["add_generation_prompt"] is True
         assert seen["template_args"] == {"enable_thinking": False}
-        assert encoded.token_ids == tuple(tokenizer.encode("prompt<|assistant|>"))
+        assert token_ids == tuple(tokenizer.encode("prompt<|assistant|>"))
         assert tokenizer.encode("prompt<|assistant|>", add_special_tokens=True)[0] == 1
-        assert encoded.messages == tuple(messages)
-        assert encoded.media_keys == ("k1",)
-        assert encoded.media_data == ("d1",)
         assert messages[0]["content"] is None
         assert messages[1]["tool_calls"][0]["function"]["arguments"] == '{"cmd": "ls"}'
 

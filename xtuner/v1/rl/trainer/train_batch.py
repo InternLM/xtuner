@@ -18,6 +18,7 @@ from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.base import TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.rl.tool_protocol import ProtocolTokenClass
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 from .compact_teacher_targets import CompactTeacherTargets
@@ -51,7 +52,16 @@ _ALWAYS_PRESENT_LOSS_KEYS: Final = ("shifted_labels", "advantages", "rollout_log
 # ``pack_loss_keys`` or the actor's teacher keys). Never synthesize zero tensors for
 # disabled optional fields.
 _BATCH_GATED_LOSS_KEYS: Final = frozenset(
-    {"rollout_logprobs", "teacher_logprobs", "target_token_ids", "teacher_indices", "tool_protocol"}
+    {
+        "rollout_logprobs",
+        "teacher_logprobs",
+        "target_token_ids",
+        "teacher_indices",
+        "tool_protocol",
+        "proto_token_class",
+        "proto_clean_mask",
+        "proto_boundary_adv_scale",
+    }
 )
 # Critic target rows exist only when the batch collects them or a consumer asks for them.
 _CRITIC_TARGET_LOSS_KEYS: Final = frozenset({"returns", "old_values"})
@@ -293,6 +303,29 @@ class TrainBatch:
                     if not all(value is not None for value in values):
                         raise ValueError(f"Required pack field {key} must be present on every sample: {key}")
                     fields[key] = torch.cat([cast(torch.Tensor, value) for value in values], dim=1)
+            batch_keys = set(self._loss_keys())
+            proto_defaults: tuple[tuple[str, torch.dtype, int | bool | float], ...] = (
+                ("proto_token_class", torch.int8, 0),
+                ("proto_clean_mask", torch.bool, True),
+                ("proto_boundary_adv_scale", torch.float32, 1.0),
+            )
+            for proto_key, dtype, fill_value in proto_defaults:
+                if not _wanted(proto_key):
+                    continue
+                if proto_key in batch_keys:
+                    values = [getattr(sample, proto_key) for sample in samples]
+                    fields[proto_key] = torch.cat(
+                        [
+                            cast(torch.Tensor, value)
+                            if value is not None
+                            else torch.full((1, length), fill_value, dtype=dtype)
+                            for value, length in zip(values, lengths, strict=True)
+                        ],
+                        dim=1,
+                    )
+                elif requested_keys is not None:
+                    # 显式点名请求但当前 batch 未启用时补 None，与空调度 pack 的 _empty_loss_fields 键集严格对称。
+                    fields[proto_key] = None
         else:
             # Scheduling-only padding slot: the whole pack materializes as padding.
             fields = self._empty_loss_fields(padding_len, requested_keys=requested_keys)
@@ -818,6 +851,28 @@ class TrainBatch:
         if state.logprobs is not None:
             rollout_logprobs = torch.tensor(state.logprobs[1:], dtype=torch.float32).unsqueeze(0)
 
+        proto_token_class_t: torch.Tensor | None = None
+        if state.proto_token_class is not None:
+            if len(state.proto_token_class) != len(labels):
+                raise ValueError(
+                    f"proto_token_class length {len(state.proto_token_class)} does not match labels length {len(labels)}"
+                )
+            proto_token_class_t = torch.tensor(state.proto_token_class[1:], dtype=torch.int8).unsqueeze(0)
+            proto_token_class_t = proto_token_class_t.masked_fill(shifted_labels_t.eq(-100), 0)
+
+        proto_clean_mask_t: torch.Tensor | None = None
+        if state.proto_token_class is not None or not state.proto_is_clean_traj:
+            malformed_cls = int(ProtocolTokenClass.MALFORMED_PROTO)
+            is_dirty = (not state.proto_is_clean_traj) or any(
+                int(cls_id) == malformed_cls for cls_id in (state.proto_token_class or ())
+            )
+            proto_clean_mask_t = torch.full(shifted_labels_t.shape, not is_dirty, dtype=torch.bool)
+
+        proto_boundary_adv_scale_t: torch.Tensor | None = None
+        boundary_scale = float(state.proto_boundary_adv_scale)
+        if boundary_scale != 1.0 or "proto_boundary_adv_scale" in self.attrs["pack_loss_keys"]:
+            proto_boundary_adv_scale_t = torch.full(shifted_labels_t.shape, boundary_scale, dtype=torch.float32)
+
         position_ids = state.position_ids
         if use_3d_position_ids and (position_ids is None or position_ids.ndim != 3):
             seq_len = input_ids_t.size(-1)
@@ -865,6 +920,9 @@ class TrainBatch:
             reward_score=float(state.reward["score"])
             if state.reward is not None and "score" in state.reward
             else None,
+            proto_token_class=proto_token_class_t,
+            proto_clean_mask=proto_clean_mask_t,
+            proto_boundary_adv_scale=proto_boundary_adv_scale_t,
         )
 
     def _teacher_fields(self, sample: TrainSample, keys: Collection[str]) -> dict[str, torch.Tensor]:
@@ -898,6 +956,12 @@ class TrainBatch:
             return torch.zeros((1, padding_len), dtype=torch.int32)
         if key == "tool_protocol":
             return torch.full((1, padding_len, 2), -1, dtype=torch.int32)
+        if key == "proto_token_class":
+            return torch.zeros((1, padding_len), dtype=torch.int8)
+        if key == "proto_clean_mask":
+            return torch.zeros((1, padding_len), dtype=torch.bool)
+        if key == "proto_boundary_adv_scale":
+            return torch.ones((1, padding_len), dtype=torch.float32)
         if key == "teacher_indices":
             return torch.full((1, padding_len), -1, dtype=torch.long)
         if key in ("teacher_logprobs", "target_token_ids"):

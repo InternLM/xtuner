@@ -30,6 +30,7 @@ from xtuner.v1.rl.weight_update import WeightUpdater
 from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_device_module
 
 from ..rollout_is import merge_rollout_is_metrics
+from .proto_policy_stats import ProtoPolicyStats
 from .role_worker import RoleContext, RoleWorker
 from .schedule import build_lr_scheduler
 from .train_batch import ReadyPack, TrainBatch
@@ -80,6 +81,7 @@ class _OldPolicyStats:
     grad_tokens: torch.Tensor | None = None
     mismatch_metrics: list[dict[str, float]] = field(default_factory=list)
     rollout_is_metrics: list[dict[str, float]] = field(default_factory=list)
+    proto: ProtoPolicyStats = field(default_factory=ProtoPolicyStats)
 
 
 class ActorWorker(RoleWorker):
@@ -159,7 +161,7 @@ class ActorWorker(RoleWorker):
         )
 
         self._init_sft(worker_cfg)
-        self.loss_cfg: BaseRLLossConfig | None = worker_cfg.loss_cfg
+        self.loss_cfg = worker_cfg.loss_cfg
         if (
             self.rank == 0
             and worker_cfg.loss_cfg.skip_unused_old_logprobs
@@ -218,6 +220,9 @@ class ActorWorker(RoleWorker):
         keys = ["advantages"]
         if "rollout_logprobs" in batch.attrs["pack_loss_keys"]:
             keys.append("rollout_logprobs")
+        for proto_key in ("proto_token_class", "proto_clean_mask", "proto_boundary_adv_scale"):
+            if proto_key in batch.attrs["pack_loss_keys"]:
+                keys.append(proto_key)
         if "trial_supervised_tokens" in batch.attrs:
             # sample 级归约的 pack 必须带 trial_grad_tokens，空调度 pack 也要全零补齐。
             keys.append("trial_grad_tokens")
@@ -345,6 +350,8 @@ class ActorWorker(RoleWorker):
             mismatch_metrics, rollout_is_metrics = ctx.compute_rollout_is(self.sp_mesh, seq_lens_q)
             stats.mismatch_metrics.append(mismatch_metrics)
             stats.rollout_is_metrics.append(rollout_is_metrics)
+        # 必须在 compute_rollout_is 之后累加：shifted_labels 已更新为 post-IS，可精确计算 KPop 丢弃率与 post-IS 分母。
+        stats.proto.accumulate(ctx, loss_cfg=self.loss_cfg or self.config.loss_cfg)
 
     def _collect_old_policy_snapshots(
         self, batch: TrainBatch, worker_log_item: WorkerLogItem
@@ -429,6 +436,9 @@ class ActorWorker(RoleWorker):
                 logger_msg += f"\n rollout importance sampling metrics:\n{json.dumps(merged_rollout_is, indent=4)}"
         if self.rank == 0:
             self.logger.info(logger_msg)
+        proto_metrics = stats.proto.finalize(device=self.device, loss_cfg=self.loss_cfg or self.config.loss_cfg)
+        if proto_metrics is not None:
+            worker_log_item["tool_protocol_metrics"] = proto_metrics
 
     def _stage_ref_logprobs(
         self,
@@ -454,7 +464,12 @@ class ActorWorker(RoleWorker):
                 assert ctx is not None
                 snapshot = snapshots_by_pack[pack.indices]
                 ctx.bind_actor_snapshot(snapshot)
-                ref_logprobs = self._forward_ref_logprobs(seq_ctx, ctx.loss_kwargs.shifted_labels)
+                gather_labels = (
+                    ctx.loss_kwargs.pre_is_shifted_labels
+                    if self.loss_cfg._use_pre_is_kl_mask and ctx.loss_kwargs.pre_is_shifted_labels is not None
+                    else ctx.loss_kwargs.shifted_labels
+                )
+                ref_logprobs = self._forward_ref_logprobs(seq_ctx, gather_labels)
                 mask = ctx.loss_kwargs.shifted_labels != self.config.loss_cfg.ignore_idx
                 # The KL stage only runs with a reference model, which the pure
                 # Top-K OPD fast path (the only source of None) never builds.

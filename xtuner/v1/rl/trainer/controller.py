@@ -13,6 +13,7 @@ from xtuner.v1.rl.advantage.base import AdvantageEstimator, TokenAdvantageEstima
 from xtuner.v1.rl.advantage.gae import session_token_targets
 from xtuner.v1.rl.advantage.stats import TokenStats
 from xtuner.v1.rl.distillation import DistillationTrainerAdapter
+from xtuner.v1.rl.tool_protocol import ProtocolTokenClass
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import get_logger
 from xtuner.v1.utils.profile import timer
@@ -187,7 +188,7 @@ class TrainingController:
             for reason, count in stats["error_tokens_by_reason"].items():
                 by_reason[reason] = by_reason.get(reason, 0) + int(count)
         if not has_stats:
-            return {}
+            return TrainingController._rollout_tool_protocol_scalars(rollout_items)
         scalars: dict[str, float] = {
             "tool_protocol/audited_tokens": float(audited_tokens),
             "tool_protocol/student_error_tokens": float(student_error_tokens),
@@ -197,23 +198,171 @@ class TrainingController:
         }
         for reason, count in sorted(by_reason.items()):
             scalars[f"tool_protocol/error_tokens/{reason}"] = float(count)
+        scalars.update(TrainingController._rollout_tool_protocol_scalars(rollout_items))
         return scalars
 
-    def _prepare_group_targets(self, prepared: _PreparedBatch, pack_plan: PackPlan) -> list[float]:
-        """Estimate group-scalar advantages and install them per DP rank.
+    @staticmethod
+    def _rollout_tool_protocol_scalars(rollout_items: Sequence[RolloutState]) -> dict[str, float]:
+        """Aggregate ref-free rollout tool-protocol audit stats when
+        present."""
+        # 与 _cluster_group_rewards 对齐按会话去重：同一会话拆出的多个分段只计入一次会话级指标与组奖励。
+        sessions: dict[tuple[Any, ...], tuple[Any, list[dict[str, Any]]]] = {}
+        for index, state in enumerate(rollout_items):
+            stats = state.extra_fields.get("tool_protocol")
+            if stats is None:
+                continue
+            if not isinstance(stats, dict):
+                raise TypeError(f"Expected dict for tool_protocol stats, got {type(stats).__name__}")
+            if state.session_id is not None:
+                session_key: tuple[Any, ...] = (state.group_id, "session", state.session_id)
+            elif state.rollout_id is not None:
+                session_key = (state.group_id, "rollout", state.rollout_id)
+            else:
+                session_key = (state.group_id, "index", index)
+            _, entries = sessions.setdefault(session_key, (state.group_id, []))
+            entries.append(stats)
+        if not sessions:
+            return {}
 
-        Args:
-            prepared (_PreparedBatch): Output of ``_prepare_rollout_items``.
-            pack_plan (PackPlan): Controller-side packing plan.
+        audited_turns = 0
+        malformed_turns = 0
+        malformed_trajs = 0
+        total_trajs = 0
+        malformed_reward1_count = 0
+        truncated_heredoc_turns = 0
+        empty_param_turns = 0
+        think_proto_tag_turns = 0
+        any_turn_truncated_trajs = 0
+        violations: dict[str, int] = {}
+        group_rewards: dict[Any, tuple[list[float], list[float]]] = {}
+        for group_id, entries in sessions.values():
+            first = entries[0]
+            audited_turns += int(first["audited_turns"])
+            malformed_turns += int(first["malformed_turns"])
+            is_malformed_traj = any(bool(entry["is_malformed_traj"]) for entry in entries)
+            malformed_trajs += int(is_malformed_traj)
+            truncated_heredoc_turns += int(first.get("truncated_heredoc_turns", 0))
+            empty_param_turns += int(first.get("empty_param_turns", 0))
+            think_proto_tag_turns += int(first.get("think_proto_tag_turns", 0))
+            any_turn_truncated_trajs += int(any(bool(entry.get("any_turn_truncated", False)) for entry in entries))
+            total_trajs += 1
+            raw_reward = float(first["raw_task_reward"])
+            gated_reward = min(float(entry["gated_reward"]) for entry in entries)
+            if is_malformed_traj and gated_reward == 1.0:
+                malformed_reward1_count += 1
+            for code, count in first["violations"].items():
+                violations[code] = violations.get(code, 0) + int(count)
+            raw_group, gated_group = group_rewards.setdefault(group_id, ([], []))
+            raw_group.append(raw_reward)
+            gated_group.append(gated_reward)
 
-        Returns:
-            list[float]: One scalar advantage per rollout item in training order.
-        """
+        raw_var_groups = 0
+        zero_var_after_gate_groups = 0
+        for raw_group, gated_group in group_rewards.values():
+            if len(raw_group) > 1 and max(raw_group) > min(raw_group):
+                raw_var_groups += 1
+                if max(gated_group) == min(gated_group):
+                    zero_var_after_gate_groups += 1
+        scalars: dict[str, float] = {
+            "tool_protocol/malformed_turn_rate": malformed_turns / audited_turns if audited_turns > 0 else 0.0,
+            "tool_protocol/malformed_traj_rate": malformed_trajs / total_trajs if total_trajs > 0 else 0.0,
+            "tool_protocol/malformed_reward1_count": float(malformed_reward1_count),
+            # 衡量硬门控把原本有方差的组压成零方差的比例（仅分母含原始方差的组）。
+            "tool_protocol/gate_zero_var_group_ratio": (
+                zero_var_after_gate_groups / raw_var_groups if raw_var_groups > 0 else 0.0
+            ),
+            "tool_protocol/trunc_hd_rate": truncated_heredoc_turns / audited_turns if audited_turns > 0 else 0.0,
+            "tool_protocol/empty_cmd_rate": empty_param_turns / audited_turns if audited_turns > 0 else 0.0,
+            "tool_protocol/pm_in_think_rate": think_proto_tag_turns / audited_turns if audited_turns > 0 else 0.0,
+            "tool_protocol/any_turn_truncated_rate": (
+                any_turn_truncated_trajs / total_trajs if total_trajs > 0 else 0.0
+            ),
+        }
+        for code, count in sorted(violations.items()):
+            scalars[f"tool_protocol/violations/{code}"] = float(count)
+        return scalars
+
+    def _compute_all_group_advantages(self, prepared: _PreparedBatch) -> list[float]:
         advantages: list[float] = []
         for group in prepared["reward_groups"]:
             advantages.extend(
                 self._compute_group_advantages(group["rewards"], group["representatives"], group["cluster_indices"])
             )
+        return advantages
+
+    @staticmethod
+    def _assign_proto_boundary_adv_scales(
+        prepared: _PreparedBatch,
+        advantages: Sequence[float],
+        *,
+        eps: float = 1e-8,
+    ) -> None:
+        """按组对 VALID_PROTO_BOUNDARY 有效优势做双侧零和收缩配平（s_g^+, s_g^- in [0, 1]）。"""
+        rollout_items = prepared["rollout_items"]
+        boundary_cls = int(ProtocolTokenClass.VALID_PROTO_BOUNDARY)
+        offset = 0
+        for group in prepared["reward_groups"]:
+            group_len = len(group["cluster_indices"])
+            group_states = rollout_items[offset : offset + group_len]
+            group_advs = advantages[offset : offset + group_len]
+            offset += group_len
+
+            pos_weight = 0.0
+            neg_weight = 0.0
+            for state, adv in zip(group_states, group_advs):
+                proto = state.proto_token_class
+                labels = state.labels
+                if proto is None or labels is None or adv == 0.0:
+                    continue
+                n_bnd = sum(
+                    1 for cls_id, label in zip(proto[1:], labels[1:]) if label != -100 and int(cls_id) == boundary_cls
+                )
+                if n_bnd <= 0:
+                    continue
+                if adv > 0.0:
+                    pos_weight += adv * n_bnd
+                else:
+                    neg_weight += abs(adv) * n_bnd
+
+            if pos_weight == 0.0 and neg_weight == 0.0:
+                for state in group_states:
+                    state.proto_boundary_adv_scale = 1.0
+                continue
+
+            min_weight = min(pos_weight, neg_weight)
+            scale_pos = min_weight / (pos_weight + eps) if pos_weight > 0.0 else 0.0
+            scale_neg = min_weight / (neg_weight + eps) if neg_weight > 0.0 else 0.0
+            for state, adv in zip(group_states, group_advs):
+                if adv > 0.0:
+                    state.proto_boundary_adv_scale = float(scale_pos)
+                elif adv < 0.0:
+                    state.proto_boundary_adv_scale = float(scale_neg)
+                else:
+                    state.proto_boundary_adv_scale = 1.0
+
+    def _prepare_group_targets(
+        self,
+        prepared: _PreparedBatch,
+        pack_plan: PackPlan,
+        *,
+        precomputed_advantages: list[float] | None = None,
+    ) -> list[float]:
+        """Estimate group-scalar advantages and install them per DP rank.
+
+        Args:
+            prepared (_PreparedBatch): Output of ``_prepare_rollout_items``.
+            pack_plan (PackPlan): Controller-side packing plan.
+            precomputed_advantages (list[float] | None): Optional group advantages
+                already computed before batch loading (reused to avoid duplicate sampling).
+
+        Returns:
+            list[float]: One scalar advantage per rollout item in training order.
+        """
+        advantages = (
+            precomputed_advantages
+            if precomputed_advantages is not None
+            else self._compute_all_group_advantages(prepared)
+        )
         data_replicate_size = ray.get(self.workers[0].get_data_replicate_size.remote())  # type: ignore[attr-defined]
         handles = []
         for worker_index, worker in enumerate(self.workers):
@@ -372,6 +521,8 @@ class TrainingController:
         use_3d_position_ids = False
         has_rollout_logprobs = False
         has_routed_experts = False
+        has_proto_token_class = False
+        has_proto_clean_mask = False
         for group in rollout_groups:
             # Phase 1: session reward clustering keeps one reward per agentic session so
             # rewards/* and advantages are not amplified by per-session segment counts.
@@ -397,8 +548,16 @@ class TrainingController:
                 use_3d_position_ids = use_3d_position_ids or meta.position_layout == "mrope_3d"
                 has_rollout_logprobs = has_rollout_logprobs or meta.has_rollout_logprobs
                 has_routed_experts = has_routed_experts or meta.has_routed_experts
+                has_proto_token_class = has_proto_token_class or state.proto_token_class is not None
+                has_proto_clean_mask = has_proto_clean_mask or (
+                    state.proto_token_class is not None or not state.proto_is_clean_traj
+                )
 
         pack_loss_keys = ["rollout_logprobs"] if has_rollout_logprobs else []
+        if has_proto_token_class:
+            pack_loss_keys.append("proto_token_class")
+        if has_proto_clean_mask:
+            pack_loss_keys.append("proto_clean_mask")
         if self._has_critic:
             pack_loss_keys += ["returns", "old_values"]
         return {
@@ -657,6 +816,15 @@ class TrainingController:
                 rollout_groups, pack_plan
             )
 
+        # 必须在 _loaded_batch 分发 RolloutState 之前完成组内边界零和配平并写入全局 pack_loss_keys。
+        precomputed_advantages: list[float] | None = None
+        if not self._has_critic and worker_cfg.loss_cfg.balance_proto_boundary_adv:
+            precomputed_advantages = self._compute_all_group_advantages(prepared)
+            self._assign_proto_boundary_adv_scales(prepared, precomputed_advantages)
+        if any(float(state.proto_boundary_adv_scale) != 1.0 for state in rollout_items):
+            if "proto_boundary_adv_scale" not in prepared["batch_attr"]["pack_loss_keys"]:
+                prepared["batch_attr"]["pack_loss_keys"].append("proto_boundary_adv_scale")
+
         sample_advantages: list[float] | None = None
         token_stats: TokenStats | None = None
         critic_log_infos: list[WorkerLogItem] | None = None
@@ -673,7 +841,9 @@ class TrainingController:
                         timeout=TRAIN_RAY_GET_TIMEOUT,
                     )
             else:
-                sample_advantages = self._prepare_group_targets(prepared, pack_plan)
+                sample_advantages = self._prepare_group_targets(
+                    prepared, pack_plan, precomputed_advantages=precomputed_advantages
+                )
 
             ray.get(
                 [worker.set_residency.remote("actor", "actor") for worker in self.workers],  # type: ignore[attr-defined]

@@ -29,6 +29,7 @@ from xtuner.v1.rl.agent_loop.agent_loop import (
     AgentLoopConfig,
     BaseAgentLoop,
     GLMToolProtocolMode,
+    ToolProtocolRewardGate,
     apply_glm_tool_protocol,
     maybe_filter_invalid_sample,
 )
@@ -53,12 +54,18 @@ from xtuner.v1.rl.observability import (
 )
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.trace_store import TraceExportStats, get_store, release_and_discard_rollout_groups
-from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
+from xtuner.v1.rl.tool_protocol import (
+    GLMToolDetector,
+    ToolProtocolDetector,
+    ToolTurn,
+    build_tool_protocol_detector,
+)
 from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
 from .error_handling import record_production_exception
 from .multimodal import attach_trace_multimodal_inputs
+from .protocol_segments import apply_trajectory_format_gate, plan_session_protocol_segments  # noqa: F401
 from .trial.execution import execute_trial
 
 
@@ -66,6 +73,22 @@ class TraceData(TypedDict):
     tool_turns: NotRequired[list[ToolTurn]]
     image_data: NotRequired[list[str]]
     image_data_in_response: NotRequired[bool]
+    protocol_malformed_turns: NotRequired[int]
+    protocol_path_malformed_turns: NotRequired[int]
+    protocol_audited_turns: NotRequired[int]
+    protocol_violations: NotRequired[dict[str, int]]
+    protocol_think_proto_tag_turns: NotRequired[int]
+    protocol_empty_param_turns: NotRequired[int]
+    protocol_truncated_heredoc_turns: NotRequired[int]
+    session_audited_turns: NotRequired[int]
+    session_malformed_turns: NotRequired[int]
+    session_protocol_violations: NotRequired[dict[str, int]]
+    session_think_proto_tag_turns: NotRequired[int]
+    session_empty_param_turns: NotRequired[int]
+    session_truncated_heredoc_turns: NotRequired[int]
+    proto_token_class: NotRequired[list[int] | None]
+    any_turn_truncated: NotRequired[bool]
+    truncated_turn_count: NotRequired[int]
     input_ids: list[int]
     labels: list[int]
     logprobs: list[float]
@@ -114,6 +137,11 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
     enable_last_assistant_rollback: bool = False  # 保留既有默认；mini-swe 正式配方显式开启。
     mask_truncated_turns: bool = True  # 默认将 finish_reason=="length" 的单轮标签掩码为 -100；依赖截断叶施加惩罚的场景（如 OverlongRLOO）可显式传 False。
+    mask_truncated_turns_skip_malformed: bool = False
+    tool_protocol_family: Literal["none", "glm", "qwen3_5"] = "none"
+    tool_protocol_reward_gate: ToolProtocolRewardGate = "off"
+    tool_protocol_malformed_reward: float = Field(default=0.0, allow_inf_nan=False)
+    tool_protocol_gate_include_rolled_back: bool = True
     dispatch_mode: Literal["local", "ray_task"] = "local"  # 保持公共默认；正式实验配方显式选 ray_task。
     trial_cpus: float = Field(default=1, gt=0)  # 模型 placement group 之外的 CPU 额度。
     trial_cfg: TrialConfig
@@ -154,6 +182,8 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
 class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
     """返回一次 Attempt 的全部分段，接管并发、总超时、会话结算及真实轨迹组装。"""
 
+    tool_protocol_detector: ToolProtocolDetector | None = None
+
     def __init__(
         self,
         config: TrialAgentLoopConfig,
@@ -173,6 +203,11 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         self.tool_detector = (
             GLMToolDetector(self.tokenizer)
             if config.glm_tool_protocol_mode != "off" and config.mode == "train"
+            else None
+        )
+        self.tool_protocol_detector = (
+            build_tool_protocol_detector(config.tool_protocol_family, self.tokenizer)
+            if config.tool_protocol_family == "qwen3_5" and config.mode == "train"
             else None
         )
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(config.max_concurrent_samples)
@@ -445,9 +480,18 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     request_ids,
                     enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
                     mask_truncated_turns=self.config.mask_truncated_turns,
+                    mask_truncated_turns_skip_malformed=getattr(
+                        self.config, "mask_truncated_turns_skip_malformed", False
+                    ),
                     require_routed_experts=self.require_routed_experts,
                     return_stats=observation is not None,
-                    **({"include_tool_turns": True} if self.tool_detector is not None else {}),
+                    **(
+                        {"include_tool_turns": True}
+                        if self.tool_detector is not None
+                        or self.tool_protocol_detector is not None
+                        or getattr(self.config, "tool_protocol_family", "none") == "qwen3_5"
+                        else {}
+                    ),
                 )
                 if isinstance(result, tuple):
                     exported, session.stats = result
@@ -572,6 +616,22 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     tool_detector=self.tool_detector,
                     mask_glm_tool_errors=self.config.glm_tool_protocol_mode == "mask",
                     media_dtype=self.config.media_dtype,
+                    tool_protocol_family=getattr(self.config, "tool_protocol_family", "none"),
+                    tool_protocol_reward_gate=getattr(self.config, "tool_protocol_reward_gate", "off"),
+                    tool_protocol_malformed_reward=getattr(self.config, "tool_protocol_malformed_reward", 0.0),
+                    tool_protocol_gate_include_rolled_back=getattr(
+                        self.config, "tool_protocol_gate_include_rolled_back", True
+                    ),
+                    tool_protocol_detector=self.tool_protocol_detector,
+                    tokenizer=self.tokenizer,
+                    session_audited_turns=export_stats.get("session_audited_turns") if export_stats else None,
+                    session_think_proto_tag_turns=(
+                        export_stats.get("session_think_proto_tag_turns") if export_stats else None
+                    ),
+                    session_empty_param_turns=export_stats.get("session_empty_param_turns") if export_stats else None,
+                    session_truncated_heredoc_turns=(
+                        export_stats.get("session_truncated_heredoc_turns") if export_stats else None
+                    ),
                 )
             except Exception as exc:
                 settled = not isinstance(exc, _TrainingSegmentCleanupError)
@@ -742,29 +802,58 @@ def materialize_training_segments(
     tool_detector: GLMToolDetector | None = None,
     mask_glm_tool_errors: bool = False,
     media_dtype: torch.dtype | None = torch.bfloat16,
+    tool_protocol_family: Literal["none", "glm", "qwen3_5"] = "none",
+    tool_protocol_reward_gate: ToolProtocolRewardGate = "off",
+    tool_protocol_malformed_reward: float = 0.0,
+    tool_protocol_gate_include_rolled_back: bool = True,
+    tool_protocol_detector: ToolProtocolDetector | None = None,
+    tokenizer: Any = None,
+    session_audited_turns: int | None = None,
+    session_think_proto_tag_turns: int | None = None,
+    session_empty_param_turns: int | None = None,
+    session_truncated_heredoc_turns: int | None = None,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its
     last ref."""
-    if mask_glm_tool_errors and tool_detector is None:
+    if mask_glm_tool_errors and not isinstance(tool_detector, GLMToolDetector):
         raise ValueError("mask_glm_tool_errors=True requires tool_detector")
     if not exported:
         return Failure("TRACE_INCOMPLETE", "trace", "no committed training segments")
     if any(len(item["input_ids"]) > pack for item in exported):
         return Failure("SEQUENCE_LIMIT", "trace", f"trace exceeds pack={pack}")
-    source.reward = {"score": score}
+
+    protocol_plans = plan_session_protocol_segments(
+        exported,
+        score=score,
+        tool_protocol_family=tool_protocol_family,
+        tool_protocol_reward_gate=tool_protocol_reward_gate,
+        tool_protocol_malformed_reward=tool_protocol_malformed_reward,
+        tool_protocol_gate_include_rolled_back=tool_protocol_gate_include_rolled_back,
+        tool_protocol_detector=tool_protocol_detector,
+        tokenizer=tokenizer,
+        session_audited_turns=session_audited_turns,
+        session_think_proto_tag_turns=session_think_proto_tag_turns,
+        session_empty_param_turns=session_empty_param_turns,
+        session_truncated_heredoc_turns=session_truncated_heredoc_turns,
+    )
+
+    source.reward = {"score": protocol_plans[0].gated_reward if protocol_plans else score}
     source.extra_fields["agent_session_id"] = source.session_id
     source.extra_fields["agent_terminal"] = terminal
     segments: list[RolloutState] = []
     supervised_tokens = 0
     handed_off = False
     try:
-        for index, item in enumerate(exported):
+        for index, (item, plan) in enumerate(zip(exported, protocol_plans)):
             part = source.model_copy(deep=False)
             part.mm_info = None
             part.mm_info_shared = False
             part.position_ids = None
             part.routed_experts = None
             part.routed_experts_shared = False
+            part.proto_token_class = None
+            part.proto_boundary_adv_scale = 1.0
+            part.proto_is_clean_traj = True
             part.extra_fields = dict(source.extra_fields)
             # Register before attaching refs and validating fields: both the
             # current half-built part and previous parts belong to this scope.
@@ -796,9 +885,14 @@ def materialize_training_segments(
             attach_trace_multimodal_inputs(part, item, processor, media_dtype=media_dtype)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None
+            part.reward = {"score": plan.gated_reward}
+            part.proto_token_class = list(plan.proto_token_class) if plan.proto_token_class is not None else None
+            part.proto_is_clean_traj = plan.proto_is_clean_traj
+            if plan.tool_protocol_payload is not None:
+                part.extra_fields["tool_protocol"] = plan.tool_protocol_payload
             # 在工具协议 mask 之前累计原始监督量，避免将全被工具 mask 清空的正常轨迹误判为 TRACE_INCOMPLETE。
             supervised_tokens += part.train_meta.supervised_tokens
-            if tool_detector is not None:
+            if isinstance(tool_detector, GLMToolDetector):
                 apply_glm_tool_protocol(
                     part,
                     tool_turns=item["tool_turns"],

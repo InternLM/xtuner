@@ -63,6 +63,7 @@ class SamplingParams(TypedDict, total=False):
     temperature: float
     top_p: float
     top_k: int
+    repetition_penalty: float
     sampling_seed: int | None
     stops: list[str]
     min_tokens: int

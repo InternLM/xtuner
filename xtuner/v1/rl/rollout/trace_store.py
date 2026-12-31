@@ -120,6 +120,7 @@ class RolloutTraceStore:
         *,
         enable_last_assistant_rollback: bool = False,
         mask_truncated_turns: bool = True,
+        mask_truncated_turns_skip_malformed: bool = False,
         require_routed_experts: bool = False,
         return_stats: bool = False,
         include_tool_turns: bool = False,
@@ -132,6 +133,7 @@ class RolloutTraceStore:
             matcher=self.matcher,
             enable_last_assistant_rollback=enable_last_assistant_rollback,
             mask_truncated_turns=mask_truncated_turns,
+            mask_truncated_turns_skip_malformed=mask_truncated_turns_skip_malformed,
             require_routed_experts=require_routed_experts,
             include_tool_turns=include_tool_turns,
             picker=picker,
@@ -286,6 +288,7 @@ def get_store(matcher: MessageMatcher | Literal["strict", "claude_code"] | None 
                 name=_STORE_NAME,
                 namespace=_STORE_NAMESPACE,
             ).remote(matcher=matcher)
+            _matcher_cache = (id(_handle_cache), expected_name or "strict")
             get_logger().info(f"Initialized RolloutTraceStore singleton with matcher={expected_name or 'strict'}")
             return _handle_cache
         except ValueError as exc:
