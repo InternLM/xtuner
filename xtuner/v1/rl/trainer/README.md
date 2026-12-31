@@ -51,7 +51,8 @@ Rollout Teacher 与 Train Teacher 都写入 `TrainSample.teacher_targets: Compac
 ## 硬不变量
 
 - **空调度 pack `()`**：物化为字段同构的全 padding pack；未启用的可选字段为 `None`，禁止伪造零张量改变跨 rank 分支。
-- **动态长度**：`iter_packs(..., pad_to=[...])` 只按真实长度 padding；Float8、AGRS 或启用 `torch.compile` 的 Teacher 回退固定 `pack_max_length`。
+- **对齐与排序**：`WorkerConfig.pack_align` 把未显式指定 `pad_to` 的 pack 补到能容纳真实 token 的最小对齐倍数（空 pack 取一个倍数，必须整除 `pack_max_length`），`pack_align=None` 时仍补到 `pack_max_length`；`TrainBatch._validate_pad_to` 中显式 `pad_to` 始终优先。`pack_order="longest_first"` 只在同一 optimizer step 内按对齐后长度、再按样本长度平方和降序排 pack，不移动样本；padding 统计、dummy 路由行数和空 pack 长度都跟随实际物化长度。
+- **动态长度**：`iter_packs(..., pad_to=[...])` 只按真实长度 padding；Float8、AGRS 或启用 `torch.compile` 的 Teacher 回退固定 `pack_max_length`。Teacher 显式传入的 `pad_to` 优先于 `pack_align`，固定形状 Teacher 不随 Student 对齐改变前向长度。
 - **路由专家**：先完成 `to(device).split(sp_mesh)`，再只物化本地 `1/sp_size` 分片；padding 用显式 `_RoutedExpertsPadding` 哨兵，裸 Tensor 输入直接报错。
 - **SP 往返**：只走 `SequenceContext.split()` / `gather_sequence()`；切分不得覆写原全长路由表，业务层禁止手写裁 pad。
 - **Loss 构建**：loss 字段先 CPU SP 切分再上设备；外部 `BaseLossConfig.build()` 必须接受 `like=None` 或 `**kwargs`。

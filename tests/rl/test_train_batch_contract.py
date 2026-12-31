@@ -1164,7 +1164,12 @@ class TestPackPlanDispatch(unittest.TestCase):
         for state, length in zip(states, [6, 4, 7, 3, 8]):
             state.num_tokens = length
         config = SimpleNamespace(
-            optimizer_steps=2, pack_strategy="legacy", pack_seed=None, pack_extra_buffer_size=1000
+            optimizer_steps=2,
+            pack_strategy="legacy",
+            pack_seed=None,
+            pack_extra_buffer_size=1000,
+            pack_align=None,
+            pack_order="plan",
         )
         with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
             plan = controller._build_pack_plan(states, 10, config, 2)
@@ -1175,6 +1180,29 @@ class TestPackPlanDispatch(unittest.TestCase):
             padding_plan = controller._build_pack_plan(states[:1], 10, config, 1)
         self.assertEqual(padding_plan.ranks[3].global_indices, ())
         self.assertEqual(padding_plan.ranks[3].steps, (((),),))
+
+    def test_pack_plan_forwards_align_and_longest_first_order(self):
+        # 行为:controller 把 pack_align / pack_order 传给 packer;统计按对齐容量计,
+        # 同一 step 内按对齐后长度降序排列 pack。
+        controller = TrainingController(workers=[object()] * 2)
+        lengths = [16, 7, 30, 8, 8, 8, 7, 10]
+        states = [canonical_state(i) for i in range(len(lengths))]
+        for state, length in zip(states, lengths):
+            state.num_tokens = length
+        config = SimpleNamespace(
+            optimizer_steps=1,
+            pack_strategy="legacy",
+            pack_seed=None,
+            pack_extra_buffer_size=1000,
+            pack_align=8,
+            pack_order="longest_first",
+        )
+        with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
+            plan = controller._build_pack_plan(states, 32, config, 1)
+
+        self.assertEqual(plan.metrics["packing/padding_tokens"], float(24 + 32 + 32 + 16 - sum(lengths)))
+        self.assertEqual(plan.ranks[0].steps, (((2, 3, 4, 5), (0, 1)),))
+        self.assertEqual(plan.ranks[1].steps, (((0,), (1,)),))
 
     def test_restore_rows_rebuilds_global_order(self):
         from xtuner.v1.rl.trainer.pack import PackPlan, RankPlan, TokenBatchProto

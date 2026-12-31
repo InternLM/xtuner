@@ -20,7 +20,7 @@ from xtuner.v1.rl.distillation import (
 )
 from xtuner.v1.rl.loss import DistillationLossConfig, GRPOLossConfig
 from xtuner.v1.rl.trainer.controller import TrainingController
-from xtuner.v1.rl.trainer.pack import RLDataPacker, get_lpt_pack_infos
+from xtuner.v1.rl.trainer.pack import RLDataPacker, get_lpt_pack_infos, pack_capacity
 
 
 def _greedy_reference_plan(
@@ -658,6 +658,8 @@ class TestDistillationPackingIntegration(unittest.TestCase):
             pack_strategy=strategy,
             pack_seed=None,
             pack_extra_buffer_size=0,
+            pack_align=None,
+            pack_order="plan",
             loss_cfg=GRPOLossConfig(policy_loss_cfg={"loss_type": "vanilla"}, loss_reduction=reduction),  # type: ignore[arg-type]
         )
         workers[0].get_data_replicate_size.remote.return_value = rep
@@ -718,6 +720,102 @@ class TestDistillationPackingIntegration(unittest.TestCase):
         ]
         with patch.object(multi, "train_teacher_indices", side_effect=AssertionError("must bypass")):
             self._fit(trials, workers_n=2, cap=128, steps=2, reduction="sample", distillation=multi)
+
+
+class TestPackAlignAndOrder(unittest.TestCase):
+    PACK_MAX_LENGTH = 32
+
+    def _make_packer(self, **overrides: object) -> RLDataPacker:
+        options: dict[str, object] = {
+            "pack_max_length": self.PACK_MAX_LENGTH,
+            "world_size": 2,
+            "data_replicate_size": 1,
+            "optimizer_steps": 1,
+            "pack_strategy": "legacy",
+        }
+        return RLDataPacker(**{**options, **overrides})  # type: ignore[arg-type]
+
+    def test_pack_capacity(self) -> None:
+        # 行为:pack 容量按对齐取能容纳真实 token 的最小倍数,空 pack 取一个倍数。
+        self.assertEqual(pack_capacity(0, 32, None), 32)
+        self.assertEqual(pack_capacity(13, 32, None), 32)
+        self.assertEqual(pack_capacity(0, 32, 8), 8)
+        self.assertEqual(pack_capacity(1, 32, 8), 8)
+        self.assertEqual(pack_capacity(13, 32, 8), 16)
+        self.assertEqual(pack_capacity(32, 32, 8), 32)
+
+    def test_pack_align_must_divide_pack_max_length(self) -> None:
+        # 行为:对齐必须为正且整除 pack_max_length。
+        for pack_align in (0, -8, 7):
+            with self.subTest(pack_align=pack_align), self.assertRaisesRegex(ValueError, "pack_align"):
+                self._make_packer(pack_align=pack_align)
+
+    def test_unknown_pack_order_raises(self) -> None:
+        # 行为:未知的 pack 顺序立即报错。
+        with self.assertRaisesRegex(ValueError, "pack order"):
+            self._make_packer(pack_order="shortest_first")  # type: ignore[arg-type]
+
+    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
+    def test_pack_align_counts_each_pack_at_its_own_capacity(self) -> None:
+        # Greedy packs: [16, 7] -> 23, [30] -> 30, [8, 8, 8, 7] -> 31, [10, 8, 6] -> 24. They are dealt
+        # one at a time to the two DP ranks, so rank 0 holds the first and third, rank 1 the rest.
+        lengths = [16, 7, 30, 8, 8, 8, 7, 10, 8, 6]
+
+        plan, padding = self._make_packer(pack_align=8).pack(lengths)
+
+        packs = [pack for rank in plan for step in rank for pack in step]
+        self.assertEqual([[lengths[i] for i in pack] for pack in packs], [[16, 7], [8, 8, 8, 7], [30], [10, 8, 6]])
+        self.assertEqual(padding, 24 + 32 + 32 + 24 - sum(lengths))
+        self.assertEqual(plan, self._make_packer().pack(lengths)[0])
+        self.assertEqual(self._make_packer().pack(lengths)[1], 4 * self.PACK_MAX_LENGTH - sum(lengths))
+
+    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
+    def test_pack_align_empty_pack_takes_one_multiple(self) -> None:
+        # 行为:空调度 slot 按一个对齐倍数计 padding,而非整段 pack_max_length。
+        # Five packs of 24, 30, 23, 23 and 31 tokens; the sixth slot is empty.
+        lengths = [10, 8, 6, 30, 16, 7, 12, 4, 7, 20, 2, 9]
+
+        plan, padding = self._make_packer(pack_align=8).pack(lengths)
+
+        self.assertEqual(plan[1][0][-1], [])
+        self.assertEqual(padding, 24 + 32 + 24 + 24 + 32 + 8 - sum(lengths))
+
+    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
+    def test_pack_plan_metrics_use_aligned_capacity(self) -> None:
+        # 行为:plan() 统计与 pack() 对齐后的 padding 一致,效率按对齐后总 token 计算。
+        lengths = [16, 7, 30, 8, 8, 8, 7, 10, 8, 6]
+        packer = self._make_packer(pack_align=8, pack_order="longest_first")
+
+        plan = packer.plan(lengths)
+
+        _, padding = packer.pack(lengths)
+        self.assertEqual(plan.metrics["packing/padding_tokens"], float(padding))
+        self.assertEqual(plan.metrics["packing/real_tokens"], float(sum(lengths)))
+        self.assertAlmostEqual(plan.metrics["packing/efficiency"], sum(lengths) / (sum(lengths) + padding))
+
+    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
+    def test_longest_first_runs_the_padded_longest_packs_first(self) -> None:
+        # 行为:longest_first 按对齐后长度降序排同一 step 内的 pack,不改变样本归属。
+        lengths = [16, 7, 30, 8, 8, 8, 7, 10, 8, 6]
+        dealt = [[[[0, 1], [3, 4, 5, 6]]], [[[2], [7, 8, 9]]]]
+
+        plan, padding = self._make_packer(pack_align=8, pack_order="longest_first").pack(lengths)
+
+        # Rank 0's second pack pads to 32 against 24, so it moves to the first slot.
+        self.assertEqual(plan, [[[[3, 4, 5, 6], [0, 1]]], [[[2], [7, 8, 9]]]])
+        self.assertEqual(self._make_packer(pack_align=8).pack(lengths)[0], dealt)
+        self.assertEqual(padding, self._make_packer(pack_align=8).pack(lengths)[1])
+
+    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
+    def test_longest_first_breaks_ties_by_attention_cost(self) -> None:
+        # 行为:对齐后长度相同的 pack 按样本长度平方和(注意力开销)降序。
+        # Every pack pads to 32; the squared sample lengths order [20, 2, 9] > [16, 7] > [10, 8, 6].
+        lengths = [10, 8, 6, 30, 16, 7, 12, 4, 7, 20, 2, 9]
+
+        plan, padding = self._make_packer(pack_order="longest_first").pack(lengths)
+
+        self.assertEqual(plan, [[[[9, 10, 11], [4, 5], [0, 1, 2]]], [[[3], [6, 7, 8], []]]])
+        self.assertEqual(padding, 6 * self.PACK_MAX_LENGTH - sum(lengths))
 
 
 if __name__ == "__main__":

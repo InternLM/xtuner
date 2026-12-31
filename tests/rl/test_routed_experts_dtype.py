@@ -10,6 +10,7 @@ Covered behavior:
     - test_sequence_context_split_does_not_mutate_full_length_fields: SP 切分不覆写原全长路由、位置与模态标记
     - test_mixed_pack_sp_shard_bit_exact_parity: 混合 pack（含 0/1 行首 chunk 的 drop=1）逐比特一致
     - test_empty_pack_and_dummy_pack_sp_shard_parity: 空 pack / dummy pack 含 torch.roll 非零相位与尾零
+    - test_pack_align_short_and_empty_pack_sp_shard_parity: pack_align 下短 pack / 空 pack 的路由分片逐比特一致
     - test_int32_routes_match_reference_across_sp_ranks: SGLang int32 路由表在 SP>1 下逐比特一致
     - test_uint16_overflow_fails_symmetrically_across_sp_ranks: 本 rank 分片外的坏值也对称报错
     - test_row_count_mismatch_fails_symmetrically_across_sp_ranks: 行数错配在全 SP rank 对称断言
@@ -127,6 +128,7 @@ def _batch(
     *,
     model_cfg: SimpleNamespace,
     pack_max_length: int,
+    pack_align: int | None = None,
     has_routed_experts: bool = True,
 ) -> TrainBatch:
     return TrainBatch(
@@ -140,6 +142,7 @@ def _batch(
         },
         DistillationTrainerAdapter(None),
         pack_max_length=pack_max_length,
+        pack_align=pack_align,
         model_cfg=model_cfg,  # type: ignore[arg-type]
         teacher_loss_keys=[],
         distillation_config=None,
@@ -358,6 +361,37 @@ class TestRoutedExpertsSPPreSharding:
                 assert pack.seq_ctx.rollout_routed_experts.shape == (shard_size, 2, 2)
                 assert pack.seq_ctx.rollout_routed_experts.dtype == torch.uint16
                 assert torch.equal(pack.seq_ctx.rollout_routed_experts, reference.rollout_routed_experts)
+
+    @pytest.mark.parametrize("sp_size", [1, 4, 5])
+    def test_pack_align_short_and_empty_pack_sp_shard_parity(self, sp_size, monkeypatch):
+        # 行为：pack_align 下短 pack 物化到对齐长度(9 -> 16)、空 pack 取一个倍数(8),
+        # 真实路由与尾 padding 在 SP 各 rank 上与全长 split 逐比特一致。
+        store = _RouteStore()
+        monkeypatch.setattr("xtuner.v1.rl.trainer.train_batch.ray.get", store.get)
+        routes = _routes(np.arange(36) % 8)
+        batch = _batch(
+            [_state(list(range(10, 20)), routed_experts=store.put(routes))],
+            model_cfg=_language_cfg(n_routed_experts=8),
+            pack_max_length=32,
+            pack_align=8,
+        )
+        padding = _expected_padding_routes(7, global_start=9, num_layers=2, num_experts=2, n_routed_experts=8)
+        expected_short = np.concatenate([routes, padding], axis=0)
+        empty_padding = _expected_padding_routes(8, global_start=0, num_layers=2, num_experts=2, n_routed_experts=8)
+        shard_size_short = math.ceil(16 / sp_size)
+        shard_size_empty = math.ceil(8 / sp_size)
+
+        for rank in range(sp_size):
+            mesh = _FakeSPMesh(sp_size, rank)
+            (short_pack,) = list(batch.iter_packs([(0,)], _spec(sp_mesh=mesh)))
+            short_reference = _reference_split(batch, (0,), expected_short, mesh)
+            assert short_pack.seq_ctx.rollout_routed_experts.shape == (shard_size_short, 2, 2)
+            assert torch.equal(short_pack.seq_ctx.rollout_routed_experts, short_reference.rollout_routed_experts)
+            (empty_pack,) = list(batch.iter_packs([()], _spec(sp_mesh=mesh)))
+            empty_reference = _reference_split(batch, (), empty_padding, mesh)
+            for pack in (empty_pack, batch.make_dummy_pack(_spec(sp_mesh=mesh), length=8)):
+                assert pack.seq_ctx.rollout_routed_experts.shape == (shard_size_empty, 2, 2)
+                assert torch.equal(pack.seq_ctx.rollout_routed_experts, empty_reference.rollout_routed_experts)
 
     @pytest.mark.parametrize("sp_size", [1, 4])
     def test_int32_routes_match_reference_across_sp_ranks(self, sp_size):

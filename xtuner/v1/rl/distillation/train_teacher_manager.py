@@ -184,8 +184,9 @@ class TrainTeacherManager:
             or _has_torch_compile_enabled(model_cfg)
             or getattr(text_cfg, "dispatcher", None) == "agrs"
         ):
-            # Float8、torch.compile 的 per-shape 重编译与 AGRS 等长通信都要求固定 pack_max_length。
-            return None if real_len is not None else (pack_max_length or required_length)
+            # Float8、torch.compile 的 per-shape 重编译与 AGRS 等长通信都要求固定 pack_max_length;
+            # 显式返回长度而非 None，否则 iter_packs 会按 Student 的 pack_align 缩小形状。
+            return pack_max_length or required_length
         base_length = (
             max(real_len, required_length)
             if real_len is not None

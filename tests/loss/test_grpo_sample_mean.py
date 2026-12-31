@@ -138,6 +138,8 @@ def test_controller_trial_packing_and_step_boundary():
             pack_strategy="lpt",
             pack_seed=None,
             pack_extra_buffer_size=0,
+            pack_align=None,
+            pack_order="plan",
             loss_cfg=GRPOLossConfig(policy_loss_cfg=POLICY, loss_reduction="sample"),
         )
         workers[0].get_data_replicate_size.remote.return_value = 1

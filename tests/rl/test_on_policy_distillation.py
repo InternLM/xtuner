@@ -61,6 +61,7 @@ Coverage map (one level per TestClass, one level per test):
   - test_kda_fla_sp_floor_runtime_and_guards
   - test_float8_teacher_falls_back_to_fixed_pack_max_length
   - test_torch_compile_teacher_fixed_length_fallback_semantics
+  - test_collect_targets_pack_align_keeps_fixed_and_dynamic_teacher_lengths
   - test_compose_without_outer_compile_cfg_checks_text_config
   - test_agrs_teacher_falls_back_to_fixed_pack_max_length
 - TestDistillationLossMetrics: loss kwargs plumbing and metric finalization.
@@ -1183,6 +1184,7 @@ class TestCollectTargets(unittest.TestCase):
         distill_cfg: DistillationConfig,
         *,
         pack_max_length: int,
+        pack_align: int | None = None,
         teacher_loss_keys: list[str],
         has_routed_experts: bool = False,
         use_3d: bool = False,
@@ -1199,6 +1201,7 @@ class TestCollectTargets(unittest.TestCase):
             },
             adapter if adapter is not None else DistillationTrainerAdapter(distill_cfg),
             pack_max_length=pack_max_length,
+            pack_align=pack_align,
             model_cfg=SimpleNamespace(n_routed_experts=8, num_hidden_layers=2, num_experts_per_tok=2),  # type: ignore[arg-type]
             teacher_loss_keys=teacher_loss_keys,
             distillation_config=distill_cfg,
@@ -2093,6 +2096,81 @@ class TestCollectTargets(unittest.TestCase):
                 manager.collect_targets(batch, device="cpu")
 
                 self.assertEqual(seen, [expected_length])
+
+    def test_collect_targets_pack_align_keeps_fixed_and_dynamic_teacher_lengths(self) -> None:
+        # 行为:Student 的 pack_align 只影响未显式指定 pad_to 的 pack;自建分块的 Teacher 显式长度优先,
+        # 固定形状 Teacher 仍按 pack_max_length 前向,动态 Teacher 按真实长度,0 命中与空 batch 跑缩小 dummy。
+        pack_max_length, pack_align = 256, 16
+        model_cfgs = [Qwen3Dense4BConfig(compile_cfg=None), Qwen3Dense4BConfig(compile_cfg=False)]
+        data_source_teacher_map = {"f": "fixed", "d": "dynamic"}
+        distill_cfg = self._distill_config(
+            _make_loss_config(),
+            teacher_names=["fixed", "dynamic"],
+            model_cfgs=model_cfgs,
+            data_source_teacher_map=data_source_teacher_map,
+        )
+        seen: dict[str, list[int]] = {"fixed": [], "dynamic": []}
+
+        def record(name: str):
+            def _forward(seq_ctx: Any, loss_ctx: Any) -> dict[str, Any]:
+                seen[name].append(int(seq_ctx.input_ids.shape[1]))
+                return {"loss": seq_ctx.input_ids.float(), "logits": None}
+
+            return _forward
+
+        manager = self._make_manager(
+            ["fixed", "dynamic"],
+            model_cfgs,
+            [MagicMock(side_effect=record("fixed")), MagicMock(side_effect=record("dynamic"))],
+            data_source_teacher_map=data_source_teacher_map,
+        )
+        teacher_loss_keys = ["teacher_indices", "teacher_logprobs"]
+        # 短样本(shifted 长度 2)路由到动态 Teacher;4 token 样本路由到固定形状 Teacher。
+        short_state = self._state(1, prompt=[10, 11], response=[20], data_source="d")
+        fixed_state = self._state(2, prompt=[100, 101], response=[102, 103, 104], data_source="f")
+        batch = self._train_batch(
+            [short_state, fixed_state],
+            distill_cfg,
+            pack_max_length=pack_max_length,
+            pack_align=pack_align,
+            teacher_loss_keys=teacher_loss_keys,
+        )
+        # Student 默认 pack 按 16 对齐(short_state shifted 2 -> 16),但 Teacher 走显式长度。
+        (student_pack,) = list(
+            batch.iter_packs([(0,)], PackSpec(need_visual=False, need_routed_experts=False, device="cpu"))
+        )
+        self.assertEqual(student_pack.seq_ctx.input_ids.shape[1], 16)
+
+        manager.collect_targets(batch, device="cpu")
+        self.assertEqual(seen, {"fixed": [pack_max_length], "dynamic": [2]})
+
+        # 只命中固定形状 Teacher 时,动态 Teacher 的 0 命中 dummy 缩到 128,固定形状仍为 pack_max_length。
+        seen["fixed"].clear()
+        seen["dynamic"].clear()
+        fixed_only = self._train_batch(
+            [fixed_state],
+            distill_cfg,
+            pack_max_length=pack_max_length,
+            pack_align=pack_align,
+            teacher_loss_keys=teacher_loss_keys,
+        )
+        with patch.object(manager, "_global_max_count", side_effect=[1, 1]):
+            manager.collect_targets(fixed_only, device="cpu")
+        self.assertEqual(seen, {"fixed": [pack_max_length], "dynamic": [128]})
+
+        # 空 batch 在两个 Teacher 均全局 active 时也按同一 dummy 契约前向。
+        seen["fixed"].clear()
+        seen["dynamic"].clear()
+        empty_batch = self._train_batch(
+            [],
+            distill_cfg,
+            pack_max_length=pack_max_length,
+            pack_align=pack_align,
+            teacher_loss_keys=teacher_loss_keys,
+        )
+        with patch.object(manager, "_global_max_count", side_effect=[1, 1]):
+            manager.collect_targets(empty_batch, device="cpu")
+        self.assertEqual(seen, {"fixed": [pack_max_length], "dynamic": [128]})
 
     def test_compose_without_outer_compile_cfg_checks_text_config(self) -> None:
         # 外层缺少 compile_cfg 的组合配置仍根据 text_config 决定是否回退固定长度。

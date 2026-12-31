@@ -9,6 +9,8 @@ Covered behavior:
   (labels=-100, advantages/rollout_logprobs=0, teacher_indices=-1, top-k
   teacher tensors zero-padded, 3D positions arange, routed experts dummy ids).
 - template keys materialize on empty packs; mixed presence fails fast.
+- pack_align rounds default pack lengths up to the next multiple, explicit pad_to wins,
+  and empty packs take one aligned multiple including dummy routed experts.
 """
 
 import unittest
@@ -77,6 +79,7 @@ def _make_batch(
     *,
     distillation_config: DistillationConfig | None = None,
     pack_max_length: int | None = None,
+    pack_align: int | None = None,
     use_3d: bool = False,
     pack_loss_keys: list[str] | None = None,
     has_routed_experts: bool = False,
@@ -94,6 +97,7 @@ def _make_batch(
         attr,  # type: ignore[arg-type]
         DistillationTrainerAdapter(distillation_config),
         pack_max_length=pack_max_length,
+        pack_align=pack_align,
         model_cfg=config.model_cfg,  # type: ignore[arg-type]
         teacher_loss_keys=_teacher_loss_keys(distillation_config),
         distillation_config=distillation_config,
@@ -564,6 +568,53 @@ class TestTrainBatchPack(unittest.TestCase):
         self.assertEqual(empty_pos.seq_ctx.num_padding, 4)
         self.assertEqual(empty_pos.loss_fields["shifted_labels"].shape, (1, 4))
         self.assertEqual(empty_pos.loss_fields["trial_grad_tokens"].shape, (1, 4))
+
+    def test_pack_align_pads_to_the_nearest_multiple(self) -> None:
+        # 行为:未指定 pad_to 时按 pack_align 向上取整到能容纳真实 token 的最小倍数。
+        first = _make_state(uid=1, response_ids=[20, 21], logprobs=[0.1, 0.2])
+        second = _make_state(uid=2, prompt_ids=[30, 31], response_ids=[40], logprobs=[-0.3])
+
+        batch = _make_batch([first, second], [1.0, 2.0], pack_max_length=16, pack_align=4)
+        pack = _pack(batch, (0, 1))
+        seq_ctx = pack.seq_ctx
+
+        self.assertEqual(seq_ctx.input_ids.shape[1], 8)
+        self.assertEqual(seq_ctx.num_padding, 8 - 6)
+        self.assertTrue(torch.all(pack.loss_fields["shifted_labels"][0, 6:] == -100))
+        self.assertTrue(torch.all(pack.loss_fields["advantages"][0, 6:] == 0))
+
+    def test_explicit_pad_to_overrides_pack_align(self) -> None:
+        # 行为:显式 pad_to 原样优先于对齐;空 pack 的 pad_to=0 仍钳位为 1,默认取一个对齐倍数。
+        first = _make_state(uid=1, response_ids=[20, 21], logprobs=[0.1, 0.2])
+        second = _make_state(uid=2, prompt_ids=[30, 31], response_ids=[40], logprobs=[-0.3])
+        batch = _make_batch([first, second], [1.0, 2.0], pack_max_length=16, pack_align=4)
+
+        for pad_to, expected_len in ((None, 8), (6, 6), (7, 7), (10, 10), (16, 16)):
+            with self.subTest(pad_to=pad_to):
+                pack = _pack(batch, (0, 1), pad_to=pad_to)
+                self.assertEqual(pack.seq_ctx.input_ids.shape[1], expected_len)
+                self.assertEqual(pack.seq_ctx.num_padding, expected_len - 6)
+
+        for pad_to, expected_len in ((None, 4), (0, 1), (2, 2), (10, 10)):
+            with self.subTest(empty_pad_to=pad_to):
+                pack = _pack(batch, (), pad_to=pad_to)
+                self.assertEqual(pack.seq_ctx.input_ids.shape[1], expected_len)
+                self.assertEqual(pack.seq_ctx.num_padding, expected_len)
+
+    def test_pack_align_empty_pack_takes_one_multiple(self) -> None:
+        # 行为:空 pack 默认按一个对齐倍数物化,dummy 路由专家行数跟随实际长度。
+        batch = _make_batch([], pack_max_length=16, pack_align=4, has_routed_experts=True)
+
+        pack = _pack(batch, (), need_routed_experts=True)
+
+        self.assertEqual(pack.seq_ctx.input_ids.shape[1], 4)
+        self.assertEqual(pack.seq_ctx.num_padding, 4)
+        self.assertEqual(tuple(pack.seq_ctx.rollout_routed_experts.shape), (4, 1, 1))
+
+    def test_pack_align_must_divide_pack_max_length(self) -> None:
+        # 行为:pack_align 不整除 pack_max_length 时构造 TrainBatch 直接报错。
+        with self.assertRaisesRegex(ValueError, "must divide pack_max_length"):
+            _make_batch([], pack_max_length=16, pack_align=6)
 
 
 class TestConfiguredTeacherLossKeys(unittest.TestCase):

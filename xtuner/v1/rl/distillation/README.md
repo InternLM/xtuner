@@ -15,7 +15,7 @@
 1. 每条样本在 `TrainBatch` 构造期由 `DistillationTrainerAdapter` 产出标量 `teacher_index`（`O(N)` 路由，不再扫描 `torch.unique(teacher_indices)`）。
 2. 每个 Teacher 的样本按 `pack_max_length` 做 LPT 分块，经 `batch.iter_packs(chunks, spec, pad_to=[...])` 逐 chunk 物化；每个 chunk 只驻留一份已解析视觉张量。
 3. Teacher `spec` 由 `PackSpec.from_model_cfg(entry.model_cfg, need_routed_experts=False, position_layout=..., sp_mesh=..., device=...)` 推导；纯文本 Teacher 自动得到 `need_visual=False, position_layout="2d"`。收到真实像素时在 `ray.get` 前直接报错；无像素的纯文本样本才清理冗余元数据并使用 `(1, T)` 位置。
-4. 分块长度统一由 `_resolve_teacher_pack_length` 解析：真实 chunk 只 pad 到自身 token 数（`min(max(real_len, sp_size*min_local_len), pack_max_length)`）；`dispatcher="agrs"`、开启 Float8 或启用 `torch.compile` 的 Teacher 回退固定 `pack_max_length`，避免变长通信与 per-shape 重编译；SP 下先按 `ceil(pack_max_length/sp_size) >= min_sp_local_length` 预检 KDA FLA 下界。
+4. 分块长度统一由 `_resolve_teacher_pack_length` 解析：真实 chunk 只 pad 到自身 token 数（`min(max(real_len, sp_size*min_local_len), pack_max_length)`）；`dispatcher="agrs"`、开启 Float8 或启用 `torch.compile` 的 Teacher 回退固定 `pack_max_length`，避免变长通信与 per-shape 重编译；SP 下先按 `ceil(pack_max_length/sp_size) >= min_sp_local_length` 预检 KDA FLA 下界。这些显式 `pad_to` 优先于 Student 的 `pack_align`，对齐不改变任何 Teacher（含固定形状 Teacher、0 命中 dummy 与空 batch）的前向长度。
 5. Teacher 输出只经 `pack.seq_ctx.gather_sequence()` 回到全局布局（自动裁掉 SP padding），再按样本行 `batch.set_teacher_targets()` 写回。
 6. 先跨 `WORLD` 执行 `all_reduce(MAX)` 得到 `global_chunks`；0 命中 rank 仍激活 Teacher 并跑匹配 `spec.position_layout` 的缩小 dummy pack（`_MIN_DUMMY_LENGTH=128`，SP 下按 `_DUMMY_TOKENS_PER_SP_RANK=8` 缩放），直到全局 chunk 数对齐。
 

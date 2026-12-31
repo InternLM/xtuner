@@ -906,6 +906,8 @@ class TestGAEFitSkipsGroupAdvantages(unittest.TestCase):
                     pack_strategy="legacy",
                     pack_seed=None,
                     pack_extra_buffer_size=0,
+                    pack_align=None,
+                    pack_order="plan",
                     loss_cfg=SimpleNamespace(loss_reduction="token"),
                 )
             ),
