@@ -82,6 +82,7 @@ from xtuner.v1.utils.internal_metrics import (
 )
 from xtuner.v1.utils.numa_affinity import try_bind_numa
 
+from .empty_cache import EmptyCacheConfig
 from .sp_batch_broadcast import broadcast_batch, broadcast_control, mirror_base_seed_draw
 from .toy_tokenizer import UTF8ByteTokenizer
 
@@ -470,6 +471,7 @@ class TrainerConfig(BaseModel):
     grad_norm_dtype: torch.dtype = torch.float32
     hooks_config: HooksConfig = HooksConfig()
     internal_metrics_cfg: InternalMetricsConfig | None = None
+    empty_cache_cfg: EmptyCacheConfig | None = None
 
     @model_validator(mode="after")
     def _convert_work_dir(self):
@@ -591,6 +593,7 @@ class Trainer:
         seed (int): Random seed for reproducibility.
         debug (bool): Whether to enable debug mode.
         backend (str): Backend for distributed training.
+        empty_cache_cfg (EmptyCacheConfig | None): Optional end-of-step empty_cache policy.
     """
 
     _config: TrainerConfig | None
@@ -655,6 +658,7 @@ class Trainer:
         trainer_cfg: TrainerConfig | None = None,
         hooks_config: HooksConfig = HooksConfig(),
         internal_metrics_cfg: InternalMetricsConfig | None = None,
+        empty_cache_cfg: EmptyCacheConfig | None = None,
     ):
         self._do_clip = do_clip
         self._grad_norm_dtype = grad_norm_dtype
@@ -885,6 +889,7 @@ class Trainer:
         setup_prober_list(self.exp_dir, self._profile_step, self._engine.model, prober_list)
 
         self._metrics_recorder = self._maybe_init_model_metrics_recorder(internal_metrics_cfg)
+        self._empty_cache_controller = empty_cache_cfg.build() if empty_cache_cfg is not None else None
 
     def _init_async_save_resources(self, *, async_hf_export: bool, async_checkpoint: bool) -> None:
         self._async_hf_export = async_hf_export
@@ -953,6 +958,7 @@ class Trainer:
             hooks_config=config.hooks_config,
             trainer_cfg=config,
             internal_metrics_cfg=config.internal_metrics_cfg,
+            empty_cache_cfg=config.empty_cache_cfg,
         )
         self._config = config
         self._print_training_config()
@@ -993,6 +999,9 @@ class Trainer:
                     self._engine.put_optimizer_to_device(DEVICE)
                     self._offload_optimizer_first_step = False
                 self._engine.step_optimizer(grad_norm)
+                # 步末清理紧随 step_optimizer，计入 step_time 且让日志看到真实峰值/清理后水位、存档前释放 HBM。
+                if self._empty_cache_controller is not None:
+                    self._empty_cache_controller.maybe_empty_cache(step=self._cur_step + 1)
 
             time_after_train_step = time.time()
             ProberList.after_step()

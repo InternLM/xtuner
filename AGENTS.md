@@ -70,6 +70,7 @@ RL 训练与 OPD 硬不变量：
 ## 构建、文档与测试约定
 
 - **配置与构建分离（`XXX = XXXConfig.build(...)`）**：模块实例统一由对应 `XXXConfig.build(...)` 创建——静态配置项声明在 `XXXConfig` 字段中，运行期动态参数或来自上层模块的共享配置通过 `build(...)` 入参传入，便于用户在实验 `config.py` 中声明式配置。
+- **Trainer 步末 `empty_cache` 策略**：`TrainerConfig.empty_cache_cfg`（默认 `None` 关闭）配置 `EmptyCacheConfig`（`first_step`/`interval`/`max_reserved_gib`/`min_free_gib`），经 `EmptyCacheConfig.build()` 构建控制器；`Trainer.fit()` 在 `step_optimizer` 后按 1-based 全局步号与运行内步数同步决策，CPU/无加速器接口为空操作，跨卡水位仅走 CPU Gloo `all_reduce(MAX)`（零 GPU 张量、零 NCCL，禁止按本卡水位提前分支）。
 - **文档与约定同步**：新增功能或调整项目约定、接口契约时，同步更新本 `AGENTS.md` 及对应层级目录的 `README.md`，保持代码与文档一致。
 - **模型导入与纯域棘轮**：具体家族配置一律从 `xtuner.v1.model.<family>` 导入（`xtuner/v1`、`xtuner/_testing` 与全部 `tests/` 禁用顶层 `from xtuner.v1.model import <FamilyConfig>` 垫片，`R15` 强制；`tests/{ops/core,module/core,model/core}/` 零 Rank-7 家族导入，`R15` 强制）；`R11` 零 HF 导入覆盖 Rank 1–5 与 `float8`，`R9` 模型名分支检查覆盖 Rank 1–6 与 `float8`（均含 `TYPE_CHECKING`）。
 - **单测规范（Good Tests）**：
