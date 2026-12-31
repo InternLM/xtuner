@@ -251,7 +251,11 @@ class RoleWorker(ABC):
 
         rng_file = path / f"rng_state_rank{self.rank}.pt"
         if not rng_file.is_file():
-            raise FileNotFoundError(f"Role checkpoint at {path} has no rng_state_rank{self.rank}.pt.")
+            # A checkpoint saved by fewer ranks holds nothing for this rank: it keeps the state its seed left.
+            self.logger.info(
+                f"Role checkpoint at {path} has no rng_state_rank{self.rank}.pt; keeping the seeded state"
+            )
+            return
         rng_state = torch.load(rng_file, weights_only=True)
         torch.set_rng_state(rng_state["torch"])
         if "cuda" in rng_state and torch.cuda.is_initialized():
