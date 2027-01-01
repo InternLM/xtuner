@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from xtuner.v1.data_proto.rl_data import Status
 from xtuner.v1.rl.agent_loop import IsValidSampleFn
+from xtuner.v1.rl.recovery import RecoveryWindow
 from xtuner.v1.rl.utils import await_cancellable_tasks, calculate_seq_staleness, create_task
 from xtuner.v1.utils import get_logger
 
@@ -38,6 +39,7 @@ class DisaggProduceProgress:
     target_upto_future_step: int = 0
     consumed_samples: dict[str, int] = field(default_factory=dict)
     target_samples: dict[str, int] = field(default_factory=dict)
+    recovery_windows: dict[str, RecoveryWindow] = field(default_factory=dict)
     raw_rewards_sum: dict[str, float] = field(default_factory=dict)
     raw_rewards_count: dict[str, int] = field(default_factory=dict)
     produced_samples: dict[str, int] = field(default_factory=dict)

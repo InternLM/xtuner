@@ -20,6 +20,7 @@ from xtuner.v1.data_proto.rl_data import (
     validate_rollout_group,
 )
 from xtuner.v1.rl.agent_loop import AgentLoopSpec
+from xtuner.v1.rl.recovery import RecoveryWindow
 from xtuner.v1.rl.replay_buffer import ReplayBuffer
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import (
@@ -265,6 +266,14 @@ class BaseProduceContext:
             self.progress.add_discarded(self.task_name, Status.FAILED, samples=len(group))
             await release_and_discard_rollout_groups([group])
             return False
+
+        if info := group[0].extra_fields.get("trial_recovery"):
+            window = self.progress.recovery_windows.setdefault(self.task_name, RecoveryWindow())
+            try:
+                window.record(self.consumer_step, info)
+            except RuntimeError:
+                await release_and_discard_rollout_groups([group])
+                raise
 
         if initial_status in (Status.FAILED, Status.FILTERED):
             # 失败样本和业务过滤样本都不进入 replay buffer。

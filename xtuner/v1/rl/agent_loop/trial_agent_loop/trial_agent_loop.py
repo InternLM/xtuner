@@ -51,6 +51,7 @@ from xtuner.v1.rl.observability import (
     record_admission_decision,
     record_execution_result,
 )
+from xtuner.v1.rl.recovery import GroupRecoveryConfig, admit_slots, complete_slots
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.trace_store import TraceExportStats, get_store, release_and_discard_rollout_groups
 from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
@@ -125,6 +126,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     limits: SequenceLimits
     budgets: Budgets = Budgets()
     max_concurrent_samples: int = Field(default=64, gt=0)
+    recovery: GroupRecoveryConfig | None = None
     min_valid_attempts: int = Field(default=2, ge=2)
     require_reward_variation: bool = True
     observability: bool = True
@@ -629,6 +631,12 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             if self.config.mode == "eval":
                 handed_off = True
                 return samples
+            recovery = getattr(self.config, "recovery", None)
+            if recovery and not admit_slots(samples, recovery):
+                record_admission_decision(samples, stage="group", accepted=False, reason="replaced")
+                result = await _discard_training_group(samples)
+                handed_off = True
+                return result
             observation = None
             if rollout_state and (self.config.observability or otel.enabled()):
                 directory = self.config.work_dir / "observability" if self.config.observability else None
@@ -646,6 +654,13 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             # Postprocessing can fail or filter a previously trainable Attempt.
             with observation.phase("admission/sample") if observation else nullcontext():
                 samples = await self._retain_trainable_trials(samples)
+            if recovery and not complete_slots(samples, samples[0].extra_fields["trial_recovery"]):
+                for part in samples:
+                    part.extra_fields["trial_recovery"]["outcome"] = "replaced"
+                record_admission_decision(samples, stage="group", accepted=False, reason="replaced")
+                result = await _discard_training_group(samples)
+                handed_off = True
+                return result
             with observation.phase("admission/group") if observation else nullcontext():
                 samples = await self._filter_training_group(samples)
             handed_off = True
@@ -712,6 +727,9 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             self.config.require_reward_variation
             and len({cast(dict[str, Any], part.reward)["score"] for part in attempts.values()}) < 2
         ):
+            for part in samples:
+                if info := part.extra_fields.get("trial_recovery"):
+                    info["outcome"] = "same_reward"
             record_admission_decision(samples, stage="group", accepted=False, reason="same_reward")
             return await _discard_training_group(samples)
         record_admission_decision(samples, stage="group", accepted=True, reason="accepted")

@@ -39,6 +39,7 @@ from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAda
 from xtuner.v1.rl.evaluator import EvaluatorConfig
 from xtuner.v1.rl.health_manager import RLHealthManager, _NoOpRLHealthManager
 from xtuner.v1.rl.observability import record_admission_decision
+from xtuner.v1.rl.recovery import validate_recovered_batch
 from xtuner.v1.rl.repetition import ReasoningRepetitionDetector
 from xtuner.v1.rl.replay_buffer import (
     AsyncReplayBufferConfig,
@@ -1121,8 +1122,20 @@ class BaseRLTrainer:
                 rejected_samples += len(group)
                 continue
 
-            record_admission_decision(group, stage="train", accepted=True, reason="accepted", train_step=train_step)
             valid_groups.append(group)
+
+        try:
+            validate_recovered_batch(valid_groups)
+        except ValueError:
+            for group in valid_groups:
+                record_admission_decision(
+                    group, stage="train", accepted=False, reason="recovery_budget", train_step=train_step
+                )
+            await release_and_discard_rollout_groups(train_batch)
+            train_batch.clear()
+            raise
+        for group in valid_groups:
+            record_admission_decision(group, stage="train", accepted=True, reason="accepted", train_step=train_step)
 
         if rejected_groups:
             await release_and_discard_rollout_groups(rejected_groups)

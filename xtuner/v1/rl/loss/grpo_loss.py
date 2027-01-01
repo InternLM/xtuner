@@ -4,6 +4,7 @@ from typing import Any, cast
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from pydantic import Field
 
 from xtuner.v1.utils import get_logger
 
@@ -58,6 +59,7 @@ class GRPOLossConfig(BaseRLLossConfig):
         )
     """
 
+    nominal_trials: int | None = Field(default=None, ge=1)
     _supported_reductions = ("token", "sample")
 
     @property
@@ -157,6 +159,8 @@ class GRPOLossContext(BaseRLLossContext):
         denominator = cast(torch.Tensor, sum(weight.sum() for weight in weights))
         if dist.is_initialized():
             dist.all_reduce(denominator, op=dist.ReduceOp.SUM)
+        if cfg.nominal_trials is not None:
+            denominator.fill_(cfg.nominal_trials)
         denominator.clamp_min_(1)  # 全空时所有权重均为零。
 
         for ctx, weight in zip(contexts, weights, strict=True):

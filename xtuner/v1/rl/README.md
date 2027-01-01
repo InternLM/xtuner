@@ -37,3 +37,9 @@ flowchart LR
 
 - `RL*TokenizeFn` 只服务 Reasoning RL / 直连多轮预分词；Agent RL 的数据集若配置真实多模态预分词，会白跑图像解码并被导出阶段整体丢弃。
 - Agent RL 的真实 token / logprob / MoE 路由只能来自在线会话与推理后端，不能用重新 tokenize 的文本替代。
+
+## 不完整组恢复
+
+训练显式设置 TrialAgentLoopConfig.recovery 后，仅允许整题重试耗尽且每次均有可恢复证据的名额退出。组内按 rollout_id 去重，缺少监督、后处理丢失或超过排除上限的组需替换。每个任务按消费步限制替换次数，连续无信号按候选组数换算批数。训练前再检查整批大小与排除比例。
+
+单任务单优化步可为 sample reduction 设置 GRPOLossConfig.nominal_trials 为整批名义作答数。空位只计入分母，组优势只使用有效作答。默认按有效权重和归一化。

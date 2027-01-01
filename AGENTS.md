@@ -17,6 +17,8 @@
 | 在线 TITO 代理分词与轨迹前缀树    | [Rollout README](xtuner/v1/rl/rollout/README.md)；`test_session_server_multimodal.py`、`test_session_response_payload.py`                                                                                                                                                                                                                           |
 | Reasoning RL 预分词与无状态 Codec | [RL TokenizeFn README](xtuner/v1/datasets/rl_tokenize_fn/README.md)；`test_rl_glm53_vl_tokenize_fn.py`、`test_rl_qwen3_vl_tokenize_fn.py`                                                                                                                                                                                                           |
 
+组恢复与名义分母的边界见 [RL 总览](xtuner/v1/rl/README.md) 和 `test_trial_recovery.py`。
+
 Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPUT_TOKENS`。训练恢复由 `train_on_output_limit` 单独控制，见 [Trial 训练与评测](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md) 和 `test_timeout_eval_loop.py`。
 
 只读挂载按平台区分：DBox 用 `SandboxVolume(host_path="@project|@shared|@user", sub_path=...)`；HBox 只接受 `SandboxVolume(host_path="gpfs://gpfs1|gpfs2/<真实路径>")`，客户端把 `sub_path` 拼进 `host.path` 且请求体不发 `subPath`（HBox 会静默忽略该字段），路径须先 `resolve()` 掉 symlink。
