@@ -36,6 +36,9 @@ def observe_trial(fn: SampleFn) -> SampleFn:
         if state.session_id is None or not (self.config.observability or otel.enabled()):
             return await fn(self, state, **kwargs)
         identity = {
+            **state.extra_fields.get("sampling_observation", {}).get("identity", {}),
+            "attempt_index": state.extra_fields.get("attempt_index", 0),
+            "attempt_id": str(state.session_id),
             "run_id": self.config.model_name,
             "session_id": str(state.session_id),
             "task_key": list(state.extra_fields["task"]["key"]),

@@ -51,6 +51,7 @@ from xtuner.v1.rl.observability import (
     record_admission_decision,
     record_execution_result,
 )
+from xtuner.v1.rl.observability.sampling import observe_answer
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.trace_store import TraceExportStats, get_store, release_and_discard_rollout_groups
 from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
@@ -608,7 +609,17 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         handed_off: bool = False
 
         async def _run_one(state: RolloutState) -> list[RolloutState]:
-            parts = await self.generate_sample(state, enable_partial_rollout=enable_partial_rollout)
+            with observe_answer(state) as summary:
+                parts = await self.generate_sample(state, enable_partial_rollout=enable_partial_rollout)
+                if parts and state.extra_fields.get("sampling_observation"):
+                    first = parts[0]
+                    summary.update(
+                        status=first.status.value,
+                        last_session_id=str(first.session_id),
+                        score=first.reward.get("score") if isinstance(first.reward, dict) else None,
+                        segments=len(parts),
+                        attempt_count=first.extra_fields.get("attempt_index", 0) + 1,
+                    )
             # Own every segment before Teacher can raise or be cancelled.
             owned.extend(parts)
             if self.config.mode == "eval":

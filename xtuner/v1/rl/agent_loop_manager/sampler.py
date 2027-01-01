@@ -9,6 +9,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizer
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.datasets.config import DataloaderConfig
 from xtuner.v1.datasets.dataloader import Dataloader
+from xtuner.v1.rl.observability.sampling import sample_group
 from xtuner.v1.rl.replay_buffer import ReplayBuffer
 from xtuner.v1.rl.utils.ray_utils import put_to_ray
 from xtuner.v1.utils import XTUNER_DETERMINISTIC
@@ -51,6 +52,8 @@ class SamplerConfig(BaseModel):
     dataloader_cfg: DataloaderConfig
     prompt_repeat_k: int = Field(default=1, ge=1)
     media_dtype: torch.dtype | None = torch.bfloat16
+    audit_directory: Path | None = None
+    audit_run_id: str = ""
 
     def build(
         self, tokenizer: PreTrainedTokenizer | PreTrainedTokenizerFast | str, replay_buffer: ReplayBuffer
@@ -62,12 +65,15 @@ class SamplerConfig(BaseModel):
         dataloader = self.dataloader_cfg.build(
             tokenizer=tokenizer_obj, dp_mesh=None, global_batch_size=1, micro_batch_size=1, seed=1
         )
-        return Sampler(
+        sampler = Sampler(
             dataloader=dataloader,
             prompt_repeat_k=self.prompt_repeat_k,
             replay_buffer=replay_buffer,
             media_dtype=self.media_dtype,
         )
+        sampler.audit_directory = self.audit_directory
+        sampler.audit_run_id = self.audit_run_id
+        return sampler
 
 
 class _DatasetSampler:
@@ -127,6 +133,8 @@ class _DatasetSampler:
 
 
 class Sampler(_DatasetSampler):
+    audit_directory: Path | None = None
+    audit_run_id: str = ""
     _DATALOADER_FILE = "dataloader"
 
     def __init__(
@@ -145,7 +153,10 @@ class Sampler(_DatasetSampler):
             buffer_data = await self.replay_buffer.get(1, task_name=task_name, group_status=status)
             if buffer_data:
                 return buffer_data[0]
-        return self.sample_from_dataloader()
+        group = self.sample_from_dataloader()
+        if self.audit_directory is not None:
+            sample_group(self.audit_directory, self.audit_run_id, task_name, group)
+        return group
 
     def save(self, checkpoint_path: Path | str) -> None:
         """Save the sampler's dataloader state to checkpoint."""

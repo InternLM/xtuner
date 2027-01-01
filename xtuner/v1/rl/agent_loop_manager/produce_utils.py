@@ -20,6 +20,7 @@ from xtuner.v1.data_proto.rl_data import (
     validate_rollout_group,
 )
 from xtuner.v1.rl.agent_loop import AgentLoopSpec
+from xtuner.v1.rl.observability.sampling import observe_answer
 from xtuner.v1.rl.replay_buffer import ReplayBuffer
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import (
@@ -169,6 +170,9 @@ class BaseProduceContext:
     ) -> list[RolloutState]:
         # 已知失败的输入整组短路，交给既有丢弃和补采流程，不进入 agent loop。
         if any(item.status == Status.FAILED for item in rollout_state):
+            for state in rollout_state:
+                with observe_answer(state) as result:
+                    result["status"] = "not_dispatched"
             return rollout_state
         # strategy 不关心 agent_loop 是 ray actor 还是本地对象。
         # Trace viewer uses this producer-side future step to group samples by
