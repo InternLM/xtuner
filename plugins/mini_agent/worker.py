@@ -117,12 +117,13 @@ async def _run_harness_in_bridge(
         watcher = asyncio.create_task(watch_idle())
     try:
         try:
-            proc_out = await run_process_tree(
-                invocation,
-                bridge.crash_signal,
-                stderr_log=work_dir / "harness.stderr",
-                reap_descendants=req.reap_descendants,
-            )
+            with phase("worker/harness/run"):
+                proc_out = await run_process_tree(
+                    invocation,
+                    bridge.crash_signal,
+                    stderr_log=work_dir / "harness.stderr",
+                    reap_descendants=req.reap_descendants,
+                )
         finally:
             if watcher is not None:
                 watcher.cancel()

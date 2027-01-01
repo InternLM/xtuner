@@ -24,6 +24,7 @@ from mini_agent.protocol import InstallStage
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import record_production_exception
 from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import (
+    decode_worker_observation,
     observe_job,
     record_job_finished,
     record_worker_observation,
@@ -1683,6 +1684,15 @@ class SandboxRuntime:
             return Failure("RESULT_MISSING", "worker", job.id)
         envelope = ma.decode_worker_envelope(payload)
         record_worker_observation(envelope.observation, job_id=job.id, sandbox_id=job.resource.id)
+        phases = decode_worker_observation(envelope.observation) if envelope.observation else None
+        self.agent_timing = {}
+        for row in phases or ():
+            if row["phase"] == "worker/harness/run" and row.get("status") == "completed":
+                self.agent_timing["agent_run_time"] = row["duration_s"]
+            if row["phase"] == "worker/model/request":
+                self.agent_timing["model_request_s"] = (
+                    self.agent_timing.get("model_request_s", 0.0) + row["duration_s"]
+                )
         if isinstance(envelope.result, ma.AgentReport):
             self.observed_request_ids = envelope.result.observed_request_ids
         return envelope.result

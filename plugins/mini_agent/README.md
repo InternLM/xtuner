@@ -79,3 +79,5 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 - `tests/rl/test_direct_session_contracts.py` 用真实 SessionServer/Store 验证三协议、模板开关、CLI 冲突和两轮实际输入/导出；`tests/rl/test_rollout_otel_smoke.py` 联通真实 CPU Ray、HTTP 沙箱、worker、SessionServer、Store 与 OTLP。
 
 CPU 模型端使用外部 HTTP 替身；真实 CLI/后端的部署兼容性需单独联调，不能由协议测试推断。
+
+观测开启时 worker/harness/run 计时覆盖进程树运行及收尾，worker/model/request 记录每次模型调用（含服务等待）。两者嵌套，不能相加。

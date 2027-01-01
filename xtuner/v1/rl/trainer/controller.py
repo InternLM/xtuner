@@ -141,6 +141,10 @@ class TrainingController:
             estimator = self.advantage_estimator
             # Group-scalar training is the only caller of this path.
             assert not isinstance(estimator, TokenAdvantageEstimator)
+            cluster_rewards = [
+                s.extra_fields.get("training_reward", reward)
+                for s, reward in zip(session_representatives, cluster_rewards, strict=True)
+            ]
             cluster_advantages = estimator.compute(
                 torch.tensor(cluster_rewards, dtype=torch.float32), session_representatives
             )

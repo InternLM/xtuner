@@ -7,6 +7,7 @@ import json
 import logging
 from functools import partial
 from pathlib import Path
+from time import monotonic
 from typing import Annotated, Generic, Literal, Mapping
 
 from mini_agent import Failure
@@ -151,7 +152,9 @@ class SandboxTrial(Trial, Generic[OptsT]):
             return agent_stage
         agent, inputs, captured = agent_stage
         timeout = agent.failure if isinstance(agent, AgentTimeoutResult) else None
+        verify_start = monotonic()
         evidence = await self._run_verify_stage(spec, rt, inputs, captured, timeout)
+        timing = dict(getattr(rt, "agent_timing", {}), verify_s=monotonic() - verify_start)
         if isinstance(evidence, Failure):
             return evidence
         score = self._decode_grade(evidence, spec.grade_options)
@@ -159,9 +162,12 @@ class SandboxTrial(Trial, Generic[OptsT]):
             return timeout if timeout is not None and score.code == "VERIFIER_INCOMPLETE" else score
         if isinstance(agent, AgentTimeoutResult):
             # 超时回执没有请求列表，按服务端已提交顺序导出。
-            return TrialResult(score=score, terminal="AgentTimeout", observed_request_ids=None)
+            return TrialResult(score=score, terminal="AgentTimeout", observed_request_ids=None, timing=timing)
         return TrialResult(
-            score=score, terminal=agent.report.terminal, observed_request_ids=agent.report.observed_request_ids
+            score=score,
+            timing=timing,
+            terminal=agent.report.terminal,
+            observed_request_ids=agent.report.observed_request_ids,
         )
 
     def _prepare_spec(self, task: TaskInput) -> TaskSpec:

@@ -53,6 +53,7 @@ from xtuner.v1.rl.observability import (
 )
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.trace_store import TraceExportStats, get_store, release_and_discard_rollout_groups
+from xtuner.v1.rl.time_reward import apply_time_reward
 from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
 from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.rl.utils.async_utils import finish_owned
@@ -128,6 +129,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     min_valid_attempts: int = Field(default=2, ge=2)
     require_reward_variation: bool = True
     observability: bool = True
+    time_reward_weight: float = Field(default=0, ge=0, le=1)
     rate_limit_backoff_s: float = Field(default=5.0, gt=0)
     media_dtype: torch.dtype | None = torch.bfloat16
 
@@ -192,8 +194,11 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
     ) -> list[RolloutState]:
         if rollout_state.session_id is None:
             raise ValueError("TrialAgentLoop requires session_id")
+        queued_at = asyncio.get_running_loop().time()
         gate = self._admission
         async with gate.acquire() if gate is not None else self._semaphore:
+            if getattr(self.config, "time_reward_weight", 0):
+                rollout_state.extra_fields["admission_s"] = asyncio.get_running_loop().time() - queued_at
             raw_task: SerializedTaskInput = cast(SerializedTaskInput, rollout_state.extra_fields["task"])
             task: TaskInput = TaskInput.from_dict(raw_task)
             sid: str = str(rollout_state.session_id)
@@ -561,6 +566,12 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                         model_version_max=max(versions) if versions else None,
                         **event_stats,
                     )
+                if (
+                    getattr(self.config, "time_reward_weight", 0)
+                    and isinstance(execution_outcome, TrialResult)
+                    and execution_outcome.timing
+                ):
+                    state.extra_fields.update(**execution_outcome.timing, verified_score=execution_outcome.score)
                 parts = materialize_training_segments(
                     state,
                     exported,
@@ -648,6 +659,10 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 samples = await self._retain_trainable_trials(samples)
             with observation.phase("admission/group") if observation else nullcontext():
                 samples = await self._filter_training_group(samples)
+            if (weight := getattr(self.config, "time_reward_weight", 0)) and get_group_status(
+                samples
+            ) == Status.COMPLETED:
+                apply_time_reward(samples, weight)
             handed_off = True
             return samples
         finally:

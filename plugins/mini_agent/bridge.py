@@ -16,6 +16,7 @@ import httpx
 from aiohttp import web
 
 from .harness_api import HarnessOutcome
+from .observability import phase
 from .protocol import (
     AgentReport,
     Failure,
@@ -372,9 +373,10 @@ class SessionBridge:
                 return body
             if self.protocol == "anthropic":
                 self._restore_anthropic_tool_inputs(body)
-            response = await forward_model_once(
-                self.http, body, self.protocol, self.req.limits.request_seconds, trace_carrier=self.trace_carrier
-            )
+            with phase("worker/model/request"):
+                response = await forward_model_once(
+                    self.http, body, self.protocol, self.req.limits.request_seconds, trace_carrier=self.trace_carrier
+                )
             reply = response if isinstance(response, Failure) else decode_generation_reply(response, self.protocol)
             if isinstance(reply, (Failure, ContextLimitReached)):
                 # 已拿到失败/超长回执，真实 Failure 与非 Anthropic 协议继续锁存；Anthropic 超长允许客户端发起压缩或后续请求，仅在未恢复时结算。

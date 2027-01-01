@@ -210,6 +210,7 @@ class TrialResult:
     score: float
     terminal: TrialTerminal = "Complete"
     observed_request_ids: list[str] | None = None  # None 表示使用服务端提交顺序（如 Harbor 直连）。
+    timing: dict[str, float] | None = None
 
 
 class Trial(ABC):

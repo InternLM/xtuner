@@ -64,3 +64,7 @@ pytest tests/rl/test_train_batch_contract.py tests/rl/test_glm53_multimodal_inpu
   tests/rl/test_routed_experts_dtype.py tests/rl/test_mopd_old_forward_skip.py \
   tests/loss/test_distillation_old_logprobs_optional.py --durations=0
 ```
+
+## 组内时间奖励
+
+TrialAgentLoopConfig.time_reward_weight 默认为 0。开启时在原始分过滤之后，对混合组内至少两个正常完成、判题满分且有正耗时的独立会话加分。每个时间项为 weight / (1 + t / 平均耗时) 减去合格会话的平均加分。原始分保留在 reward.score，训练使用 extra_fields.training_reward。在线 worker 需启用观测，缺计时不给时间项。time_reward 事件区分准入等待、运行、模型请求和验证，运行减模型请求还包含客户端开销。
