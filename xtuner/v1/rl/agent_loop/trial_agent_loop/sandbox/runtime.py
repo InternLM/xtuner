@@ -184,6 +184,8 @@ class SandboxRuntime:
         self.default_resources: ResourceSpec = default_resources
         self.harness: ma.HarnessSpec = cfg.harness
         self.max_turns: int | None = cfg.max_turns
+        self.turn_files: tuple[str, ...] = ()
+        self.turn_payload: bytes | None = None
         self.tool_user: str | None = cfg.tool_user
         self.tool_env: dict[str, str] = cfg.resolved_tool_env()
         self.tool_env_command = tuple(cfg.tool_env_command)
@@ -1607,6 +1609,8 @@ class SandboxRuntime:
         req_path, res_path, fatal_path = prepared
         observation = current_observation()
         worker_env = dict(self.harness.env)
+        if self.turn_files:
+            worker_env["MINI_AGENT_TURN_FILES"] = json.dumps(self.turn_files)
         if observation is not None and observation.directory is not None:
             worker_env["MINI_AGENT_OBSERVABILITY"] = "1"
         try:
@@ -1685,6 +1689,12 @@ class SandboxRuntime:
         record_worker_observation(envelope.observation, job_id=job.id, sandbox_id=job.resource.id)
         if isinstance(envelope.result, ma.AgentReport):
             self.observed_request_ids = envelope.result.observed_request_ids
+            if self.turn_files:
+                extra = await self.client.download(
+                    job.resource, str(PurePosixPath(res_path).with_suffix(".turns")), timeout=timeout
+                )
+                if isinstance(extra, bytes) and len(extra) <= 12 * 1024 * 1024:
+                    self.turn_payload = extra
         return envelope.result
 
     async def _collect_worker_diagnostic(

@@ -64,3 +64,7 @@ pytest tests/rl/test_train_batch_contract.py tests/rl/test_glm53_multimodal_inpu
   tests/rl/test_routed_experts_dtype.py tests/rl/test_mopd_old_forward_skip.py \
   tests/loss/test_distillation_old_logprobs_optional.py --durations=0
 ```
+
+## 逐轮优势
+
+TrialResult.turn_scores 接收独立验证的 0 到 1 分及父动作请求 ID。仅对正常完成、原始满分的有效生成位置加 beta × 折扣累计分差。discount 为 0 表示直接分差，1 表示未折扣累计。缺测和父链不连续会切断累计。beta 默认为 0，保持标量训练路径。Trace 导出的 request_spans 为未移位的半开区间，组装时移位一次，Worker 按最终标签屏蔽共享前缀、工具输入和截断。

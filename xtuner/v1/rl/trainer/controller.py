@@ -13,6 +13,7 @@ from xtuner.v1.rl.advantage.base import AdvantageEstimator, TokenAdvantageEstima
 from xtuner.v1.rl.advantage.gae import session_token_targets
 from xtuner.v1.rl.advantage.stats import TokenStats
 from xtuner.v1.rl.distillation import DistillationTrainerAdapter
+from xtuner.v1.rl.turn_reward import turn_advantages
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import get_logger
 from xtuner.v1.utils.profile import timer
@@ -199,7 +200,7 @@ class TrainingController:
             scalars[f"tool_protocol/error_tokens/{reason}"] = float(count)
         return scalars
 
-    def _prepare_group_targets(self, prepared: _PreparedBatch, pack_plan: PackPlan) -> list[float]:
+    def _prepare_group_targets(self, prepared: _PreparedBatch, pack_plan: PackPlan) -> list[float] | list[list[float]]:
         """Estimate group-scalar advantages and install them per DP rank.
 
         Args:
@@ -216,15 +217,19 @@ class TrainingController:
             )
         data_replicate_size = ray.get(self.workers[0].get_data_replicate_size.remote())  # type: ignore[attr-defined]
         handles = []
+        rows = turn_advantages(prepared["rollout_items"], advantages)
         for worker_index, worker in enumerate(self.workers):
             rank = pack_plan.ranks[worker_index // data_replicate_size]
-            handles.append(
-                worker.set_advantages.remote(  # type: ignore[attr-defined]
-                    [advantages[index] for index in rank.global_indices]
+            payload = (
+                [advantages[index] for index in rank.global_indices]
+                if rows is None
+                else TokenBatchProto.concat(
+                    [torch.tensor(rows[index], dtype=torch.float32) for index in rank.global_indices]
                 )
             )
+            handles.append(worker.set_advantages.remote(payload))  # type: ignore[attr-defined]
         ray.get(handles, timeout=TRAIN_RAY_GET_TIMEOUT)
-        return advantages
+        return advantages if rows is None else rows
 
     def _build_trainer_log_info(
         self,
@@ -657,7 +662,7 @@ class TrainingController:
                 rollout_groups, pack_plan
             )
 
-        sample_advantages: list[float] | None = None
+        sample_advantages: list[float] | list[list[float]] | None = None
         token_stats: TokenStats | None = None
         critic_log_infos: list[WorkerLogItem] | None = None
         with self._loaded_batch(rollout_items, pack_plan, prepared["batch_attr"], data_replicate_size):

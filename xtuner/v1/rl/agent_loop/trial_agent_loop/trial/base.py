@@ -18,6 +18,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurren
 from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import record_production_exception
 from xtuner.v1.rl.observability import observe_phase
 from xtuner.v1.rl.rollout.request_gate import SessionSettlementTimeoutError
+from xtuner.v1.rl.turn_reward import TurnScores
 
 
 if TYPE_CHECKING:
@@ -210,6 +211,7 @@ class TrialResult:
     score: float
     terminal: TrialTerminal = "Complete"
     observed_request_ids: list[str] | None = None  # None 表示使用服务端提交顺序（如 Harbor 直连）。
+    turn_scores: TurnScores | None = None
 
 
 class Trial(ABC):

@@ -79,3 +79,5 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 - `tests/rl/test_direct_session_contracts.py` 用真实 SessionServer/Store 验证三协议、模板开关、CLI 冲突和两轮实际输入/导出；`tests/rl/test_rollout_otel_smoke.py` 联通真实 CPU Ray、HTTP 沙箱、worker、SessionServer、Store 与 OTLP。
 
 CPU 模型端使用外部 HTTP 替身；真实 CLI/后端的部署兼容性需单独联调，不能由协议测试推断。
+
+试验性 TurnRecorder 仅在 Runtime 显式提供 turn_files 后启用。Anthropic 的工具调用收到对应结果时捕获清单内已有的普通文件，每份快照最多 1 MiB，每个作答最多 16 份、8 MiB。提交结果独立于快照。无法确认的工具结果不推测分数。

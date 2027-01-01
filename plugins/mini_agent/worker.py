@@ -221,6 +221,10 @@ async def run_worker(request_file: Path, result_file: Path) -> None:
         run_error: BaseException | None = None
         try:
             async with SessionBridge(req, adapter.protocol) as bridge:
+                if files := os.environ.pop("MINI_AGENT_TURN_FILES", None):
+                    from .turns import TurnRecorder
+
+                    bridge.turn_recorder = TurnRecorder(req.workspace, json.loads(files))
                 ctx = HarnessContext(
                     workspace=req.workspace,
                     instruction=req.instruction,
@@ -245,6 +249,11 @@ async def run_worker(request_file: Path, result_file: Path) -> None:
                     result = Failure("AGENT_TIMEOUT", "harness", "agent execution timed out")
 
             bridge.raise_if_crashed()
+            if bridge.turn_recorder:
+                try:
+                    bridge.turn_recorder.publish(result_file.with_suffix(".turns"))
+                except OSError:
+                    pass  # The primary result owns the attempt.
         except BaseException as exc:
             if req.reap_descendants:
                 raise

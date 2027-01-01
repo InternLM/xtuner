@@ -54,6 +54,7 @@ from xtuner.v1.rl.observability import (
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.trace_store import TraceExportStats, get_store, release_and_discard_rollout_groups
 from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
+from xtuner.v1.rl.turn_reward import TurnScores
 from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
@@ -571,6 +572,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     processor=self.processor,
                     tool_detector=self.tool_detector,
                     mask_glm_tool_errors=self.config.glm_tool_protocol_mode == "mask",
+                    turn_scores=execution_outcome.turn_scores if isinstance(execution_outcome, TrialResult) else None,
                     media_dtype=self.config.media_dtype,
                 )
             except Exception as exc:
@@ -741,6 +743,7 @@ def materialize_training_segments(
     processor: Any = None,
     tool_detector: GLMToolDetector | None = None,
     mask_glm_tool_errors: bool = False,
+    turn_scores: TurnScores | None = None,
     media_dtype: torch.dtype | None = torch.bfloat16,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its
@@ -805,6 +808,12 @@ def materialize_training_segments(
                     tool_detector=tool_detector,
                     mask_errors=mask_glm_tool_errors,
                 )
+            if turn_scores and score == 1 and terminal == "Complete":
+                assert part.labels is not None
+                targets = turn_scores.align(item.get("request_spans", ()), part.labels)
+                part.extra_fields["turn_targets"] = targets
+                if obs := current_observation():
+                    obs.emit("turn_targets", segment=index, targets=targets)
         if recovery is not None and supervised_tokens == 0:
             return Failure("TRACE_INCOMPLETE", "trace", f"{recovery.stage} trace has no supervised tokens")
         handed_off = True

@@ -126,6 +126,7 @@ def _materialize_chain(
     image_data: list[Any] = []
     image_data_in_response = False
 
+    spans = []
     for idx, node in enumerate(path):
         # Prompt 增量恒为 IGN(-100)；非首轮增量沿用本轮 model_step 占位以对齐 response_model_steps
         p_len = len(node.prompt_delta_ids)
@@ -142,6 +143,8 @@ def _materialize_chain(
         # 生成区：先多分支 Claim 去重 -> 再按策略做截断轮掩码 -> 最后对仍有监督的轮采集 ToolTurn
         c_start = len(input_ids)
         c_len = len(node.completion_ids)
+        if include_provenance:
+            spans.append((node.request_id, c_start, c_start + c_len))
         input_ids.extend(node.completion_ids)
         logprobs.extend(node.completion_logprobs)
         versions.extend([node.model_step] * c_len)
@@ -179,6 +182,7 @@ def _materialize_chain(
         "tool_call_count": tool_call_count,
     }
     if include_provenance:
+        out["request_spans"] = spans
         out["response_model_steps"] = versions[len(prompt_ids) :]
         out["request_ids"] = [n.request_id for n in path if n.request_id is not None]
     if include_finish_reason:

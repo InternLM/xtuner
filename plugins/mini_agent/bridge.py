@@ -215,6 +215,7 @@ class SessionBridge:
         self.anthropic_tool_inputs: dict[tuple[str, str], tuple[JsonObject, JsonObject]] = {}
         self._crash_signal: asyncio.Future[int] | None = None
         self.observed_request_ids: list[str] = []
+        self.turn_recorder = None
         # 在途模型请求数：>0 时 turn 间空闲计时完全冻结（RequestGate 排队/权重更新/长 GPU 推理）。
         self.in_flight_requests = 0
         self._idle_since = time.monotonic()
@@ -372,6 +373,8 @@ class SessionBridge:
                 return body
             if self.protocol == "anthropic":
                 self._restore_anthropic_tool_inputs(body)
+                if self.turn_recorder:
+                    self.turn_recorder.before_request(body["messages"])
             response = await forward_model_once(
                 self.http, body, self.protocol, self.req.limits.request_seconds, trace_carrier=self.trace_carrier
             )
@@ -385,6 +388,8 @@ class SessionBridge:
             self.observed_request_ids.append(reply["id"])
             if self.protocol == "anthropic":
                 self._remember_anthropic_tool_inputs(body, reply)
+                if self.turn_recorder:
+                    self.turn_recorder.received(reply)
             if self.protocol == "responses":
                 response, history = chat_to_responses(reply, body["messages"])
                 # Responses instructions apply only to the current request.
