@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
@@ -185,6 +185,7 @@ class TrialContext:
     budgets: Budgets
     model: ma.ModelSettings
     rollout_ctl: RolloutControllerProxy
+    capture_timing: bool = field(default=False, kw_only=True)
     fail_fast: bool = False
     judger: RemoteJudger | None = None
 

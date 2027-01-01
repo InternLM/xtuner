@@ -214,6 +214,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 session_id=sid,
                 output_dir=self.config.work_dir / "attempts" / sid,
                 budgets=resolve_task_budgets(self.config.budgets, task.data),
+                capture_timing=self.config.mode == "train" and bool(getattr(self.config, "time_reward_weight", 0)),
                 model=ModelSettings(
                     url=self.config.model_url,
                     session_id=sid,

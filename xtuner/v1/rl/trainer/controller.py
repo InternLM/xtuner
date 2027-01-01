@@ -142,7 +142,7 @@ class TrainingController:
             # Group-scalar training is the only caller of this path.
             assert not isinstance(estimator, TokenAdvantageEstimator)
             cluster_rewards = [
-                s.extra_fields.get("training_reward", reward)
+                s.extra_fields["training_reward"] if "wall_clock_bonus" in s.extra_fields else reward
                 for s, reward in zip(session_representatives, cluster_rewards, strict=True)
             ]
             cluster_advantages = estimator.compute(

@@ -154,7 +154,11 @@ class SandboxTrial(Trial, Generic[OptsT]):
         timeout = agent.failure if isinstance(agent, AgentTimeoutResult) else None
         verify_start = monotonic()
         evidence = await self._run_verify_stage(spec, rt, inputs, captured, timeout)
-        timing = dict(getattr(rt, "agent_timing", {}), verify_s=monotonic() - verify_start)
+        timing = (
+            dict(getattr(rt, "agent_timing", {}), verify_s=monotonic() - verify_start)
+            if self.ctx.capture_timing
+            else None
+        )
         if isinstance(evidence, Failure):
             return evidence
         score = self._decode_grade(evidence, spec.grade_options)
