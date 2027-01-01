@@ -377,3 +377,7 @@ flowchart LR
 ## 同文本独立采样契约
 
 会话存储采用 `SessionForest` 2-RPC 模型：同 SID、同完整文本再次生成（含 0-token 空回复）作为独立兄弟节点落盘并各自保留真实采样结果，重复 `request_id` 显式拒写，同 SID 并发仍由请求门控拒绝。显式续接较早的同文本请求仍未支持；公开行为回归见 [`test_session_server_forest_blackbox.py`](../../../../../tests/rl/session_server/test_session_server_forest_blackbox.py) 的 `test_same_full_text_independent_writes_return_200_siblings`。
+
+## Trial retries
+
+TrialAgentLoopConfig.retry defaults to None and is ignored in evaluation. TrialRetryConfig selects observe or enforce. Allow only known post-cleanup receipts. Each retry uses a fresh SID and the original prompt and seed. An owned read can retry a lost Ray return against the same finalized forest. A wait window never starts another request. The overall budget limits admission of new attempts and never interrupts cleanup. Grader outputs must be explicitly declared. Recovery metadata is retained under trial_failures and trial_resolution.

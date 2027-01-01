@@ -125,9 +125,14 @@ class RolloutTraceStore:
         include_tool_turns: bool = False,
         picker: LeafPicker | None = None,
         clean_leaf_first_tie_break: bool = False,
+        settled_read: bool = False,
     ):
         """Return exported traces, Failure when incomplete, or (traces, stats)
         when requested."""
+        if settled_read:
+            forest = self.forests.get(session_id)
+            if forest is None or forest.phase is not SessionPhase.FINALIZED:
+                raise RuntimeError("cannot replay an absent or unsealed trace")
         pipeline = ExportPipeline.from_legacy_flags(
             matcher=self.matcher,
             enable_last_assistant_rollback=enable_last_assistant_rollback,

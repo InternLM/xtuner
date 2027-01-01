@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurrencyGate
 from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import record_production_exception
+from xtuner.v1.rl.agent_loop.trial_agent_loop.retry import SettledFailure
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import read_project_quota
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import (
     AgentTimeoutResult,
@@ -137,6 +138,9 @@ class SandboxTrial(Trial, Generic[OptsT]):
         if sandbox_runtime.cleanup_failure is not None:
             logger.warning("Sandbox cleanup failed sid=%s original_outcome=%s", ctx.session_id, outcome)
             return sandbox_runtime.cleanup_failure
+        if ctx.capture_retry_facts and isinstance(outcome, Failure) and sandbox_runtime.retry_safe:
+            # 只有 grader 指定的文件缺失才有资格重跑，worker 缺报告不能混入。
+            return SettledFailure(outcome.code, outcome.phase, outcome.detail, getattr(self, "_missing_grade", None))
         return outcome
 
     async def run_task(self, task: TaskInput, sandbox_runtime: SandboxRuntime) -> TrialResult | Failure:
@@ -264,6 +268,11 @@ class SandboxTrial(Trial, Generic[OptsT]):
             # 只有验分命令本身无分才回落，准备、恢复和释放失败仍原样交回。
             if timeout is not None and evidence.code in {"JOB_TIMEOUT", "RESULT_MISSING"}:
                 return timeout
+            if self.ctx.capture_retry_facts:
+                if evidence.code == "RESULT_MISSING" and evidence.detail in verify_stage["outputs"]:
+                    self._missing_grade = evidence.detail
+                if evidence.code == "JOB_TIMEOUT":
+                    return Failure("JOB_TIMEOUT", "verifier", evidence.detail)
             return evidence
         # 已取得验分回执；所需释放全部确认后才允许 decoder 出分。
         for name in reversed(self._opened):

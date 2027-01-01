@@ -189,6 +189,7 @@ class SandboxRuntime:
         self.tool_env_command = tuple(cfg.tool_env_command)
         self.bridge_max_body_bytes = cfg.bridge_max_body_bytes
         self.fail_fast_on_worker_crash = cfg.fail_fast_on_worker_crash
+        self.retry_safe = False
         self.require_clean_exit = cfg.require_clean_exit
         self.cleanup_failure: Failure | None = None
         self.observed_request_ids: list[str] | None = None
@@ -664,6 +665,15 @@ class SandboxRuntime:
         errors = self.find_error_sandbox_cleanup(delete_outcomes_by_id, operation_errors, unconfirmed_closes)
         self.cleanup_failure = self.resolve_result_sandbox_runtime(
             errors, delete_outcomes_by_id, unconfirmed_closes, timed_out, cleanup_report_written
+        )
+
+        self.retry_safe = (
+            not (errors or timed_out or self.cleanup_failure)
+            and cleanup_report_written
+            and all(
+                sandbox_release_status(entry, delete_outcomes_by_id) in ("REJECTED", "DELETED")
+                for entry in entries.values()
+            )
         )
 
     async def cleanup_sandbox_resource(

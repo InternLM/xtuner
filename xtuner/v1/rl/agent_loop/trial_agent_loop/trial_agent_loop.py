@@ -59,6 +59,7 @@ from xtuner.v1.rl.utils.async_utils import finish_owned
 
 from .error_handling import record_production_exception
 from .multimodal import attach_trace_multimodal_inputs
+from .retry import SettledFailure, TrialRetryConfig, collect_trace, run_attempts
 from .trial.execution import execute_trial
 
 
@@ -128,6 +129,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     min_valid_attempts: int = Field(default=2, ge=2)
     require_reward_variation: bool = True
     observability: bool = True
+    retry: TrialRetryConfig | None = None
     rate_limit_backoff_s: float = Field(default=5.0, gt=0)
     media_dtype: torch.dtype | None = torch.bfloat16
 
@@ -183,7 +185,6 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         self.trace_store = get_store()
         # 准入闸门只留在宿主；Trial配置仍为声明式，执行端自行构建Runner/client。
 
-    @observe_trial
     async def generate_sample(
         self,
         rollout_state: RolloutState,
@@ -192,6 +193,13 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
     ) -> list[RolloutState]:
         if rollout_state.session_id is None:
             raise ValueError("TrialAgentLoop requires session_id")
+        policy = self.config.retry if self.config.mode == "train" else None
+        if policy is None:
+            return await self._attempt(rollout_state)
+        return await run_attempts(rollout_state, self._attempt, policy, cooldown=self.config.rate_limit_backoff_s)
+
+    @observe_trial
+    async def _attempt(self, rollout_state: RolloutState) -> list[RolloutState]:
         gate = self._admission
         async with gate.acquire() if gate is not None else self._semaphore:
             raw_task: SerializedTaskInput = cast(SerializedTaskInput, rollout_state.extra_fields["task"])
@@ -220,6 +228,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 ),
                 rollout_ctl=self.rollout_ctl,
                 fail_fast=self.config.fail_fast,
+                capture_retry_facts=self.config.mode == "train" and self.config.retry is not None,
                 judger=RemoteJudger(self.judger.actor, self.judger.get_judger_name())
                 if isinstance(self.judger, RemoteJudger) and not self.enable_batch_judge
                 else None,
@@ -286,6 +295,12 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     gate.on_success()
                 if isinstance(training_result, Failure):
                     apply_trial_failure(rollout_state, training_result)
+                    if (
+                        self.config.retry
+                        and isinstance(training_result, SettledFailure)
+                        and training_result is execution_outcome
+                    ):
+                        rollout_state.extra_fields["trial_retryable"] = training_result.eligible(self.config.retry)
                     if self.config.mode == "train":
                         record_admission_decision(
                             [rollout_state], stage="trace", accepted=False, reason=training_result.code
@@ -407,6 +422,13 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         request_ids: list[str] | None
         if isinstance(execution_outcome, Failure):
             # 模型已结算，只有明确开启的失败码允许导出服务端已提交的轨迹。
+            if (
+                self.config.retry
+                and self.config.retry.mode == "enforce"
+                and execution_outcome.code == "AGENT_TIMEOUT"
+                and execution_outcome.phase == "prepare"
+            ):
+                return None
             if execution_outcome.code == "AGENT_TIMEOUT" and self.config.train_on_timeout:
                 session.recovery = _Recovery(
                     execution_outcome, "AgentTimeout", self.config.timeout_reward, "timeout", "agent_timeout_recovered"
@@ -440,15 +462,21 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         exported: list[TraceData] | Failure
         try:
             with observation.phase("trace/export") if observation else nullcontext() as span:
-                result = await self.trace_store.export_session.remote(
-                    ctx.session_id,
-                    request_ids,
-                    enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
-                    mask_truncated_turns=self.config.mask_truncated_turns,
-                    require_routed_experts=self.require_routed_experts,
-                    return_stats=observation is not None,
-                    **({"include_tool_turns": True} if self.tool_detector is not None else {}),
-                )
+
+                def submit(index=0):
+                    return self.trace_store.export_session.remote(
+                        ctx.session_id,
+                        request_ids,
+                        enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
+                        mask_truncated_turns=self.config.mask_truncated_turns,
+                        require_routed_experts=self.require_routed_experts,
+                        return_stats=observation is not None,
+                        **({"settled_read": True} if index else {}),
+                        **({"include_tool_turns": True} if self.tool_detector is not None else {}),
+                    )
+
+                policy = self.config.retry
+                result = await collect_trace(submit, policy) if policy and policy.mode == "enforce" else await submit()
                 if isinstance(result, tuple):
                     exported, session.stats = result
                 else:

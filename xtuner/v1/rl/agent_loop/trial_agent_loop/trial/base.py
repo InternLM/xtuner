@@ -187,6 +187,7 @@ class TrialContext:
     rollout_ctl: RolloutControllerProxy
     fail_fast: bool = False
     judger: RemoteJudger | None = None
+    capture_retry_facts: bool = False
 
     @observe_phase("model/settle")
     async def finish_session(self) -> None:
